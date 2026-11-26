@@ -1,5 +1,10 @@
 # Changelog
 
+# [1.3.100] YYYY-XX-XX
+
+## LiDAR
+- Fixed `LiDARcloud::gapfillMisses()` and `LiDARcloud::calculateLeafArea()` rejecting real multi-return scans that carry exact per-pulse timestamps as if their timestamps had been rounded. The returns of each pulse had to point the same way from the scan origin to within a quarter of the raster step, but the returns of a real pulse lie on a line that passes a few millimeters from that point, so on a fine raster half or more of the multi-return pulses of a RIEGL scan failed and both methods raised an error blaming 32-bit timestamps. Directions now count as different only when they are farther apart than both a quarter of the raster step and the angle 5 mm subtends at the pulse's nearest return.
+
 # [1.3.99] 2026-11-25
 
 ## Core

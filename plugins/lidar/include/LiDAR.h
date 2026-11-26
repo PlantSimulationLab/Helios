@@ -1631,15 +1631,33 @@ private:
         point in different directions from the emission origin (the scan origin, or a moving platform's pose at that time)
         belong to different pulses: the timestamps were rounded more coarsely than the pulse clock, and any clock recovered
         from them is the rounding step. Raises an error naming the timestamp resolution when more than 1% of the
-        shared-timestamp groups mix directions by more than a quarter of the raster step.
+        shared-timestamp groups mix directions by more than \ref pulseCollinearityTolerance(uint, double) const allows.
      * \param[in] scanID Scan being gap-filled
      * \param[in] scan_timestamp Timestamp of each of the scan's real returns, in local order
      * \param[in] scan_xyz Position of each of the scan's real returns, in local order
      */
     void checkTimestampsIdentifyPulses(uint scanID, const std::vector<double> &scan_timestamp, const std::vector<helios::vec3> &scan_xyz) const;
 
-    //! Angle (rad) within which the returns of one pulse of a scan lie along one beam: a quarter of the scan's finer raster step
+    //! Distance (m) between where a real scanner's beam leaves the instrument and the scan origin that the pulse-timestamp checks allow for
+    /** The returns of one real pulse do not lie exactly on one ray from the scan origin (the instrument's mirror and
+        encoder geometry, for example). On RIEGL multi-return scans of eight positions, stored at 0.25 mm, the returns of
+        a pulse lie on lines that pass about 2 mm (median) and 4 mm (90th percentile) from the best-fitting scan origin.
+     */
+    static constexpr double pulse_emission_offset_tolerance = 0.005;
+
+    //! Angle (rad) within which the returns of one pulse of a scan lie along one beam fired exactly from the emission origin: a quarter of the scan's finer raster step
     [[nodiscard]] double pulseCollinearityTolerance(uint scanID) const;
+
+    //! Angle (rad) within which the returns of one pulse lie along one beam, seen from the emission origin, when the nearest of them is \p nearest_return_range away
+    /** Returns on a line that passes a distance \f$\delta\f$ from the emission origin point apart,
+        seen from the origin, by up to about \f$\delta\f$ divided by the range of the nearest of them. The tolerance is
+        therefore the larger of \ref pulseCollinearityTolerance(uint) const and the angle that
+        \ref pulse_emission_offset_tolerance subtends at \p nearest_return_range. Timestamps rounded coarsely enough to
+        merge pulses whole raster steps apart still exceed it, except for near returns on a fine raster.
+     * \param[in] scanID Scan the returns belong to
+     * \param[in] nearest_return_range Distance (m) from the emission origin to the nearest return of the group
+     */
+    [[nodiscard]] double pulseCollinearityTolerance(uint scanID, double nearest_return_range) const;
 
     //! Largest angle (rad) between the first of a group of returns sharing one timestamp and any other, seen from where the scan fired at that time
     /**
@@ -1648,8 +1666,9 @@ private:
      * \param[in] scan_xyz Position of each of the scan's hits, in local order
      * \param[in] members Local positions of the group's returns in \p scan_xyz
      * \param[in] member_count Number of entries in \p members
+     * \param[out] nearest_range Distance (m) from the emission origin to the nearest return of the group
      */
-    [[nodiscard]] double sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count) const;
+    [[nodiscard]] double sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count, double &nearest_range) const;
 
     //! A point's fractional position on a static scan's declared raster (the unrounded form of \ref getNominalScanGridCell)
     /**

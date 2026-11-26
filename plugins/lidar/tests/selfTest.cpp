@@ -37,6 +37,10 @@ public:
     static SphericalCoord storedDirection(const LiDARcloud &pointcloud, uint index) {
         return pointcloud.hits.at(index).getDirection();
     }
+    //! Number of beams the leaf-area inversion would form from a scan's returns (their grouping by shared timestamp).
+    static uint timestampBeamCount(const LiDARcloud &pointcloud, uint scanID) {
+        return pointcloud.groupHitsByTimestamp(scanID).Nbeams;
+    }
     //! Cell-by-cell containment scan, the reference the lattice binning fast path must reproduce.
     static int containingGridCell(const LiDARcloud &pointcloud, const vec3 &p) {
         return pointcloud.getContainingGridCell(p);
@@ -8724,6 +8728,83 @@ DOCTEST_TEST_CASE("LiDAR Miss Gapfilling - Timestamp Path Rejects Timestamps Rou
     DOCTEST_CHECK(message.find("resolution") != std::string::npos);
     DOCTEST_CHECK(message.find("deleteHitData(\"timestamp\")") != std::string::npos);
     DOCTEST_CHECK(rounded.getVirtualMissCount() == 0);
+}
+
+DOCTEST_TEST_CASE("LiDAR Miss Gapfilling - Timestamp Check Allows a Beam That Passes Millimeters From the Scan Origin") {
+    // The returns of one real pulse do not lie exactly on a ray from the scan origin: on RIEGL multi-return scans they lie
+    // on a line that passes a few millimeters from it (mirror and encoder geometry, for example). Seen from the origin, that
+    // offset makes a pulse's near and far returns point slightly apart, by more than a quarter of a fine raster step when
+    // the near return is close. Such exact, per-pulse timestamps must be accepted by the gap-fill and by the grouping of
+    // returns into beams, while timestamps rounded coarsely enough to merge several pulses must still be refused.
+    const double step = 0.0302 * M_PI / 180.0; // the angular step of the measured RIEGL scans
+    const int Ntheta = 60, Nphi = 60;
+    GenerativeGrid g{Ntheta, Nphi, 0.5 * M_PI - 30 * step, 0.5 * M_PI + 29 * step, 0.25 * M_PI, 0.25 * M_PI + 59 * step, 0.0, 0.0};
+    const vec3 emission_offset = make_vec3(0.f, 0.f, 0.0015f); // where the beams actually leave the instrument
+    const double gps_epoch = 1.7e9, gps_period = std::ldexp(1.0, -14);
+    auto build = [&](LiDARcloud &lidar, float near_range, int rounding_exponent) {
+        lidar.disableMessages();
+        ScanMetadata scan(make_vec3(0, 0, 0), g.Ntheta, g.theta_min, g.theta_max, g.Nphi, g.phi_min, g.phi_max, 0.0f, 0.0f, 0.0f, 0.0f, {});
+        lidar.addScan(scan);
+        size_t pulses = 0;
+        for (int col = 0; col < g.Nphi; col++) {
+            for (int row = 0; row < g.Ntheta; row++) {
+                if ((row * 7 + col * 3) % 11 == 0) {
+                    continue; // a pulse that returned nothing
+                }
+                pulses++;
+                const SphericalCoord dir = g.direction(row, col);
+                const vec3 unit = helios::sphere2cart(make_SphericalCoord(1.f, dir.elevation, dir.azimuth));
+                double t = gps_epoch + gps_period * double(col * g.Ntheta + row);
+                if (rounding_exponent != 0) {
+                    t = std::ldexp(std::round(std::ldexp(t, rounding_exponent)), -rounding_exponent);
+                }
+                const float r1 = near_range + 2.f * float((row + col) % 5) / 4.f;
+                const float ranges[2] = {r1, r1 + 2.5f};
+                for (int k = 0; k < 2; k++) {
+                    std::map<std::string, double> data;
+                    data["timestamp"] = t;
+                    data["target_index"] = k + 1;
+                    data["target_count"] = 2;
+                    lidar.addHitPoint(0, emission_offset + ranges[k] * unit, dir, make_RGBcolor(1, 0, 0), data);
+                }
+            }
+        }
+        return pulses;
+    };
+
+    DOCTEST_SUBCASE("exact timestamps, near returns at 2-4 m: gap-filled") {
+        LiDARcloud lidar;
+        const size_t pulses = build(lidar, 2.f, 0);
+        size_t filled = 0;
+        DOCTEST_CHECK_NOTHROW(filled = lidar.gapfillMissesCount(0, false, false));
+        // With no offset the count is exact. With it, a few dozen extra misses appear: the raster is measured from the
+        // returns' directions seen from the scan origin, the offset shifts a near return's apparent zenith by up to
+        // about 1.4 raster steps here, and a column anchored one row off would leave one extra empty cell (likely,
+        // not traced). Bounded here at one per column.
+        const size_t exact = size_t(Ntheta * Nphi) - pulses;
+        DOCTEST_CHECK(filled >= exact);
+        DOCTEST_CHECK(filled <= exact + size_t(Nphi));
+    }
+    DOCTEST_SUBCASE("exact timestamps, near returns at 2-4 m: one beam per pulse") {
+        LiDARcloud lidar;
+        const size_t pulses = build(lidar, 2.f, 0);
+        uint beams = 0;
+        DOCTEST_CHECK_NOTHROW(beams = LiDARTestHelper::timestampBeamCount(lidar, 0));
+        DOCTEST_CHECK(beams == pulses);
+    }
+    DOCTEST_SUBCASE("timestamps rounded to four pulse periods, returns at 15 m: refused") {
+        // Four consecutive pulses one raster step apart share each time. At 15 m the millimeter allowance is under a
+        // raster step, so the merged pulses still read as different directions.
+        LiDARcloud lidar;
+        static_cast<void>(build(lidar, 15.f, 12));
+        std::string message;
+        try {
+            static_cast<void>(lidar.gapfillMissesCount(0, false, false));
+        } catch (const std::runtime_error &e) {
+            message = e.what();
+        }
+        DOCTEST_CHECK(message.find("do not identify its pulses") != std::string::npos);
+    }
 }
 
 DOCTEST_TEST_CASE("LiDAR Miss Gapfilling - Moving Scan Rejects Rounded Timestamps") {

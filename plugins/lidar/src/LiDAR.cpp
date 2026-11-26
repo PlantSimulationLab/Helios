@@ -4980,7 +4980,14 @@ double LiDARcloud::pulseCollinearityTolerance(uint scanID) const {
     return 0.25 * raster_step;
 }
 
-double LiDARcloud::sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count) const {
+double LiDARcloud::pulseCollinearityTolerance(uint scanID, double nearest_return_range) const {
+    // A beam leaving the instrument pulse_emission_offset_tolerance from the origin makes its returns point apart, seen
+    // from the origin, by up to about that offset over the nearest return's range. atan2 keeps a return at the origin finite.
+    return std::max(pulseCollinearityTolerance(scanID), std::atan2(pulse_emission_offset_tolerance, std::max(nearest_return_range, 0.0)));
+}
+
+double LiDARcloud::sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count, double &nearest_range) const {
+    nearest_range = 0.0;
     if (member_count < 2) {
         return 0.0;
     }
@@ -4994,10 +5001,12 @@ double LiDARcloud::sharedTimestampSpread(uint scanID, double timestamp, const st
         emission_origin = pos + quat_rotate(quat, scan.lever_arm);
     }
     helios::vec3 reference = scan_xyz[members[0]] - emission_origin;
+    nearest_range = double(reference.magnitude());
     reference.normalize();
     double spread = 0.0;
     for (size_t i = 1; i < member_count; i++) {
         helios::vec3 direction = scan_xyz[members[i]] - emission_origin;
+        nearest_range = std::min(nearest_range, double(direction.magnitude()));
         direction.normalize();
         spread = std::max(spread, std::atan2(double(cross(reference, direction).magnitude()), double(reference * direction)));
     }
@@ -5045,8 +5054,9 @@ void LiDARcloud::checkTimestampsIdentifyPulses(uint scanID, const std::vector<do
         }
         if (end - start >= 2) {
             shared_groups++;
-            const double group_angle = sharedTimestampSpread(scanID, t, scan_xyz, order.data() + start, end - start);
-            if (group_angle > tolerance) {
+            double nearest_range = 0.0;
+            const double group_angle = sharedTimestampSpread(scanID, t, scan_xyz, order.data() + start, end - start, nearest_range);
+            if (group_angle > pulseCollinearityTolerance(scanID, nearest_range)) {
                 mixed_groups++;
                 largest_angle = std::max(largest_angle, group_angle);
             }
@@ -5062,8 +5072,9 @@ void LiDARcloud::checkTimestampsIdentifyPulses(uint scanID, const std::vector<do
     const std::string clock = scan.isMoving ? "the scan's declared pulse period is " + std::to_string(scan.pulse_period) + " s"
                                             : "the scan's declared " + std::to_string(scan.Ntheta) + " x " + std::to_string(scan.Nphi) + " raster over its " + std::to_string(span) + " s implies about " + std::to_string(span / cells) + " s per pulse";
     helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the timestamps of scan " + std::to_string(scanID) + " do not identify its pulses: " + std::to_string(mixed_groups) + " of the " + std::to_string(shared_groups) +
-                         " timestamps shared by several returns are shared by returns pointing in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, against a raster step of " +
-                         std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees), which the returns of one pulse cannot do. The timestamps appear to have been rounded more coarsely than the scanner fires (a 32-bit float " +
+                         " timestamps shared by several returns are shared by returns pointing in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, more than a quarter of the raster step of " +
+                         std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees and more than the angle " + std::to_string(std::lround(pulse_emission_offset_tolerance * 1000.0)) +
+                         " mm subtends at the group's nearest return), which the returns of one pulse cannot do. The timestamps appear to have been rounded more coarsely than the scanner fires (a 32-bit float " +
                          "round-trip, for example): their resolution is " + std::to_string(resolution) + " s (the smallest spacing between distinct timestamps), while " + clock +
                          ". A pulse clock recovered from them would be the rounding step, and misses synthesized on it would land in the wrong cells." + roundedTimestampRemedy(scanID));
 }
@@ -9088,8 +9099,9 @@ LiDARcloud::BeamGrouping LiDARcloud::groupHitsByTimestamp(uint scanID) const {
         if (scan_xyz.empty()) {
             getScanHitXYZColumn(scanID, scan_xyz);
         }
-        const double spread = sharedTimestampSpread(scanID, t, scan_xyz, real_members.data(), real_members.size());
-        if (spread > tolerance) {
+        double nearest_range = 0.0;
+        const double spread = sharedTimestampSpread(scanID, t, scan_xyz, real_members.data(), real_members.size(), nearest_range);
+        if (spread > pulseCollinearityTolerance(scanID, nearest_range)) {
             mixed_beams++;
             largest_angle = std::max(largest_angle, spread);
         }
@@ -9131,8 +9143,9 @@ LiDARcloud::BeamGrouping LiDARcloud::groupHitsByTimestamp(uint scanID) const {
             corroboration += " " + std::to_string(index_beams) + " of these beams also repeat a target_index (for example, " + first_index_offense + ").";
         }
         helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): the timestamps of " + scan_label + " do not identify its pulses: in " + std::to_string(mixed_beams) + " of the " + std::to_string(shared_beams) +
-                             " beams in which several returns share a timestamp, those returns point in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, against a raster step of " +
-                             std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees), which the returns of one pulse cannot do." + corroboration +
+                             " beams in which several returns share a timestamp, those returns point in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, more than a quarter of the raster step of " +
+                             std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees and more than the angle " + std::to_string(std::lround(pulse_emission_offset_tolerance * 1000.0)) +
+                             " mm subtends at the beam's nearest return), which the returns of one pulse cannot do." + corroboration +
                              " Returns are grouped into beams by shared timestamp, so the leaf-area inversion would treat several pulses as one beam and report a meaningless transmittance for it. The timestamps appear to have been "
                              "rounded or truncated on export (e.g. stored as 32-bit floats), or synthesized per sweep rather than per pulse: their resolution is " +
                              std::to_string(resolution) + " s (the smallest spacing between distinct timestamps)." + roundedTimestampRemedy(scanID));
