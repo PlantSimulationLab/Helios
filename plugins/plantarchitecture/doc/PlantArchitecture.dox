@@ -810,7 +810,7 @@ The table below lists the parameters that define the geometry of the phytomer, a
 | radial_subdivisions | \htmlonly<span style="font-family: Courier, monospace; color: green;">uint</span>\endhtmlonly | - | Number of radial subdivisions segments of the inflorescence supporting structure (e.g., =4 gives a square cross-section; =5 gives a pentagonal cross-section, etc.) |
 | --- **inflorescence** --- ||||
 | flowers_per_peduncle | RandomParameter_int | - | Number of flowers per peduncle (rachis). |
-| flower_offset | RandomParameter_float | - | If peduncle has multiple flowers/fruit (flowers_per_peduncle>1), this sets the spacing between adjacent flowers/fruit along the peduncle as a fraction of the peduncle length. |
+| flower_offset | RandomParameter_float | - | If peduncle has multiple flowers/fruit (flowers_per_peduncle>1), this sets the spacing between adjacent flowers/fruit along the peduncle as a fraction of the peduncle length. It is reduced as needed so that no flower/fruit is placed beyond the base of the peduncle. |
 | pitch | RandomParameter_float | degrees | Angle of the fruit axis with respect to its parent peduncle axis. |
 | roll | RandomParameter_float | degrees | Rotation angle of the fruit about it's own axis (x-axis of fruit prototype). |
 | flower_prototype_scale | RandomParameter_float | - | Scaling factor applied to the flower prototype. Usually the prototype has unit length, so this sets the physical length of the flower. |
@@ -1444,7 +1444,7 @@ Alternatively, a compound leaf could be created by adding a single "leaf prototy
 
 The term 'inflorescence' used to denote the peduncle and flowers together. The peduncle is the supporting structure that connects the internode to the flowers. In this model, we do not distinguish between the peduncle (part between the internode and first flower) and the rachis (part that connects adjacent flowers when there are multiple flowers per inflorescence) - this is all considered the peduncle for simplicity.
 
-If \htmlonly<span style="font-family: Courier, monospace; color: blue;">flowers_per_peduncle</span>\endhtmlonly is greater than 1, the flowers are arranged along the peduncle in a pattern specified by the parameter \htmlonly<span style="font-family: Courier, monospace; color: blue;">flower_arrangement_pattern</span>\endhtmlonly (the two options are "alternate" and "opposite"). The \htmlonly<span style="font-family: Courier, monospace; color: blue;">flower_offset</span>\endhtmlonly parameter specifies the spacing between adjacent flowers along the peduncle.
+If \htmlonly<span style="font-family: Courier, monospace; color: blue;">flowers_per_peduncle</span>\endhtmlonly is greater than 1, the flowers are arranged along the peduncle following the leaf arrangement of the shoot: with one petiole per internode (\htmlonly<span style="font-family: Courier, monospace; color: blue;">petioles_per_internode</span>\endhtmlonly = 1) they are strung in single file back from the peduncle tip, and with two they are set in opposite pairs. The \htmlonly<span style="font-family: Courier, monospace; color: blue;">flower_offset</span>\endhtmlonly parameter specifies the spacing between adjacent flowers along the peduncle as a fraction of the peduncle length. If the flowers would not fit on the peduncle at that spacing, the spacing is reduced so that the outermost flower sits at the base of the peduncle.
 
 The sketch below shows an example of one parameter set for the infloresence.
 

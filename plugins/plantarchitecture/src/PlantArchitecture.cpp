@@ -4116,7 +4116,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
     plantarchitecture_ptr->ensureInflorescencePrototypesInitialized(phytomer_parameters, plantID);
 
     int flowers_per_peduncle = phytomer_parameters.inflorescence.flowers_per_peduncle.val();
-    float flower_offset_val = clampOffset(flowers_per_peduncle, phytomer_parameters.inflorescence.flower_offset.val());
+    float flower_offset_val = clampFlowerOffset(flowers_per_peduncle, phytomer_parameters.petiole.petioles_per_internode, phytomer_parameters.inflorescence.flower_offset.val());
     for (int fruit = 0; fruit < flowers_per_peduncle; fruit++) {
         // Determine scale factor based on bud state
         float scale_factor;
@@ -4128,7 +4128,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
             phytomer_parameters.inflorescence.flower_prototype_scale.resample();
         }
 
-        float ind_from_tip = fabs(fruit - float(flowers_per_peduncle - 1) / float(phytomer_parameters.petiole.petioles_per_internode));
+        float ind_from_tip = inflorescencePositionFromTip(fruit, flowers_per_peduncle, phytomer_parameters.petiole.petioles_per_internode);
 
         // Calculate position on peduncle
         vec3 fruit_base = peduncle_vertices.back();

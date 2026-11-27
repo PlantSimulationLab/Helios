@@ -1368,7 +1368,7 @@ private:
      */
     void calculateLeafArea_inner(helios::Context *context, int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min = nullptr, const helios::int3 *ijk_max = nullptr);
 
-    //! Perform LAD inversion for a single voxel using secant method
+    //! Perform LAD inversion for a single voxel: solve mean(exp(-a dr G)) = P for a by Newton's method from below, with P floored at 1/(2N+2)
     /**
      * \param[in] voxel_index Grid cell index
      * \param[in] P Transmission probability for this voxel
@@ -1378,6 +1378,7 @@ private:
      * \param[in] gridsize Voxel dimensions (x, y, z)
      * \param[out] leaf_area Computed leaf area for this voxel
      * \param[in,out] warnings Warning aggregator for per-voxel convergence warnings
+     * \param[in] var_I Sampling variance of the intercepted fraction I = 1 - P, which sets the finite-sample bias correction; negative uses the binomial I(1-I)/N, 0 returns the uncorrected root
      * \return True if inversion succeeded, false otherwise
      */
     //! Per-voxel collection of beam path lengths, bounded in size regardless of beam count
@@ -1394,7 +1395,7 @@ private:
         mean is used as its representative value rather than the bin centre -- worth roughly an order of
         magnitude of accuracy for free.
 
-        256 bins recovers \f$a\f$ well inside the secant solver's own 5e-5 convergence tolerance. The
+        256 bins recovers \f$a\f$ to within about 5e-5 (relative), below anything the inversion resolves. The
         distribution is favourable for binning: most beams cross a voxel nearly axially, so path lengths
         cluster tightly near the voxel size with a thin tail from grazing beams. Set
         \ref setExactPathLengths() to keep every sample if a scan's geometry is ever less benign. */
@@ -1450,7 +1451,7 @@ private:
     //! Merge \p src into \p dst (used to fold per-thread and per-scan accumulators together).
     void mergePathLengths(PathLengthAccumulator &dst, const PathLengthAccumulator &src, float max_path) const;
 
-    bool invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings);
+    bool invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings, double var_I = -1.0);
 
     //! Result of a per-voxel leaf-area-density inversion, including sampling uncertainty
     struct LADInversionResult {
@@ -1461,7 +1462,7 @@ private:
         float zbar_e = 0.f; //!< Mean beam path length through the voxel [m]
         float var_path = 0.f; //!< Empirical variance of per-beam path lengths [m^2]
         float L1_element = -1.f; //!< Single-element optical depth L1 (-1 if element size unknown)
-        bool converged = false; //!< True if the secant solve converged (false => fallback used)
+        bool converged = false; //!< True if the inversion produced a value (false for a degenerate voxel: no beams, no path length, or G = 0)
         bool element_size_known = false; //!< False => variance is sampling-only (term a; term b omitted)
     };
 

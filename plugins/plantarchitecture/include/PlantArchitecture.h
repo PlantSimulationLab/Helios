@@ -1270,7 +1270,7 @@ private:
 
         //! Number of flowers generated on each peduncle
         RandomParameter_int flowers_per_peduncle;
-        //! Normalised distance (0‒1) between successive flowers along the peduncle axis
+        //! Normalised distance (0‒1) between successive flowers along the peduncle axis, reduced as needed so that no flower is placed beyond the base of the peduncle
         RandomParameter_float flower_offset;
         //! Angular deviation in degrees of the inflorescence axis relative to its parent peduncle axis
         RandomParameter_float pitch;

@@ -17,6 +17,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 */
 
 #include "PlantArchitecture.h"
+#include "PlantArchitectureInternal.h"
 
 using namespace helios;
 
@@ -3625,8 +3626,8 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                             int petioles_per_internode = phytomer_ptr->phytomer_parameters.petiole.petioles_per_internode;
 
                                             // Clamp offset and compute position
-                                            float flower_offset_clamped = clampOffset(flowers_per_peduncle, fbud_data.flower_offset);
-                                            float ind_from_tip_computed = fabs(float(i) - float(flowers_per_peduncle - 1) / float(petioles_per_internode));
+                                            float flower_offset_clamped = clampFlowerOffset(flowers_per_peduncle, uint(petioles_per_internode), fbud_data.flower_offset);
+                                            float ind_from_tip_computed = inflorescencePositionFromTip(int(i), flowers_per_peduncle, uint(petioles_per_internode));
 
                                             // Default position: peduncle tip
                                             vec3 flower_base_computed = phytomer_ptr->peduncle_vertices.at(petiole).at(bud).back();
@@ -3644,15 +3645,9 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                             }
 
                                             // Recalculate peduncle_axis from saved peduncle geometry and flower position
-                                            float flower_offset_val = fbud_data.flower_offset;
-                                            if (flowers_per_peduncle > 2) {
-                                                float denom = 0.5f * float(flowers_per_peduncle) - 1.f;
-                                                if (flower_offset_val * denom > 1.f) {
-                                                    flower_offset_val = 1.f / denom;
-                                                }
-                                            }
+                                            float flower_offset_val = clampFlowerOffset(flowers_per_peduncle, uint(petioles_per_internode), fbud_data.flower_offset);
 
-                                            float ind_from_tip = fabs(float(i) - float(flowers_per_peduncle - 1) / float(petioles_per_internode));
+                                            float ind_from_tip = inflorescencePositionFromTip(int(i), flowers_per_peduncle, uint(petioles_per_internode));
                                             float frac = 1.0f;
                                             if (flowers_per_peduncle > 1 && flower_offset_val > 0 && ind_from_tip != 0) {
                                                 float offset = (ind_from_tip - 0.5f) * flower_offset_val * fbud_data.peduncle_length;
@@ -3791,8 +3786,8 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                             int petioles_per_internode = phytomer_ptr->phytomer_parameters.petiole.petioles_per_internode;
 
                                             // Clamp offset and compute position
-                                            float flower_offset_clamped = clampOffset(flowers_per_peduncle, fbud_data.flower_offset);
-                                            float ind_from_tip_computed = fabs(float(i) - float(flowers_per_peduncle - 1) / float(petioles_per_internode));
+                                            float flower_offset_clamped = clampFlowerOffset(flowers_per_peduncle, uint(petioles_per_internode), fbud_data.flower_offset);
+                                            float ind_from_tip_computed = inflorescencePositionFromTip(int(i), flowers_per_peduncle, uint(petioles_per_internode));
 
                                             // Default position: peduncle tip
                                             vec3 fruit_base_computed = phytomer_ptr->peduncle_vertices.at(petiole).at(bud).back();
@@ -3813,15 +3808,9 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                             // (Verification code removed after Phase 1 testing confirmed correctness)
 
                                             // Recalculate peduncle_axis from saved peduncle geometry and fruit position
-                                            float flower_offset_val = fbud_data.flower_offset;
-                                            if (flowers_per_peduncle > 2) {
-                                                float denom = 0.5f * float(flowers_per_peduncle) - 1.f;
-                                                if (flower_offset_val * denom > 1.f) {
-                                                    flower_offset_val = 1.f / denom;
-                                                }
-                                            }
+                                            float flower_offset_val = clampFlowerOffset(flowers_per_peduncle, uint(petioles_per_internode), fbud_data.flower_offset);
 
-                                            float ind_from_tip = fabs(float(i) - float(flowers_per_peduncle - 1) / float(petioles_per_internode));
+                                            float ind_from_tip = inflorescencePositionFromTip(int(i), flowers_per_peduncle, uint(petioles_per_internode));
                                             float frac = 1.0f;
                                             if (flowers_per_peduncle > 1 && flower_offset_val > 0 && ind_from_tip != 0) {
                                                 float offset = (ind_from_tip - 0.5f) * flower_offset_val * fbud_data.peduncle_length;

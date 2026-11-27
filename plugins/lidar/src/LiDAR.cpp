@@ -5419,6 +5419,21 @@ size_t LiDARcloud::gapfillMisses_timestamp(uint scanID, const bool gapfill_grid_
                     offsets.push_back(row_of_zenith(double(fzen[order[i]])) - double(q[order[i]]));
                 }
                 line_r0[l] = (long long) std::llround(median_double(offsets));
+                // A return cannot lie outside the raster. The anchor comes from the returns' apparent zenith seen from the
+                // scan origin, which a real beam's few-millimeter emission offset shifts by up to about a raster step at
+                // close range, so the rounded anchor can land one row off. When that pushes the column's end returns out of
+                // the raster and a one-row shift fits them all inside, take the shift: the dropped end return would
+                // otherwise leave an empty cell at the column's other end, filled with a miss that was never fired. A
+                // larger disagreement is left to surface.
+                const long long r0_min = -q[order[a]];
+                const long long r0_max = (long long) raster_rows - 1 - q[order[b - 1]];
+                if (r0_min <= r0_max) {
+                    if (line_r0[l] == r0_min - 1) {
+                        line_r0[l] = r0_min;
+                    } else if (line_r0[l] == r0_max + 1) {
+                        line_r0[l] = r0_max;
+                    }
+                }
                 for (size_t i = a; i < b; i++) {
                     const long long row = q[order[i]] + line_r0[l];
                     cell_row[order[i]] = (row >= 0 && row < raster_rows) ? int32_t(row) : -1;
@@ -7343,7 +7358,7 @@ void LiDARcloud::computeGtheta(uint Ncells, uint Nscans, std::vector<float> &Gth
     }
 }
 
-bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings) {
+bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings, double var_I) {
 
     // Validation checks
     if (Gtheta == 0 || Gtheta != Gtheta) { // Check for zero or NaN
@@ -7357,81 +7372,95 @@ bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLe
     }
     const double dr_weight_total = double(dr_samples.total);
 
-    // Secant method parameters
-    float etol = 5e-5f;
-    uint maxiter = 100;
-
-    // Relative-error denominator. P is a transmission probability in [0,1]; a fully
-    // intercepted voxel (P==0, dense closed canopy) is physically valid but would make
-    // the relative error fabs(mean-P)/P divide by zero. Clamp the denominator to a small
-    // positive value so the secant iteration stays finite; the analytic fallback below
-    // additionally guards -log(P).
-    const float P_error_denom = fmax(P, 1e-6f);
-
-    // Initial guesses
-    float a = 0.1f;
-    float h = 0.01f;
-
-    // Compute initial error
-    double mean_acc = 0.0;
-    forEachPathLength(dr_samples, [&](float d, double w) { mean_acc += w * exp(-a * d * Gtheta); });
-    float mean = float(mean_acc / dr_weight_total);
-    float error = fabs(mean - P) / P_error_denom;
-
-    float tmp = a;
-    a = a + h;
-
-    // Secant method iteration
-    uint iter = 0;
-    float aold, eold;
-    while (error > etol && iter < maxiter) {
-
-        aold = tmp;
-        eold = error;
-
-        mean_acc = 0.0;
-        forEachPathLength(dr_samples, [&](float d, double w) { mean_acc += w * exp(-a * d * Gtheta); });
-        mean = float(mean_acc / dr_weight_total);
-        error = fabs(mean - P) / P_error_denom;
-
-        tmp = a;
-
-        if (error == eold) {
-            break; // No progress
-        }
-
-        // Secant update
-        a = fabs((aold * error - a * eold) / (error - eold));
-        iter++;
+    // Solve mean_w(exp(-a d G)) = P for the leaf area density a, over the voxel's beam path lengths d.
+    //
+    // No beam intercepted: no leaf area.
+    if (P >= 1.f) {
+        leaf_area = 0.f;
+        return true;
     }
+    // N beams cannot resolve a transmission below about 1/(2N+2) (Pimont et al. 2018, Eq. C26, the bound the
+    // variance below also uses), and a voxel that stopped every beam (P = 0) has no finite solution at all.
+    // Floor P there, so a fully intercepted voxel gets the densest value its own beam count can support,
+    // rather than a fixed limit on leaf area density.
+    const double N = dr_weight_total;
+    const double P_solve = std::max(double(P), 1.0 / (2.0 * N + 2.0));
+    const double G = double(Gtheta);
 
-    // Calculate mean dr
     double dr_bar_acc = 0.0;
-    forEachPathLength(dr_samples, [&](float d, double w) { dr_bar_acc += w * double(d); });
-    float dr_bar = float(dr_bar_acc / dr_weight_total);
-
-    // Check convergence and use fallback if needed. The secant loop can terminate
-    // without finding a root (the "no progress" break at error == eold, or hitting
-    // maxiter), leaving 'a' near the 0.1 initial guess. Such a stall must NOT be
-    // treated as converged: require the achieved error to actually be below the
-    // tolerance, not merely that 'a' is finite. Otherwise a stalled solve silently
-    // returns leaf_area ~= 0.1 * volume instead of the physically-correct fallback.
-    bool converged = (error <= etol && a == a && a <= 100);
-    bool used_fallback = false;
-
-    if (!converged) {
-        warnings.addWarning("invertLAD_did_not_converge", "LAD inversion failed for volume #" + std::to_string(voxel_index) + ". Using average dr formulation.");
-        a = (1.f - P) / (dr_bar * Gtheta);
-        used_fallback = true;
+    double dr_min = std::numeric_limits<double>::max();
+    forEachPathLength(dr_samples, [&](float d, double w) {
+        dr_bar_acc += w * double(d);
+        dr_min = std::min(dr_min, double(d));
+    });
+    const double dr_bar = dr_bar_acc / dr_weight_total;
+    if (!(dr_bar > 0.0) || !(dr_min > 0.0)) {
+        leaf_area = 0.f;
+        return false;
     }
 
-    // Additional constraint for high LAD values
-    if (a > 5) {
-        a = fmin((1.f - P) / dr_bar / Gtheta, -log(P_error_denom) / dr_bar / Gtheta);
+    // f(a) = mean_w(exp(-a d G)) - P is decreasing and convex in a, so Newton's method started anywhere f >= 0
+    // climbs to the root without overshooting it (each tangent lies below the curve). The mean-path value
+    // -ln(P)/(dr_bar G) is such a start: by Jensen, mean(exp(-a d G)) >= exp(-a dr_bar G), so f >= 0 there. It
+    // is the exact answer when every beam crosses the voxel with the same path length. The upper bound
+    // -ln(P)/(dr_min G), where f <= 0, only guards against floating-point error.
+    const double log_P = std::log(P_solve);
+    double a = -log_P / (dr_bar * G);
+    const double a_max = -log_P / (dr_min * G);
+    bool converged = false;
+    for (int iter = 0; iter < 200; iter++) {
+        double mean = 0.0, slope = 0.0;
+        forEachPathLength(dr_samples, [&](float d, double w) {
+            const double e = w * std::exp(-a * double(d) * G);
+            mean += e;
+            slope += e * double(d) * G;
+        });
+        mean /= dr_weight_total;
+        slope /= dr_weight_total;
+        const double f = mean - P_solve;
+        if (f <= 0.0 || slope <= 0.0) { // at the root, to rounding
+            converged = true;
+            break;
+        }
+        const double step = f / slope;
+        a = std::min(a + step, a_max);
+        if (step <= 1e-9 * a || a >= a_max) {
+            converged = true;
+            break;
+        }
+    }
+    if (!converged) {
+        warnings.addWarning("invertLAD_did_not_converge", "LAD inversion did not converge for volume #" + std::to_string(voxel_index) + ". Using the last iterate.");
+    }
+
+    // Finite-sample bias correction. P is estimated from N beams, and the root a = h(I) of the equation above, with
+    // I = 1 - P, is convex in I, so E[h(I_hat)] exceeds h(E[I]) by about h''(I) var(I) / 2 (Pimont et al. 2018: a
+    // "convexity bias", positive, and largest when few beams are transmitted). Subtract that. Differentiating
+    // F(h(I)) = 1 - I, with F(a) = mean_w(exp(-a d G)), gives h'' = F''(a) / |F'(a)|^3; for equal path lengths
+    // d this is exactly Pimont's Eq. 25, a = (-ln(1-I) - I / (2N(1-I))) / (d G), and it carries over to unequal
+    // path lengths without the second-order approximation of their Eq. 27. A floored voxel is left as it is: that
+    // is their rule for I = 1, log(2N+2)/(d G).
+    if (P_solve == double(P) && P < 1.f) {
+        const double I = 1.0 - double(P);
+        const double vI = (var_I < 0.0) ? I * (1.0 - I) / N : var_I;
+        if (vI > 0.0) {
+            double F1 = 0.0, F2 = 0.0;
+            forEachPathLength(dr_samples, [&](float d, double w) {
+                const double k = double(d) * G;
+                const double e = w * std::exp(-a * k);
+                F1 += e * k;
+                F2 += e * k * k;
+            });
+            F1 /= dr_weight_total;
+            F2 /= dr_weight_total;
+            if (F1 > 0.0) {
+                a = std::max(0.0, a - 0.5 * (F2 / (F1 * F1 * F1)) * vI);
+            }
+        }
     }
 
     // Compute final leaf area
-    leaf_area = a * gridsize.x * gridsize.y * gridsize.z;
+    leaf_area = float(a) * gridsize.x * gridsize.y * gridsize.z;
 
     return true;
 }
@@ -7439,7 +7468,7 @@ bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLe
 LiDARcloud::LADInversionResult LiDARcloud::invertLADWithVariance(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, float sum_frac_sq, float element_width, int min_voxel_hits, const helios::vec3 &gridsize,
                                                                  helios::WarningAggregator &warnings) {
 
-    // The point estimate is produced by the existing Beer-Lambert inversion (unchanged). On top of
+    // The point estimate is produced by the Beer-Lambert inversion, invertLAD(). On top of
     // it we compute the per-voxel statistical SAMPLING variance of LAD following Pimont et al.
     // (2018), RSE 215:343-370. The point estimator solves mean(exp(-a*dr*Gtheta)) = P, which for
     // equal path lengths is a = -log(1-I)/(dr_bar*Gtheta), i.e. the Beer-Lambert estimator with
@@ -7454,9 +7483,16 @@ LiDARcloud::LADInversionResult LiDARcloud::invertLADWithVariance(uint voxel_inde
     result.beam_count = (int) dr_samples.total;
     result.I_rdi = 1.f - P;
 
-    // Point estimate (unchanged behavior).
+    // Point estimate. Its finite-sample bias correction uses the sampling variance of I: the variance of the per-beam
+    // transmitted fractions over N, which is the binomial I(1-I)/N for single-return data (fractions 0 or 1) and smaller
+    // for multi-return data, whose fractions carry sub-beam information.
     float leaf_area = 0.f;
-    bool ok = invertLAD(voxel_index, P, Gtheta, dr_samples, min_voxel_hits, gridsize, leaf_area, warnings);
+    double var_I_bias = -1.0;
+    if (dr_samples.total > 0) {
+        const double Nb = double(dr_samples.total);
+        var_I_bias = std::max(0.0, (double(sum_frac_sq) / Nb - double(P) * double(P)) / Nb);
+    }
+    bool ok = invertLAD(voxel_index, P, Gtheta, dr_samples, min_voxel_hits, gridsize, leaf_area, warnings, var_I_bias);
     result.leaf_area = leaf_area;
     result.converged = ok;
 

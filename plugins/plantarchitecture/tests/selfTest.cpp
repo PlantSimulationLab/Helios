@@ -8023,6 +8023,82 @@ DOCTEST_TEST_CASE("Plant Library - Inflorescence And Leaf Arrangement Of Pistach
     }
 }
 
+//! Attachment points of the flowers or fruit on every peduncle of a plant that carries a given number of them
+static std::vector<std::vector<vec3>> inflorescenceBasesOfPeduncles(PlantArchitecture &plantarchitecture, uint plantID, size_t flowers_per_peduncle) {
+    std::vector<std::vector<vec3>> peduncle_bases;
+    for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+        for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+            for (const auto &petiole_buds: phytomer->floral_buds) {
+                for (const FloralBud &fbud: petiole_buds) {
+                    if (fbud.inflorescence_bases.size() == flowers_per_peduncle) {
+                        peduncle_bases.push_back(fbud.inflorescence_bases);
+                    }
+                }
+            }
+        }
+    }
+    return peduncle_bases;
+}
+
+//! Number of pairs of flowers or fruit on one peduncle that share an attachment point
+static uint coincidentInflorescenceBasePairs(const std::vector<vec3> &bases) {
+    uint coincident_pairs = 0;
+    for (size_t i = 0; i < bases.size(); i++) {
+        for (size_t j = i + 1; j < bases.size(); j++) {
+            if ((bases.at(i) - bases.at(j)).magnitude() < 1e-5f) {
+                coincident_pairs++;
+            }
+        }
+    }
+    return coincident_pairs;
+}
+
+DOCTEST_TEST_CASE("Inflorescence - flower_offset is limited so every flower of a single-file raceme stays on its peduncle") {
+    // With one petiole per internode the flowers are strung along the peduncle in single file, so the outermost one sits
+    // (flowers_per_peduncle - 1.5) offsets from the tip, twice as far as the paired arrangement the offset limit was
+    // written for. The library pistachio (16 fruit, flower_offset 0.08) ran past the base of its peduncle: a Debug build
+    // aborted in interpolateTube(), and a Release build piled the overflowing flowers and fruit on the peduncle base.
+    Context context;
+    context.seedRandomGenerator(4411);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+
+    ShootParameters mainstem = plantarchitecture.getCurrentShootParameters("mainstem");
+    DOCTEST_REQUIRE(mainstem.phytomer_parameters.petiole.petioles_per_internode == 1);
+    const int flowers_per_peduncle = 16;
+    mainstem.phytomer_parameters.inflorescence.flowers_per_peduncle = flowers_per_peduncle;
+    mainstem.phytomer_parameters.inflorescence.flower_offset = 0.08;
+    plantarchitecture.updateCurrentShootParameters("mainstem", mainstem);
+
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.advanceTime(plantID, 60);
+
+    // Each flower has its own place on the peduncle; the overflowing ones used to share the peduncle base.
+    const std::vector<std::vector<vec3>> grown_bases = inflorescenceBasesOfPeduncles(plantarchitecture, plantID, flowers_per_peduncle);
+    DOCTEST_REQUIRE(!grown_bases.empty());
+    for (const std::vector<vec3> &bases: grown_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+
+    // Reading the plant back from XML recomputes the flower positions from the saved offset, so it has to apply the same limit.
+    const std::string xml_filename = "test_single_file_raceme.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    Context context_read;
+    PlantArchitecture plantarchitecture_read(&context_read);
+    plantarchitecture_read.disableMessages();
+    plantarchitecture_read.loadPlantModelFromLibrary("tomato");
+    const std::vector<uint> plantIDs_read = plantarchitecture_read.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+
+    const std::vector<std::vector<vec3>> read_bases = inflorescenceBasesOfPeduncles(plantarchitecture_read, plantIDs_read.front(), flowers_per_peduncle);
+    DOCTEST_REQUIRE(read_bases.size() == grown_bases.size());
+    for (const std::vector<vec3> &bases: read_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+}
+
 DOCTEST_TEST_CASE("Grapevine VSP - Default Trunk Reaches Cordon Wire Height") {
     // The VSP trunk must be tall enough to carry the cordons at a realistic wire height. A default of one
     // internode leaves a 10 cm stump with the cordons resting on the ground.
@@ -8854,12 +8930,11 @@ DOCTEST_TEST_CASE("Build Parameters - every trained tree builds its trunk across
             bool built = false;
             DOCTEST_CHECK_NOTHROW((plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}}), built = true));
             if (built) {
-                // The trunk is a whole number of internodes (at most 5 cm), rounded down. It also leans and, on apple, pistachio and walnut,
-                // wanders node by node (tortuosity), which can bring the top of a long trunk well down: across 20 seeds a 3 m apple trunk
-                // tops out at 1.76-3.0 m and a walnut one at 2.27-3.0 m. A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
+                // The trunk is a whole number of internodes (at most 5 cm), rounded down, and leans up to about 15 degrees (see the test
+                // of tall trained-tree trunks below). A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
                 const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
                 DOCTEST_INFO("stem height = " << stem_height);
-                DOCTEST_CHECK(stem_height > 0.5f * trunk_height);
+                DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
                 DOCTEST_CHECK(stem_height < trunk_height + 0.06f);
             }
         }
@@ -8908,6 +8983,30 @@ DOCTEST_TEST_CASE("Build Parameters - a tall olive trunk stays close to upright"
         const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
         DOCTEST_INFO("seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top");
         DOCTEST_CHECK(lean_degrees < 15.f);
+    }
+}
+
+DOCTEST_TEST_CASE("Build Parameters - a tall trained-tree trunk stays close to upright") {
+    // The apple, pistachio and walnut trunks had the olive's problem: tortuosity and no gravitropism, so the random curvature accumulated
+    // up a tall trunk. At trunk_height 3 m the base-to-top lean reached 45 degrees on apple and 47 on walnut, and the top of the trunk
+    // came out more than 15% below the requested height in several builds out of a hundred. Orchard trunks lean about 1-15 degrees.
+    for (const std::string model: {"almond", "almond_independence", "apple", "pistachio", "walnut"}) {
+        for (uint seed = 0; seed < 40; seed++) {
+            Context context;
+            context.seedRandomGenerator(seed);
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.disableMessages();
+            plantarchitecture.loadPlantModelFromLibrary(model);
+            const float trunk_height = 3.f;
+            const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}});
+            const auto &internode_vertices = plantarchitecture.getPlantShoot(plantID, 0)->shoot_internode_vertices;
+            const vec3 chord = internode_vertices.back().back() - internode_vertices.front().front();
+            const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
+            const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
+            DOCTEST_INFO(model << ", seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top, stem height " << stem_height);
+            DOCTEST_CHECK(lean_degrees < 15.f);
+            DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
+        }
     }
 }
 

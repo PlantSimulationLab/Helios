@@ -3,6 +3,7 @@
 #include <fstream>
 #include <atomic>
 #include <functional>
+#include <random>
 #include <set>
 
 #define DOCTEST_CONFIG_IMPLEMENT
@@ -36,6 +37,21 @@ public:
     //! The direction stored on a hit (not the one getHitRaydir() recomputes from position - origin).
     static SphericalCoord storedDirection(const LiDARcloud &pointcloud, uint index) {
         return pointcloud.hits.at(index).getDirection();
+    }
+    //! Leaf area density the per-voxel inversion returns for a unit voxel with these beam path lengths, transmission
+    //! P and projection coefficient G. \p converged receives invertLAD()'s return value. \p var_I is passed through:
+    //! negative = binomial finite-sample correction, 0 = the uncorrected root.
+    static float invertLeafAreaDensity(LiDARcloud &pointcloud, const std::vector<float> &paths, float P, float G, bool &converged, double var_I = -1.0) {
+        LiDARcloud::PathLengthAccumulator acc;
+        const float max_path = *std::max_element(paths.begin(), paths.end());
+        for (float d: paths) {
+            pointcloud.addPathLength(acc, d, max_path);
+        }
+        helios::WarningAggregator warnings;
+        warnings.setEnabled(false);
+        float leaf_area = 0.f;
+        converged = pointcloud.invertLAD(0, P, G, acc, 1, make_vec3(1, 1, 1), leaf_area, warnings, var_I);
+        return leaf_area;
     }
     //! Number of beams the leaf-area inversion would form from a scan's returns (their grouping by shared timestamp).
     static uint timestampBeamCount(const LiDARcloud &pointcloud, uint scanID) {
@@ -8739,7 +8755,7 @@ DOCTEST_TEST_CASE("LiDAR Miss Gapfilling - Timestamp Check Allows a Beam That Pa
     const double step = 0.0302 * M_PI / 180.0; // the angular step of the measured RIEGL scans
     const int Ntheta = 60, Nphi = 60;
     GenerativeGrid g{Ntheta, Nphi, 0.5 * M_PI - 30 * step, 0.5 * M_PI + 29 * step, 0.25 * M_PI, 0.25 * M_PI + 59 * step, 0.0, 0.0};
-    const vec3 emission_offset = make_vec3(0.f, 0.f, 0.0015f); // where the beams actually leave the instrument
+    vec3 emission_offset = make_vec3(0.f, 0.f, 0.0015f); // where the beams actually leave the instrument
     const double gps_epoch = 1.7e9, gps_period = std::ldexp(1.0, -14);
     auto build = [&](LiDARcloud &lidar, float near_range, int rounding_exponent) {
         lidar.disableMessages();
@@ -8777,13 +8793,19 @@ DOCTEST_TEST_CASE("LiDAR Miss Gapfilling - Timestamp Check Allows a Beam That Pa
         const size_t pulses = build(lidar, 2.f, 0);
         size_t filled = 0;
         DOCTEST_CHECK_NOTHROW(filled = lidar.gapfillMissesCount(0, false, false));
-        // With no offset the count is exact. With it, a few dozen extra misses appear: the raster is measured from the
-        // returns' directions seen from the scan origin, the offset shifts a near return's apparent zenith by up to
-        // about 1.4 raster steps here, and a column anchored one row off would leave one extra empty cell (likely,
-        // not traced). Bounded here at one per column.
-        const size_t exact = size_t(Ntheta * Nphi) - pulses;
-        DOCTEST_CHECK(filled >= exact);
-        DOCTEST_CHECK(filled <= exact + size_t(Nphi));
+        // Every column's rows are anchored from the returns' apparent zenith seen from the scan origin, which the offset
+        // shifts by up to about 1.4 raster steps for the near returns here. An anchor rounded one row off pushes the
+        // column's end return outside the raster and leaves an empty cell at its other end, which must not become a miss.
+        DOCTEST_CHECK(filled == size_t(Ntheta * Nphi) - pulses);
+    }
+    DOCTEST_SUBCASE("exact timestamps, offset below the origin: gap-filled") {
+        // The opposite shift: near returns read lower, and a rounded anchor lands one row off the other way.
+        emission_offset = make_vec3(0.f, 0.f, -0.0015f);
+        LiDARcloud lidar;
+        const size_t pulses = build(lidar, 2.f, 0);
+        size_t filled = 0;
+        DOCTEST_CHECK_NOTHROW(filled = lidar.gapfillMissesCount(0, false, false));
+        DOCTEST_CHECK(filled == size_t(Ntheta * Nphi) - pulses);
     }
     DOCTEST_SUBCASE("exact timestamps, near returns at 2-4 m: one beam per pulse") {
         LiDARcloud lidar;
@@ -11163,6 +11185,15 @@ DOCTEST_TEST_CASE("LiDAR Golden Values - Triangulation and Leaf Area of a Determ
     // that entered the voxel") changed every voxel that beams reach after crossing leaves elsewhere in the grid. The
     // value each such cell had before that fix is recorded beside it; cells 2 and 6, which beams reach directly from
     // outside the grid, did not change.
+    //
+    // Cells 0 and 4, behind the dense half of the nearest layer, changed again when the inversion stopped replacing
+    // solutions above LAD 5 with the linear (1-P)/(dr G): they are now Beer's law solved for their transmission (LAD
+    // ~5.5 with the triangulated G(theta), ~11 with the scalar 0.5). Before, they were 0x1.013494p-2 / 0x1.024aap-2
+    // (triangulated) and 0x1.fd2094p-2 / 0x1.ff48bp-2 (scalar). These are nearly opaque, non-overlapping sheets,
+    // which Beer's law (a random medium) reads high and the linear form read low; the pin is of the computation.
+    //
+    // Every cell then moved by 0.02-0.25% when the inversion gained its finite-sample bias correction (Pimont et al.
+    // 2018); the cells crossed by the fewest beams (1 and 5, about 300 each) moved most.
     Context context;
     LiDARcloud lidar;
     lidar.disableMessages();
@@ -11200,10 +11231,10 @@ DOCTEST_TEST_CASE("LiDAR Golden Values - Triangulation and Leaf Area of a Determ
         int beams_before_beam_count_fix;
     };
     const float gtheta[8] = {0x1.fabdc4p-1f, 0x1.fe016cp-1f, 0x1.fe14d8p-1f, 0x1.fe9d9p-1f, 0x1.fabf78p-1f, 0x1.fdb3b2p-1f, 0x1.fe15fcp-1f, 0x1.fee31ep-1f};
-    const Golden triangulated[8] = {{0x1.013494p-2f, 4284, 0x1.0248ep-2f, 4312}, {0x1.8df1a8p-4f, 327, 0x1.7ac4bap-4f, 3390}, {0x1.009718p-3f, 4096, 0x1.009718p-3f, 4096}, {0x1.993932p-4f, 1934, 0x1.97625p-4f, 3237},
-                                    {0x1.024aap-2f, 4279, 0x1.03c47ep-2f, 4314}, {0x1.56823cp-4f, 309, 0x1.3a8294p-4f, 3389}, {0x1.02a372p-3f, 4096, 0x1.02a372p-3f, 4096}, {0x1.7c1156p-4f, 1908, 0x1.7aa1cep-4f, 3238}};
-    const Golden scalar[8] = {{0x1.fd2094p-2f, 4284, 0x1.ff4382p-2f, 4312}, {0x1.8c64d2p-3f, 327, 0x1.794bp-3f, 3390},   {0x1.ff41e6p-3f, 4096, 0x1.ff41e6p-3f, 4096}, {0x1.981decp-3f, 1934, 0x1.96484cp-3f, 3237},
-                              {0x1.ff48bp-2f, 4279, 0x1.011a56p-1f, 4314},  {0x1.54f8b2p-3f, 309, 0x1.39193cp-3f, 3389}, {0x1.01abeap-2f, 4096, 0x1.01abeap-2f, 4096}, {0x1.7b3ddap-3f, 1908, 0x1.79cf2p-3f, 3238}};
+    const Golden triangulated[8] = {{0x1.61b4eap-1f, 4284, 0x1.0248ep-2f, 4312},  {0x1.8d16d8p-4f, 327, 0x1.7ac4bap-4f, 3390}, {0x1.008baap-3f, 4096, 0x1.009718p-3f, 4096}, {0x1.9914eap-4f, 1934, 0x1.97625p-4f, 3237},
+                                    {0x1.685a6ap-1f, 4279, 0x1.03c47ep-2f, 4314}, {0x1.55b96ep-4f, 309, 0x1.3a8294p-4f, 3389}, {0x1.0297e4p-3f, 4096, 0x1.02a372p-3f, 4096}, {0x1.7befaap-4f, 1908, 0x1.7aa1cep-4f, 3238}};
+    const Golden scalar[8] = {{0x1.5e12e4p+0f, 4284, 0x1.ff4382p-2f, 4312}, {0x1.8b8adap-3f, 327, 0x1.794bp-3f, 3390},   {0x1.ff2b2p-3f, 4096, 0x1.ff41e6p-3f, 4096},  {0x1.97f9bap-3f, 1934, 0x1.96484cp-3f, 3237},
+                              {0x1.64a81ep+0f, 4279, 0x1.011a56p-1f, 4314}, {0x1.5430c6p-3f, 309, 0x1.39193cp-3f, 3389}, {0x1.01a068p-2f, 4096, 0x1.01abeap-2f, 4096}, {0x1.7b1c44p-3f, 1908, 0x1.79cf2p-3f, 3238}};
     auto compare = [&](const Golden golden[8], const char *mode, bool check_gtheta) {
         DOCTEST_REQUIRE(lidar.getGridCellCount() == 8);
         for (uint c = 0; c < 8; c++) {
@@ -11212,10 +11243,10 @@ DOCTEST_TEST_CASE("LiDAR Golden Values - Triangulation and Leaf Area of a Determ
             if (check_gtheta) {
                 DOCTEST_CHECK_MESSAGE(lidar.getCellGtheta(c) == doctest::Approx(gtheta[c]).epsilon(1e-6), mode << " G(theta), cell " << c);
             }
-            // Documentation of intent: only the cells beams reach through other voxels changed with the fix.
+            // Documentation of intent: only the cells beams reach through other voxels changed with the fix. (Leaf
+            // area is no longer compared here: the bias correction below moved every cell, 2 and 6 included.)
             const bool reached_directly = (c == 2 || c == 6);
             DOCTEST_CHECK((golden[c].beams == golden[c].beams_before_beam_count_fix) == reached_directly);
-            DOCTEST_CHECK((golden[c].leaf_area == golden[c].leaf_area_before_beam_count_fix) == reached_directly);
         }
     };
     lidar.calculateLeafArea(&context, 1, 0.05f);
@@ -12247,9 +12278,13 @@ DOCTEST_TEST_CASE("LiDAR LAD Infers Cropped Returns From target_count") {
         DOCTEST_CHECK(sa.hidden_after == 1);
         DOCTEST_CHECK(sa.hidden_ambiguous == 1);
         DOCTEST_CHECK(sa.beams_ambiguous == 1);
-        // Beam fraction: 1 inside, 1 present after + 1 inferred after = 2/3; with the miss, P = (2/3 + 1)/2.
+        // Beam fraction: 1 inside, 1 present after + 1 inferred after = 2/3; with the miss, P = (2/3 + 1)/2. Two beams
+        // carry the finite-sample bias correction: minus var(I) / (2 P^2), var(I) the variance of the two beams'
+        // fractions over N (Pimont et al. 2018, Eq. 25 for equal path lengths).
         const float lad_amb = amb.getCellLeafAreaDensity(0);
-        const float expected = -std::log((2.f / 3.f + 1.f) / 2.f) / 0.5f; // dr ~ 1 m
+        const float P_amb = (2.f / 3.f + 1.f) / 2.f;
+        const float var_amb = ((4.f / 9.f + 1.f) / 2.f - P_amb * P_amb) / 2.f;
+        const float expected = (-std::log(P_amb) - var_amb / (2.f * P_amb * P_amb)) / 0.5f; // dr ~ 1 m
         DOCTEST_CHECK_MESSAGE(fabs(lad_amb - expected) < 0.02f, "ambiguous return must be left out: lad=" << lad_amb << " expected~" << expected);
     }
 
@@ -12581,4 +12616,107 @@ DOCTEST_TEST_CASE("LiDARcloud::isMultiReturnData") {
     std::map<std::string, double> missing_index{{"target_count", 2}, {"timestamp", 0.0}};
     no_target_index.addHitPoint(0, make_vec3(0, 0, 0), make_SphericalCoord(0.f, 0.f), missing_index);
     DOCTEST_CHECK_THROWS(no_target_index.isMultiReturnData());
+}
+
+DOCTEST_TEST_CASE("LiDAR Leaf Area Inversion Recovers Dense Voxels") {
+    // The inversion solves mean(exp(-a d G)) = P over the beams' path lengths d through the voxel. Given P computed
+    // from a known a, it must hand that a back at any density: a solution above LAD 5 used to be replaced by the
+    // linear (1-P)/(d G), which reads a dense voxel at a fraction of its leaf area.
+    LiDARcloud lidar;
+    lidar.disableMessages();
+    const float G = 0.5f;
+    auto paths_between = [](float lo, float hi, size_t n) {
+        std::vector<float> d(n);
+        for (size_t i = 0; i < n; i++) {
+            d[i] = lo + (hi - lo) * (float(i) + 0.5f) / float(n);
+        }
+        return d;
+    };
+    auto transmission = [&](const std::vector<float> &d, double a) {
+        double m = 0.0;
+        for (float v: d) {
+            m += std::exp(-a * double(v) * G);
+        }
+        return float(m / double(d.size()));
+    };
+
+    // These first subcases give the transmission exactly (no sampling noise: var(I) = 0), so the root must come back.
+    DOCTEST_SUBCASE("exact path lengths, densities from sparse to far above 5") {
+        const std::vector<float> d = paths_between(0.05f, 1.2f, 500);
+        for (double a: {0.05, 0.5, 2.0, 5.0, 8.0, 15.0, 30.0}) {
+            bool ok = false;
+            const float got = LiDARTestHelper::invertLeafAreaDensity(lidar, d, transmission(d, a), G, ok, 0.0);
+            DOCTEST_CHECK(ok);
+            DOCTEST_CHECK(got == doctest::Approx(a).epsilon(1e-4));
+        }
+    }
+    DOCTEST_SUBCASE("histogram-collapsed path lengths") {
+        const std::vector<float> d = paths_between(0.3f, 1.0f, 5000); // above the collapse threshold
+        const float got_8 = [&] {
+            bool ok = false;
+            return LiDARTestHelper::invertLeafAreaDensity(lidar, d, transmission(d, 8.0), G, ok, 0.0);
+        }();
+        DOCTEST_CHECK(got_8 == doctest::Approx(8.0).epsilon(1e-3));
+    }
+    DOCTEST_SUBCASE("a voxel that stopped every beam gets Pimont's I = 1 value, log(2N+2) / (d G)") {
+        const std::vector<float> d(200, 0.6f);
+        bool ok = false;
+        const float got = LiDARTestHelper::invertLeafAreaDensity(lidar, d, 0.f, G, ok);
+        DOCTEST_CHECK(ok);
+        DOCTEST_CHECK(got == doctest::Approx(std::log(2.0 * 200.0 + 2.0) / (0.6 * G)).epsilon(1e-5));
+    }
+    DOCTEST_SUBCASE("equal path lengths: the bias-corrected estimate is Pimont et al. (2018) Eq. 25") {
+        // a = (-ln(1-I) - I / (2N(1-I))) / (d G), for the binomial sampling variance of a single-return voxel.
+        for (size_t N: {10u, 40u, 400u}) {
+            const std::vector<float> d(N, 0.5f);
+            for (float P: {0.6f, 0.2f, 0.05f}) {
+                if (P <= 1.f / (2.f * float(N) + 2.f)) {
+                    continue;
+                }
+                const double I = 1.0 - double(P);
+                const double eq25 = (-std::log(1.0 - I) - I / (2.0 * double(N) * (1.0 - I))) / (0.5 * G);
+                bool ok = false;
+                const float got = LiDARTestHelper::invertLeafAreaDensity(lidar, d, P, G, ok);
+                DOCTEST_CHECK(got == doctest::Approx(eq25).epsilon(1e-5));
+            }
+        }
+    }
+    DOCTEST_SUBCASE("the correction removes the finite-sample bias of a random medium") {
+        // Each beam crossing path d is transmitted with probability exp(-a d G), the random (Boolean) medium the
+        // inversion assumes. Averaged over many voxels of N beams, the uncorrected root reads high (the convexity of
+        // the log) and the corrected estimate does not. Equal paths at N = 30, a G d = 2 (uncorrected ~ +7%), and
+        // path lengths spread 0.2-1.8 m at N = 100 (uncorrected ~ +2%).
+        std::mt19937 rng(20181001u);
+        std::uniform_real_distribution<double> U(0.0, 1.0);
+        auto bias = [&](size_t N, bool spread, double a, size_t voxels, double &raw, double &corrected) {
+            double sum_raw = 0.0, sum_cor = 0.0;
+            for (size_t v = 0; v < voxels; v++) {
+                std::vector<float> d(N);
+                size_t transmitted = 0;
+                for (size_t j = 0; j < N; j++) {
+                    d[j] = spread ? float(0.2 + 1.6 * U(rng)) : 1.f;
+                    transmitted += (U(rng) < std::exp(-a * double(d[j]) * G)) ? 1 : 0;
+                }
+                const float P = float(transmitted) / float(N);
+                bool ok = false;
+                sum_raw += LiDARTestHelper::invertLeafAreaDensity(lidar, d, P, G, ok, 0.0);
+                sum_cor += LiDARTestHelper::invertLeafAreaDensity(lidar, d, P, G, ok);
+            }
+            raw = sum_raw / double(voxels) / a - 1.0;
+            corrected = sum_cor / double(voxels) / a - 1.0;
+        };
+        double raw = 0.0, corrected = 0.0;
+        bias(30, false, 4.0, 4000, raw, corrected); // a G d = 2
+        DOCTEST_CHECK(raw > 0.04);
+        DOCTEST_CHECK(std::fabs(corrected) < 0.015);
+        bias(100, true, 4.0, 4000, raw, corrected);
+        DOCTEST_CHECK(raw > 0.01);
+        DOCTEST_CHECK(std::fabs(corrected) < 0.01);
+    }
+    DOCTEST_SUBCASE("a voxel that stopped no beam has no leaf area") {
+        const std::vector<float> d = paths_between(0.3f, 1.0f, 200);
+        bool ok = false;
+        DOCTEST_CHECK(LiDARTestHelper::invertLeafAreaDensity(lidar, d, 1.f, G, ok) == 0.f);
+        DOCTEST_CHECK(ok);
+    }
 }
