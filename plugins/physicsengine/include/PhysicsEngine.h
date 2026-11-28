@@ -54,6 +54,19 @@ struct PhysicsEngineParameters {
     int rupture_persistence_steps = 3;
     //! Share of its damping a joint keeps once it has broken: the torn joint swings limp, damped enough to settle
     float broken_joint_damping_fraction = 0.05f;
+    //! Capsules of articulation links thinner than this radius in meters, such as twigs, make soft contact with the geometry of loaded models (robots) instead of rigid contact. Zero, the default, keeps every contact rigid.
+    /**
+     * A soft contact is a spring and a damper on the depth by which a robot geom overlaps the capsule and on the speed at which they close, capped at soft_contact_max_force, acting equal and opposite on the two
+     * bodies. A robot then pushes thin wood aside with a bounded force rather than meeting it as a rigid obstacle, as OrchardBench models twigs (Munn et al.), which can be used to compare with it. The capsules
+     * still collide rigidly with kinematic boxes, the ground, and (with articulation_collisions) other links. getSoftContactForce() gives the total force in the last step.
+     */
+    float soft_contact_radius = 0.f;
+    //! Stiffness in N/m of soft contacts, per pair of robot geom and capsule (OrchardBench: 1200)
+    float soft_contact_stiffness = 1200.f;
+    //! Damping in N*s/m of soft contacts while the robot geom and capsule close on each other (OrchardBench: 45)
+    float soft_contact_damping = 45.f;
+    //! Largest force in N of a soft contact, per pair of robot geom and capsule (OrchardBench: 30)
+    float soft_contact_max_force = 30.f;
     //! Apply gravity
     bool gravity = true;
     //! Simulate each link welded to its parent (\ref PHYSICS_JOINT_WELDED) as part of the body of the nearest link above it that can move, or as part of the static world if none can, rather than as a body of its own.
@@ -572,6 +585,12 @@ ef PHYSICS_JOINT_DETACHABLE.
      */
     [[nodiscard]] uint getBrokenLinkCount(uint instance = 0) const;
 
+    //! Get the total magnitude in N of the soft contact forces (PhysicsEngineParameters::soft_contact_radius) in the last physics step of an instance
+    /**
+     * \param[in] instance ID of the simulation instance.
+     */
+    [[nodiscard]] float getSoftContactForce(uint instance = 0) const;
+
     //! Get the rupture moment of a link's joint in N*m (PhysicsLink::rupture_moment); zero if it never breaks
     [[nodiscard]] float getLinkRuptureMoment(uint articulationID, uint link_index) const;
 
@@ -649,7 +668,16 @@ private:
         std::vector<char> broken; // per entry of breakable_joints
         std::vector<int> overloaded_steps; // consecutive steps each breakable joint has been past its rupture moment
         uint broken_count = 0;
+        float soft_contact_force = 0.f; // total of the soft contact forces in the last step
     };
+
+    // Soft contact between robot geoms and thin capsules (PhysicsEngineParameters::soft_contact_radius)
+    std::vector<int> soft_robot_geoms;
+    std::vector<int> soft_capsule_geoms;
+    float soft_contact_stiffness = 1200.f;
+    float soft_contact_damping = 45.f;
+    float soft_contact_max_force = 30.f;
+    void applySoftContacts(Instance &instance) const;
 
     // A joint that breaks past its rupture moment
     struct BreakableJoint {

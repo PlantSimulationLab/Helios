@@ -1440,6 +1440,115 @@ DOCTEST_TEST_CASE("ContactSensor - cannot be created before the simulation is in
     DOCTEST_CHECK_THROWS(ContactSensor(nullptr, "a/base"));
 }
 
+namespace {
+    // A box on a servo-driven slide along x, like a robot part that pushes into a branch
+    const char *pusher_mjcf = R"(<mujoco model="pusher">
+  <worldbody>
+    <body name="box" pos="0 0 0.3">
+      <joint name="slide" type="slide" axis="1 0 0"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="2"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+
+    struct PushResult {
+        float lean;        // how far the rod's tip moved along x, in meters
+        float box_x;       // where the box got to
+        float peak_force;  // largest total soft contact force in a step
+    };
+
+    // A rod of the given radius stands on an elastic joint at the origin; the box starts 0.3 m away at mid-height and is driven 0.35 m toward and through it
+    PushResult pushRod(float rod_radius, float soft_radius, float max_force) {
+        const std::string filename = "physicsengine_test_pusher.xml";
+        {
+            std::ofstream file(filename);
+            file << pusher_mjcf;
+        }
+        Context context;
+        PhysicsEngine engine(&context);
+        engine.disableMessages();
+        PhysicsArticulation rod;
+        rod.name = "rod";
+        PhysicsLink root;
+        root.name = "root";
+        root.position = make_vec3(0, 0, 0);
+        root.mass = 0.01f;
+        root.inertia_diagonal = make_vec3(1e-6f, 1e-6f, 1e-6f);
+        rod.links.push_back(root);
+        PhysicsLink stem;
+        stem.name = "stem";
+        stem.label = "wood";
+        stem.parent_index = 0;
+        stem.position = make_vec3(0, 0, 0.3f);
+        stem.mass = 0.05f;
+        stem.inertia_diagonal = make_vec3(1.5e-3f, 1.5e-3f, 1e-6f);
+        stem.joint_type = PHYSICS_JOINT_BALL;
+        stem.stiffness = 5.f;
+        stem.damping = 0.5f;
+        PhysicsCollisionShape capsule;
+        capsule.type = PHYSICS_SHAPE_CAPSULE;
+        capsule.size = make_vec3(rod_radius, 0.3f, 0);
+        stem.shapes.push_back(capsule);
+        rod.links.push_back(stem);
+        const uint rodID = engine.addArticulation(rod);
+        engine.addModelFile(filename, "bot/", make_vec3(-0.3f, 0, 0));
+        engine.addPositionServo("bot/slide", 2000.f, 200.f, 200.f);
+        PhysicsEngineParameters parameters;
+        parameters.gravity = false;
+        parameters.soft_contact_radius = soft_radius;
+        parameters.soft_contact_max_force = max_force;
+        engine.initialize(parameters);
+        const mjModel *model = engine.getMuJoCoModel();
+        mjData *data = engine.getMuJoCoData();
+        data->ctrl[mj_name2id(model, mjOBJ_ACTUATOR, "bot/slide_servo")] = 0.35;
+        PushResult result{0.f, 0.f, 0.f};
+        for (int s = 0; s < 2000; s++) {
+            engine.step();
+            result.peak_force = std::max(result.peak_force, engine.getSoftContactForce());
+        }
+        result.lean = engine.getLinkPointPosition(rodID, 1, make_vec3(0, 0, 0.6f)).x;
+        result.box_x = float(data->xpos[3 * mj_name2id(model, mjOBJ_BODY, "bot/box")]);
+        std::filesystem::remove(filename);
+        return result;
+    }
+} // namespace
+
+DOCTEST_TEST_CASE("PhysicsEngine - soft contact pushes thin wood aside with a capped force, and leaves thicker wood rigid") {
+    const float max_force = 4.f;
+    // Rigid contact: the servo, which can push with 200 N, shoves the rod far over and is held back by it
+    const PushResult rigid = pushRod(0.005f, 0.f, max_force);
+    // Soft contact: at most 4 N pushes the 5 N m/rad rod over a little, and the box passes on through it
+    const PushResult soft = pushRod(0.005f, 0.01f, max_force);
+    // A rod thicker than the soft contact radius stays rigid
+    const PushResult thick = pushRod(0.02f, 0.01f, max_force);
+    INFO("rigid lean " << rigid.lean << ", box " << rigid.box_x << "; soft lean " << soft.lean << ", box " << soft.box_x << ", peak force " << soft.peak_force << "; thick lean " << thick.lean);
+    DOCTEST_CHECK(rigid.peak_force == 0.f);
+    DOCTEST_CHECK(thick.peak_force == 0.f);
+    DOCTEST_CHECK(soft.peak_force > 0.5f * max_force);
+    DOCTEST_CHECK(soft.peak_force <= max_force + 1e-4f);
+    DOCTEST_CHECK(soft.lean > 0.f);
+    DOCTEST_CHECK(soft.lean < 0.5f * rigid.lean);
+    // The box reached its target (0.35 m from its start at -0.3 m) with the soft rod, but was held back by the rigid one or pushed it far over
+    DOCTEST_CHECK(soft.box_x == doctest::Approx(0.05f).epsilon(0.05));
+    DOCTEST_CHECK(thick.lean > 0.5f * rigid.lean);
+    // The rod's spring balances the capped contact force: K * theta = F * h, with the contact near the rod's mid-height. Once the box has passed, the force is gone and the rod stands back up.
+    DOCTEST_CHECK(std::abs(soft.lean) < 0.6f * std::sin(max_force * 0.35f / 5.f) + 0.02f);
+
+    PhysicsEngineParameters bad;
+    bad.soft_contact_radius = -1.f;
+    Context context;
+    PhysicsEngine engine(&context);
+    engine.disableMessages();
+    DOCTEST_CHECK_THROWS(engine.initialize(bad));
+    PhysicsEngine engine2(&context);
+    engine2.disableMessages();
+    PhysicsEngineParameters bad_force;
+    bad_force.soft_contact_radius = 0.01f;
+    bad_force.soft_contact_max_force = 0.f;
+    DOCTEST_CHECK_THROWS(engine2.initialize(bad_force));
+}
+
 #ifdef HELIOS_PHYSICS_ENGINE_PLANTS
 
 DOCTEST_TEST_CASE("PlantPhysics - model compiles with one body per articulation link") {

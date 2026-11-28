@@ -84,6 +84,7 @@
 - Added `PlantPhysicsParameters::stiffness_scaled_links` and `stiffness_scales`, which scale chosen plant joints' stiffness, damping and armature, so that a flexible internode can stand for the welded internodes it carries.
 - Added `PhysicsEngineParameters::ground_friction` and `ground_rolling_friction`; without them the ground is frictionless when articulation collisions are enabled, so a fallen link slides or rolls on indefinitely.
 - Added `PhysicsEngine::getLinkPointPosition()` and a `NearestPlantOrgan::find()` that takes a simulation, which follow a plant's links where they are now rather than in their rest pose.
+- Added `PhysicsEngineParameters::soft_contact_radius` (with its stiffness, damping and force cap) and `PhysicsEngine::getSoftContactForce()`: wood thinner than the radius makes soft, force-capped contact with robots instead of rigid contact.
 - Added `PhysicsLink::rupture_moment` and `PlantPhysicsParameters::modulus_of_rupture`: a ball joint whose elastic moment passes its rupture moment breaks and hangs limp, separately in each simulation instance, until the instance is reset.
 
 ## Robotics

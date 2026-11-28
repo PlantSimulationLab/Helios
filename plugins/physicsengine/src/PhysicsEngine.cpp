@@ -662,6 +662,12 @@ void PhysicsEngine::initialize(const PhysicsEngineParameters &params) {
     }
     rupture_persistence_steps = params.rupture_persistence_steps;
     broken_joint_damping_fraction = params.broken_joint_damping_fraction;
+    if (!(params.soft_contact_radius >= 0.f) || (params.soft_contact_radius > 0.f && (!(params.soft_contact_stiffness > 0.f) || !(params.soft_contact_damping >= 0.f) || !(params.soft_contact_max_force > 0.f)))) {
+        helios_runtime_error("ERROR (PhysicsEngine::initialize): soft_contact_radius must not be negative, and when it is positive soft_contact_stiffness and soft_contact_max_force must be positive and soft_contact_damping must not be negative.");
+    }
+    soft_contact_stiffness = params.soft_contact_stiffness;
+    soft_contact_damping = params.soft_contact_damping;
+    soft_contact_max_force = params.soft_contact_max_force;
     if (!(params.ground_friction >= 0.f) || !(params.ground_rolling_friction >= 0.f)) {
         helios_runtime_error("ERROR (PhysicsEngine::initialize): The ground friction (" + std::to_string(params.ground_friction) + ") and rolling friction (" + std::to_string(params.ground_rolling_friction) + " m) must not be negative.");
     }
@@ -701,6 +707,45 @@ void PhysicsEngine::initialize(const PhysicsEngineParameters &params) {
     }
     if (params.articulation_collisions && params.keep_initial_link_overlaps) {
         excludeInitialLinkOverlaps();
+    }
+
+    // Soft contact: thin capsules of articulation links stop colliding rigidly with the geoms of loaded models, which move to a contype bit of
+    // their own (3), while the capsules take bit 2. The capsules still collide with the boxes and the ground (contype bit 0), and with other
+    // links when articulation collisions are enabled; the loaded models' geoms still collide with every other link.
+    soft_robot_geoms.clear();
+    soft_capsule_geoms.clear();
+    if (params.soft_contact_radius > 0.f) {
+        std::vector<char> link_body(model->nbody, 0);
+        for (const ArticulationRecord &record: articulations) {
+            for (size_t i = 0; i < record.description.links.size(); i++) {
+                const int body_ID = mj_name2id(model, mjOBJ_BODY, hostBodyName(record, i).c_str());
+                if (body_ID >= 0) {
+                    link_body[body_ID] = 1;
+                }
+            }
+        }
+        // Every geom on a body that is neither the world, a link, nor a kinematic box belongs to a loaded model
+        std::vector<char> box_body(model->nbody, 0);
+        for (size_t b = 0; b < boxes.size(); b++) {
+            const int body_ID = mj_name2id(model, mjOBJ_BODY, boxBodyName(static_cast<uint>(b)).c_str());
+            if (body_ID >= 0) {
+                box_body[body_ID] = 1;
+            }
+        }
+        for (int g = 0; g < model->ngeom; g++) {
+            const int body_ID = model->geom_bodyid[g];
+            const bool robot = body_ID > 0 && !link_body[body_ID] && !box_body[body_ID];
+            if (robot) {
+                model->geom_contype[g] = 8;
+                soft_robot_geoms.push_back(g);
+            } else if (link_body[body_ID] && model->geom_type[g] == mjGEOM_CAPSULE && model->geom_size[3 * g] < params.soft_contact_radius) {
+                model->geom_contype[g] = 4;
+                model->geom_conaffinity[g] = params.articulation_collisions ? 7 : 1;
+                soft_capsule_geoms.push_back(g);
+            } else if (link_body[body_ID] && params.articulation_collisions) {
+                model->geom_conaffinity[g] |= 4;
+            }
+        }
     }
 
     createInstance();
@@ -820,6 +865,7 @@ void PhysicsEngine::resetInstance(uint instance) {
     mj_resetData(model, instances[instance].data);
     std::fill(instances[instance].box_velocities.begin(), instances[instance].box_velocities.end(), make_vec3(0, 0, 0));
     instances[instance].load_detachments = 0;
+    instances[instance].soft_contact_force = 0.f;
     applyResetPose(instances[instance]);
     mj_forward(model, instances[instance].data);
 }
@@ -1159,6 +1205,9 @@ void PhysicsEngine::stepInstance(Instance &instance, uint step_count) const {
             instance.data->qvel[boxes[b].dof_address + 1] = instance.box_velocities[b].y;
             instance.data->qvel[boxes[b].dof_address + 2] = instance.box_velocities[b].z;
         }
+        if (!soft_capsule_geoms.empty()) {
+            applySoftContacts(instance);
+        }
         mj_step(instanceModel(instance), instance.data);
         checkSimulationHealth(instance.data);
         if (breakage_enabled && !breakable_joints.empty()) {
@@ -1171,6 +1220,58 @@ void PhysicsEngine::stepInstance(Instance &instance, uint step_count) const {
             }
         }
     }
+}
+
+void PhysicsEngine::applySoftContacts(Instance &instance) const {
+    const mjModel *m = instanceModel(instance);
+    mjData *d = instance.data;
+    mju_zero(d->qfrc_applied, m->nv);
+    instance.soft_contact_force = 0.f;
+    for (const int robot_geom: soft_robot_geoms) {
+        for (const int capsule: soft_capsule_geoms) {
+            // Pairs whose bounding spheres do not overlap cannot touch
+            if (mju_dist3(d->geom_xpos + 3 * robot_geom, d->geom_xpos + 3 * capsule) > m->geom_rbound[robot_geom] + m->geom_rbound[capsule]) {
+                continue;
+            }
+            mjtNum fromto[6];
+            const mjtNum distance = mj_geomDistance(m, d, robot_geom, capsule, 0, fromto);
+            if (distance >= 0) {
+                continue;
+            }
+            // The normal points from the robot geom into the capsule whatever the sign of the distance; the contact point is midway
+            mjtNum normal[3], point[3];
+            for (int k = 0; k < 3; k++) {
+                normal[k] = (fromto[3 + k] - fromto[k]) / distance;
+                point[k] = 0.5 * (fromto[k] + fromto[3 + k]);
+            }
+            const int robot_body = m->geom_bodyid[robot_geom];
+            const int capsule_body = m->geom_bodyid[capsule];
+            // Closing speed of the two bodies at the contact point
+            mjtNum velocity[2][6], arm[3], spin_cross[3], point_velocity[2][3];
+            const int bodies[2] = {robot_body, capsule_body};
+            for (int b = 0; b < 2; b++) {
+                mj_objectVelocity(m, d, mjOBJ_BODY, bodies[b], velocity[b], 0);
+                mju_sub3(arm, point, d->xipos + 3 * bodies[b]);
+                mju_cross(spin_cross, velocity[b], arm);
+                mju_add3(point_velocity[b], velocity[b] + 3, spin_cross);
+            }
+            mjtNum relative[3];
+            mju_sub3(relative, point_velocity[1], point_velocity[0]);
+            const mjtNum closing = -mju_dot3(relative, normal);
+            const mjtNum magnitude = std::min<mjtNum>(soft_contact_stiffness * -distance + (closing > 0 ? soft_contact_damping * closing : 0), soft_contact_max_force);
+            mjtNum force[3], opposite[3];
+            const mjtNum no_torque[3] = {0, 0, 0};
+            mju_scl3(force, normal, magnitude);
+            mju_scl3(opposite, normal, -magnitude);
+            mj_applyFT(m, d, force, no_torque, point, capsule_body, d->qfrc_applied);
+            mj_applyFT(m, d, opposite, no_torque, point, robot_body, d->qfrc_applied);
+            instance.soft_contact_force += float(magnitude);
+        }
+    }
+}
+
+float PhysicsEngine::getSoftContactForce(uint instance) const {
+    return getInstance(instance, "getSoftContactForce").soft_contact_force;
 }
 
 void PhysicsEngine::step(uint step_count, uint instance) {
