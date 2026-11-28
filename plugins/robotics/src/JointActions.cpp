@@ -153,3 +153,73 @@ std::vector<float> JointVelocityAction::getTargets(uint instance) const {
     requireInstance(instance, "getTargets");
     return needs_start[instance] ? currentPositions(instance) : targets[instance];
 }
+
+BaseVelocityAction::BaseVelocityAction(Robot *robot, const std::string &x_joint, const std::string &y_joint, const std::string &yaw_joint, float max_speed, float max_lateral_speed, float max_turn_rate,
+                                       float max_lead, float max_turn_lead) :
+    robot(robot), joint_names{x_joint, y_joint, yaw_joint}, max_speed(max_speed), max_lateral_speed(max_lateral_speed), max_turn_rate(max_turn_rate), max_lead(max_lead), max_turn_lead(max_turn_lead) {
+    if (robot == nullptr) {
+        helios_runtime_error("ERROR (BaseVelocityAction): The Robot pointer must not be null.");
+    }
+    const std::vector<size_t> indices = findJoints(*robot, {x_joint, y_joint, yaw_joint}, "BaseVelocityAction");
+    for (int k = 0; k < 3; k++) {
+        joint_indices[k] = indices[k];
+    }
+    if (!(max_speed > 0.f) || !(max_lateral_speed >= 0.f) || !(max_turn_rate > 0.f) || !(max_lead > 0.f) || !(max_turn_lead > 0.f)) {
+        helios_runtime_error("ERROR (BaseVelocityAction): The maximum speed, turn rate and leads must be positive, and the maximum sideways speed must not be negative.");
+    }
+    prepareInstances();
+}
+
+void BaseVelocityAction::prepareInstances() {
+    const size_t instance_count = std::max(targets.size(), static_cast<size_t>(robot->getPhysicsEngine()->getInstanceCount()));
+    targets.resize(instance_count, make_vec3(0, 0, 0));
+    needs_start.resize(instance_count, 1);
+}
+
+void BaseVelocityAction::requireInstance(uint instance, const std::string &method) const {
+    if (instance >= targets.size()) {
+        helios_runtime_error("ERROR (BaseVelocityAction::" + method + "): Instance " + std::to_string(instance) + " does not exist, or was created after the action. Call prepareInstances() after creating instances.");
+    }
+}
+
+vec3 BaseVelocityAction::currentPositions(uint instance) const {
+    const std::vector<float> all = robot->getJointPositions(instance);
+    return make_vec3(all[joint_indices[0]], all[joint_indices[1]], all[joint_indices[2]]);
+}
+
+void BaseVelocityAction::resetInstance(uint instance) {
+    requireInstance(instance, "resetInstance");
+    needs_start[instance] = 1;
+}
+
+uint BaseVelocityAction::getActionSize() const {
+    return 3;
+}
+
+void BaseVelocityAction::applyAction(const float *action, float dt, uint instance) {
+    requireInstance(instance, "applyAction");
+    const vec3 position = currentPositions(instance);
+    vec3 &target = targets[instance];
+    if (needs_start[instance]) {
+        target = position;
+        needs_start[instance] = 0;
+    }
+    // The command in the base's frame, turned by its heading into the robot frame the slides move in
+    const float forward = std::clamp(action[0], -1.f, 1.f) * max_speed;
+    const float sideways = std::clamp(action[1], -1.f, 1.f) * max_lateral_speed;
+    const float heading = deg2rad(position.z);
+    target.x += (forward * std::cos(heading) - sideways * std::sin(heading)) * dt;
+    target.y += (forward * std::sin(heading) + sideways * std::cos(heading)) * dt;
+    target.z += std::clamp(action[2], -1.f, 1.f) * max_turn_rate * dt;
+    target.x = std::clamp(target.x, position.x - max_lead, position.x + max_lead);
+    target.y = std::clamp(target.y, position.y - max_lead, position.y + max_lead);
+    target.z = std::clamp(target.z, position.z - max_turn_lead, position.z + max_turn_lead);
+    robot->setJointTarget(joint_names[0], target.x, instance);
+    robot->setJointTarget(joint_names[1], target.y, instance);
+    robot->setJointTarget(joint_names[2], target.z, instance);
+}
+
+vec3 BaseVelocityAction::getTargets(uint instance) const {
+    requireInstance(instance, "getTargets");
+    return needs_start[instance] ? currentPositions(instance) : targets[instance];
+}

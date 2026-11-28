@@ -89,6 +89,8 @@ Each is a RobotComponent, which a ControlLoop calls at every physics step, and t
 - ProtectiveStop trips when the contact force on the robot measured by a ContactSensor, leaving out partners such as the target it is meant to touch, passes a limit. It is checked at every physics step, so that a peak
   between control steps is not missed.
 - JointPositionAction sets joint targets from commands scaled to the joints' ranges, and JointVelocityAction moves them at commanded speeds, for robots such as gantries driven joint by joint.
+- BaseVelocityAction drives a mobile base modeled by planar joints (slides along x and y and a hinge about z) from forward, sideways and turn-rate commands in the base's own frame, turned by its heading into its
+  joints' servo targets. Like JointVelocityAction, each target leads its joint by at most a set amount, so a base blocked by a trunk pushes on it with its servos' force limits.
 
 \code{.cpp}
     ContactSensor contact(&engine, "robot/base_link");

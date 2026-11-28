@@ -1511,6 +1511,142 @@ DOCTEST_TEST_CASE("JointPositionAction and JointVelocityAction - commands in [-1
     std::filesystem::remove(arm_file);
 }
 
+DOCTEST_TEST_CASE("BaseVelocityAction - a planar base goes the way it faces, turns, slides sideways, and keeps its targets near its joints") {
+    // A 50 kg box on planar joints under a fixed root: slide x, slide y, then yaw
+    const char *base_urdf = R"(<?xml version="1.0"?>
+<robot name="planar_base">
+  <mujoco><compiler fusestatic="false" discardvisual="true"/></mujoco>
+  <link name="root"/>
+  <link name="base_x"><inertial><mass value="0.01"/><inertia ixx="1e-5" iyy="1e-5" izz="1e-5" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="base_y"><inertial><mass value="0.01"/><inertia ixx="1e-5" iyy="1e-5" izz="1e-5" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="chassis">
+    <inertial><mass value="50"/><inertia ixx="2" iyy="2" izz="3" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><origin xyz="0 0 0.15"/><geometry><box size="0.6 0.5 0.2"/></geometry></collision>
+  </link>
+  <joint name="x" type="prismatic"><parent link="root"/><child link="base_x"/><axis xyz="1 0 0"/><limit lower="-100" upper="100" effort="500" velocity="1"/></joint>
+  <joint name="y" type="prismatic"><parent link="base_x"/><child link="base_y"/><axis xyz="0 1 0"/><limit lower="-100" upper="100" effort="500" velocity="1"/></joint>
+  <joint name="yaw" type="continuous"><parent link="base_y"/><child link="chassis"/><axis xyz="0 0 1"/><limit effort="200" velocity="1.5"/></joint>
+</robot>
+)";
+    const std::string filename = "robotics_test_planar_base.urdf";
+    {
+        std::ofstream file(filename);
+        file << base_urdf;
+    }
+    Context context;
+    PhysicsEngine engine(&context);
+    engine.disableMessages();
+    Robot robot(&engine, filename, "base");
+    robot.addJointServo("x", 2e4f, 2e3f, 500.f);
+    robot.addJointServo("y", 2e4f, 2e3f, 500.f);
+    robot.addJointServo("yaw", 2e3f, 2e2f, 200.f);
+    engine.initialize();
+    robot.initialize();
+    const float speed = 0.5f, sideways_speed = 0.3f, turn_rate = 45.f, dt = 0.02f;
+    BaseVelocityAction drive(&robot, "x", "y", "yaw", speed, sideways_speed, turn_rate, 0.2f, 20.f);
+    DOCTEST_CHECK(drive.getActionSize() == 3);
+    const int steps_per_control = int(std::round(dt / engine.getTimestep()));
+    auto run = [&](float forward, float sideways, float turn, float seconds) {
+        const float action[3] = {forward, sideways, turn};
+        for (int k = 0; k < int(std::round(seconds / dt)); k++) {
+            drive.applyAction(action, dt, 0);
+            engine.step(steps_per_control);
+        }
+    };
+    auto joints = [&]() {
+        const std::vector<float> q = robot.getJointPositions();
+        return make_vec3(q[0], q[1], q[2]);
+    };
+
+    // Facing along x, forward drives along x
+    run(1.f, 0.f, 0.f, 4.f);
+    vec3 q = joints();
+    DOCTEST_CHECK(q.x == doctest::Approx(4.f * speed).epsilon(0.05));
+    DOCTEST_CHECK(std::abs(q.y) < 0.01f);
+    DOCTEST_CHECK(std::abs(q.z) < 0.5f);
+
+    // A quarter turn, then forward drives along y
+    run(0.f, 0.f, 1.f, 2.f);
+    run(0.f, 0.f, 0.f, 1.f);
+    q = joints();
+    DOCTEST_CHECK(q.z == doctest::Approx(90.f).epsilon(0.05));
+    const vec3 turned = q;
+    run(1.f, 0.f, 0.f, 2.f);
+    q = joints();
+    DOCTEST_CHECK(q.y - turned.y == doctest::Approx(2.f * speed).epsilon(0.1));
+    DOCTEST_CHECK(std::abs(q.x - turned.x) < 0.05f);
+
+    // Sideways, to the base's left, which now faces y, is along -x
+    const vec3 before_sideways = joints();
+    run(0.f, 1.f, 0.f, 2.f);
+    q = joints();
+    DOCTEST_CHECK(before_sideways.x - q.x == doctest::Approx(2.f * sideways_speed).epsilon(0.15));
+    DOCTEST_CHECK(std::abs(q.y - before_sideways.y) < 0.05f);
+
+    // Commands beyond [-1, 1] are clamped
+    const vec3 before_clamp = joints();
+    run(5.f, 0.f, 0.f, 1.f);
+    run(0.f, 0.f, 0.f, 1.f);
+    DOCTEST_CHECK((joints() - before_clamp).magnitude() < 1.2f * speed);
+
+    // Reset starts the targets from where the joints are
+    robot.resetInstance();
+    drive.resetInstance(0);
+    const vec3 start = joints();
+    DOCTEST_CHECK((drive.getTargets(0) - start).magnitude() < 1e-5f);
+
+    // Misuse
+    DOCTEST_CHECK_THROWS(BaseVelocityAction(&robot, "x", "y", "missing", speed, 0.f, turn_rate, 0.2f, 20.f));
+    DOCTEST_CHECK_THROWS(BaseVelocityAction(&robot, "x", "y", "yaw", 0.f, 0.f, turn_rate, 0.2f, 20.f));
+    DOCTEST_CHECK_THROWS(BaseVelocityAction(&robot, "x", "y", "yaw", speed, -1.f, turn_rate, 0.2f, 20.f));
+    DOCTEST_CHECK_THROWS(BaseVelocityAction(nullptr, "x", "y", "yaw", speed, 0.f, turn_rate, 0.2f, 20.f));
+    DOCTEST_CHECK_THROWS(static_cast<void>(drive.getTargets(3)));
+    std::filesystem::remove(filename);
+}
+
+DOCTEST_TEST_CASE("BaseVelocityAction - a base too weak to follow keeps its targets within the lead") {
+    const char *base_urdf = R"(<?xml version="1.0"?>
+<robot name="weak_base">
+  <mujoco><compiler fusestatic="false" discardvisual="true"/></mujoco>
+  <link name="root"/>
+  <link name="base_x"><inertial><mass value="0.01"/><inertia ixx="1e-5" iyy="1e-5" izz="1e-5" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="base_y"><inertial><mass value="0.01"/><inertia ixx="1e-5" iyy="1e-5" izz="1e-5" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="chassis"><inertial><mass value="50"/><inertia ixx="2" iyy="2" izz="3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <joint name="x" type="prismatic"><parent link="root"/><child link="base_x"/><axis xyz="1 0 0"/><limit lower="-100" upper="100" effort="500" velocity="1"/></joint>
+  <joint name="y" type="prismatic"><parent link="base_x"/><child link="base_y"/><axis xyz="0 1 0"/><limit lower="-100" upper="100" effort="500" velocity="1"/></joint>
+  <joint name="yaw" type="continuous"><parent link="base_y"/><child link="chassis"/><axis xyz="0 0 1"/><limit effort="200" velocity="1.5"/></joint>
+</robot>
+)";
+    const std::string filename = "robotics_test_weak_base.urdf";
+    {
+        std::ofstream file(filename);
+        file << base_urdf;
+    }
+    Context context;
+    PhysicsEngine engine(&context);
+    engine.disableMessages();
+    Robot robot(&engine, filename, "base");
+    // Servos whose force limit is far too small to move 50 kg quickly
+    robot.addJointServo("x", 2e4f, 2e3f, 1.f);
+    robot.addJointServo("y", 2e4f, 2e3f, 1.f);
+    robot.addJointServo("yaw", 2e3f, 2e2f, 1.f);
+    engine.initialize();
+    robot.initialize();
+    BaseVelocityAction drive(&robot, "x", "y", "yaw", 1.f, 1.f, 90.f, 0.1f, 10.f);
+    const float action[3] = {1.f, 1.f, 1.f};
+    for (int k = 0; k < 100; k++) {
+        drive.applyAction(action, 0.02f, 0);
+        engine.step(10);
+    }
+    const std::vector<float> q = robot.getJointPositions();
+    const vec3 target = drive.getTargets(0);
+    DOCTEST_CHECK(target.x - q[0] <= 0.1f + 0.05f);
+    DOCTEST_CHECK(target.y - q[1] <= 0.1f + 0.05f);
+    DOCTEST_CHECK(target.z - q[2] <= 10.f + 2.f);
+    DOCTEST_CHECK(q[0] < 0.5f); // it barely moved, though commanded to 2 m
+    std::filesystem::remove(filename);
+}
+
 #ifdef HELIOS_ROBOTICS_CAMERA
 
 namespace {
