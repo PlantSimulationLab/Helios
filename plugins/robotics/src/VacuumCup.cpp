@@ -17,6 +17,7 @@
 */
 
 #include "VacuumCup.h"
+#include "SpringHold.h"
 
 #include <mujoco/mujoco.h>
 
@@ -79,11 +80,7 @@ const VacuumCup::InstanceState &VacuumCup::targetState(uint instance, const std:
 }
 
 void VacuumCup::clearAppliedForces(const InstanceState &cup, uint instance) {
-    mjData *data = engine->getMuJoCoData(instance);
-    mju_zero(data->xfrc_applied + 6 * body_ID, 6);
-    if (cup.target_body_ID >= 0) {
-        mju_zero(data->xfrc_applied + 6 * cup.target_body_ID, 6);
-    }
+    robotics_internal::clearSpringHold(engine->getMuJoCoData(instance), body_ID, cup.target_body_ID);
 }
 
 void VacuumCup::resetInstance(uint instance) {
@@ -224,30 +221,13 @@ void VacuumCup::applyForces(float dt, uint instance) {
     cup.grip_seconds += dt;
     const float ramp = parameters.ramp_seconds > 0.f ? std::min(1.f, cup.grip_seconds / parameters.ramp_seconds) : 1.f;
 
-    // Where the target should be, and how fast that point moves with the cup
-    mjtNum offset[3], normal_world[3];
-    mju_mulMatVec3(offset, data->xmat + 9 * body_ID, cup.grip_center);
+    const robotics_internal::SpringHoldLoad load = robotics_internal::applySpringHold(model, data, body_ID, target_body, cup.grip_center, cup.grip_orientation, parameters.stiffness, parameters.damping, ramp);
+    const vec3 held = load.held;
+    const vec3 on_target = load.force_on_target;
+    const vec3 torque_on_target = load.torque_on_target;
+    mjtNum normal_world[3];
     mju_mulMatVec3(normal_world, data->xmat + 9 * body_ID, cup.grip_normal);
-    const vec3 held = toVec3(data->xpos + 3 * body_ID) + toVec3(offset);
     const vec3 normal = toVec3(normal_world);
-    mjtNum velocity_target[6], velocity_cup[6];
-    mj_objectVelocity(model, data, mjOBJ_BODY, target_body, velocity_target, 0);
-    mj_objectVelocity(model, data, mjOBJ_BODY, body_ID, velocity_cup, 0);
-    const vec3 cup_center = toVec3(data->xipos + 3 * body_ID);
-    const vec3 cup_spin = toVec3(velocity_cup);
-    const vec3 held_velocity = toVec3(velocity_cup + 3) + cross(cup_spin, held - cup_center);
-    const vec3 target = toVec3(data->xipos + 3 * target_body);
-    const vec3 on_target = ramp * (parameters.stiffness * (held - target) + parameters.damping * (held_velocity - toVec3(velocity_target + 3)));
-
-    // The orientation the target should have, and the rotation from where it is to there. The rotational springs have the time constants of the linear ones for this target's inertia.
-    mjtNum held_orientation[4], target_inverse[4], error[4], error_rotation[3];
-    mju_mulQuat(held_orientation, data->xquat + 4 * body_ID, cup.grip_orientation);
-    mju_negQuat(target_inverse, data->xquat + 4 * target_body);
-    mju_mulQuat(error, held_orientation, target_inverse);
-    mju_quat2Vel(error_rotation, error, 1.0);
-    const float mass = float(model->body_mass[target_body]);
-    const float inertia = float(model->body_inertia[3 * target_body] + model->body_inertia[3 * target_body + 1] + model->body_inertia[3 * target_body + 2]) / 3.f;
-    const vec3 torque_on_target = ramp * (inertia / mass) * (parameters.stiffness * toVec3(error_rotation) + parameters.damping * (cup_spin - toVec3(velocity_target)));
 
     // The load on the seal: pulling the target toward the cup is a pull out of it, the rest is across the mouth, and the moment is about the mouth's center
     const vec3 along_face = on_target - (on_target * normal) * normal;
@@ -256,16 +236,6 @@ void VacuumCup::applyForces(float dt, uint instance) {
     cup.shear = along_face.magnitude();
     cup.moment = (torque_on_target + cross(held - face, on_target)).magnitude();
     cup.force_on_target = on_target;
-
-    const float target_load[6] = {on_target.x, on_target.y, on_target.z, torque_on_target.x, torque_on_target.y, torque_on_target.z};
-    // The reaction acts where the target is held rather than at the cup body's center of mass, so it also carries a torque
-    const vec3 on_cup = -1.f * on_target;
-    const vec3 torque_on_cup = cross(held - cup_center, on_cup) - torque_on_target;
-    const float cup_load[6] = {on_cup.x, on_cup.y, on_cup.z, torque_on_cup.x, torque_on_cup.y, torque_on_cup.z};
-    for (int k = 0; k < 6; k++) {
-        data->xfrc_applied[6 * target_body + k] = target_load[k];
-        data->xfrc_applied[6 * body_ID + k] = cup_load[k];
-    }
 }
 
 bool VacuumCup::isGripped(uint instance) const {

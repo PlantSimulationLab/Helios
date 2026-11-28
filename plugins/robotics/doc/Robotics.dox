@@ -83,6 +83,9 @@ Each is a RobotComponent, which a ControlLoop calls at every physics step, and t
   so that it does not run away while the arm is blocked. The tool axis stays along a fixed direction, or with ToolVelocityAction::setToolAxisAwayFromPivot() points horizontally away from the turret an arm turns on.
 - VacuumCup is an ideal suction cup on a robot body, which seals on a spherical target such as a fruit only when its whole lip is on it, holds the target seated in its mouth with springs, and reports when the pull, the load across the
   mouth, or the moment that peels it pass what the seal holds (VacuumCupParameters). In a ControlLoop it lets go of the target when the seal breaks. VacuumCupGripAction commands it.
+- ParallelGripper is an ideal two-finger gripper on a robot body, such as a Franka hand. It grasps a spherical target only when the target's center is within a capture radius of the grasp point between its fingers, closes
+  its servo-driven fingers on the target, and holds it where it grasped it with springs, as friction between closed fingers would; the target slips out when the load on the grip passes ParallelGripperParameters::slip_force or
+  slip_moment. In a ControlLoop it lets go of a target that slips. ParallelGripperAction commands it.
 - ProtectiveStop trips when the contact force on the robot measured by a ContactSensor, leaving out partners such as the target it is meant to touch, passes a limit. It is checked at every physics step, so that a peak
   between control steps is not missed.
 - JointPositionAction sets joint targets from commands scaled to the joints' ranges, and JointVelocityAction moves them at commanded speeds, for robots such as gantries driven joint by joint.

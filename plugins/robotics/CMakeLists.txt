@@ -8,7 +8,7 @@ if(NOT "physicsengine" IN_LIST PLUGINS AND NOT TARGET physicsengine)
     target_link_libraries(physicsengine PUBLIC helios)
 endif()
 
-add_library(robotics STATIC "src/Robot.cpp" "src/ToolVelocityAction.cpp" "src/VacuumCup.cpp" "src/ProtectiveStop.cpp" "src/ControlLoop.cpp" "src/ParallelRobotSimulations.cpp" "src/JointActions.cpp" "tests/selfTest.cpp")
+add_library(robotics STATIC "src/Robot.cpp" "src/ToolVelocityAction.cpp" "src/VacuumCup.cpp" "src/ParallelGripper.cpp" "src/SpringHold.cpp" "src/ProtectiveStop.cpp" "src/ControlLoop.cpp" "src/ParallelRobotSimulations.cpp" "src/JointActions.cpp" "tests/selfTest.cpp")
 
 target_include_directories(robotics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(robotics PUBLIC helios physicsengine)

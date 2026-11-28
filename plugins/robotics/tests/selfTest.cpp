@@ -26,6 +26,7 @@
 #include "Robot.h"
 #include "ToolVelocityAction.h"
 #include "VacuumCup.h"
+#include "ParallelGripper.h"
 #ifdef HELIOS_ROBOTICS_PLANT_TESTS
 #include "FruitHarvestTask.h"
 #include "PlantPhysics.h"
@@ -62,6 +63,22 @@ namespace {
   <joint name="wrist" type="revolute"><origin xyz="0.3 0 0"/><parent link="forearm"/><child link="tool"/><axis xyz="0 -1 0"/><limit lower="-2" upper="2" effort="100" velocity="2"/></joint>
 </robot>
 )";
+
+    // The planar arm with two fingers on its tool body that slide along z about the point (0.2, 0, 0), like a parallel gripper's
+    std::string writeGripperArmFile() {
+        std::string urdf = planar_arm_urdf;
+        const std::string fingers = R"(  <link name="finger_left"><inertial><mass value="0.02"/><inertia ixx="1e-6" iyy="1e-6" izz="1e-6" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="finger_right"><inertial><mass value="0.02"/><inertia ixx="1e-6" iyy="1e-6" izz="1e-6" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <joint name="finger_left_joint" type="prismatic"><origin xyz="0.2 0 0"/><parent link="tool"/><child link="finger_left"/><axis xyz="0 0 1"/><limit lower="0" upper="0.04" effort="70" velocity="0.2"/></joint>
+  <joint name="finger_right_joint" type="prismatic"><origin xyz="0.2 0 0"/><parent link="tool"/><child link="finger_right"/><axis xyz="0 0 -1"/><limit lower="0" upper="0.04" effort="70" velocity="0.2"/></joint>
+</robot>
+)";
+        urdf.replace(urdf.find("</robot>"), std::string("</robot>\n").size(), fingers);
+        std::string filename = "robotics_test_gripper_arm.urdf";
+        std::ofstream file(filename);
+        file << urdf;
+        return filename;
+    }
 
     std::string writeArmFile() {
         std::string filename = "robotics_test_planar_arm.urdf";
@@ -904,6 +921,134 @@ DOCTEST_TEST_CASE("VacuumCup - seals only when lined up, holds a freed fruit, an
     bad.pull_limit = 0.f;
     DOCTEST_CHECK_THROWS(VacuumCup(&robot, "tool", make_vec3(0.1f, 0, 0), make_vec3(1, 0, 0), bad));
     DOCTEST_CHECK_THROWS(static_cast<void>(cup.isGripped(3)));
+    std::filesystem::remove(arm_file);
+}
+
+DOCTEST_TEST_CASE("ParallelGripper - grasps only a centred fruit, closes its fingers on it, carries it freed, and lets it slip when pulled too hard") {
+    std::string arm_file = writeGripperArmFile();
+    Context context;
+    PhysicsEngine engine(&context);
+    engine.disableMessages();
+
+    const vec3 grasp_point = make_vec3(0.55f, 0, 0);
+    const float fruit_radius = 0.03f;
+    uint fruitID = engine.addArticulation(makeFruit(grasp_point, fruit_radius));
+    Robot robot(&engine, arm_file, "arm");
+    addArmServos(robot);
+    robot.addJointServo("finger_left_joint", 500.f, 10.f, 70.f, 0.f);
+    robot.addJointServo("finger_right_joint", 500.f, 10.f, 70.f, 0.f);
+    engine.initialize();
+    robot.initialize();
+
+    ParallelGripperParameters parameters;
+    parameters.slip_force = 20.f;
+    // The grasp point is between the fingers, 0.1 m beyond the tool point, clear of the tool body's collision sphere; placeTool() places the tool point, so the hand goes 0.1 m short of where the grasp point belongs
+    const vec3 reach = make_vec3(0.1f, 0, 0);
+    ParallelGripper gripper(&robot, "tool", make_vec3(0.2f, 0, 0), make_vec3(1, 0, 0), {"finger_left_joint", "finger_right_joint"}, parameters);
+    DOCTEST_CHECK_THROWS(static_cast<void>(gripper.getTargetDistance()));
+    DOCTEST_CHECK_THROWS(gripper.setTarget(fruitID, 0)); // the root has no sphere
+    gripper.setTarget(fruitID, 1);
+    DOCTEST_CHECK(gripper.getTargetRadius() == doctest::Approx(fruit_radius));
+
+    // Out of line with the fruit by more than the capture radius, the gripper does not grasp, and its fingers stay open
+    placeTool(robot, -1.f * reach + grasp_point + make_vec3(0, 0, 0.03f));
+    DOCTEST_CHECK(gripper.getTargetDistance() == doctest::Approx(0.03f).epsilon(0.02));
+    DOCTEST_CHECK_FALSE(gripper.grasp());
+    DOCTEST_CHECK(gripper.getFingerTarget() == doctest::Approx(parameters.open_position));
+    for (int s = 0; s < 200; s++) {
+        gripper.applyForces(engine.getTimestep());
+        engine.step();
+    }
+    const std::vector<std::string> joints = robot.getJointNames();
+    const size_t left = std::find(joints.begin(), joints.end(), "finger_left_joint") - joints.begin();
+    DOCTEST_CHECK(robot.getJointPositions()[left] == doctest::Approx(parameters.open_position).epsilon(0.05));
+
+    // Centred on the fruit, it grasps and closes its fingers on the fruit's radius
+    placeTool(robot, -1.f * reach + grasp_point);
+    DOCTEST_CHECK(gripper.getTargetDistance() < 1e-3f);
+    DOCTEST_CHECK((gripper.getGraspPosition() - grasp_point).magnitude() < 1e-3f);
+    DOCTEST_CHECK(gripper.getAxis().x == doctest::Approx(1.f));
+    DOCTEST_CHECK(gripper.grasp());
+    DOCTEST_CHECK(gripper.isHolding());
+    DOCTEST_CHECK(gripper.getFingerTarget() == doctest::Approx(fruit_radius));
+    for (int s = 0; s < 300; s++) {
+        gripper.applyForces(engine.getTimestep());
+        engine.step();
+    }
+    DOCTEST_CHECK(robot.getJointPositions()[left] == doctest::Approx(fruit_radius).epsilon(0.05));
+
+    // Pulled straight back while the fruit is still attached, the pull grows until the fruit slips out of the fingers
+    const RobotInverseKinematicsResult back = robot.solveInverseKinematics(-1.f * reach + grasp_point - make_vec3(0.04f, 0, 0), make_vec3(1, 0, 0), {"slide"});
+    DOCTEST_REQUIRE(back.converged);
+    robot.setJointTargets(back.joint_positions);
+    bool slipped = false;
+    float peak_pull = 0.f;
+    for (int s = 0; s < 1500 && !slipped; s++) {
+        gripper.applyForces(engine.getTimestep());
+        engine.step();
+        peak_pull = std::max(peak_pull, gripper.getPullForce());
+        slipped = gripper.afterPhysicsStep(0);
+    }
+    INFO("peak pull " << peak_pull << " N");
+    DOCTEST_CHECK(slipped);
+    DOCTEST_CHECK(gripper.hasSlipped());
+    DOCTEST_CHECK_FALSE(gripper.isHolding());
+    DOCTEST_CHECK(peak_pull > 0.8f * parameters.slip_force);
+    DOCTEST_CHECK(gripper.getFingerTarget() == doctest::Approx(parameters.open_position)); // open again
+    gripper.applyForces(engine.getTimestep());
+    DOCTEST_CHECK(gripper.getForceOnTarget().magnitude() == doctest::Approx(0.f));
+
+    // Grasped again and freed from its stem, the fruit is carried with the hand, its weight held by the grip
+    placeTool(robot, -1.f * reach + grasp_point);
+    engine.step(50);
+    DOCTEST_REQUIRE(gripper.grasp());
+    DOCTEST_CHECK_FALSE(gripper.hasSlipped());
+    engine.detachLink(fruitID, 1);
+    const RobotInverseKinematicsResult lifted = robot.solveInverseKinematics(-1.f * reach + grasp_point + make_vec3(0, 0, 0.05f), make_vec3(1, 0, 0), {"slide"});
+    DOCTEST_REQUIRE(lifted.converged);
+    robot.setJointTargets(lifted.joint_positions);
+    for (int s = 0; s < 1500; s++) {
+        gripper.applyForces(engine.getTimestep());
+        engine.step();
+        DOCTEST_REQUIRE_FALSE(gripper.afterPhysicsStep(0));
+    }
+    DOCTEST_CHECK(gripper.getTargetDistance() < 0.005f);
+    DOCTEST_CHECK(gripper.getTargetPosition().z > grasp_point.z + 0.04f);
+    const float weight = 0.15f * 9.81f;
+    DOCTEST_CHECK(gripper.getForceOnTarget().z == doctest::Approx(weight).epsilon(0.05));
+    DOCTEST_CHECK(gripper.getGripLoad() == doctest::Approx(weight / parameters.slip_force).epsilon(0.1));
+
+    // Reset lets go and opens the fingers, keeping the target
+    gripper.resetInstance();
+    DOCTEST_CHECK_FALSE(gripper.isHolding());
+    DOCTEST_CHECK(gripper.getGripLoad() == doctest::Approx(0.f));
+    DOCTEST_CHECK_NOTHROW(static_cast<void>(gripper.getTargetDistance()));
+
+    // A grasp action closes on a positive command and, by default, lets go on one that is not
+    robot.resetInstance(); // the fruit back on its stem
+    placeTool(robot, -1.f * reach + grasp_point);
+    ParallelGripperAction action(&gripper);
+    DOCTEST_CHECK(action.getActionSize() == 1);
+    const float yes[1] = {1.f};
+    const float no[1] = {-1.f};
+    action.applyAction(yes, 0.02f, 0);
+    DOCTEST_CHECK(gripper.isHolding());
+    action.applyAction(no, 0.02f, 0);
+    DOCTEST_CHECK_FALSE(gripper.isHolding());
+    ParallelGripperAction hold_on(&gripper, false);
+    action.applyAction(yes, 0.02f, 0);
+    hold_on.applyAction(no, 0.02f, 0);
+    DOCTEST_CHECK(gripper.isHolding());
+
+    // Misuse
+    DOCTEST_CHECK_THROWS(ParallelGripper(&robot, "missing", make_vec3(0.1f, 0, 0), make_vec3(1, 0, 0), {}));
+    DOCTEST_CHECK_THROWS(ParallelGripper(&robot, "tool", make_vec3(0.1f, 0, 0), make_vec3(0, 0, 0), {}));
+    DOCTEST_CHECK_THROWS(ParallelGripper(&robot, "tool", make_vec3(0.1f, 0, 0), make_vec3(1, 0, 0), {"elbow_missing"}));
+    ParallelGripperParameters bad;
+    bad.capture_radius = 0.f;
+    DOCTEST_CHECK_THROWS(ParallelGripper(&robot, "tool", make_vec3(0.1f, 0, 0), make_vec3(1, 0, 0), {}, bad));
+    DOCTEST_CHECK_THROWS(ParallelGripperAction(nullptr));
+    DOCTEST_CHECK_THROWS(static_cast<void>(gripper.isHolding(5)));
     std::filesystem::remove(arm_file);
 }
 
