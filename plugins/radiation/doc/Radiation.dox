@@ -72,6 +72,8 @@ CMake automatically detects which backends are available and enables them. On NV
 
 \note <b>Performance:</b> The OptiX backend is strongly preferred on NVIDIA systems. For direct radiation source ray traces, performance between the two backends is broadly comparable. However, for diffuse radiation or scattering ray traces, the Vulkan backend can be significantly slower. If you have an NVIDIA GPU and are running simulations with diffuse radiation or multiple scattering iterations, it is strongly recommended to install CUDA and use the OptiX backend. On systems with driver ≥ 560, the OptiX 8.1 backend will be selected automatically.
 
+\note <b>Vulkan device requirements:</b> The Vulkan backend needs a device that supports subgroup operations (basic and arithmetic) in compute shaders and at least 5 bound descriptor sets (<tt>maxBoundDescriptorSets</tt>); a device that falls short is rejected with an error naming the missing capability. Float atomic add (<tt>shaderBufferFloat32AtomicAdd</tt>) is not required: devices without it, such as many Intel integrated GPUs on Windows, run shader variants that accumulate with compare-and-swap, which give the same results but can be slower.
+
 For help choosing the correct CUDA toolkit version and accompanying OptiX version for your system, consult this page: \ref ChoosingCUDA
 
 Useful OS-specific information for installing CUDA can be found here: \ref DependentSoftware

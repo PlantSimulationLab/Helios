@@ -22,6 +22,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 
+#include "common/accumulate.glsl"
+
 // Direct ray generation shader
 // Launches rays from surfaces toward radiation sources
 
@@ -209,13 +211,13 @@ layout(set = 1, binding = 13) readonly buffer GlassKLBuffer {
 
 // ========== Descriptor Set 2: Results ==========
 layout(set = 2, binding = 0) buffer RadiationInBuffer {
-    float radiation_in[]; // [primitive * band_count + band]
+    ACCUM_FLOAT radiation_in[]; // [primitive * band_count + band]
 } rad_in_buf;
 
 // Absorption that arrived on the top face (the side the normal points to), same layout as radiation_in. Written only when
 // pc.face_absorption_enabled is set; otherwise it is a one-element placeholder.
 layout(set = 2, binding = 15) buffer RadiationInTopBuffer {
-    float radiation_in_top[]; // [primitive * band_count + band]
+    ACCUM_FLOAT radiation_in_top[]; // [primitive * band_count + band]
 } rad_in_top_buf;
 
 layout(set = 2, binding = 1) buffer RadiationOutTopBuffer {
@@ -227,11 +229,11 @@ layout(set = 2, binding = 2) buffer RadiationOutBottomBuffer {
 } rad_out_bottom_buf;
 
 layout(set = 2, binding = 3) buffer ScatterTopBuffer {
-    float scatter_top[];
+    ACCUM_FLOAT scatter_top[];
 } scatter_top_buf;
 
 layout(set = 2, binding = 4) buffer ScatterBottomBuffer {
-    float scatter_bottom[];
+    ACCUM_FLOAT scatter_bottom[];
 } scatter_bottom_buf;
 
 // Camera-weighted scatter. Mirrors scatter_top/scatter_bottom but accumulates against rho_cam/tau_cam,
@@ -239,24 +241,24 @@ layout(set = 2, binding = 4) buffer ScatterBottomBuffer {
 // into radiation_out before that camera's trace, so every camera sees radiance weighted by its own
 // spectral response rather than by the band or by another camera's response.
 layout(set = 2, binding = 8) buffer CameraScatterTopBuffer {
-    float camera_scatter_top[];
+    ACCUM_FLOAT camera_scatter_top[];
 } camera_scatter_top_buf;
 
 layout(set = 2, binding = 9) buffer CameraScatterBottomBuffer {
-    float camera_scatter_bottom[];
+    ACCUM_FLOAT camera_scatter_bottom[];
 } camera_scatter_bottom_buf;
 
 layout(set = 2, binding = 10) buffer RadiationSpecularBuffer {
-    float radiation_specular[]; // [source][flux slot][band] accumulated incident radiation
+    ACCUM_FLOAT radiation_specular[]; // [source][flux slot][band] accumulated incident radiation
 } radiation_specular_buf;
 
 // Each camera's white reference, laid out like the camera-weighted scatter. Zeroed once per runBand(), so it accumulates over all its launches.
 layout(set = 2, binding = 13) buffer WhiteReferenceTopBuffer {
-    float white_reference_top[];
+    ACCUM_FLOAT white_reference_top[];
 } white_reference_top_buf;
 
 layout(set = 2, binding = 14) buffer WhiteReferenceBottomBuffer {
-    float white_reference_bottom[];
+    ACCUM_FLOAT white_reference_bottom[];
 } white_reference_bottom_buf;
 
 // ========== Descriptor Set 4: Ray counters ==========
@@ -451,30 +453,30 @@ void main() {
     if (pc.debug_mode == 1) {
         // Check for invalid subdivision values
         if (NX <= 0 || NY <= 0) {
-            rad_in_buf.radiation_in[0] = -999.0; // Error: invalid subdivisions
-            rad_in_buf.radiation_in[1] = float(NX);
-            rad_in_buf.radiation_in[2] = float(NY);
+            ACCUM_STORE(rad_in_buf.radiation_in[0], -999.0); // Error: invalid subdivisions
+            ACCUM_STORE(rad_in_buf.radiation_in[1], float(NX));
+            ACCUM_STORE(rad_in_buf.radiation_in[2], float(NY));
             return;
         }
 
         // Check for unreasonably large subdivisions (likely indicates data corruption)
         if (NX > 10000 || NY > 10000) {
-            rad_in_buf.radiation_in[0] = -998.0; // Error: subdivisions too large
-            rad_in_buf.radiation_in[1] = float(NX);
-            rad_in_buf.radiation_in[2] = float(NY);
+            ACCUM_STORE(rad_in_buf.radiation_in[0], -998.0); // Error: subdivisions too large
+            ACCUM_STORE(rad_in_buf.radiation_in[1], float(NX));
+            ACCUM_STORE(rad_in_buf.radiation_in[2], float(NY));
             return;
         }
 
         // Check for invalid ray counts
         if (Nrays_per_dim == 0) {
-            rad_in_buf.radiation_in[0] = -997.0; // Error: zero rays
+            ACCUM_STORE(rad_in_buf.radiation_in[0], -997.0); // Error: zero rays
             return;
         }
 
         // Check for unreasonably large ray counts per dimension
         if (Nrays_per_dim > 100000) {
-            rad_in_buf.radiation_in[0] = -996.0; // Error: too many rays per dimension
-            rad_in_buf.radiation_in[1] = float(Nrays_per_dim);
+            ACCUM_STORE(rad_in_buf.radiation_in[0], -996.0); // Error: too many rays per dimension
+            ACCUM_STORE(rad_in_buf.radiation_in[1], float(Nrays_per_dim));
             return;
         }
     }
@@ -656,14 +658,14 @@ void main() {
                             // so we reduce within the subgroup before issuing a single atomic.
                             float subgroup_sum = subgroupAdd(energy);
                             if (subgroupElect()) {
-                                atomicAdd(rad_in_buf.radiation_in[rad_idx], subgroup_sum);
+                                ACCUM_ADD(rad_in_buf.radiation_in[rad_idx], subgroup_sum);
                             }
                             // The face can differ between invocations (e.g. rays toward an extended source), so the top-face share gets
                             // its own reduction. The condition is a push constant, so every invocation reaches the subgroupAdd.
                             if (pc.face_absorption_enabled != 0u) {
                                 float top_sum = subgroupAdd(is_top_face ? energy : 0.0);
                                 if (subgroupElect() && top_sum != 0.0) {
-                                    atomicAdd(rad_in_top_buf.radiation_in_top[rad_idx], top_sum);
+                                    ACCUM_ADD(rad_in_top_buf.radiation_in_top[rad_idx], top_sum);
                                 }
                             }
                         }
@@ -677,8 +679,8 @@ void main() {
                         float scatter_bottom_sum = subgroupAdd(is_top_face ? scatter_tau : scatter_rho);
                         if (subgroupElect()) {
                             {
-                                atomicAdd(scatter_top_buf.scatter_top[slot_idx], scatter_top_sum);
-                                atomicAdd(scatter_bottom_buf.scatter_bottom[slot_idx], scatter_bottom_sum);
+                                ACCUM_ADD(scatter_top_buf.scatter_top[slot_idx], scatter_top_sum);
+                                ACCUM_ADD(scatter_bottom_buf.scatter_bottom[slot_idx], scatter_bottom_sum);
                             }
                         }
 
@@ -690,10 +692,10 @@ void main() {
                             if (subgroupElect() && spectral_texture_on(prim_idx)) {
                                 {
                                     if (incident_top_sum != 0.0) {
-                                        atomicAdd(spectral_incident_buf.values[src_idx * slot_stride + slot_idx], incident_top_sum);
+                                        ACCUM_ADD(spectral_incident_buf.values[src_idx * slot_stride + slot_idx], incident_top_sum);
                                     }
                                     if (incident_bottom_sum != 0.0) {
-                                        atomicAdd(spectral_incident_buf.values[(pc.source_count + 1u + src_idx) * slot_stride + slot_idx], incident_bottom_sum);
+                                        ACCUM_ADD(spectral_incident_buf.values[(pc.source_count + 1u + src_idx) * slot_stride + slot_idx], incident_bottom_sum);
                                     }
                                 }
                             }
@@ -725,8 +727,8 @@ void main() {
                             uint cam_rad_idx = cam * slot_stride + slot_idx;
                             if (subgroupElect()) {
                                 {
-                                    atomicAdd(camera_scatter_top_buf.camera_scatter_top[cam_rad_idx], scatter_top_cam_sum);
-                                    atomicAdd(camera_scatter_bottom_buf.camera_scatter_bottom[cam_rad_idx], scatter_bottom_cam_sum);
+                                    ACCUM_ADD(camera_scatter_top_buf.camera_scatter_top[cam_rad_idx], scatter_top_cam_sum);
+                                    ACCUM_ADD(camera_scatter_bottom_buf.camera_scatter_bottom[cam_rad_idx], scatter_bottom_cam_sum);
                                 }
                             }
                         }
@@ -742,8 +744,8 @@ void main() {
                                 float white_reference_bottom_sum = subgroupAdd(is_top_face ? 0.0 : white_energy);
                                 uint white_rad_idx = cam * field_stride + rad_idx;
                                 if (subgroupElect()) {
-                                    atomicAdd(white_reference_top_buf.white_reference_top[white_rad_idx], white_reference_top_sum);
-                                    atomicAdd(white_reference_bottom_buf.white_reference_bottom[white_rad_idx], white_reference_bottom_sum);
+                                    ACCUM_ADD(white_reference_top_buf.white_reference_top[white_rad_idx], white_reference_top_sum);
+                                    ACCUM_ADD(white_reference_bottom_buf.white_reference_bottom[white_rad_idx], white_reference_bottom_sum);
                                 }
                             }
                         }
@@ -758,10 +760,10 @@ void main() {
                             if (subgroupElect()) {
                                 {
                                     if (layer_top_sum != 0.0) {
-                                        atomicAdd(scatter_top_buf.scatter_top[slot_stride + slot_idx], layer_top_sum);
+                                        ACCUM_ADD(scatter_top_buf.scatter_top[slot_stride + slot_idx], layer_top_sum);
                                     }
                                     if (layer_bottom_sum != 0.0) {
-                                        atomicAdd(scatter_bottom_buf.scatter_bottom[slot_stride + slot_idx], layer_bottom_sum);
+                                        ACCUM_ADD(scatter_bottom_buf.scatter_bottom[slot_stride + slot_idx], layer_bottom_sum);
                                     }
                                 }
                             }
@@ -777,7 +779,7 @@ void main() {
                             float spec_sum = subgroupAdd(spec_energy);
                             if (subgroupElect()) {
                                 {
-                                    atomicAdd(radiation_specular_buf.radiation_specular[direct_flux_index(src_idx, prim_idx, field, band)], spec_sum);
+                                    ACCUM_ADD(radiation_specular_buf.radiation_specular[direct_flux_index(src_idx, prim_idx, field, band)], spec_sum);
                                 }
                             }
                         }

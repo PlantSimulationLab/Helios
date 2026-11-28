@@ -608,6 +608,72 @@
  cloud.syntheticScan(&context, true, true);
  ~~~~~~
 
+ \subsection LiDARlargestreamed Scans that are never stored: streamed gap-filling and chunked inversion
+
+ Everything above still keeps each scan's returns in the cloud while it is processed, at 44 bytes a return plus its data columns. For a scan too large for that -- 100 million returns is about 6 GB before any processing -- the two steps that lead to leaf area can be run without storing a single hit point: the gap-fill reads the scan's returns from a callback, and the inversion takes them in chunks. The memory used is then that of the voxel grid, the scan's raster (one bit per cell) and one chunk, whatever the number of returns. Both give the results of their whole-cloud counterparts: the same gap-filled misses bit for bit as a cloud that stores the scan's returns in the order they are supplied, and the same per-voxel leaf area to the last bit or two of a float. (The order matters to the gap-fill either way: its fits use a sample of the returns taken at a fixed stride through them, so the same scan stored in another order is fitted from other returns and a few cells in a hundred thousand can come out differently.)
+
+ <b>Streamed gap-filling.</b> \ref LiDARcloud::gapfillMissesStreamed() gives a scan the misses \ref LiDARcloud::gapfillMisses() would, reading the returns through a \ref LiDARcloud::ScanReturnSource, which holds the number of returns, the labels supplied for each, and a function that fills arrays with any requested range of them. The function is called many times over, so the data behind it must be re-readable (a memory-mapped file, for example).
+
+ ~~~~~~{.cpp}
+ LiDARcloud::ScanReturnSource source;
+ source.count = number_of_returns;
+ source.labels = {"timestamp"};               // or {"row", "column"}; add "origin_x", "origin_y", "origin_z" for a moving scan
+ source.read = [&](size_t first, size_t n, double *xyz, double *values) {
+     // returns [first, first+n), sorted by timestamp: x,y,z of each into xyz (null when positions are not needed),
+     // one value per label into values
+ };
+ size_t misses = cloud.gapfillMissesStreamed(scanID, source);
+ ~~~~~~
+
+ The route is chosen as for a stored scan (see \ref LiDARleafarea): row/column indices where the source supplies them, otherwise timestamps, and a moving-platform scan always by its timestamps. For the timestamp route the returns must be supplied sorted by timestamp. A scan with row/column indices, or one whose timestamps lie on its declared pulse clock, is read once or twice. A real scanner's timestamped scan, whose pulse period and raster are measured from the returns, is read about thirty times, most of those passes asking for the timestamps alone: the period is refined over baselines that quadruple from one pass to the next, and the medians and percentiles the measurement takes over every return are found exactly by selection passes rather than by holding the values. What is carried between passes is per raster column or a bounded sample, never per return. Two things are not available streamed and are refused with an error: a scan whose source supplies neither timestamps nor row/column indices (placing returns on the declared raster from their directions alone needs the whole scan; store it and use `gapfillMisses()`), and a scan that also has hit points stored in the cloud.
+
+ <b>Keeping a gap-fill result.</b> The misses are held as a compact record -- which raster cells returned nothing, the fitted angular model and the pulse clock -- a few megabytes for a raster of a hundred million pulses. \ref LiDARcloud::getVirtualMisses() reads that record as a \ref LiDARcloud::VirtualMissData and \ref LiDARcloud::setVirtualMisses() attaches it to a scan again, in the same or another cloud, without the scan's returns, so a client can keep a scan's gap-fill with its own data and need not repeat it. \ref LiDARcloud::getVirtualMissRange() computes the positions, times, raster cells and origins of any range of a scan's misses, for display or export in blocks, and \ref LiDARcloud::getVirtualMissCount() gives the count per scan.
+
+ <b>Chunked leaf-area inversion.</b> \ref LiDARcloud::beginLeafArea() starts an inversion whose returns arrive through \ref LiDARcloud::addLeafAreaChunk(), a scan at a time; \ref LiDARcloud::endLeafAreaScan() closes each scan and \ref LiDARcloud::finishLeafArea() writes the per-voxel results that `calculateLeafArea()` writes. Every option of the whole-cloud inversion is available: G(theta) from the triangulation, as one value or per voxel; a block of the grid; `min_voxel_hits` and the element width; multi-return pulses, recorded and gap-filled misses, hidden returns inferred from `target_count` (see \ref LiDARcloud::getCroppedReturnStats()), and moving-platform scans.
+
+ ~~~~~~{.cpp}
+ cloud.beginLeafArea(0.5f, 1, 0.05f);                          // G(theta), min_voxel_hits, element width
+ std::vector<std::string> labels = {"timestamp", "target_index", "target_count", "is_miss"};
+ for (uint scanID = 0; scanID < cloud.getScanCount(); scanID++) {
+     while (readNextChunk(scanID, xyz, values, rows)) {        // in time order, cut between pulses
+         cloud.addLeafAreaChunk(scanID, rows, xyz.data(), labels, values.data());
+     }
+     cloud.endLeafAreaScan(scanID);
+ }
+ cloud.finishLeafArea();
+ ~~~~~~
+
+ The chunk arrays follow \ref LiDARcloud::addHitPoints(): positions as doubles, one value per label per return, `NaN` where a return lacks a value. The labels read are `timestamp`, `target_index`, `target_count`, `is_miss` and, for a moving-platform scan, `origin_x`, `origin_y`, `origin_z`. The rules a caller must keep to, each of which is checked:
+
+ - <b>One scan at a time, each closed once.</b> A scan's gap-filled misses are traced with it, merged with its chunks by time; a scan that holds gap-filled misses but for which there are no returns to supply is traced by closing it alone. Every scan with gap-filled misses must be closed. A scan with no gap-filled misses that is never supplied contributes nothing, so leaving out a scan that crosses the grid biases the result exactly as leaving its hit points out of a stored cloud would.
+ - <b>Chunks in time order, cut between pulses.</b> When every return of a scan's first chunk carries a timestamp, returns are grouped into pulses by shared timestamp, exactly as `calculateLeafArea()` groups them, and each later chunk must begin after every timestamp already received. That is what guarantees no pulse is split between two chunks; within a chunk the order is free. Recorded misses are returns like any other here and must be merged into that order, not appended after the scan.
+ - <b>Timestamps for every return of a scan, or for none.</b> Without timestamps every return is its own pulse and chunks may come in any order. A scan whose first chunk is fully timestamped and which later supplies a return without one is an error. (`calculateLeafArea()` treats a stored scan that mixes the two as having no timestamps at all; the chunked inversion cannot know that when the first chunk arrives.)
+ - <b>The same labels in every chunk of a scan.</b>
+ - <b>Nothing else changes the cloud meanwhile.</b> Adding, deleting or transforming hit points turns gap-filled misses into stored points, which the chunked inversion does not read; doing so, gap-filling a scan or changing the grid while an inversion is in progress is an error.
+
+ Three decisions the whole-cloud inversion makes with the whole scan in hand are made the same way by the chunked one. Whether a scan's timestamps identify its pulses, and whether its return numbering agrees with them, is judged over all of its pulses and raised by `endLeafAreaScan()`, with the text `calculateLeafArea()` uses. Whether `target_index` counts from 0 or 1 -- which decides where a cropped pulse's removed returns are placed -- is settled by the first return numbered 0 or by the end of the scan; until then each pulse it affects is added under both readings and the right one is kept. An error from any of the calls cancels the inversion and leaves the grid's earlier results in place, as does \ref LiDARcloud::cancelLeafArea().
+
+ The per-voxel sums are kept in double precision by both inversions. The values added are single-precision, so the sums carry far more digits than a result keeps and the order beams arrive in changes them only below that; the chunked result differs from the whole-cloud result, if at all, in the last bit or two of a voxel's leaf area. The sums cost three doubles and the path lengths of the voxel's beams (kept exactly up to 1024 of them, then as a 3 kB histogram) per voxel for each thread, held for the length of the inversion -- about 100 MB per thread for a grid of 32,000 voxels once every voxel has been crossed often. This is the memory that does not shrink with the chunk size; a block inversion sizes it to the block, and fewer threads use proportionally less.
+
+ <b>G(theta) from triangulation</b> still needs a scan's in-grid returns together, so it is done first, on a cloud that holds only those: add every return of each scan that lies inside the grid -- all return numbers, with `timestamp`, `target_index` and `target_count` -- set a sink with \ref LiDARcloud::setTriangulationSink() so the mesh is not retained, call \ref LiDARcloud::triangulateHitPoints(), and delete the hit points with \ref LiDARcloud::deleteHitPoints(). The per-voxel leaf-angle sums stay in the cloud, and `beginLeafArea(min_voxel_hits, element_width)` uses them. Triangulation picks out first returns by the scan's return numbering, so this gives the whole-cloud result provided the in-grid returns show that numbering: they must include a return with `target_count` above 1 if the scan has any, and, for a scan that numbers returns from 0, a return numbered 0.
+
+ The order of the steps matters because adding or deleting hit points turns a cloud's virtualized misses into stored points: triangulate and delete the hit points first, then gap-fill each scan (or attach its saved record), then invert.
+
+ ~~~~~~{.cpp}
+ // 1. G(theta): only the in-grid returns are ever stored, and only until triangulated
+ cloud.addHitPoints(scanID, in_grid_rows, in_grid_xyz.data(), nullptr, labels, in_grid_values.data());
+ cloud.calculateHitGridCell();
+ cloud.setTriangulationSink([](uint, const std::vector<Triangulation> &) {});
+ cloud.triangulateHitPoints(Lmax, max_aspect_ratio);
+ cloud.deleteHitPoints(0, cloud.getHitCount());
+ // 2. misses
+ cloud.gapfillMissesStreamed(scanID, source);                  // or cloud.setVirtualMisses(scanID, saved_record)
+ // 3. leaf area
+ cloud.beginLeafArea(1, 0.05f);                                // G(theta) from the triangulation
+ // ... addLeafAreaChunk() / endLeafAreaScan() for each scan ...
+ cloud.finishLeafArea();
+ ~~~~~~
+
  \section LiDARgrid Establishing grid cells
 
  Rectangular grid cells are used as the basis for processing point cloud data.  For example, total leaf area (or leaf area density) may be calculated for each grid cell. Grid cells or "voxels" are parallelpiped volumes.  The top and bottom faces are always horizontal, but the cells can be rotated in the azimuthal direction.
@@ -731,7 +797,7 @@ An often faster way to figure out the dimensions of the voxel grid is to use poi
 
   Performing the calculations is simple and requires no inputs, which is illustrated with the following code sample. Note that the leaf area calculation requires that the triangulation has been performed beforehand.  If no triangulation is available, the plug-in will assume a uniformly distributed leaf angle orientation (\f$G=0.5\f$).  The leaf area calculation also requires that at least one grid cell was defined.
 
-  For a scene too large to invert at once, the grid can be inverted block by block; see \ref LiDARlargeclouds.
+  For a scene too large to invert at once, the grid can be inverted block by block, and a scan too large to store can be inverted from chunks without storing it; see \ref LiDARlargeclouds.
 
   The leaf area calculation <b>requires</b> that the point cloud contains "miss" points: fired pulses that did not intersect any object and reached the sky. Misses count the laser beams transmitted through each voxel, which is the denominator of the transmission-probability inversion; without them the inversion is ill-posed, so \ref LiDARcloud::calculateLeafArea() will raise an error if no misses are present. Many scanners do not record a hit point for a miss, so the misses must be supplied either by importing a scan format that retains them or by synthesizing them with the \ref LiDARcloud::gapfillMisses() method (which infers the sky/miss directions from the recorded returns). Misses are flagged with the per-hit `is_miss` data field (1 = miss, 0 = return), which is set automatically by \ref LiDARcloud::gapfillMisses() and \ref LiDARcloud::syntheticScan(helios::Context*) "syntheticScan()", and is carried through when present in imported data. <b>If you are importing real scan data, see \ref LiDARmisses for how to export your data from common instrument software (RIEGL, Leica, FARO, etc.) so that the misses - or the row/column/timestamp information needed to reconstruct them - are retained.</b>
 

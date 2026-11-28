@@ -43,6 +43,8 @@
  * Requires texture_mask.glsl (triangle_texture_uv) and the uv_data_buf / uv_ids_buf buffers.
  */
 
+#include "accumulate.glsl"
+
 #ifndef SPECTRAL_TEXTURE_GLSL
 #define SPECTRAL_TEXTURE_GLSL
 
@@ -55,7 +57,7 @@ layout(set = 1, binding = 18) readonly buffer SpectralPaletteBuffer {
 } palette_buf;
 
 layout(set = 2, binding = 16) buffer SpectralIncidentBuffer {
-    float values[];
+    ACCUM_FLOAT values[];
 } spectral_incident_buf;
 
 layout(set = 2, binding = 17) readonly buffer SpectralCameraFluxBuffer {

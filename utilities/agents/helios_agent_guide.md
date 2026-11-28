@@ -93,4 +93,6 @@ to be missing something or to misbehave, stop and tell the user.
   (as for every object type). The translation in `getObjectTransformationMatrix()` for a polymesh
   is the first primitive's first vertex at creation, an arbitrary frame anchor. Use
   `getObjectCenter()` for the center; never read the origin out of the matrix.
+- **Helios azimuth is measured from +y toward +x**, and `LiDARcloud::addScan()` clamps a negative
+  minimum azimuth to 0; a scan aimed along +x has azimuths around pi/2.
 - **No display:** construct the `Visualizer` with `headless = true`.

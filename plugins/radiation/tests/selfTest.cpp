@@ -83,6 +83,28 @@ namespace helios {
 #endif
         }
 
+#if defined(HELIOS_HAVE_VULKAN) && !(defined(HELIOS_HAVE_OPTIX8) || (defined(HELIOS_HAVE_OPTIX) && !defined(FORCE_VULKAN_BACKEND)))
+        //! Like createWithSharedDevice(), optionally forcing the compare-and-swap float atomic shader variants
+        /**
+         * \param[in] context Context to attach to
+         * \param[in] force_compare_and_swap Load the *_cas.spv shader variants even if the device supports float atomicAdd
+         * \param[out] uses_compare_and_swap Whether the backend's pipelines use the compare-and-swap variants
+         */
+        static RadiationModel createWithSharedDeviceAtomics(Context *context, bool force_compare_and_swap, bool &uses_compare_and_swap) {
+            VulkanDevice *device = TestVulkanDeviceManager::getSharedDevice();
+            if (!device) {
+                helios_runtime_error("No Vulkan device available for testing");
+            }
+            auto backend = std::make_unique<VulkanComputeBackend>(device);
+            if (force_compare_and_swap) {
+                backend->forceCompareAndSwapFloatAtomics();
+            }
+            backend->initialize();
+            uses_compare_and_swap = backend->usesCompareAndSwapFloatAtomics();
+            return RadiationModel::createWithBackend(context, std::move(backend));
+        }
+#endif
+
         //! Forwarders to the private color-correction matrix I/O helpers
         /**
          * These are implementation details of autoCalibrateCameraImage() with no user-facing
@@ -26520,3 +26542,219 @@ GPU_TEST_CASE("RadiationModel - an error in the radiative properties is raised b
     scene.context.setPrimitiveData(scene.patch, "transmissivity_VIS", 0.1f);
     DOCTEST_CHECK(scene.absorbed() == doctest::Approx(100.f).epsilon(0.001));
 }
+
+// Compare-and-swap float atomics (Vulkan). Devices without shaderBufferFloat32AtomicAdd (e.g. Intel integrated GPUs on Windows, SwiftShader) cannot
+// run the shaders that accumulate energy with float atomicAdd: the results came out a hundred times too small, or the driver crashed. They get shader
+// variants that store each accumulator as the bits of a float in a uint and add with an atomicCompSwap loop (shaders/common/accumulate.glsl). These
+// tests force those variants on a device that supports float atomics, where the same seeded scene must give the same results as the native shaders.
+// The two runs trace the same rays, so they differ only in the order in which the atomics add up, which changes the sums by float rounding.
+#if defined(HELIOS_HAVE_VULKAN) && !(defined(HELIOS_HAVE_OPTIX8) || (defined(HELIOS_HAVE_OPTIX) && !defined(FORCE_VULKAN_BACKEND)))
+namespace cas_float_atomics_test {
+
+    //! The results of one run of a scene, with the native or the compare-and-swap shader variants
+    struct AtomicsRunResult {
+        bool uses_compare_and_swap = false;
+        std::vector<float> flux; //!< per-primitive results: the absorbed flux, or the SIF emission of each face
+        std::vector<float> pixels; //!< camera pixel data, cameras and bands concatenated
+    };
+
+    //! Check that the compare-and-swap run matches the native run value by value
+    /**
+     * Each value must agree to a relative 2e-4, or to 1e-5 of the largest value for values near zero. Float rounding in a different summation order
+     * stays below 1e-6 of the largest value, while a lost or misread contribution of any primitive or pixel that matters exceeds it.
+     */
+    void checkSameValues(const std::vector<float> &compare_and_swap, const std::vector<float> &native, const std::string &what) {
+        DOCTEST_INFO(what);
+        DOCTEST_REQUIRE(compare_and_swap.size() == native.size());
+        DOCTEST_REQUIRE(!native.empty());
+        float largest = 0.f;
+        for (float value: native) {
+            largest = std::max(largest, std::fabs(value));
+        }
+        DOCTEST_REQUIRE(largest > 0.f);
+        float largest_relative_difference = 0.f;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < native.size(); i++) {
+            const float difference = std::fabs(compare_and_swap.at(i) - native.at(i));
+            if (!std::isfinite(compare_and_swap.at(i)) || difference > 2e-4f * std::fabs(native.at(i)) + 1e-5f * largest) {
+                mismatches++;
+            }
+            largest_relative_difference = std::max(largest_relative_difference, difference / largest);
+        }
+        DOCTEST_CAPTURE(largest_relative_difference);
+        DOCTEST_CHECK(mismatches == 0);
+    }
+
+    //! Run a scene twice, with the native and the compare-and-swap shaders, and check that both give the same fluxes and camera pixels
+    /**
+     * \param[in] run_scene Builds the scene in the given Context, runs it with the given model, and returns its fluxes and pixels
+     */
+    void checkCompareAndSwapMatchesNative(const std::function<AtomicsRunResult(Context &, RadiationModel &)> &run_scene) {
+        AtomicsRunResult runs[2];
+        for (int force_compare_and_swap = 0; force_compare_and_swap < 2; force_compare_and_swap++) {
+            Context context;
+            bool uses_compare_and_swap = false;
+            RadiationModel radiation = RadiationModelTestHelper::createWithSharedDeviceAtomics(&context, force_compare_and_swap == 1, uses_compare_and_swap);
+            radiation.disableMessages();
+            runs[force_compare_and_swap] = run_scene(context, radiation);
+            runs[force_compare_and_swap].uses_compare_and_swap = uses_compare_and_swap;
+        }
+        const AtomicsRunResult &native = runs[0];
+        const AtomicsRunResult &compare_and_swap = runs[1];
+
+        DOCTEST_CHECK(compare_and_swap.uses_compare_and_swap);
+        // On a device without float atomics both runs use the compare-and-swap variants, and the comparison below shows nothing
+        DOCTEST_CHECK(native.uses_compare_and_swap == !TestVulkanDeviceManager::getSharedDevice()->supportsAtomicFloat());
+
+        checkSameValues(compare_and_swap.flux, native.flux, "per-primitive results");
+        checkSameValues(compare_and_swap.pixels, native.pixels, "camera pixels");
+    }
+
+    //! Append the absorbed flux of each of the given primitives in a band
+    void appendFlux(Context &context, const std::vector<uint> &UUIDs, const std::string &band, std::vector<float> &flux) {
+        const std::string label = "radiation_flux_" + band;
+        for (uint UUID: UUIDs) {
+            float value;
+            context.getPrimitiveData(UUID, label.c_str(), value);
+            flux.push_back(value);
+        }
+    }
+
+} // namespace cas_float_atomics_test
+
+GPU_TEST_CASE("RadiationModel Vulkan compare-and-swap float atomics match native float atomicAdd") {
+    // Direct, diffuse and three scattering iterations, whose launches accumulate into the absorbed, scattered and forward-scattered energy, and a camera,
+    // which accumulates its own scatter and pixel buffers. Leaves between the ground and a translucent roof close over it scatter 85% of what they
+    // intercept and catch most of what the others scatter, so the tail summed after the last iteration from the forward estimate is a large part of
+    // what they absorb.
+    using namespace cas_float_atomics_test;
+    checkCompareAndSwapMatchesNative([](Context &context, RadiationModel &radiation) {
+        context.seedRandomGenerator(7);
+        std::vector<uint> UUIDs = context.addTile(make_vec3(0, 0, 0), make_vec2(4, 4), nullrotation, make_int2(4, 4));
+        const std::vector<uint> roof = context.addTile(make_vec3(0, 0, 0.6f), make_vec2(4, 4), nullrotation, make_int2(4, 4));
+        UUIDs.insert(UUIDs.end(), roof.begin(), roof.end());
+        for (int i = 0; i < 6; i++) {
+            UUIDs.push_back(context.addPatch(make_vec3(-1.2f + 0.5f * float(i), 0.3f * float(i % 3) - 0.3f, 0.2f + 0.05f * float(i)), make_vec2(0.4f, 0.3f), make_SphericalCoord(0.25f * float(i), 0.7f * float(i))));
+        }
+        context.setPrimitiveData(UUIDs, "reflectivity_SW", 0.45f);
+        context.setPrimitiveData(UUIDs, "transmissivity_SW", 0.4f);
+
+        radiation.addRadiationBand("SW");
+        radiation.disableEmission("SW");
+        radiation.setScatteringDepth("SW", 3);
+        radiation.setDirectRayCount("SW", 100);
+        radiation.setDiffuseRayCount("SW", 300);
+        const uint source = radiation.addCollimatedRadiationSource(make_vec3(0.3f, 0.2f, 1.f));
+        radiation.setSourceFlux(source, "SW", 800.f);
+        radiation.setDiffuseRadiationFlux("SW", 200.f);
+
+        CameraProperties camera_properties;
+        camera_properties.camera_resolution = make_int2(16, 16);
+        camera_properties.HFOV = 60;
+        camera_properties.focal_plane_distance = 6;
+        camera_properties.lens_diameter = 0.f;
+        radiation.addRadiationCamera("atomics_cam", {"SW"}, make_vec3(0, -5, 4), make_vec3(0, 0, 0.5f), camera_properties, 20);
+
+        radiation.updateGeometry();
+        radiation.runBand("SW");
+
+        AtomicsRunResult run;
+        appendFlux(context, UUIDs, "SW", run.flux);
+        run.pixels = radiation.getCameraPixelData("atomics_cam", "SW");
+        return run;
+    });
+}
+
+GPU_TEST_CASE("RadiationModel Vulkan compare-and-swap float atomics match native float atomicAdd for normal maps, spectral textures and SIF") {
+    // The accumulators that only some scenes use: the normal-map moments (normal-mapped primitives under camera flux smoothing), which the camera
+    // shader also reads back; the radiation reaching primitives with a spectral texture; and the top-face absorption (launches of SIF excitation bands)
+    using namespace cas_float_atomics_test;
+
+    SUBCASE("normal-mapped ground under camera flux smoothing, and leaves with a spectral texture") {
+        using namespace normal_map_test;
+        using namespace spectral_texture_test;
+        const std::string normal_map = writeTiltedNormalMap("helios_rad_cas_atomics_normal_map.png", 0.4f, 0);
+        const std::string class_map = writeClassMap("helios_rad_cas_atomics_classes.png", 2, 2, {1, 2, 2, 1});
+        checkCompareAndSwapMatchesNative([&](Context &context, RadiationModel &radiation) {
+            context.seedRandomGenerator(11);
+            addFlatSpectrum(context, "rho_dark", 0.1f);
+            addFlatSpectrum(context, "rho_bright", 0.5f);
+            addFlatSpectrum(context, "tau_leaf", 0.2f);
+            const std::vector<uint> ground = context.addTile(make_vec3(0, 0, 0), make_vec2(4, 4), nullrotation, make_int2(4, 4));
+            context.setPrimitiveData(ground, "reflectivity_spectrum", "rho_bright");
+            context.setPrimitiveNormalMap(ground, normal_map);
+            std::vector<uint> leaves;
+            for (int i = 0; i < 4; i++) {
+                leaves.push_back(context.addPatch(make_vec3(-1.f + 0.6f * float(i), 0.2f * float(i % 2), 0.8f + 0.2f * float(i)), make_vec2(0.5f, 0.4f), make_SphericalCoord(0.3f * float(i), 0.9f * float(i))));
+            }
+            context.addSpectralPalette("cas_atomics_leaf", {{"rho_dark", "tau_leaf", ""}, {"rho_bright", "tau_leaf", ""}});
+            context.setPrimitiveSpectralTexture(leaves, class_map, "cas_atomics_leaf");
+
+            radiation.addRadiationBand("VIS", 400, 700);
+            radiation.disableEmission("VIS");
+            radiation.setScatteringDepth("VIS", 2);
+            radiation.setDirectRayCount("VIS", 100);
+            radiation.setDiffuseRayCount("VIS", 300);
+            radiation.setDiffuseRadiationFlux("VIS", 200.f);
+            const uint sun = radiation.addCollimatedRadiationSource(make_vec3(0.4f, 0.1f, 1.f));
+            radiation.setSourceFlux(sun, "VIS", 1000.f);
+            radiation.enableCameraFluxSmoothing();
+
+            CameraProperties camera_properties;
+            camera_properties.camera_resolution = make_int2(16, 16);
+            camera_properties.HFOV = 60;
+            camera_properties.focal_plane_distance = 6;
+            camera_properties.lens_diameter = 0.f;
+            radiation.addRadiationCamera("atomics_cam", {"VIS"}, make_vec3(0, -5, 4), make_vec3(0, 0, 0.5f), camera_properties, 20);
+
+            radiation.updateGeometry();
+            radiation.runBand("VIS");
+
+            AtomicsRunResult run;
+            appendFlux(context, ground, "VIS", run.flux);
+            appendFlux(context, leaves, "VIS", run.flux);
+            run.pixels = radiation.getCameraPixelData("atomics_cam", "VIS");
+            return run;
+        });
+        std::filesystem::remove(normal_map);
+        std::filesystem::remove(class_map);
+    }
+
+    SUBCASE("SIF excitation bands, which record the absorption of each face") {
+        // The excitation is split between the faces in proportion to what each face absorbed, so the faces of leaves lit unequally from above and
+        // below emit differently
+        checkCompareAndSwapMatchesNative([](Context &context, RadiationModel &radiation) {
+            context.seedRandomGenerator(13);
+            const std::vector<uint> leaves = context.addTile(make_vec3(0, 0, 0), make_vec2(1, 1), nullrotation, make_int2(4, 4));
+            sif_stamp_biochem(context, leaves, "cas_atomics");
+            context.setPrimitiveData(leaves, "electron_transport_ratio", 1.f);
+            context.setPrimitiveData(leaves, "temperature", 298.15f);
+
+            radiation.addRadiationBand("SIF_farred", 740.f, 760.f);
+            {
+                capture_cerr capture; // a second collimated source warns about multiple suns
+                const uint sun = radiation.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+                radiation.setSourceSpectrum(sun, std::vector<vec2>{make_vec2(300, 1.f), make_vec2(900, 1.f)});
+                const uint below = radiation.addCollimatedRadiationSource(make_vec3(0, 0, -1));
+                radiation.setSourceSpectrum(below, std::vector<vec2>{make_vec2(300, 0.3f), make_vec2(900, 0.3f)});
+            }
+
+            SIFCameraProperties camera_properties;
+            camera_properties.camera_resolution = make_int2(8, 8);
+            camera_properties.excitation_bin_width_nm = 10.f;
+            radiation.addSIFCamera("sif_cam", {"SIF_farred"}, make_vec3(0, 0.5f, 3), make_vec3(0, 0, 0), camera_properties, 1);
+
+            radiation.updateGeometry();
+            radiation.runBand(std::vector<std::string>{"SIF_farred"});
+
+            AtomicsRunResult run;
+            for (uint leaf: leaves) {
+                run.flux.push_back(RadiationModelTestHelper::getSIFEmission(radiation, "SIF_farred", leaf, true));
+                run.flux.push_back(RadiationModelTestHelper::getSIFEmission(radiation, "SIF_farred", leaf, false));
+            }
+            run.pixels = radiation.getCameraPixelData("sif_cam", "SIF_farred");
+            return run;
+        });
+    }
+}
+#endif

@@ -86,6 +86,27 @@ public:
         pointcloud.grid_cells.clear();
         pointcloud.hitgridcellcomputed = false;
     }
+    //! Cap on the virtualized misses a chunked leaf-area inversion merges into one slice.
+    static void setLeafAreaSliceLimit(LiDARcloud &pointcloud, size_t limit) {
+        pointcloud.leafarea_slice_limit = limit;
+    }
+    //! Returns the gap-filler reads at a time, and the number of values above which it selects by passes instead of in memory.
+    static void setGapfillLimits(LiDARcloud &pointcloud, size_t block_size, size_t select_limit) {
+        pointcloud.gapfill_block_size = block_size;
+        pointcloud.gapfill_select_limit = select_limit;
+    }
+    //! Largest block of returns the gap-filler has read from this cloud's scans.
+    static size_t gapfillMaxBlock(const LiDARcloud &pointcloud) {
+        return pointcloud.gapfill_max_block;
+    }
+    //! Passes the gap-filler has made over scans' returns.
+    static size_t gapfillPasses(const LiDARcloud &pointcloud) {
+        return pointcloud.gapfill_passes;
+    }
+    //! Order statistics found by the gap-filler's pass-based selection (see LiDARcloud::selectOrderStatisticsByPasses).
+    static std::vector<double> selectByPasses(const std::vector<double> &values, const std::vector<uint64_t> &ranks, size_t memory_limit, bool as_float, size_t &passes) {
+        return LiDARcloud::selectOrderStatisticsByPasses(values, ranks, memory_limit, as_float, passes);
+    }
 };
 
 int LiDARcloud::selfTest(int argc, char **argv) {
@@ -10538,7 +10559,7 @@ DOCTEST_TEST_CASE("LiDAR Beam Grouping - Rejects a Repeated target_index Within 
 DOCTEST_TEST_CASE("LiDAR Beam Grouping - Accepts Valid Multi-Return Pulses and Cropped Pulses") {
     // What the guard must NOT reject: (a) a pulse whose returns and a same-time miss share one timestamp, with the
     // miss counted in target_count as syntheticScan records it; (b) a segmented tree that kept only "return 1 of 3"
-    // of its pulses, the case inferHiddenReturns() exists for; (c) a gap-filled miss sorting before every return.
+    // of its pulses, the case inferSliceHiddenReturns() exists for; (c) a gap-filled miss sorting before every return.
     Context context;
     LiDARcloud lidar;
     lidar.disableMessages();
@@ -12719,4 +12740,2423 @@ DOCTEST_TEST_CASE("LiDAR Leaf Area Inversion Recovers Dense Voxels") {
         DOCTEST_CHECK(LiDARTestHelper::invertLeafAreaDensity(lidar, d, 1.f, G, ok) == 0.f);
         DOCTEST_CHECK(ok);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Chunked leaf-area inversion (beginLeafArea / addLeafAreaChunk / endLeafAreaScan / finishLeafArea)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    //! Deterministic hash of two integers and a salt to [0,1), so a scene is the same on every platform and run.
+    double chunkSceneUnit(uint64_t a, uint64_t b, uint64_t salt) {
+        auto mix = [](uint64_t x) {
+            x += 0x9E3779B97F4A7C15ull;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31);
+        };
+        return double(mix(mix(a * 0x100000001B3ull + b) ^ (salt * 0xD6E8FEB86659FD93ull)) >> 11) / 9007199254740992.0;
+    }
+
+    //! A raster scan fired column after column, aimed along +x at the grid of \ref addChunkSceneGrid().
+    struct ChunkRaster {
+        int Ntheta = 48, Nphi = 64;
+        float thetaMin = 0.9f, thetaMax = 2.1f, phiMin = 0.97f, phiMax = 2.17f;
+        double epoch = 1.7e9, period = 1.0e-4, line_period = 0.0; // 0: a continuous pulse train
+        vec3 origin = make_vec3(0, 0, 0);
+        vec3 beam(int row, int col) const {
+            const float zenith = thetaMin + (thetaMax - thetaMin) / float(Ntheta - 1) * float(row);
+            const float dphi = (phiMax - phiMin) / float(Nphi - 1);
+            const float azimuth = phiMin + dphi * float(col) + dphi * float(row) / float(Ntheta);
+            return sphere2cart(SphericalCoord(1.f, 0.5f * float(M_PI) - zenith, azimuth));
+        }
+        double time(int row, int col) const {
+            return epoch + double(col) * (line_period > 0.0 ? line_period : double(Ntheta) * period) + double(row) * period;
+        }
+        ScanMetadata metadata() const {
+            return ScanMetadata(origin, uint(Ntheta), thetaMin, thetaMax, uint(Nphi), phiMin, phiMax, 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+        }
+    };
+
+    //! The returns of one scan as arrays, so the same data can be stored in a cloud and fed to a chunked inversion.
+    struct ChunkReturns {
+        std::vector<double> xyz;
+        std::vector<std::string> labels;
+        std::vector<double> values; // row-major; NaN = the return lacks the label
+        size_t count() const {
+            return xyz.size() / 3;
+        }
+        void add(const vec3 &p, const std::vector<double> &row) {
+            xyz.insert(xyz.end(), {double(p.x), double(p.y), double(p.z)});
+            values.insert(values.end(), row.begin(), row.end());
+        }
+        int slot(const std::string &label) const {
+            for (size_t k = 0; k < labels.size(); k++) {
+                if (labels[k] == label) {
+                    return int(k);
+                }
+            }
+            return -1;
+        }
+        void store(LiDARcloud &cloud, uint scanID) const {
+            cloud.addHitPoints(scanID, count(), xyz.data(), nullptr, labels, labels.empty() ? nullptr : values.data());
+        }
+    };
+
+    struct ChunkSceneOptions {
+        bool multi_return = false; //!< up to three returns per pulse, carrying target_index / target_count
+        int index_base = 0;
+        bool stored_misses = true; //!< record a pulse without a return as an is_miss point
+        bool timestamps = true;
+        bool rowcolumn = false;
+        bool crop = false; //!< drop the returns outside the grid's bounding box, keeping target_count
+        double hit_fraction = 0.7;
+        uint64_t salt = 1;
+    };
+
+    const vec3 chunk_grid_min = make_vec3(8.f, -3.f, -3.f), chunk_grid_max = make_vec3(12.f, 3.f, 3.f);
+
+    void addChunkSceneGrid(LiDARcloud &cloud) {
+        cloud.addGrid(make_vec3(10.f, 0.f, 0.f), make_vec3(4.f, 6.f, 6.f), make_int3(4, 5, 4), 0.f);
+    }
+
+    ChunkReturns makeChunkReturns(const ChunkRaster &raster, const ChunkSceneOptions &opt) {
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        ChunkReturns out;
+        if (opt.timestamps) {
+            out.labels.push_back("timestamp");
+        }
+        if (opt.multi_return) {
+            out.labels.push_back("target_index");
+            out.labels.push_back("target_count");
+        }
+        if (opt.stored_misses) {
+            out.labels.push_back("is_miss");
+        }
+        if (opt.rowcolumn) {
+            out.labels.push_back("row");
+            out.labels.push_back("column");
+        }
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                const vec3 dir = raster.beam(row, col);
+                auto emit = [&](const vec3 &p, int index, int count, bool miss) {
+                    std::vector<double> values;
+                    if (opt.timestamps) {
+                        values.push_back(raster.time(row, col));
+                    }
+                    if (opt.multi_return) {
+                        values.push_back(miss ? absent : double(index + opt.index_base));
+                        values.push_back(miss ? absent : double(count));
+                    }
+                    if (opt.stored_misses) {
+                        values.push_back(miss ? 1.0 : 0.0);
+                    }
+                    if (opt.rowcolumn) {
+                        values.push_back(double(row));
+                        values.push_back(double(col));
+                    }
+                    out.add(p, values);
+                };
+                if (!(chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt) < opt.hit_fraction)) {
+                    if (opt.stored_misses) {
+                        emit(raster.origin + dir * LiDARcloud::LIDAR_MISS_DISTANCE, 0, 0, true);
+                    }
+                    continue;
+                }
+                const int count = opt.multi_return ? 1 + int(chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 100) * 3.0) : 1;
+                std::vector<float> ranges;
+                for (int k = 0; k < count; k++) {
+                    ranges.push_back(6.f + 8.f * float(chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 200 + uint64_t(k))));
+                }
+                std::sort(ranges.begin(), ranges.end());
+                for (int k = 0; k < count; k++) {
+                    const vec3 p = raster.origin + dir * ranges[size_t(k)];
+                    if (opt.crop && (p.x < chunk_grid_min.x || p.x > chunk_grid_max.x || p.y < chunk_grid_min.y || p.y > chunk_grid_max.y || p.z < chunk_grid_min.z || p.z > chunk_grid_max.z)) {
+                        continue;
+                    }
+                    emit(p, k, count, false);
+                }
+            }
+        }
+        return out;
+    }
+
+    //! Every per-voxel result of an inversion and its hidden-return tally.
+    struct LeafAreaResults {
+        std::vector<float> leaf_area, Gtheta, rdi, path, variance, ci_lower, ci_upper;
+        std::vector<int> beams, ci_valid;
+        LiDARcloud::CroppedReturnStats stats;
+    };
+
+    LeafAreaResults readLeafAreaResults(const LiDARcloud &cloud) {
+        LeafAreaResults r;
+        for (uint c = 0; c < cloud.getGridCellCount(); c++) {
+            r.leaf_area.push_back(cloud.getCellLeafArea(c));
+            r.Gtheta.push_back(cloud.getCellGtheta(c));
+            r.beams.push_back(cloud.getCellBeamCount(c));
+            r.rdi.push_back(cloud.getCellRelativeDensityIndex(c));
+            r.path.push_back(cloud.getCellMeanPathLength(c));
+            r.variance.push_back(cloud.getCellLADVariance(c));
+            float lower = 0.f, upper = 0.f;
+            const bool valid = cloud.getCellLeafAreaConfidenceInterval(c, 0.95f, lower, upper);
+            r.ci_valid.push_back(valid ? 1 : 0);
+            r.ci_lower.push_back(valid ? lower : 0.f);
+            r.ci_upper.push_back(valid ? upper : 0.f);
+        }
+        r.stats = cloud.getCroppedReturnStats();
+        return r;
+    }
+
+    //! Relative tolerance on the chunked inversion's real-valued results against the whole-cloud inversion's.
+    /** Both add the same per-beam values; only the order of the additions differs. The per-voxel sums are double and the
+        values added are floats, so the sums themselves are exact and order-independent at these beam counts; what can
+        differ is the last bit of a voxel's result where its path lengths were averaged in another order. In practice the
+        results are bit-identical; the tolerance allows a few units in the last place of a float. Counts and the
+        hidden-return tally must be equal. */
+    const double chunked_leaf_area_tolerance = 1e-6;
+
+    //! Check a chunked inversion's results against the whole-cloud inversion's; returns the number of voxels with leaf area.
+    size_t checkLeafAreaResultsMatch(const LeafAreaResults &whole, const LeafAreaResults &chunked, const std::string &what) {
+        DOCTEST_REQUIRE_MESSAGE(whole.leaf_area.size() == chunked.leaf_area.size(), what);
+        size_t count_mismatch = 0, value_mismatch = 0, with_leaves = 0;
+        double worst = 0.0;
+        auto compare = [&](float a, float b, double absolute_floor) {
+            const double difference = std::fabs(double(a) - double(b));
+            const double scale = std::max({std::fabs(double(a)), std::fabs(double(b)), absolute_floor});
+            worst = std::max(worst, difference / scale);
+            if (difference > chunked_leaf_area_tolerance * scale) {
+                value_mismatch++;
+            }
+        };
+        for (size_t c = 0; c < whole.leaf_area.size(); c++) {
+            with_leaves += whole.leaf_area[c] > 0.f ? 1 : 0;
+            if (whole.beams[c] != chunked.beams[c] || whole.ci_valid[c] != chunked.ci_valid[c]) {
+                count_mismatch++;
+            }
+            compare(whole.leaf_area[c], chunked.leaf_area[c], 1e-3);
+            compare(whole.Gtheta[c], chunked.Gtheta[c], 1e-3);
+            compare(whole.rdi[c], chunked.rdi[c], 1e-3);
+            compare(whole.path[c], chunked.path[c], 1e-3);
+            compare(whole.variance[c], chunked.variance[c], 1e-3);
+            // A confidence bound is the estimate minus a multiple of its standard error, so near zero it carries the
+            // estimate's absolute error rather than its own relative one.
+            compare(whole.ci_lower[c], chunked.ci_lower[c], std::max(1e-3, double(whole.leaf_area[c])));
+            compare(whole.ci_upper[c], chunked.ci_upper[c], std::max(1e-3, double(whole.leaf_area[c])));
+        }
+        DOCTEST_CHECK_MESSAGE(count_mismatch == 0, what << ": " << count_mismatch << " voxels differ in beam count or confidence-interval validity");
+        DOCTEST_CHECK_MESSAGE(value_mismatch == 0, what << ": " << value_mismatch << " values differ by more than " << chunked_leaf_area_tolerance << " (worst relative difference " << worst << ")");
+        DOCTEST_CHECK_MESSAGE(whole.stats.beams_with_hidden_returns == chunked.stats.beams_with_hidden_returns, what);
+        DOCTEST_CHECK_MESSAGE(whole.stats.hidden_before == chunked.stats.hidden_before, what);
+        DOCTEST_CHECK_MESSAGE(whole.stats.hidden_after == chunked.stats.hidden_after, what);
+        DOCTEST_CHECK_MESSAGE(whole.stats.hidden_ambiguous == chunked.stats.hidden_ambiguous, what);
+        DOCTEST_CHECK_MESSAGE(whole.stats.beams_ambiguous == chunked.stats.beams_ambiguous, what);
+        DOCTEST_CHECK_MESSAGE(whole.stats.standins_ignored == chunked.stats.standins_ignored, what);
+        return with_leaves;
+    }
+
+    //! Feed one scan's returns to the chunked inversion in progress on \p cloud, \p pulses_per_chunk pulses at a time.
+    /** Returns carrying timestamps are supplied in time order and cut between pulses, as the API requires; returns
+        without are supplied in stored order, \p pulses_per_chunk returns at a time. The scan is not closed. */
+    void feedLeafAreaChunks(LiDARcloud &cloud, uint scanID, const ChunkReturns &returns, size_t pulses_per_chunk) {
+        const size_t n = returns.count(), K = returns.labels.size();
+        const int slot_time = returns.slot("timestamp");
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        if (slot_time >= 0) {
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return returns.values[a * K + size_t(slot_time)] < returns.values[b * K + size_t(slot_time)]; });
+        }
+        size_t start = 0;
+        while (start < n) {
+            size_t end = start, pulses = 0;
+            while (end < n) {
+                const bool new_pulse = (slot_time < 0) || end == start || returns.values[order[end] * K + size_t(slot_time)] != returns.values[order[end - 1] * K + size_t(slot_time)];
+                if (new_pulse) {
+                    if (pulses == pulses_per_chunk) {
+                        break;
+                    }
+                    pulses++;
+                }
+                end++;
+            }
+            std::vector<double> xyz, values;
+            for (size_t i = start; i < end; i++) {
+                xyz.insert(xyz.end(), returns.xyz.begin() + std::ptrdiff_t(3 * order[i]), returns.xyz.begin() + std::ptrdiff_t(3 * order[i] + 3));
+                values.insert(values.end(), returns.values.begin() + std::ptrdiff_t(K * order[i]), returns.values.begin() + std::ptrdiff_t(K * order[i] + K));
+            }
+            cloud.addLeafAreaChunk(scanID, end - start, xyz.data(), returns.labels, K > 0 ? values.data() : nullptr);
+            start = end;
+        }
+    }
+
+    const size_t chunk_sizes_to_test[] = {1, 7, 400, std::numeric_limits<size_t>::max()};
+
+} // namespace
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Matches the Whole-Cloud Inversion") {
+    // The chunked inversion must give what calculateLeafArea() gives on the same returns, whatever the chunk size: one
+    // pulse per chunk, a few, many, and the whole scan in one. Each scene is inverted whole from the hits stored in the
+    // cloud, then again by feeding the same returns in chunks to a session on that cloud -- which ignores the stored hits
+    // and reads only the scans, the grid, the virtualized misses and (where no G(theta) is supplied) the triangulation.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+
+    // Invert `returns` (already stored in `cloud`) whole and in chunks of every size, with a supplied G(theta).
+    auto check_scene = [&](LiDARcloud &cloud, const std::vector<ChunkReturns> &scans, const std::string &name, size_t expect_with_leaves_at_least) {
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+        for (size_t pulses: chunk_sizes_to_test) {
+            cloud.beginLeafArea(0.5f, 1, 0.05f);
+            for (uint s = 0; s < scans.size(); s++) {
+                feedLeafAreaChunks(cloud, s, scans[s], pulses);
+                cloud.endLeafAreaScan(s);
+            }
+            cloud.finishLeafArea();
+            const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), name + ", " + std::to_string(pulses) + " pulses per chunk");
+            DOCTEST_CHECK_MESSAGE(with_leaves >= expect_with_leaves_at_least, name << ": only " << with_leaves << " voxels hold leaf area, so the scene does not exercise the inversion");
+        }
+    };
+
+    DOCTEST_SUBCASE("single-return scan with recorded misses") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster raster;
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        const ChunkReturns returns = makeChunkReturns(raster, ChunkSceneOptions());
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        check_scene(cloud, {returns}, "single return", 40);
+    }
+
+    DOCTEST_SUBCASE("multi-return scan with recorded misses") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster raster;
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        ChunkSceneOptions opt;
+        opt.multi_return = true;
+        const ChunkReturns returns = makeChunkReturns(raster, opt);
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        check_scene(cloud, {returns}, "multi return", 40);
+    }
+
+    DOCTEST_SUBCASE("returns without timestamps, each its own beam") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster raster;
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        ChunkSceneOptions opt;
+        opt.timestamps = false;
+        const ChunkReturns returns = makeChunkReturns(raster, opt);
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        check_scene(cloud, {returns}, "no timestamps", 40);
+    }
+
+    DOCTEST_SUBCASE("cloud cropped to the grid: hidden returns inferred for 0- and 1-based target_index") {
+        for (int base = 0; base < 2; base++) {
+            LiDARcloud cloud;
+            cloud.disableMessages();
+            ChunkRaster raster;
+            ScanMetadata scan = raster.metadata();
+            cloud.addScan(scan);
+            ChunkSceneOptions opt;
+            opt.multi_return = true;
+            opt.crop = true;
+            opt.index_base = base;
+            const ChunkReturns returns = makeChunkReturns(raster, opt);
+            returns.store(cloud, 0);
+            addChunkSceneGrid(cloud);
+            check_scene(cloud, {returns}, "cropped, target_index from " + std::to_string(base), 40);
+            DOCTEST_CHECK(cloud.getCroppedReturnStats().beams_with_hidden_returns > 100);
+            DOCTEST_CHECK(cloud.getCroppedReturnStats().hidden_after > 50);
+            DOCTEST_CHECK(cloud.getCroppedReturnStats().hidden_before > 50);
+        }
+    }
+
+    DOCTEST_SUBCASE("two scans, one with recorded misses and one gap-filled") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster a, b;
+        b.origin = make_vec3(20.f, 1.f, 0.5f);
+        b.phiMin = 1.5f * float(M_PI) - 0.6f;
+        b.phiMax = 1.5f * float(M_PI) + 0.6f;
+        b.line_period = 61.0 * b.period;
+        ScanMetadata scan_a = a.metadata(), scan_b = b.metadata();
+        cloud.addScan(scan_a);
+        cloud.addScan(scan_b);
+        ChunkSceneOptions opt_a;
+        opt_a.multi_return = true;
+        ChunkSceneOptions opt_b;
+        opt_b.stored_misses = false;
+        opt_b.salt = 7;
+        const ChunkReturns ra = makeChunkReturns(a, opt_a), rb = makeChunkReturns(b, opt_b);
+        ra.store(cloud, 0);
+        rb.store(cloud, 1);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.gapfillMissesCount(1, false, false) > 0);
+        DOCTEST_REQUIRE(cloud.getVirtualMissCount() > 0);
+        check_scene(cloud, {ra, rb}, "two scans", 40);
+    }
+
+    DOCTEST_SUBCASE("non-lattice grid (brute-force path)") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster raster;
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        ChunkSceneOptions opt;
+        opt.multi_return = true;
+        opt.crop = true;
+        opt.index_base = 1;
+        const ChunkReturns returns = makeChunkReturns(raster, opt);
+        returns.store(cloud, 0);
+        cloud.addGridCell(make_vec3(9.f, -1.f, 0.f), make_vec3(2.f, 2.f, 3.f), 0.f);
+        cloud.addGridCell(make_vec3(11.f, 1.5f, 0.5f), make_vec3(1.f, 3.f, 2.f), 0.3f);
+        cloud.addGridCell(make_vec3(10.f, 0.f, -2.f), make_vec3(3.f, 1.f, 1.f), 0.f);
+        check_scene(cloud, {returns}, "non-lattice grid", 3);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Virtualized Misses Are Merged in Time Order") {
+    // A gap-filled scan's misses are not supplied in chunks: the session walks the scan's virtualized population itself,
+    // merging each miss with the chunk whose time span holds it so that beams are formed exactly as they are when the
+    // whole scan is grouped at once. The slice limit caps how many misses join one slice; a small limit forces a chunk's
+    // span to be cut and walked in parts, which must change nothing.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+
+    auto build = [&](LiDARcloud &cloud, bool timestamp_path, bool multi_return, bool some_recorded_misses, ChunkReturns &returns) {
+        cloud.disableMessages();
+        ChunkRaster raster;
+        if (timestamp_path) {
+            raster.Ntheta = 90;
+            raster.Nphi = 120;
+            raster.thetaMin = 0.5f;
+            raster.thetaMax = 2.5f;
+            raster.phiMin = 0.5f;
+            raster.phiMax = 2.6f;
+            raster.line_period = 104.0 * raster.period; // dead time between columns: the raster is measured
+        }
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        ChunkSceneOptions opt;
+        opt.stored_misses = false;
+        opt.multi_return = multi_return;
+        opt.timestamps = timestamp_path;
+        opt.rowcolumn = !timestamp_path;
+        returns = makeChunkReturns(raster, opt);
+        if (some_recorded_misses) {
+            // The scanner recorded about half of the pulses that returned nothing; the rest are left to the gap-fill. The
+            // scan then holds both kinds of miss, the recorded ones supplied in chunks in time order among the returns.
+            opt.stored_misses = true;
+            const ChunkReturns with_misses = makeChunkReturns(raster, opt);
+            const size_t K = with_misses.labels.size();
+            const int slot_miss = with_misses.slot("is_miss");
+            returns = ChunkReturns();
+            returns.labels = with_misses.labels;
+            size_t recorded = 0, dropped = 0;
+            for (size_t i = 0; i < with_misses.count(); i++) {
+                const bool miss = with_misses.values[i * K + size_t(slot_miss)] != 0.0;
+                if (miss && chunkSceneUnit(i, 4, 55) < 0.5) {
+                    dropped++;
+                    continue;
+                }
+                recorded += miss ? 1 : 0;
+                returns.xyz.insert(returns.xyz.end(), with_misses.xyz.begin() + std::ptrdiff_t(3 * i), with_misses.xyz.begin() + std::ptrdiff_t(3 * i + 3));
+                returns.values.insert(returns.values.end(), with_misses.values.begin() + std::ptrdiff_t(K * i), with_misses.values.begin() + std::ptrdiff_t(K * i + K));
+            }
+            DOCTEST_REQUIRE(recorded > 500);
+            DOCTEST_REQUIRE(dropped > 500);
+        }
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.gapfillMissesCount(0, false, false) > 500);
+        DOCTEST_REQUIRE(cloud.getVirtualMissCount() > 500);
+    };
+
+    for (int scene = 0; scene < 4; scene++) {
+        LiDARcloud cloud;
+        ChunkReturns returns;
+        build(cloud, scene != 0, scene >= 2, scene == 3, returns);
+        const std::string name = scene == 0 ? "row/column gap-fill, no timestamps" : (scene == 1 ? "timestamp gap-fill" : (scene == 2 ? "timestamp gap-fill, multi-return" : "recorded and gap-filled misses in one scan"));
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+        DOCTEST_REQUIRE(cloud.getVirtualMissCount() > 500); // still virtual: the inversion walked them in place
+        for (size_t slice_limit: {size_t(1) << 20, size_t(37)}) {
+            LiDARTestHelper::setLeafAreaSliceLimit(cloud, slice_limit);
+            for (size_t pulses: chunk_sizes_to_test) {
+                cloud.beginLeafArea(0.5f, 1, 0.05f);
+                feedLeafAreaChunks(cloud, 0, returns, pulses);
+                cloud.endLeafAreaScan(0);
+                cloud.finishLeafArea();
+                const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), name + ", " + std::to_string(pulses) + " pulses per chunk, slice limit " + std::to_string(slice_limit));
+                DOCTEST_CHECK(with_leaves >= 40);
+            }
+        }
+    }
+
+    DOCTEST_SUBCASE("a scan holding only gap-filled misses is traced by closing it") {
+        // A caller may have no chunk to supply for a scan (none of its returns reach the grid, say), but the scan's
+        // gap-filled misses are still transmitted beams the inversion needs.
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster a, b;
+        b.origin = make_vec3(0.f, 0.3f, 0.2f);
+        b.line_period = 55.0 * b.period;
+        ScanMetadata scan_a = a.metadata(), scan_b = b.metadata();
+        cloud.addScan(scan_a);
+        cloud.addScan(scan_b);
+        const ChunkReturns ra = makeChunkReturns(a, ChunkSceneOptions());
+        ChunkSceneOptions opt_b;
+        opt_b.stored_misses = false;
+        opt_b.hit_fraction = 0.5;
+        opt_b.salt = 3;
+        const ChunkReturns rb = makeChunkReturns(b, opt_b);
+        ra.store(cloud, 0);
+        rb.store(cloud, 1);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.gapfillMissesCount(1, false, false) > 0);
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults both = readLeafAreaResults(cloud);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, ra, 50);
+        cloud.endLeafAreaScan(0);
+        feedLeafAreaChunks(cloud, 1, rb, 50);
+        cloud.endLeafAreaScan(1);
+        cloud.finishLeafArea();
+        checkLeafAreaResultsMatch(both, readLeafAreaResults(cloud), "both scans fed");
+
+        // Without scan 1's returns its misses alone are traced: more transmitted beams than the first scan alone gives.
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, ra, 50);
+        cloud.endLeafAreaScan(0);
+        cloud.endLeafAreaScan(1);
+        cloud.finishLeafArea();
+        long beams_with_misses = 0;
+        for (uint c = 0; c < cloud.getGridCellCount(); c++) {
+            beams_with_misses += cloud.getCellBeamCount(c);
+        }
+        long beams_both = 0;
+        for (int n: both.beams) {
+            beams_both += n;
+        }
+        DOCTEST_CHECK(beams_with_misses > 0);
+        DOCTEST_CHECK(beams_with_misses < beams_both);
+
+        // ...and leaving the scan unclosed is refused rather than silently dropping them.
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, ra, 50);
+        cloud.endLeafAreaScan(0);
+        std::string message;
+        try {
+            cloud.finishLeafArea();
+        } catch (const std::runtime_error &e) {
+            message = e.what();
+        }
+        DOCTEST_CHECK(message.find("gap-filled misses that were not traced") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - A Virtualized Miss Sharing a Return's Timestamp Joins Its Beam") {
+    // Why the session merges a scan's virtualized misses with its chunks by time instead of walking them all when the scan
+    // is closed: the whole-cloud inversion groups every return of a scan by timestamp, virtualized misses included, so a
+    // miss whose reconstructed time equals a stored return's becomes a member of that return's beam. Here one return of a
+    // row/column scan carries the timestamp of another, empty cell (its own cell stays occupied through its row/column
+    // labels), and the scan is large enough that the bounded clock sample never visits it, so the declared clock is kept
+    // and the empty cell's miss is reconstructed at exactly that time. Walked on its own, that miss would be a separate,
+    // fully transmitted beam.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ChunkRaster raster;
+    raster.Ntheta = 240;
+    raster.Nphi = 240;
+    raster.epoch = 0.0;
+    raster.period = 1.0 / 1024.0; // exactly representable: a cell's reconstructed time is its pulse's time bit for bit
+    ScanMetadata scan = raster.metadata();
+    scan.t0 = 0.0;
+    scan.pulse_period = raster.period;
+    cloud.addScan(scan);
+    ChunkSceneOptions opt;
+    opt.stored_misses = false;
+    opt.rowcolumn = true;
+    ChunkReturns returns = makeChunkReturns(raster, opt);
+    DOCTEST_REQUIRE(returns.count() > 2 * 20000); // more than twice the clock sample, so odd positions are never sampled
+
+    // Find returns in the grid at odd storage positions and give each the time of an empty cell elsewhere in the raster.
+    const size_t K = returns.labels.size();
+    const int slot_time = returns.slot("timestamp"), slot_row = returns.slot("row"), slot_col = returns.slot("column");
+    std::set<std::pair<int, int>> occupied;
+    for (size_t i = 0; i < returns.count(); i++) {
+        occupied.insert({int(returns.values[i * K + size_t(slot_row)]), int(returns.values[i * K + size_t(slot_col)])});
+    }
+    size_t retimed = 0;
+    int empty_row = 0, empty_col = 0;
+    auto next_empty_cell = [&]() {
+        do {
+            if (++empty_row == raster.Ntheta) {
+                empty_row = 0;
+                empty_col++;
+            }
+        } while (occupied.count({empty_row, empty_col}) != 0);
+    };
+    for (size_t i = 1; i < returns.count() && retimed < 200; i += 2) {
+        const vec3 p = make_vec3(float(returns.xyz[3 * i]), float(returns.xyz[3 * i + 1]), float(returns.xyz[3 * i + 2]));
+        if (p.x < chunk_grid_min.x || p.x > chunk_grid_max.x || p.y < chunk_grid_min.y || p.y > chunk_grid_max.y || p.z < chunk_grid_min.z || p.z > chunk_grid_max.z) {
+            continue;
+        }
+        next_empty_cell();
+        DOCTEST_REQUIRE(empty_col < raster.Nphi);
+        returns.values[i * K + size_t(slot_time)] = raster.time(empty_row, empty_col);
+        retimed++;
+    }
+    DOCTEST_REQUIRE(retimed == 200);
+
+    returns.store(cloud, 0);
+    addChunkSceneGrid(cloud);
+    DOCTEST_REQUIRE(cloud.gapfillMissesCount(0, false, false) > 1000);
+    cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+    const LeafAreaResults whole = readLeafAreaResults(cloud);
+
+    for (size_t pulses: {size_t(7), size_t(400)}) {
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, returns, pulses);
+        cloud.endLeafAreaScan(0);
+        cloud.finishLeafArea();
+        checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), "retimed returns, " + std::to_string(pulses) + " pulses per chunk");
+    }
+
+    // The scene does what it claims: treating those misses as beams of their own gives a different answer. Supplying the
+    // returns without timestamps makes every return and every miss its own beam, on the same geometry.
+    ChunkReturns ungrouped = returns;
+    for (size_t i = 0; i < ungrouped.count(); i++) {
+        ungrouped.values[i * K + size_t(slot_time)] = std::numeric_limits<double>::quiet_NaN();
+    }
+    cloud.beginLeafArea(0.5f, 1, 0.05f);
+    feedLeafAreaChunks(cloud, 0, ungrouped, 400);
+    cloud.endLeafAreaScan(0);
+    cloud.finishLeafArea();
+    long beams_grouped = 0, beams_ungrouped = 0;
+    for (uint c = 0; c < cloud.getGridCellCount(); c++) {
+        beams_grouped += whole.beams[c];
+        beams_ungrouped += cloud.getCellBeamCount(c);
+    }
+    DOCTEST_CHECK_MESSAGE(beams_ungrouped > beams_grouped, "merged misses should have reduced the beam count: grouped " << beams_grouped << ", ungrouped " << beams_ungrouped);
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Misses on a Clock That Runs Backwards Through the Raster") {
+    // A scan's virtualized misses are merged with its chunks in time order by walking the raster column by column. Their
+    // reconstructed times need not increase along that walk: a pulse clock fitted to returns whose times fall as the
+    // raster ordinal rises has a negative period, and the misses must then be walked from the far end of the raster. The
+    // record here is built by hand on such a clock (exactly representable, so a cell's time is known bit for bit), and
+    // some returns are given the time of an empty cell so that the miss there must join the return's beam -- which it
+    // only can if it is merged with the right chunk.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    ChunkRaster raster;
+    const double period = -1.0 / 1024.0, t0 = 4096.0;
+    auto cell_time = [&](int row, int col) { return t0 + double(col * raster.Ntheta + row) * period; };
+
+    ChunkReturns returns;
+    returns.labels = {"timestamp"};
+    std::vector<uint64_t> vacant(size_t(raster.Ntheta * raster.Nphi) / 64 + 1, 0);
+    std::vector<std::pair<int, int>> empty_cells;
+    std::vector<size_t> in_grid;
+    for (int col = 0; col < raster.Nphi; col++) {
+        for (int row = 0; row < raster.Ntheta; row++) {
+            if (!(chunkSceneUnit(uint64_t(row), uint64_t(col), 1) < 0.7)) {
+                const size_t bit = size_t(row) * size_t(raster.Nphi) + size_t(col);
+                vacant[bit >> 6] |= 1ull << (bit & 63);
+                empty_cells.push_back({row, col});
+                continue;
+            }
+            const vec3 p = raster.beam(row, col) * (6.f + 8.f * float(chunkSceneUnit(uint64_t(row), uint64_t(col), 201)));
+            if (p.x > chunk_grid_min.x && p.x < chunk_grid_max.x && p.y > chunk_grid_min.y && p.y < chunk_grid_max.y && p.z > chunk_grid_min.z && p.z < chunk_grid_max.z) {
+                in_grid.push_back(returns.count());
+            }
+            returns.add(p, {cell_time(row, col)});
+        }
+    }
+    DOCTEST_REQUIRE(in_grid.size() > 200);
+    DOCTEST_REQUIRE(empty_cells.size() > 300);
+    // Every other in-grid return takes the time of an empty cell.
+    size_t retimed = 0;
+    for (size_t k = 0; k < in_grid.size() && retimed < 100; k += 2, retimed++) {
+        returns.values[in_grid[k]] = cell_time(empty_cells[retimed * 3].first, empty_cells[retimed * 3].second);
+    }
+    DOCTEST_REQUIRE(retimed == 100);
+
+    LiDARcloud::VirtualMissData record;
+    record.Ntheta = uint(raster.Ntheta);
+    record.Nphi = uint(raster.Nphi);
+    record.vacant = vacant;
+    const double dphi = double(raster.phiMax - raster.phiMin) / double(raster.Nphi - 1);
+    record.zenith_offset = raster.thetaMin;
+    record.zenith_step = double(raster.thetaMax - raster.thetaMin) / double(raster.Ntheta - 1);
+    record.azimuth_offset = raster.phiMin;
+    record.azimuth_column_step = dphi;
+    record.azimuth_row_step = dphi / double(raster.Ntheta);
+    record.has_timestamps = true;
+    record.t0 = t0;
+    record.pulse_period = period;
+    record.origin = raster.origin;
+
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ScanMetadata scan = raster.metadata();
+    cloud.addScan(scan);
+    returns.store(cloud, 0);
+    cloud.setVirtualMisses(0, record);
+    addChunkSceneGrid(cloud);
+    DOCTEST_REQUIRE(cloud.getVirtualMissCount(0) == empty_cells.size());
+    cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+    const LeafAreaResults whole = readLeafAreaResults(cloud);
+
+    for (size_t slice_limit: {size_t(1) << 20, size_t(29)}) {
+        LiDARTestHelper::setLeafAreaSliceLimit(cloud, slice_limit);
+        for (size_t pulses: {size_t(1), size_t(60), std::numeric_limits<size_t>::max()}) {
+            cloud.beginLeafArea(0.5f, 1, 0.05f);
+            feedLeafAreaChunks(cloud, 0, returns, pulses);
+            cloud.endLeafAreaScan(0);
+            cloud.finishLeafArea();
+            const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), "backward clock, " + std::to_string(pulses) + " pulses per chunk, slice limit " + std::to_string(slice_limit));
+            DOCTEST_CHECK(with_leaves >= 30);
+        }
+    }
+
+    // The retimed returns do share beams with misses: with every return and miss its own beam there are more beams.
+    ChunkReturns ungrouped = returns;
+    for (double &t: ungrouped.values) {
+        t = std::numeric_limits<double>::quiet_NaN();
+    }
+    cloud.beginLeafArea(0.5f, 1, 0.05f);
+    feedLeafAreaChunks(cloud, 0, ungrouped, 400);
+    cloud.endLeafAreaScan(0);
+    cloud.finishLeafArea();
+    long beams_grouped = 0, beams_ungrouped = 0;
+    for (uint c = 0; c < cloud.getGridCellCount(); c++) {
+        beams_grouped += whole.beams[c];
+        beams_ungrouped += cloud.getCellBeamCount(c);
+    }
+    DOCTEST_CHECK_MESSAGE(beams_ungrouped > beams_grouped, "grouped " << beams_grouped << ", ungrouped " << beams_ungrouped);
+
+    // A clock on which the times neither rise nor fall steadily through the raster cannot be merged in order: refused.
+    record.line_period = 1.0; // columns a second apart, rows running backwards within each
+    cloud.setVirtualMisses(0, record);
+    cloud.beginLeafArea(0.5f, 1, 0.05f);
+    std::string message;
+    try {
+        feedLeafAreaChunks(cloud, 0, returns, 60);
+    } catch (const std::runtime_error &e) {
+        message = e.what();
+    }
+    DOCTEST_CHECK(message.find("neither increase nor decrease steadily") != std::string::npos);
+}
+
+DOCTEST_TEST_CASE("LiDAR Leaf Area - Gap-Filled Misses That Share a Timestamp Are Refused") {
+    // REGRESSION: a gap-filled miss is one pulse that returned nothing, and the inversion groups returns and misses into
+    // beams by shared timestamp. If the pulse clock the misses were stamped with does not give each cell its own time,
+    // several misses fall into one beam and are counted as a single transmitted pulse. The whole-cloud inversion did
+    // that without a word (a beam of misses has no returns to contradict each other), under-counting transmitted beams;
+    // the chunked inversion already refused such a scan. Both now raise an error.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    auto error_of = [&](const std::function<void()> &call) -> std::string {
+        try {
+            call();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "";
+    };
+    ChunkRaster raster;
+
+    DOCTEST_SUBCASE("a saved record whose column period is shorter than a column") {
+        // Columns 8 pulse periods apart on a raster of 48 rows: cell (row, column) and cell (row - 8, column + 1) have the
+        // same reconstructed time. The returns carry times of their own, well away from the misses'.
+        const double period = 1.0 / 1024.0;
+        ChunkReturns returns;
+        returns.labels = {"timestamp"};
+        std::vector<uint64_t> vacant(size_t(raster.Ntheta * raster.Nphi) / 64 + 1, 0);
+        size_t empty = 0;
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                if (!(chunkSceneUnit(uint64_t(row), uint64_t(col), 1) < 0.7)) {
+                    const size_t bit = size_t(row) * size_t(raster.Nphi) + size_t(col);
+                    vacant[bit >> 6] |= 1ull << (bit & 63);
+                    empty++;
+                    continue;
+                }
+                returns.add(raster.beam(row, col) * (6.f + 8.f * float(chunkSceneUnit(uint64_t(row), uint64_t(col), 201))), {-1000.0 + double(col * raster.Ntheta + row)});
+            }
+        }
+        LiDARcloud::VirtualMissData record;
+        record.Ntheta = uint(raster.Ntheta);
+        record.Nphi = uint(raster.Nphi);
+        record.vacant = vacant;
+        const double dphi = double(raster.phiMax - raster.phiMin) / double(raster.Nphi - 1);
+        record.zenith_offset = raster.thetaMin;
+        record.zenith_step = double(raster.thetaMax - raster.thetaMin) / double(raster.Ntheta - 1);
+        record.azimuth_offset = raster.phiMin;
+        record.azimuth_column_step = dphi;
+        record.azimuth_row_step = dphi / double(raster.Ntheta);
+        record.has_timestamps = true;
+        record.t0 = 4096.0;
+        record.pulse_period = period;
+        record.line_period = 8.0 * period;
+
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        returns.store(cloud, 0);
+        cloud.setVirtualMisses(0, record);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.getVirtualMissCount(0) == empty);
+        const std::string whole = error_of([&]() { cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f); });
+        DOCTEST_CHECK_MESSAGE(whole.find("hold more than one gap-filled miss") != std::string::npos, "calculateLeafArea raised: \"" << whole << "\"");
+        // The chunked inversion refuses the same scan (it cannot merge such misses with the chunks in time order).
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        const std::string chunked = error_of([&]() {
+            feedLeafAreaChunks(cloud, 0, returns, 200);
+            cloud.endLeafAreaScan(0);
+            cloud.finishLeafArea();
+        });
+        DOCTEST_CHECK_MESSAGE(chunked.find("neither increase nor decrease steadily") != std::string::npos, "the chunked inversion raised: \"" << chunked << "\"");
+
+        // With the column period restored to a whole column the same scan inverts, and identically both ways.
+        record.line_period = 0.0;
+        cloud.setVirtualMisses(0, record);
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults reference = readLeafAreaResults(cloud);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, returns, 200);
+        cloud.endLeafAreaScan(0);
+        cloud.finishLeafArea();
+        checkLeafAreaResultsMatch(reference, readLeafAreaResults(cloud), "distinct miss times");
+    }
+
+    DOCTEST_SUBCASE("a row/column scan whose returns all carry one timestamp") {
+        // A scan stamped once per sweep. Its gap-fill fits a pulse clock that does not advance, so every miss gets that
+        // one time too. Neither inversion may go on to count the whole scan as a single pulse.
+        ChunkSceneOptions opt;
+        opt.stored_misses = false;
+        opt.rowcolumn = true;
+        ChunkReturns returns = makeChunkReturns(raster, opt);
+        const size_t K = returns.labels.size();
+        const int slot_time = returns.slot("timestamp");
+        for (size_t i = 0; i < returns.count(); i++) {
+            returns.values[i * K + size_t(slot_time)] = 1.7e9;
+        }
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.gapfillMissesCount(0, false, false) > 500);
+        const std::string whole = error_of([&]() { cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f); });
+        // The returns condemn the timestamps before the misses are looked at: they share a time and point every which way.
+        DOCTEST_CHECK_MESSAGE(whole.find("do not identify its pulses") != std::string::npos, "calculateLeafArea raised: \"" << whole << "\"");
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        const std::string chunked = error_of([&]() {
+            feedLeafAreaChunks(cloud, 0, returns, 200);
+            cloud.endLeafAreaScan(0);
+            cloud.finishLeafArea();
+        });
+        DOCTEST_CHECK_MESSAGE(chunked == whole, "the chunked inversion raised: \"" << chunked << "\"");
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - target_index Base Decided Late") {
+    // Whether target_index counts from 0 or 1 is a property of the whole scan (any real return numbered 0 settles it), and
+    // it decides where a cropped pulse's removed returns are placed. A scan arriving a pulse at a time may not show a
+    // return numbered 0 for a long while -- or ever, when it counts from 1. Here the scan's earliest pulses each keep only
+    // their LAST return (the earlier ones cropped away), so the first chunks cannot tell the two numberings apart; the
+    // result must still equal the whole-cloud inversion's, which knows the base before it starts.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    const vec3 origin = make_vec3(0, 0, 0);
+    const double absent = std::numeric_limits<double>::quiet_NaN();
+
+    for (int base = 0; base < 2; base++) {
+        for (int brute_force = 0; brute_force < 2; brute_force++) {
+            LiDARcloud cloud;
+            cloud.disableMessages();
+            ChunkRaster raster;
+            ScanMetadata scan = raster.metadata();
+            cloud.addScan(scan);
+            ChunkReturns returns;
+            returns.labels = {"timestamp", "target_index", "target_count", "is_miss"};
+            size_t late_first_returns = 0, early_pulses = 0;
+            for (int col = 0; col < raster.Nphi; col++) {
+                for (int row = 0; row < raster.Ntheta; row++) {
+                    const vec3 dir = raster.beam(row, col);
+                    const double t = raster.time(row, col);
+                    const double u = chunkSceneUnit(uint64_t(row), uint64_t(col), 41);
+                    if (u < 0.3) {
+                        returns.add(origin + dir * LiDARcloud::LIDAR_MISS_DISTANCE, {t, absent, absent, 1.0});
+                    } else if (col < raster.Nphi / 2) {
+                        // A three-return pulse whose first two returns (before the grid, or in it) were removed: only
+                        // its last return, beyond or inside the grid, survives. Index base+2 of 3.
+                        returns.add(origin + dir * (9.f + 4.f * float(u)), {t, double(base + 2), 3.0, 0.0});
+                        early_pulses++;
+                    } else {
+                        // A two-return pulse whose second return (beyond the grid) was removed: its first survives.
+                        returns.add(origin + dir * (8.5f + 3.f * float(u)), {t, double(base), 2.0, 0.0});
+                        late_first_returns++;
+                    }
+                }
+            }
+            DOCTEST_REQUIRE(early_pulses > 500);
+            DOCTEST_REQUIRE(late_first_returns > 500);
+            returns.store(cloud, 0);
+            addChunkSceneGrid(cloud);
+            LiDARTestHelper::forceBruteForceLeafArea(cloud, brute_force != 0);
+
+            cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+            const LeafAreaResults whole = readLeafAreaResults(cloud);
+            // The two numberings place the early pulses' removed returns differently (before vs. beyond the grid under
+            // the wrong base), so a session that guessed wrong would count them wrongly.
+            DOCTEST_CHECK(whole.stats.hidden_before == 2 * early_pulses);
+            DOCTEST_CHECK(whole.stats.hidden_after == late_first_returns);
+
+            for (size_t pulses: {size_t(1), size_t(25), std::numeric_limits<size_t>::max()}) {
+                if (brute_force != 0 && pulses == 1) {
+                    continue; // the brute-force path visits every voxel per slice; one pulse per slice adds nothing here
+                }
+                cloud.beginLeafArea(0.5f, 1, 0.05f);
+                feedLeafAreaChunks(cloud, 0, returns, pulses);
+                cloud.endLeafAreaScan(0);
+                cloud.finishLeafArea();
+                const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), "target_index from " + std::to_string(base) + (brute_force ? ", brute force, " : ", DDA, ") + std::to_string(pulses) + " pulses per chunk");
+                DOCTEST_CHECK(with_leaves >= 30);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - G(theta) Options, Blocks and min_voxel_hits") {
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ChunkRaster raster;
+    ScanMetadata scan = raster.metadata();
+    cloud.addScan(scan);
+    ChunkSceneOptions opt;
+    opt.multi_return = true;
+    const ChunkReturns returns = makeChunkReturns(raster, opt);
+    returns.store(cloud, 0);
+    addChunkSceneGrid(cloud);
+    const uint Ncells = cloud.getGridCellCount();
+
+    auto run_chunked = [&](const std::function<void()> &begin) {
+        begin();
+        feedLeafAreaChunks(cloud, 0, returns, 300);
+        cloud.endLeafAreaScan(0);
+        cloud.finishLeafArea();
+    };
+
+    DOCTEST_SUBCASE("G(theta) per voxel, with a beam-count threshold and another element width") {
+        std::vector<float> G(Ncells);
+        for (uint c = 0; c < Ncells; c++) {
+            G[c] = 0.3f + 0.6f * float(chunkSceneUnit(c, 3, 9));
+        }
+        // A threshold at the median beam count, so that it removes some voxels and keeps others.
+        cloud.calculateLeafArea(&context, G, 1, 0.02f);
+        std::vector<int> counts = readLeafAreaResults(cloud).beams;
+        std::sort(counts.begin(), counts.end());
+        const int threshold = counts[counts.size() / 2];
+        DOCTEST_REQUIRE(threshold > counts.front());
+        cloud.calculateLeafArea(&context, G, threshold, 0.02f);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+        size_t below_threshold = 0;
+        for (uint c = 0; c < Ncells; c++) {
+            below_threshold += (whole.beams[c] < threshold) ? 1 : 0;
+            if (whole.beams[c] < threshold) {
+                DOCTEST_CHECK(whole.leaf_area[c] == 0.f);
+            }
+        }
+        DOCTEST_CHECK(below_threshold > 0);
+        DOCTEST_CHECK(below_threshold < Ncells);
+        run_chunked([&]() { cloud.beginLeafArea(G, threshold, 0.02f); });
+        checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), "per-voxel G");
+    }
+
+    DOCTEST_SUBCASE("a block, and the grid inverted one voxel at a time") {
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+
+        // A block inversion writes only its own voxels: start from a different whole-grid result and check both parts.
+        cloud.calculateLeafArea(&context, 0.9f, 1, 0.05f);
+        const LeafAreaResults other = readLeafAreaResults(cloud);
+        const int3 lo = make_int3(1, 1, 1), hi = make_int3(2, 3, 2);
+        run_chunked([&]() { cloud.beginLeafArea(0.5f, 1, 0.05f, lo, hi); });
+        size_t inside = 0, wrong = 0;
+        for (uint c = 0; c < Ncells; c++) {
+            const int3 ijk = cloud.getCellGlobalIJK(c);
+            const bool in_block = ijk.x >= lo.x && ijk.x <= hi.x && ijk.y >= lo.y && ijk.y <= hi.y && ijk.z >= lo.z && ijk.z <= hi.z;
+            inside += in_block ? 1 : 0;
+            const float expected = in_block ? whole.leaf_area[c] : other.leaf_area[c];
+            if (std::fabs(cloud.getCellLeafArea(c) - expected) > 1e-6f * std::max(1e-3f, std::fabs(expected)) || cloud.getCellBeamCount(c) != whole.beams[c]) {
+                wrong++;
+            }
+        }
+        DOCTEST_CHECK(inside == 2 * 3 * 2);
+        DOCTEST_CHECK_MESSAGE(wrong == 0, wrong << " voxels do not hold the block's result inside the block and the earlier result outside it");
+
+        // Single-voxel blocks covering the grid reproduce the whole-grid inversion voxel for voxel.
+        const int3 count = cloud.getGridGlobalCount();
+        for (int k = 0; k < count.z; k++) {
+            for (int j = 0; j < count.y; j++) {
+                for (int i = 0; i < count.x; i++) {
+                    run_chunked([&]() { cloud.beginLeafArea(0.5f, 1, 0.05f, make_int3(i, j, k), make_int3(i, j, k)); });
+                }
+            }
+        }
+        LeafAreaResults voxelwise = readLeafAreaResults(cloud);
+        voxelwise.stats = whole.stats; // the tally reports the last call, which saw the same beams
+        checkLeafAreaResultsMatch(whole, voxelwise, "single-voxel blocks");
+
+        std::string message;
+        try {
+            cloud.beginLeafArea(0.5f, 1, 0.05f, make_int3(0, 0, 0), make_int3(count.x, 0, 0));
+        } catch (const std::runtime_error &e) {
+            message = e.what();
+        }
+        DOCTEST_CHECK(message.find("is not a valid range of lattice cells") != std::string::npos);
+    }
+
+    DOCTEST_SUBCASE("supplied G(theta) is validated as calculateLeafArea validates it") {
+        DOCTEST_CHECK_THROWS(cloud.beginLeafArea(0.f, 1, 0.05f));
+        DOCTEST_CHECK_THROWS(cloud.beginLeafArea(1.5f, 1, 0.05f));
+        DOCTEST_CHECK_THROWS(cloud.beginLeafArea(std::vector<float>(Ncells - 1, 0.5f), 1, 0.05f));
+        std::vector<float> G(Ncells, 0.5f);
+        G[3] = -0.1f;
+        DOCTEST_CHECK_THROWS(cloud.beginLeafArea(G, 1, 0.05f));
+        // None of those began a session.
+        DOCTEST_CHECK_THROWS(cloud.finishLeafArea());
+        // Without a supplied G(theta) the triangulation is required, as for calculateLeafArea().
+        std::string message;
+        try {
+            cloud.beginLeafArea(1, 0.05f);
+        } catch (const std::runtime_error &e) {
+            message = e.what();
+        }
+        DOCTEST_CHECK(message.find("Triangulation must be performed") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - G(theta) From a Triangulation of the In-Grid Returns") {
+    // G(theta) from triangulation needs a scan's in-grid returns together, so it is computed the usual way and the
+    // chunked inversion reads its per-voxel result. The intended large-scan workflow keeps only the returns inside the
+    // grid in the cloud for that step, streams the triangles away (setTriangulationSink), drops the hits, and then feeds
+    // every return of the scan in chunks. That must give what triangulating and inverting the whole cloud gives.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    const double absent = std::numeric_limits<double>::quiet_NaN();
+
+    for (int multi = 0; multi < 2; multi++) {
+        ChunkRaster raster;
+        raster.Ntheta = 120;
+        raster.Nphi = 160;
+        // Returns on two tilted surfaces inside the grid; where both are hit the pulse records two returns.
+        ChunkReturns returns;
+        returns.labels = {"timestamp", "target_index", "target_count", "is_miss"};
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                const vec3 d = raster.beam(row, col);
+                const double t = raster.time(row, col);
+                const float r1 = 9.5f / (d.x + 0.3f * d.y - 0.2f * d.z);
+                const float r2 = 11.f / (d.x - 0.4f * d.y + 0.5f * d.z);
+                const bool on1 = chunkSceneUnit(uint64_t(row), uint64_t(col), 31) < 0.55 && std::fabs(d.y * r1) < 2.5f && std::fabs(d.z * r1) < 2.5f;
+                const bool on2 = chunkSceneUnit(uint64_t(row), uint64_t(col), 32) < 0.6 && std::fabs(d.y * r2) < 2.5f && std::fabs(d.z * r2) < 2.5f;
+                if (multi && on1 && on2 && r2 > r1) {
+                    returns.add(raster.origin + d * r1, {t, 0, 2, 0});
+                    returns.add(raster.origin + d * r2, {t, 1, 2, 0});
+                } else if (on1) {
+                    returns.add(raster.origin + d * r1, {t, 0, 1, 0});
+                } else if (on2) {
+                    returns.add(raster.origin + d * r2, {t, 0, 1, 0});
+                } else {
+                    returns.add(raster.origin + d * LiDARcloud::LIDAR_MISS_DISTANCE, {t, absent, absent, 1});
+                }
+            }
+        }
+        const std::string name = multi ? "multi-return" : "single-return";
+
+        // Reference: everything in one cloud.
+        LiDARcloud full;
+        full.disableMessages();
+        ScanMetadata scan_full = raster.metadata();
+        full.addScan(scan_full);
+        returns.store(full, 0);
+        addChunkSceneGrid(full);
+        full.calculateHitGridCell();
+        full.triangulateHitPoints(0.5f, 5.f);
+        DOCTEST_REQUIRE(full.getTriangleCount() > 1000);
+        full.calculateLeafArea(&context, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(full);
+        size_t with_G = 0;
+        for (float G: whole.Gtheta) {
+            with_G += (G > 0.f && G < 1.f) ? 1 : 0;
+        }
+        DOCTEST_REQUIRE(with_G > 20); // G(theta) really does come from the mesh, voxel by voxel
+
+        // The same cloud, inverted in chunks from the triangulation it already holds.
+        full.beginLeafArea(1, 0.05f);
+        feedLeafAreaChunks(full, 0, returns, 500);
+        full.endLeafAreaScan(0);
+        full.finishLeafArea();
+        checkLeafAreaResultsMatch(whole, readLeafAreaResults(full), name + ", same cloud");
+
+        // The large-scan workflow: a cloud that only ever holds the in-grid returns, and those only until triangulated.
+        LiDARcloud lean;
+        lean.disableMessages();
+        ScanMetadata scan_lean = raster.metadata();
+        lean.addScan(scan_lean);
+        addChunkSceneGrid(lean);
+        ChunkReturns in_grid;
+        in_grid.labels = returns.labels;
+        const size_t K = returns.labels.size();
+        for (size_t i = 0; i < returns.count(); i++) {
+            if (full.getHitGridCell(uint(i)) >= 0) {
+                in_grid.xyz.insert(in_grid.xyz.end(), returns.xyz.begin() + std::ptrdiff_t(3 * i), returns.xyz.begin() + std::ptrdiff_t(3 * i + 3));
+                in_grid.values.insert(in_grid.values.end(), returns.values.begin() + std::ptrdiff_t(K * i), returns.values.begin() + std::ptrdiff_t(K * i + K));
+            }
+        }
+        DOCTEST_REQUIRE(in_grid.count() > 1000);
+        DOCTEST_REQUIRE(in_grid.count() < returns.count());
+        in_grid.store(lean, 0);
+        lean.calculateHitGridCell();
+        size_t streamed_triangles = 0;
+        lean.setTriangulationSink([&](uint, const std::vector<Triangulation> &triangles) { streamed_triangles += triangles.size(); });
+        lean.triangulateHitPoints(0.5f, 5.f);
+        DOCTEST_CHECK(streamed_triangles == full.getTriangleCount());
+        lean.deleteHitPoints(0, lean.getHitCount());
+        DOCTEST_REQUIRE(lean.getHitCount() == 0);
+
+        lean.beginLeafArea(1, 0.05f);
+        feedLeafAreaChunks(lean, 0, returns, 500);
+        lean.endLeafAreaScan(0);
+        lean.finishLeafArea();
+        checkLeafAreaResultsMatch(whole, readLeafAreaResults(lean), name + ", in-grid returns triangulated then dropped");
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Moving-Platform Scan") {
+    // A moving scan's pulses are each fired from their own position: supplied with the returns as origin_x/y/z, and for
+    // its gap-filled misses taken from the platform pose at their reconstructed time.
+    Context scene;
+    for (int k = 0; k < 6; k++) {
+        scene.addPatch(make_vec3(0.3f + 0.45f * float(k), -0.3f + 0.12f * float(k), 0.3f + 0.2f * float(k % 3)), make_vec2(0.25f, 0.25f));
+    }
+    const uint Ntheta = 40, Nphi = 120;
+    const float H = 6.f, speed = 3.f;
+    const float pulse_rate = float(Ntheta * Nphi);
+    std::vector<double> traj_t;
+    std::vector<vec3> traj_pos, traj_rpy;
+    for (int k = 0; k < 20; k++) {
+        const double t = double(k) / 19.0;
+        traj_t.push_back(t);
+        traj_pos.push_back(make_vec3(float(speed * t), 0.f, H));
+        traj_rpy.push_back(make_vec3(0, 0, 0));
+    }
+    LiDARcloud source;
+    source.disableMessages();
+    ScanMetadata source_scan(make_vec3(0, 0, H), Ntheta, 0.8f * float(M_PI), float(M_PI), Nphi, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+    source.addScanMoving(source_scan, traj_t, traj_pos, traj_rpy, make_vec3(0, 0, 0), make_vec3(0, 0, 0), pulse_rate, 0.0);
+    source.syntheticScan(&scene, false, false);
+    DOCTEST_REQUIRE(source.getHitCount() > 100);
+
+    for (int with_origin = 0; with_origin < 2; with_origin++) {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan(make_vec3(0, 0, H), Ntheta, 0.8f * float(M_PI), float(M_PI), Nphi, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+        cloud.addScanMoving(scan, traj_t, traj_pos, traj_rpy, make_vec3(0, 0, 0), make_vec3(0, 0, 0), pulse_rate, 0.0);
+        ChunkReturns returns;
+        returns.labels = {"timestamp"};
+        if (with_origin) {
+            returns.labels.insert(returns.labels.end(), {"origin_x", "origin_y", "origin_z"});
+        }
+        for (uint i = 0; i < source.getHitCount(); i++) {
+            std::vector<double> values = {source.getHitData(i, "timestamp")};
+            if (with_origin) {
+                const vec3 o = source.getHitOrigin(i);
+                values.insert(values.end(), {double(o.x), double(o.y), double(o.z)});
+            }
+            returns.add(source.getHitXYZ(i), values);
+        }
+        returns.store(cloud, 0);
+        cloud.addGrid(make_vec3(1.5f, 0.f, 0.5f), make_vec3(3, 1, 1), make_int3(3, 1, 1), 0.f);
+        DOCTEST_REQUIRE(cloud.gapfillMissesCount(0, false, false) > 1000);
+
+        cloud.calculateLeafArea(&scene, 0.5f, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+        for (size_t pulses: {size_t(1), size_t(60), std::numeric_limits<size_t>::max()}) {
+            cloud.beginLeafArea(0.5f, 1, 0.05f);
+            feedLeafAreaChunks(cloud, 0, returns, pulses);
+            cloud.endLeafAreaScan(0);
+            cloud.finishLeafArea();
+            const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), std::string(with_origin ? "origins supplied, " : "origins from the trajectory, ") + std::to_string(pulses) + " pulses per chunk");
+            DOCTEST_CHECK(with_leaves >= 2);
+        }
+        // Only a partial origin is an error.
+        if (with_origin) {
+            cloud.beginLeafArea(0.5f, 1, 0.05f);
+            const double xyz[3] = {1.0, 0.0, 0.5};
+            const double values[2] = {0.25, 1.0};
+            DOCTEST_CHECK_THROWS(cloud.addLeafAreaChunk(0, 1, xyz, {"timestamp", "origin_x"}, values));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Chunk Rules and Errors") {
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ChunkRaster raster_a, raster_b;
+    raster_b.origin = make_vec3(0.f, 0.4f, 0.1f);
+    ScanMetadata scan_a = raster_a.metadata(), scan_b = raster_b.metadata();
+    cloud.addScan(scan_a);
+    cloud.addScan(scan_b);
+    ChunkSceneOptions opt;
+    opt.multi_return = true;
+    const ChunkReturns returns = makeChunkReturns(raster_a, opt);
+    returns.store(cloud, 0);
+    addChunkSceneGrid(cloud);
+    cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+    const LeafAreaResults whole = readLeafAreaResults(cloud);
+
+    auto error_of = [&](const std::function<void()> &call) -> std::string {
+        try {
+            call();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "";
+    };
+    // Whether a session is in progress, without disturbing one that is: finishing with none raises a specific error.
+    auto session_in_progress = [&]() -> bool { return error_of([&]() { cloud.addLeafAreaChunk(0, 0, nullptr, {}, nullptr); }).empty(); };
+
+    // One pulse's worth of data at a given time, along a beam through the grid.
+    const std::vector<std::string> labels = {"timestamp", "target_index", "target_count", "is_miss"};
+    auto pulse = [&](double t, int returns_in_pulse, std::vector<double> &xyz, std::vector<double> &values) {
+        const vec3 dir = raster_a.beam(raster_a.Ntheta / 2, raster_a.Nphi / 2);
+        for (int k = 0; k < returns_in_pulse; k++) {
+            const vec3 p = dir * (9.f + float(k));
+            xyz.insert(xyz.end(), {double(p.x), double(p.y), double(p.z)});
+            values.insert(values.end(), {t, double(k), double(returns_in_pulse), 0.0});
+        }
+    };
+
+    DOCTEST_SUBCASE("calls outside a session") {
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 0, nullptr, {}, nullptr); }).find("no chunked leaf-area inversion is in progress") != std::string::npos);
+        DOCTEST_CHECK(error_of([&]() { cloud.endLeafAreaScan(0); }).find("no chunked leaf-area inversion is in progress") != std::string::npos);
+        DOCTEST_CHECK(error_of([&]() { cloud.finishLeafArea(); }).find("no chunked leaf-area inversion is in progress") != std::string::npos);
+        cloud.cancelLeafArea(); // nothing to abandon: not an error
+    }
+
+    DOCTEST_SUBCASE("one inversion at a time") {
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        DOCTEST_CHECK(error_of([&]() { cloud.beginLeafArea(0.5f, 1, 0.05f); }).find("already in progress") != std::string::npos);
+        DOCTEST_CHECK(session_in_progress()); // a refused second begin leaves the first running
+        DOCTEST_CHECK(error_of([&]() { cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f); }).find("is in progress") != std::string::npos);
+        DOCTEST_CHECK(session_in_progress());
+        cloud.cancelLeafArea();
+        DOCTEST_CHECK(!session_in_progress());
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f); // and the whole-cloud inversion works again
+    }
+
+    DOCTEST_SUBCASE("a pulse split between chunks, or a chunk out of time order") {
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        std::vector<double> xyz, values;
+        pulse(10.0, 2, xyz, values);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data()); // first return of the pulse
+        const std::string split = error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data() + 3, labels, values.data() + 4); }); // its second return
+        DOCTEST_CHECK(split.find("out of time order") != std::string::npos);
+        DOCTEST_CHECK(split.find("cut between pulses") != std::string::npos);
+        DOCTEST_CHECK(!session_in_progress()); // an error cancels the inversion
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        std::vector<double> xyz_late, values_late, xyz_early, values_early;
+        pulse(20.0, 1, xyz_late, values_late);
+        pulse(19.0, 1, xyz_early, values_early);
+        cloud.addLeafAreaChunk(0, 1, xyz_late.data(), labels, values_late.data());
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz_early.data(), labels, values_early.data()); }).find("out of time order") != std::string::npos);
+        DOCTEST_CHECK(!session_in_progress());
+
+        // Within a chunk the order is free.
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        std::vector<double> xyz_both = xyz_late, values_both = values_late;
+        xyz_both.insert(xyz_both.end(), xyz_early.begin(), xyz_early.end());
+        values_both.insert(values_both.end(), values_early.begin(), values_early.end());
+        cloud.addLeafAreaChunk(0, 2, xyz_both.data(), labels, values_both.data());
+        DOCTEST_CHECK(session_in_progress());
+        cloud.cancelLeafArea();
+    }
+
+    DOCTEST_SUBCASE("a scan must keep to how its first chunk was grouped and labelled") {
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        std::vector<double> xyz, values;
+        pulse(10.0, 1, xyz, values);
+        std::vector<double> untimed = values;
+        untimed[0] = absent;
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        const std::string mixed = error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, untimed.data()); });
+        DOCTEST_CHECK(mixed.find("holds a return without a timestamp") != std::string::npos);
+        DOCTEST_CHECK(!session_in_progress());
+
+        // The other way round is what calculateLeafArea() does too: a scan with a return lacking a timestamp is
+        // ungrouped throughout, so later chunks may carry timestamps (they are not used) in any order.
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, untimed.data());
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        DOCTEST_CHECK(session_in_progress());
+
+        const std::vector<std::string> other_labels = {"timestamp", "is_miss"};
+        const double two[2] = {11.0, 0.0};
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), other_labels, two); }).find("does not carry the same labels") != std::string::npos);
+        DOCTEST_CHECK(!session_in_progress());
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        const std::vector<std::string> repeated = {"timestamp", "timestamp"};
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), repeated, two); }).find("listed more than once") != std::string::npos);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, nullptr, labels, values.data()); }).find("xyz array is null") != std::string::npos);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, nullptr); }).find("values array is null") != std::string::npos);
+    }
+
+    DOCTEST_SUBCASE("one scan at a time, each closed once") {
+        std::vector<double> xyz, values;
+        pulse(10.0, 1, xyz, values);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(1, 1, xyz.data(), labels, values.data()); }).find("is still being received") != std::string::npos);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        DOCTEST_CHECK(error_of([&]() { cloud.endLeafAreaScan(1); }).find("is the scan being received") != std::string::npos);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        DOCTEST_CHECK(error_of([&]() { cloud.finishLeafArea(); }).find("is still being received") != std::string::npos);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data());
+        cloud.endLeafAreaScan(0);
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data()); }).find("was already closed") != std::string::npos);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.endLeafAreaScan(0);
+        DOCTEST_CHECK(error_of([&]() { cloud.endLeafAreaScan(0); }).find("was already closed") != std::string::npos);
+
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(2, 1, xyz.data(), labels, values.data()); }).find("is not one of the 2 scans") != std::string::npos);
+    }
+
+    DOCTEST_SUBCASE("misses are required, and a failed inversion leaves the grid's results alone") {
+        std::vector<double> xyz, values;
+        pulse(10.0, 2, xyz, values);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addLeafAreaChunk(0, 2, xyz.data(), labels, values.data());
+        cloud.endLeafAreaScan(0);
+        DOCTEST_CHECK(error_of([&]() { cloud.finishLeafArea(); }).find("No miss points were supplied") != std::string::npos);
+        DOCTEST_CHECK(!session_in_progress());
+        LeafAreaResults after = readLeafAreaResults(cloud);
+        after.stats = whole.stats;
+        bool untouched = after.leaf_area == whole.leaf_area && after.beams == whole.beams && after.variance == whole.variance;
+        DOCTEST_CHECK(untouched);
+        DOCTEST_CHECK(cloud.getCroppedReturnStats().beams_with_hidden_returns == whole.stats.beams_with_hidden_returns);
+    }
+
+    DOCTEST_SUBCASE("the grid must not change under an inversion") {
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addGridCell(make_vec3(30, 0, 0), make_vec3(1, 1, 1), 0.f);
+        std::vector<double> xyz, values;
+        pulse(10.0, 1, xyz, values);
+        DOCTEST_CHECK(error_of([&]() { cloud.addLeafAreaChunk(0, 1, xyz.data(), labels, values.data()); }).find("the voxel grid changed") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Scan-Wide Errors Match the Whole-Cloud Inversion") {
+    // Two verdicts on a scan can only be reached once all of it has been seen, because a few returns displaced by noise
+    // must not condemn it: timestamps that do not identify pulses (more than 1% of the beams with several returns mix
+    // directions) and return numbering that contradicts the grouping. The chunked inversion adds the evidence up across
+    // chunks and raises the same error, word for word, when the scan is closed.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+
+    auto message_of = [&](const std::function<void()> &call) -> std::string {
+        try {
+            call();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "";
+    };
+
+    for (int kind = 0; kind < 3; kind++) {
+        ChunkRaster raster;
+        ChunkSceneOptions opt;
+        opt.multi_return = true;
+        ChunkReturns returns = makeChunkReturns(raster, opt);
+        const size_t K = returns.labels.size();
+        const int slot_time = returns.slot("timestamp"), slot_index = returns.slot("target_index"), slot_count = returns.slot("target_count");
+        std::string expect;
+        if (kind == 0) {
+            // Timestamps rounded to 20 pulse periods: neighbouring pulses share a time.
+            for (size_t i = 0; i < returns.count(); i++) {
+                double &t = returns.values[i * K + size_t(slot_time)];
+                t = raster.epoch + std::floor((t - raster.epoch) / (20.0 * raster.period)) * (20.0 * raster.period);
+            }
+            expect = "do not identify its pulses";
+        } else if (kind == 1) {
+            // Every return exported as return 0 of its pulse.
+            for (size_t i = 0; i < returns.count(); i++) {
+                if (!std::isnan(returns.values[i * K + size_t(slot_index)])) {
+                    returns.values[i * K + size_t(slot_index)] = 0.0;
+                }
+            }
+            expect = "a target_index repeats";
+        } else {
+            // Every pulse declared single-return.
+            for (size_t i = 0; i < returns.count(); i++) {
+                if (!std::isnan(returns.values[i * K + size_t(slot_count)])) {
+                    returns.values[i * K + size_t(slot_count)] = 1.0;
+                }
+            }
+            expect = "more returns share a timestamp than their pulse's target_count declares";
+        }
+
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        const std::string whole = message_of([&]() { cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f); });
+        DOCTEST_REQUIRE_MESSAGE(whole.find(expect) != std::string::npos, whole);
+
+        for (size_t pulses: {size_t(3), size_t(250), std::numeric_limits<size_t>::max()}) {
+            cloud.beginLeafArea(0.5f, 1, 0.05f);
+            std::string chunked = message_of([&]() { feedLeafAreaChunks(cloud, 0, returns, pulses); });
+            DOCTEST_CHECK_MESSAGE(chunked.empty(), "nothing is raised before the scan is closed: " << chunked);
+            chunked = message_of([&]() { cloud.endLeafAreaScan(0); });
+            DOCTEST_CHECK_MESSAGE(chunked == whole, "chunked (" << pulses << " pulses per chunk):\n" << chunked << "\nwhole cloud:\n" << whole);
+            DOCTEST_CHECK(message_of([&]() { cloud.finishLeafArea(); }).find("no chunked leaf-area inversion is in progress") != std::string::npos);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Leaf Area - A Voxel Entered by More Than 2^24 Beams Is Counted Exactly") {
+    // REGRESSION: the per-voxel transmission sums were single-precision, and a float stops counting at 2^24 = 16,777,216:
+    // adding 1 to it leaves it unchanged. A voxel entered by more beams than that on one thread kept a denominator of
+    // 2^24 while its numerator went on growing, so its transmitted fraction read too high and its leaf area too low. With
+    // 2 M returns stopped in the voxel and 16 M beams through it, P came out 16/16.78 = 0.954 instead of 16/18 = 0.889 and
+    // the leaf area 60% low. It took a single-threaded run to show (each thread has its own sums), which is how a build
+    // without OpenMP runs. The sums are now double. Fed through the chunked inversion, which shares them, so the test
+    // holds a million beams at a time rather than eighteen million.
+#ifdef _OPENMP
+    const int threads_before = omp_get_max_threads();
+    omp_set_num_threads(1);
+#endif
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ScanMetadata scan(make_vec3(0, 0, 0), 10, 0.9f, 2.1f, 10, 0.97f, 2.17f, 0.f, 0.f, 0.f, 0.f, {});
+    cloud.addScan(scan);
+    cloud.addGrid(make_vec3(10.f, 0.f, 0.f), make_vec3(4.f, 60.f, 60.f), make_int3(1, 1, 1), 0.f);
+
+    // Beams fanned across the voxel's near face; each return is its own beam (no timestamps).
+    const size_t chunk_beams = 1000000;
+    std::vector<double> inside(3 * chunk_beams), beyond(3 * chunk_beams), is_return(chunk_beams, 0.0), is_miss(chunk_beams, 1.0);
+    for (size_t i = 0; i < chunk_beams; i++) {
+        const double y = -5.0 + 10.0 * chunkSceneUnit(i, 1, 91), z = -5.0 + 10.0 * chunkSceneUnit(i, 2, 92);
+        inside[3 * i] = 10.0;
+        inside[3 * i + 1] = y;
+        inside[3 * i + 2] = z;
+        beyond[3 * i] = 1000.0;
+        beyond[3 * i + 1] = 100.0 * y;
+        beyond[3 * i + 2] = 100.0 * z;
+    }
+    const std::vector<std::string> labels = {"is_miss"};
+    cloud.beginLeafArea(0.5f, 1, 0.f);
+    for (int k = 0; k < 2; k++) {
+        cloud.addLeafAreaChunk(0, chunk_beams, inside.data(), labels, is_return.data()); // 2 M beams stopped in the voxel
+    }
+    for (int k = 0; k < 16; k++) {
+        cloud.addLeafAreaChunk(0, chunk_beams, beyond.data(), labels, is_miss.data()); // 16 M beams through it
+    }
+    cloud.endLeafAreaScan(0);
+    cloud.finishLeafArea();
+#ifdef _OPENMP
+    omp_set_num_threads(threads_before);
+#endif
+
+    DOCTEST_CHECK(cloud.getCellBeamCount(0) == 18000000);
+    // I = 1 - P = 2/18. A float holds it to about 1e-8.
+    DOCTEST_CHECK_MESSAGE(std::fabs(cloud.getCellRelativeDensityIndex(0) - 1.f / 9.f) < 1e-6f, "relative density index " << cloud.getCellRelativeDensityIndex(0) << ", expected " << 1.f / 9.f);
+    DOCTEST_CHECK(cloud.getCellLeafArea(0) > 0.f);
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - Working Size Is Set by the Chunk, Not the Scan") {
+    // The point of the chunked inversion: the largest array it builds holds one chunk's returns plus the virtualized
+    // misses merged with it (capped by the slice limit), however many returns the scan has. The whole-cloud inversion's
+    // largest array holds the whole scan. Only one pulse in ten returns anything here, so the time span of a chunk of 200
+    // pulses with returns holds some 1800 misses -- six times the slice limit, which is therefore what bounds the slice.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    const size_t pulses_per_chunk = 200, slice_limit = 300;
+    size_t chunked_scratch[2] = {0, 0}, whole_scratch[2] = {0, 0};
+    for (int size = 0; size < 2; size++) {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ChunkRaster raster;
+        raster.Ntheta = size == 0 ? 120 : 240;
+        raster.Nphi = size == 0 ? 160 : 320;
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        ChunkSceneOptions opt;
+        opt.stored_misses = false;
+        opt.multi_return = true;
+        opt.rowcolumn = true;
+        opt.hit_fraction = 0.1;
+        const ChunkReturns returns = makeChunkReturns(raster, opt);
+        returns.store(cloud, 0);
+        addChunkSceneGrid(cloud);
+        const size_t misses = cloud.gapfillMissesCount(0, false, false);
+        DOCTEST_REQUIRE(misses > 8 * returns.count() / 3); // far more misses than a chunk holds
+        cloud.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        whole_scratch[size] = LiDARTestHelper::leafAreaMaxScanScratch(cloud);
+        const LeafAreaResults whole = readLeafAreaResults(cloud);
+
+        LiDARTestHelper::setLeafAreaSliceLimit(cloud, slice_limit);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, returns, pulses_per_chunk);
+        cloud.endLeafAreaScan(0);
+        cloud.finishLeafArea();
+        chunked_scratch[size] = LiDARTestHelper::leafAreaMaxScanScratch(cloud);
+        const size_t with_leaves = checkLeafAreaResultsMatch(whole, readLeafAreaResults(cloud), "scan size " + std::to_string(size));
+        DOCTEST_CHECK(with_leaves >= 40);
+    }
+    // At most three returns per pulse, plus the misses merged into the slice.
+    const size_t bound = 3 * pulses_per_chunk + slice_limit;
+    DOCTEST_CHECK_MESSAGE(chunked_scratch[0] <= bound, chunked_scratch[0] << " > " << bound);
+    DOCTEST_CHECK_MESSAGE(chunked_scratch[1] <= bound, chunked_scratch[1] << " > " << bound);
+    DOCTEST_CHECK(chunked_scratch[1] >= slice_limit); // the hook is live, and the limit was reached
+    // The whole-cloud inversion's scratch follows the scan: four times the pulses, four times the array.
+    DOCTEST_CHECK(whole_scratch[1] > 3 * whole_scratch[0]);
+    DOCTEST_CHECK(whole_scratch[0] > 10 * bound);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Persisted virtualized misses (getVirtualMisses / setVirtualMisses / getVirtualMissRange)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    //! Whether two virtual-miss records are identical, field for field.
+    bool sameVirtualMissData(const LiDARcloud::VirtualMissData &a, const LiDARcloud::VirtualMissData &b) {
+        auto same_vec3 = [](const vec3 &u, const vec3 &v) { return u.x == v.x && u.y == v.y && u.z == v.z; };
+        return a.Ntheta == b.Ntheta && a.Nphi == b.Nphi && a.vacant == b.vacant && a.zenith_offset == b.zenith_offset && a.zenith_step == b.zenith_step && a.azimuth_offset == b.azimuth_offset && a.azimuth_column_step == b.azimuth_column_step &&
+               a.azimuth_row_step == b.azimuth_row_step && a.tilted_frame == b.tilted_frame && same_vec3(a.frame_x, b.frame_x) && same_vec3(a.frame_y, b.frame_y) && same_vec3(a.frame_z, b.frame_z) && a.zenith_per_row == b.zenith_per_row &&
+               a.azimuth_per_row == b.azimuth_per_row && a.zenith_residual == b.zenith_residual && a.add_flags == b.add_flags && a.has_timestamps == b.has_timestamps && a.t0 == b.t0 && a.pulse_period == b.pulse_period &&
+               a.line_period == b.line_period && same_vec3(a.origin, b.origin) && a.moving == b.moving;
+    }
+
+    //! Check that the virtualized misses of \p scanID read identically from two clouds, through the per-index accessors.
+    /** \p first_a and \p first_b are the hit indices at which the scan's misses start in each cloud. */
+    void checkSameVirtualMisses(const LiDARcloud &a, uint first_a, const LiDARcloud &b, uint first_b, size_t count, bool timestamps, bool flags, const std::string &what) {
+        size_t differing = 0;
+        for (size_t i = 0; i < count; i++) {
+            const uint ia = first_a + uint(i), ib = first_b + uint(i);
+            const vec3 pa = a.getHitXYZ(ia), pb = b.getHitXYZ(ib);
+            const vec3 oa = a.getHitOrigin(ia), ob = b.getHitOrigin(ib);
+            bool same = pa.x == pb.x && pa.y == pb.y && pa.z == pb.z && oa.x == ob.x && oa.y == ob.y && oa.z == ob.z;
+            same = same && a.getHitData(ia, "row") == b.getHitData(ib, "row") && a.getHitData(ia, "column") == b.getHitData(ib, "column") && a.getHitData(ia, "is_miss") == 1.0 && b.getHitData(ib, "is_miss") == 1.0;
+            same = same && a.doesHitDataExist(ia, "timestamp") == timestamps && b.doesHitDataExist(ib, "timestamp") == timestamps;
+            if (timestamps) {
+                same = same && a.getHitData(ia, "timestamp") == b.getHitData(ib, "timestamp");
+            }
+            same = same && a.doesHitDataExist(ia, "gapfillMisses_code") == flags && b.doesHitDataExist(ib, "gapfillMisses_code") == flags;
+            differing += same ? 0 : 1;
+        }
+        DOCTEST_CHECK_MESSAGE(differing == 0, what << ": " << differing << " of " << count << " misses read differently");
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("LiDAR Virtualized Misses - A Record Read From One Cloud Restores Them in Another") {
+    // A gap-fill result is one bit per raster cell plus a fitted model and a pulse clock. Read out with getVirtualMisses()
+    // and given to a cloud that never held the scan's returns, it must reproduce every miss exactly: position, origin,
+    // time, row and column -- including the pieces that are stored nowhere else (the measured raster size, the fitted
+    // head frame and per-row tables, and the column period of a scanner with dead time).
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+
+    DOCTEST_SUBCASE("timestamp gap-fill of a tilted scanner with dead time, declared with an approximate raster") {
+        TimestampRaster raster;
+        raster.line_period = 173.0 * raster.period;
+        raster.tilt = 0.06f;
+        LiDARcloud source;
+        source.disableMessages();
+        ScanMetadata scan(raster.origin, 142, raster.thetaMin, raster.thetaMax, 211, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+        source.addScan(scan);
+        const size_t stored = addTimestampRasterReturns(source, 0, raster, [](int row, int col) { return (row * 7 + col * 3) % 5 != 0 && !(row > 40 && row < 70 && col > 50 && col < 90); });
+        const size_t misses = source.gapfillMissesCount(0, false, false);
+        DOCTEST_REQUIRE(misses > 3000);
+        DOCTEST_REQUIRE(source.getScanSizeTheta(0) == 150); // the raster was measured, replacing the declared 142 x 211
+        DOCTEST_REQUIRE(source.getScanSizePhi(0) == 200);
+
+        const LiDARcloud::VirtualMissData data = source.getVirtualMisses(0);
+        DOCTEST_CHECK(data.Ntheta == 150);
+        DOCTEST_CHECK(data.Nphi == 200);
+        DOCTEST_CHECK(data.has_timestamps);
+        DOCTEST_CHECK(!data.moving);
+        DOCTEST_CHECK(data.tilted_frame); // the head's tilt is in the model
+        // The clock is recovered from timestamps that resolve a quarter of a microsecond at this epoch.
+        DOCTEST_CHECK(std::fabs(data.pulse_period - raster.period) < 1e-4 * raster.period);
+        DOCTEST_CHECK(std::fabs(data.line_period - raster.line_period) < 1e-4 * raster.line_period); // dead time, stored nowhere else
+        size_t bits = 0;
+        for (uint64_t word: data.vacant) {
+            for (uint64_t w = word; w != 0; w &= w - 1) {
+                bits++;
+            }
+        }
+        DOCTEST_CHECK(bits == misses);
+
+        // A cloud with the scan as originally declared and no returns at all.
+        LiDARcloud restored;
+        restored.disableMessages();
+        ScanMetadata scan_again(raster.origin, 142, raster.thetaMin, raster.thetaMax, 211, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+        restored.addScan(scan_again);
+        restored.setVirtualMisses(0, data);
+        DOCTEST_CHECK(restored.getVirtualMissCount() == misses);
+        DOCTEST_CHECK(restored.getVirtualMissCount(0) == misses);
+        DOCTEST_CHECK(restored.getHitCount() == misses);
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(restored) == 0);
+        DOCTEST_CHECK(restored.getScanSizeTheta(0) == 150);
+        DOCTEST_CHECK(restored.getScanSizePhi(0) == 200);
+        checkSameVirtualMisses(source, uint(stored), restored, 0, misses, true, false, "restored");
+        DOCTEST_CHECK(sameVirtualMissData(data, restored.getVirtualMisses(0))); // and it reads back as the same record
+
+        // Range materialization: the whole scan, and the same misses block by block.
+        std::vector<vec3> xyz, origin;
+        std::vector<double> timestamp;
+        std::vector<int> row, column;
+        restored.getVirtualMissRange(0, 0, misses, xyz, timestamp, row, column, origin);
+        DOCTEST_REQUIRE(xyz.size() == misses);
+        size_t wrong = 0;
+        for (size_t i = 0; i < misses; i++) {
+            const vec3 p = source.getHitXYZ(uint(stored + i));
+            if (!(xyz[i].x == p.x && xyz[i].y == p.y && xyz[i].z == p.z) || timestamp[i] != source.getHitData(uint(stored + i), "timestamp") || double(row[i]) != source.getHitData(uint(stored + i), "row") ||
+                double(column[i]) != source.getHitData(uint(stored + i), "column") || !(origin[i].x == raster.origin.x && origin[i].y == raster.origin.y && origin[i].z == raster.origin.z)) {
+                wrong++;
+            }
+        }
+        DOCTEST_CHECK_MESSAGE(wrong == 0, wrong << " misses of the whole range differ from the cloud's own");
+        size_t block_wrong = 0, read = 0;
+        for (size_t first = 0; first < misses; first += 97) {
+            std::vector<vec3> block_xyz, block_origin;
+            std::vector<double> block_time;
+            std::vector<int> block_row, block_column;
+            const size_t n = std::min<size_t>(97, misses - first);
+            source.getVirtualMissRange(0, first, n, block_xyz, block_time, block_row, block_column, block_origin);
+            DOCTEST_REQUIRE(block_xyz.size() == n);
+            for (size_t i = 0; i < n; i++) {
+                if (!(block_xyz[i].x == xyz[first + i].x && block_xyz[i].y == xyz[first + i].y && block_xyz[i].z == xyz[first + i].z) || block_time[i] != timestamp[first + i] || block_row[i] != row[first + i] ||
+                    block_column[i] != column[first + i]) {
+                    block_wrong++;
+                }
+            }
+            read += n;
+        }
+        DOCTEST_CHECK(read == misses);
+        DOCTEST_CHECK_MESSAGE(block_wrong == 0, block_wrong << " misses read in blocks differ from the whole range");
+        restored.getVirtualMissRange(0, misses, 0, xyz, timestamp, row, column, origin); // an empty range at the end is fine
+        DOCTEST_CHECK(xyz.empty());
+        DOCTEST_CHECK_THROWS(restored.getVirtualMissRange(0, misses - 1, 2, xyz, timestamp, row, column, origin));
+        DOCTEST_CHECK_THROWS(restored.getVirtualMissRange(0, misses + 1, 0, xyz, timestamp, row, column, origin));
+
+        // The restored misses give the same leaf area: inverted whole (returns stored first, misses attached after) and
+        // in chunks on a cloud that holds only the misses.
+        source.addGrid(make_vec3(4.f, 7.f, 2.f), make_vec3(6.f, 6.f, 6.f), make_int3(3, 3, 3), 0.f);
+        source.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        const LeafAreaResults reference = readLeafAreaResults(source);
+        size_t with_leaves = 0;
+        for (float area: reference.leaf_area) {
+            with_leaves += area > 0.f ? 1 : 0;
+        }
+        DOCTEST_REQUIRE(with_leaves >= 8);
+
+        ChunkReturns returns;
+        returns.labels = {"timestamp"};
+        for (uint i = 0; i < stored; i++) {
+            returns.add(source.getHitXYZ(i), {source.getHitData(i, "timestamp")});
+        }
+        LiDARcloud whole;
+        whole.disableMessages();
+        ScanMetadata scan_whole(raster.origin, 142, raster.thetaMin, raster.thetaMax, 211, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+        whole.addScan(scan_whole);
+        returns.store(whole, 0);
+        whole.setVirtualMisses(0, data);
+        whole.addGrid(make_vec3(4.f, 7.f, 2.f), make_vec3(6.f, 6.f, 6.f), make_int3(3, 3, 3), 0.f);
+        whole.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+        checkLeafAreaResultsMatch(reference, readLeafAreaResults(whole), "returns stored, misses attached");
+
+        restored.addGrid(make_vec3(4.f, 7.f, 2.f), make_vec3(6.f, 6.f, 6.f), make_int3(3, 3, 3), 0.f);
+        restored.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(restored, 0, returns, 500);
+        restored.endLeafAreaScan(0);
+        restored.finishLeafArea();
+        checkLeafAreaResultsMatch(reference, readLeafAreaResults(restored), "misses attached, returns in chunks");
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(restored) == 0); // nothing was stored along the way
+        DOCTEST_CHECK(restored.getVirtualMissCount(0) == misses);
+    }
+
+    DOCTEST_SUBCASE("row/column gap-fill with flags; another scan's misses are left alone") {
+        LiDARcloud source;
+        source.disableMessages();
+        buildRowColumnScan(source, 60, 90, 0.2f, true, true, 20, 30, 40, 60);
+        const size_t stored = LiDARTestHelper::storedHitCount(source);
+        const size_t misses = source.getVirtualMissCount(0);
+        DOCTEST_REQUIRE(misses > 100);
+        const LiDARcloud::VirtualMissData data = source.getVirtualMisses(0);
+        DOCTEST_CHECK(data.add_flags);
+        DOCTEST_CHECK(data.has_timestamps);
+
+        LiDARcloud restored;
+        restored.disableMessages();
+        ScanMetadata scan_first(make_vec3(1, 2, 3), 20, 0.4f, 2.4f, 30, 0.f, 2.f, 0.f, 0.f, 0.f, 0.f, {});
+        ScanMetadata scan_second(make_vec3(0, 0, 0), 60, 0.05f, 0.95f * float(M_PI), 90, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, {});
+        restored.addScan(scan_first);
+        restored.addScan(scan_second);
+        // Scan 0 gets a population of its own first, so scan 1's misses start after it in the index space.
+        LiDARcloud::VirtualMissData small;
+        small.Ntheta = 20;
+        small.Nphi = 30;
+        small.vacant.assign((20 * 30 + 63) / 64, 0); // the minimal length is accepted
+        small.vacant[0] = 0b1011;
+        small.vacant[3] = 1ull << 7;
+        small.zenith_offset = 0.4;
+        small.zenith_step = 0.1;
+        small.azimuth_column_step = 0.06;
+        small.origin = make_vec3(1, 2, 3);
+        restored.setVirtualMisses(0, small);
+        DOCTEST_CHECK(restored.getVirtualMissCount(0) == 4);
+        restored.setVirtualMisses(1, data);
+        DOCTEST_CHECK(restored.getVirtualMissCount(0) == 4);
+        DOCTEST_CHECK(restored.getVirtualMissCount(1) == misses);
+        DOCTEST_CHECK(restored.getVirtualMissCount() == misses + 4);
+        checkSameVirtualMisses(source, uint(stored), restored, 4, misses, true, true, "second scan");
+        DOCTEST_CHECK(restored.getHitScanID(0) == 0);
+        DOCTEST_CHECK(restored.getHitScanID(4) == 1);
+        // The small scan's misses are where its record says: cells 0, 1, 3 of row 0 and bit 199 = row 6, column 19.
+        std::vector<vec3> xyz, origin;
+        std::vector<double> timestamp;
+        std::vector<int> row, column;
+        restored.getVirtualMissRange(0, 0, 4, xyz, timestamp, row, column, origin);
+        DOCTEST_CHECK(row == std::vector<int>{0, 0, 0, 6});
+        DOCTEST_CHECK(column == std::vector<int>{0, 1, 3, 19});
+        DOCTEST_CHECK(std::isnan(timestamp[0])); // this record carries no pulse clock
+        // Attaching again replaces the scan's population rather than adding to it.
+        small.vacant[0] = 0b1;
+        small.vacant[3] = 0;
+        restored.setVirtualMisses(0, small);
+        DOCTEST_CHECK(restored.getVirtualMissCount(0) == 1);
+        DOCTEST_CHECK(restored.getVirtualMissCount(1) == misses);
+        checkSameVirtualMisses(source, uint(stored), restored, 1, misses, true, true, "second scan after the first was replaced");
+    }
+
+    DOCTEST_SUBCASE("moving-platform scan: misses keep their per-pulse origins") {
+        Context scene;
+        for (int k = 0; k < 6; k++) {
+            scene.addPatch(make_vec3(0.3f + 0.45f * float(k), -0.3f + 0.12f * float(k), 0.3f + 0.2f * float(k % 3)), make_vec2(0.25f, 0.25f));
+        }
+        const uint Ntheta = 40, Nphi = 120;
+        const float H = 6.f;
+        std::vector<double> traj_t;
+        std::vector<vec3> traj_pos, traj_rpy;
+        for (int k = 0; k < 20; k++) {
+            const double t = double(k) / 19.0;
+            traj_t.push_back(t);
+            traj_pos.push_back(make_vec3(float(3.0 * t), 0.f, H));
+            traj_rpy.push_back(make_vec3(0, 0, 0));
+        }
+        auto add_scan = [&](LiDARcloud &cloud) {
+            cloud.disableMessages();
+            ScanMetadata scan(make_vec3(0, 0, H), Ntheta, 0.8f * float(M_PI), float(M_PI), Nphi, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+            cloud.addScanMoving(scan, traj_t, traj_pos, traj_rpy, make_vec3(0, 0, 0), make_vec3(0, 0, 0), float(Ntheta * Nphi), 0.0);
+        };
+        LiDARcloud source;
+        add_scan(source);
+        source.syntheticScan(&scene, false, false);
+        const size_t stored = source.getHitCount();
+        const size_t misses = source.gapfillMissesCount(0, false, false);
+        DOCTEST_REQUIRE(misses > 1000);
+        const LiDARcloud::VirtualMissData data = source.getVirtualMisses(0);
+        DOCTEST_CHECK(data.moving);
+
+        LiDARcloud restored;
+        add_scan(restored);
+        restored.setVirtualMisses(0, data);
+        checkSameVirtualMisses(source, uint(stored), restored, 0, misses, true, false, "moving scan");
+        // The origins really do move with the platform.
+        const vec3 first_origin = restored.getHitOrigin(0), last_origin = restored.getHitOrigin(uint(misses - 1));
+        DOCTEST_CHECK(std::fabs(last_origin.x - first_origin.x) > 1.f);
+
+        // A moving scan's record cannot be given to a static scan, nor the reverse.
+        LiDARcloud static_cloud;
+        static_cloud.disableMessages();
+        ScanMetadata static_scan(make_vec3(0, 0, H), Ntheta, 0.8f * float(M_PI), float(M_PI), Nphi, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, {});
+        static_cloud.addScan(static_scan);
+        std::string message;
+        try {
+            static_cloud.setVirtualMisses(0, data);
+        } catch (const std::runtime_error &e) {
+            message = e.what();
+        }
+        DOCTEST_CHECK(message.find("was read from a moving-platform scan") != std::string::npos);
+        DOCTEST_CHECK(static_cloud.getVirtualMissCount() == 0);
+    }
+
+    DOCTEST_SUBCASE("errors") {
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan(make_vec3(0, 0, 0), 20, 0.4f, 2.4f, 30, 0.f, 2.f, 0.f, 0.f, 0.f, 0.f, {});
+        cloud.addScan(scan);
+        auto error_of = [&](const std::function<void()> &call) -> std::string {
+            try {
+                call();
+            } catch (const std::runtime_error &e) {
+                return e.what();
+            }
+            return "";
+        };
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.getVirtualMisses(0)); }).find("holds no virtualized gap-filled misses") != std::string::npos);
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.getVirtualMisses(3)); }).find("does not exist") != std::string::npos);
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.getVirtualMissCount(3)); }).find("does not exist") != std::string::npos);
+        DOCTEST_CHECK(cloud.getVirtualMissCount(0) == 0);
+
+        LiDARcloud::VirtualMissData data;
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("both dimensions must be positive") != std::string::npos);
+        data.Ntheta = 20;
+        data.Nphi = 30;
+        data.vacant.assign(9, ~0ull); // 600 cells need 10 words
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("raster needs 10") != std::string::npos);
+        data.vacant.assign(10, ~0ull);
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(3, data); }).find("does not exist") != std::string::npos);
+        data.has_timestamps = true;
+        data.pulse_period = 0.0;
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("pulse clock") != std::string::npos);
+        data.pulse_period = 1e-4;
+        data.zenith_step = std::numeric_limits<double>::quiet_NaN();
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("not finite") != std::string::npos);
+        data.zenith_step = 0.1;
+        data.zenith_per_row.assign(20, 0.5);
+        data.zenith_per_row[7] = std::numeric_limits<double>::infinity();
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("not finite") != std::string::npos);
+        data.zenith_per_row.assign(19, 0.5); // one row short
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("each must be empty or hold one value for each of the raster's 20 rows") != std::string::npos);
+        data.zenith_per_row.clear();
+        data.origin = make_vec3(0, std::numeric_limits<float>::quiet_NaN(), 0);
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("origin is not finite") != std::string::npos);
+        data.origin = make_vec3(0, 0, 0);
+        data.tilted_frame = true;
+        data.frame_z = make_vec3(0, 0, 0); // a frame that was never filled in
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("not three unit vectors at right angles") != std::string::npos);
+        data.frame_z = make_vec3(0, 0.6f, 0.8f); // unit length, but not at right angles to frame_y
+        DOCTEST_CHECK(error_of([&]() { cloud.setVirtualMisses(0, data); }).find("not three unit vectors at right angles") != std::string::npos);
+        data.frame_z = make_vec3(0, 0, 1);
+        DOCTEST_CHECK(cloud.getVirtualMissCount() == 0); // none of those attached anything
+        cloud.setVirtualMisses(0, data);
+        DOCTEST_CHECK(cloud.getVirtualMissCount(0) == 600); // every cell: the bits past the last cell were not counted
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Streamed gap-filling (gapfillMissesStreamed)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    //! The same returns sorted by timestamp (stably), as a source for the timestamp route must supply them.
+    ChunkReturns sortedByTimestamp(const ChunkReturns &returns) {
+        const size_t n = returns.count(), K = returns.labels.size();
+        const int slot_time = returns.slot("timestamp");
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return returns.values[a * K + size_t(slot_time)] < returns.values[b * K + size_t(slot_time)]; });
+        ChunkReturns sorted;
+        sorted.labels = returns.labels;
+        for (size_t i: order) {
+            sorted.xyz.insert(sorted.xyz.end(), returns.xyz.begin() + std::ptrdiff_t(3 * i), returns.xyz.begin() + std::ptrdiff_t(3 * i + 3));
+            sorted.values.insert(sorted.values.end(), returns.values.begin() + std::ptrdiff_t(K * i), returns.values.begin() + std::ptrdiff_t(K * i + K));
+        }
+        return sorted;
+    }
+
+    //! What a source was asked for.
+    struct SourceUse {
+        size_t calls = 0;
+        size_t largest_request = 0;
+        size_t calls_without_positions = 0;
+    };
+
+    //! A gap-fill source reading from arrays held by the test; \p use records how it was read.
+    LiDARcloud::ScanReturnSource sourceOf(const ChunkReturns &returns, SourceUse *use = nullptr) {
+        LiDARcloud::ScanReturnSource source;
+        source.count = returns.count();
+        source.labels = returns.labels;
+        const size_t K = returns.labels.size();
+        source.read = [&returns, K, use](size_t first, size_t n, double *xyz, double *values) {
+            if (use != nullptr) {
+                use->calls++;
+                use->largest_request = std::max(use->largest_request, n);
+                use->calls_without_positions += (xyz == nullptr) ? 1 : 0;
+            }
+            if (xyz != nullptr) {
+                std::copy(returns.xyz.begin() + std::ptrdiff_t(3 * first), returns.xyz.begin() + std::ptrdiff_t(3 * (first + n)), xyz);
+            }
+            if (K > 0) {
+                std::copy(returns.values.begin() + std::ptrdiff_t(K * first), returns.values.begin() + std::ptrdiff_t(K * (first + n)), values);
+            }
+        };
+        return source;
+    }
+
+    //! The returns of a TimestampRaster as arrays (in firing order), optionally several returns per pulse.
+    ChunkReturns timestampRasterReturns(const TimestampRaster &raster, const std::function<int(int, int)> &returns_of_pulse) {
+        ChunkReturns out;
+        out.labels = {"timestamp"};
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                const int count = returns_of_pulse(row, col);
+                for (int k = 0; k < count; k++) {
+                    out.add(raster.origin + raster.beam(row, col) * (10.f + 0.7f * float(k)), {raster.time(row, col)});
+                }
+            }
+        }
+        return out;
+    }
+
+    //! Gap-fill the same returns whole-scan (stored in a cloud) and streamed (from a source), and require identical results.
+    /** \p add_scan adds the scan (and a grid, if the mode needs one) to a fresh cloud. Returns the whole-scan miss count. */
+    size_t checkStreamedGapfillMatches(const std::function<void(LiDARcloud &)> &add_scan, const ChunkReturns &returns, bool grid_only, bool add_flags, const std::string &what, size_t block_size = size_t(1) << 18,
+                                       size_t select_limit = size_t(1) << 22) {
+        LiDARcloud whole;
+        whole.disableMessages();
+        add_scan(whole);
+        returns.store(whole, 0);
+        const size_t stored = returns.count();
+        const size_t whole_count = whole.gapfillMissesCount(0, grid_only, add_flags);
+
+        LiDARcloud streamed;
+        streamed.disableMessages();
+        add_scan(streamed);
+        LiDARTestHelper::setGapfillLimits(streamed, block_size, select_limit);
+        SourceUse use;
+        const size_t streamed_count = streamed.gapfillMissesStreamed(0, sourceOf(returns, &use), grid_only, add_flags);
+
+        DOCTEST_CHECK_MESSAGE(streamed_count == whole_count, what << ": " << streamed_count << " misses streamed, " << whole_count << " whole-scan");
+        DOCTEST_REQUIRE_MESSAGE(streamed.getVirtualMissCount(0) == whole.getVirtualMissCount(0), what);
+        DOCTEST_CHECK_MESSAGE(LiDARTestHelper::storedHitCount(streamed) == 0, what << ": the streamed gap-fill stored hit points");
+        DOCTEST_CHECK_MESSAGE(streamed.getScanSizeTheta(0) == whole.getScanSizeTheta(0), what);
+        DOCTEST_CHECK_MESSAGE(streamed.getScanSizePhi(0) == whole.getScanSizePhi(0), what);
+        if (whole_count > 0) {
+            // The same record -- raster, vacancy bits, angular model and pulse clock, bit for bit -- and so the same misses.
+            DOCTEST_CHECK_MESSAGE(sameVirtualMissData(whole.getVirtualMisses(0), streamed.getVirtualMisses(0)), what << ": the miss records differ");
+            const LiDARcloud::VirtualMissData data = whole.getVirtualMisses(0);
+            checkSameVirtualMisses(whole, uint(stored), streamed, 0, whole_count, data.has_timestamps, add_flags, what);
+        }
+        DOCTEST_CHECK_MESSAGE(use.largest_request <= block_size, what << ": the source was asked for " << use.largest_request << " returns at once, more than the block size " << block_size);
+        DOCTEST_CHECK_MESSAGE(LiDARTestHelper::gapfillMaxBlock(streamed) <= block_size, what);
+        return whole_count;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill - Order Statistics by Passes Equal Those of a Sort") {
+    // The measured-raster gap-fill takes a median and two percentiles over every return of a scan. For a scan it cannot
+    // hold, it finds them by repeated passes that narrow in on the value 16 bits at a time. The value found must be the
+    // exact order statistic -- the one a sort would give -- for any distribution: negatives, repeats, values spanning many
+    // orders of magnitude, zeros of both signs.
+    auto check = [&](const std::vector<double> &values, bool as_float, const std::string &what) {
+        std::vector<double> sorted = values;
+        if (as_float) {
+            for (double &v: sorted) {
+                v = double(float(v));
+            }
+        }
+        std::sort(sorted.begin(), sorted.end());
+        const uint64_t n = sorted.size();
+        const std::vector<uint64_t> ranks = {0, n / 100, n / 2 - 1, n / 2, n - 1 - n / 100, n - 1};
+        size_t passes = 0;
+        const std::vector<double> by_passes = LiDARTestHelper::selectByPasses(values, ranks, 64, as_float, passes);
+        DOCTEST_CHECK_MESSAGE(passes == size_t(as_float ? 2 : 4), what << ": took " << passes << " passes");
+        for (size_t i = 0; i < ranks.size(); i++) {
+            DOCTEST_CHECK_MESSAGE(by_passes[i] == sorted[size_t(ranks[i])], what << ": rank " << ranks[i] << " of " << n << " is " << sorted[size_t(ranks[i])] << " but selection by passes gave " << by_passes[i]);
+        }
+        // Held in memory (the limit above the count) it is one pass and the same values.
+        const std::vector<double> in_memory = LiDARTestHelper::selectByPasses(values, ranks, values.size() + 1, as_float, passes);
+        DOCTEST_CHECK_MESSAGE(passes == 1, what);
+        DOCTEST_CHECK_MESSAGE(in_memory == by_passes, what << ": held in memory and by passes disagree");
+    };
+
+    std::vector<double> smooth, wide, repeated, tiny;
+    for (int i = 0; i < 20000; i++) {
+        const double u = chunkSceneUnit(uint64_t(i), 5, 77), v = chunkSceneUnit(uint64_t(i), 6, 78);
+        smooth.push_back(0.5 + 2.0 * u); // like the zeniths of a scan: one sign, one order of magnitude
+        wide.push_back((v < 0.5 ? -1.0 : 1.0) * std::pow(10.0, -12.0 + 24.0 * u)); // both signs, 24 orders of magnitude
+        repeated.push_back(double(int(7.0 * u)) * 1e-4 - 3e-4); // seven distinct values around zero, like a zenith step per pulse
+        tiny.push_back((u - 0.5) * 1e-310); // subnormal doubles (zero as floats)
+    }
+    repeated[11] = -0.0;
+    repeated[12] = 0.0;
+    for (int as_float = 0; as_float < 2; as_float++) {
+        const std::string type = as_float ? " as floats" : " as doubles";
+        check(smooth, as_float != 0, "smooth" + type);
+        check(wide, as_float != 0, "wide" + type);
+        check(repeated, as_float != 0, "repeated" + type);
+        check(tiny, as_float != 0, "tiny" + type);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill - Matches the Whole-Scan Gap-Fill") {
+    // gapfillMissesStreamed() must give a scan exactly the virtualized misses gapfillMisses() gives it, reading the returns
+    // from a callback a block at a time instead of from hit points stored in the cloud. "Exactly" is checked on the
+    // record itself (which cells are misses, the fitted angular model, the pulse clock, the measured raster size) and on
+    // every miss's position, origin, time, row and column.
+
+    DOCTEST_SUBCASE("row/column indices, without and with timestamps") {
+        for (int with_time = 0; with_time < 2; with_time++) {
+            ChunkRaster raster;
+            raster.Ntheta = 70;
+            raster.Nphi = 110;
+            ChunkSceneOptions opt;
+            opt.stored_misses = false;
+            opt.rowcolumn = true;
+            opt.timestamps = with_time != 0;
+            const ChunkReturns returns = makeChunkReturns(raster, opt);
+            auto add_scan = [&](LiDARcloud &cloud) {
+                ScanMetadata scan = raster.metadata();
+                cloud.addScan(scan);
+            };
+            const size_t misses = checkStreamedGapfillMatches(add_scan, returns, false, with_time != 0, with_time ? "row/column with timestamps and flags" : "row/column", 257);
+            DOCTEST_CHECK(misses > 1500);
+        }
+    }
+
+    DOCTEST_SUBCASE("timestamps on the declared pulse clock, grid-only") {
+        ChunkRaster raster;
+        raster.Ntheta = 70;
+        raster.Nphi = 110;
+        raster.epoch = 0.0;
+        raster.period = 1.0 / 1024.0;
+        ChunkSceneOptions opt;
+        opt.stored_misses = false;
+        const ChunkReturns returns = makeChunkReturns(raster, opt);
+        auto add_scan = [&](LiDARcloud &cloud) {
+            ScanMetadata scan = raster.metadata();
+            scan.t0 = 0.0;
+            scan.pulse_period = raster.period;
+            cloud.addScan(scan);
+            cloud.addGrid(make_vec3(10.f, 0.f, 0.5f), make_vec3(4.f, 4.f, 3.f), make_int3(2, 2, 2), 0.f);
+        };
+        const size_t grid_only = checkStreamedGapfillMatches(add_scan, returns, true, false, "declared clock, grid only", 1000);
+        const size_t everything = checkStreamedGapfillMatches(add_scan, returns, false, true, "declared clock", 1000);
+        DOCTEST_CHECK(grid_only > 100);
+        DOCTEST_CHECK(grid_only < everything); // the grid-only mode did restrict the rows
+    }
+
+    DOCTEST_SUBCASE("a real scanner's timestamps: the raster is measured (dead time, tilted head, approximate declared size)") {
+        TimestampRaster raster;
+        raster.line_period = 173.0 * raster.period;
+        raster.tilt = 0.06f;
+        auto add_scan = [&](LiDARcloud &cloud) {
+            ScanMetadata scan(raster.origin, 142, raster.thetaMin, raster.thetaMax, 211, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+            cloud.addScan(scan);
+        };
+        for (int multi = 0; multi < 2; multi++) {
+            const ChunkReturns returns = timestampRasterReturns(raster, [&](int row, int col) -> int {
+                if ((row * 7 + col * 3) % 5 == 0 || (row > 40 && row < 70 && col > 50 && col < 90)) {
+                    return 0;
+                }
+                return multi ? 1 + (row + 2 * col) % 3 : 1;
+            });
+            const std::string name = multi ? "measured raster, multi-return" : "measured raster";
+            // Held in memory for its order statistics (the default for a scan this size), in large and in small blocks...
+            const size_t misses = checkStreamedGapfillMatches(add_scan, returns, false, false, name);
+            DOCTEST_CHECK(misses > 3000);
+            checkStreamedGapfillMatches(add_scan, returns, false, false, name + ", blocks of 613", 613);
+            // ...and with the selection limit far below the return count, so every median and percentile over the scan is
+            // found by selection passes, as it is for a scan too large to hold.
+            checkStreamedGapfillMatches(add_scan, returns, false, false, name + ", selection by passes", 613, 50);
+        }
+    }
+
+    DOCTEST_SUBCASE("selection by passes costs passes, not results: whole-scan gap-fill with the limit lowered") {
+        TimestampRaster raster;
+        raster.line_period = 161.0 * raster.period;
+        auto build = [&](LiDARcloud &cloud, size_t select_limit) -> size_t {
+            cloud.disableMessages();
+            ScanMetadata scan(raster.origin, raster.Ntheta, raster.thetaMin, raster.thetaMax, raster.Nphi, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+            cloud.addScan(scan);
+            addTimestampRasterReturns(cloud, 0, raster, [](int row, int col) { return (row + 3 * col) % 4 != 0; });
+            LiDARTestHelper::setGapfillLimits(cloud, 4096, select_limit);
+            return cloud.gapfillMissesCount(0, false, false);
+        };
+        LiDARcloud in_memory, by_passes;
+        const size_t misses = build(in_memory, size_t(1) << 22);
+        DOCTEST_REQUIRE(misses > 3000);
+        DOCTEST_CHECK(build(by_passes, 100) == misses);
+        DOCTEST_CHECK(sameVirtualMissData(in_memory.getVirtualMisses(0), by_passes.getVirtualMisses(0)));
+        // A zenith percentile over floats takes one more pass, a median over doubles three more.
+        DOCTEST_CHECK(LiDARTestHelper::gapfillPasses(by_passes) == LiDARTestHelper::gapfillPasses(in_memory) + 3);
+    }
+
+    DOCTEST_SUBCASE("moving-platform scan, origins supplied with the returns") {
+        Context scene;
+        for (int k = 0; k < 6; k++) {
+            scene.addPatch(make_vec3(0.3f + 0.45f * float(k), -0.3f + 0.12f * float(k), 0.3f + 0.2f * float(k % 3)), make_vec2(0.25f, 0.25f));
+        }
+        const uint Ntheta = 40, Nphi = 120;
+        const float H = 6.f;
+        std::vector<double> traj_t;
+        std::vector<vec3> traj_pos, traj_rpy;
+        for (int k = 0; k < 20; k++) {
+            const double t = double(k) / 19.0;
+            traj_t.push_back(t);
+            traj_pos.push_back(make_vec3(float(3.0 * t), 0.f, H));
+            traj_rpy.push_back(make_vec3(0, 0, 0));
+        }
+        auto add_scan = [&](LiDARcloud &cloud) {
+            ScanMetadata scan(make_vec3(0, 0, H), Ntheta, 0.8f * float(M_PI), float(M_PI), Nphi, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+            cloud.addScanMoving(scan, traj_t, traj_pos, traj_rpy, make_vec3(0, 0, 0), make_vec3(0, 0, 0), float(Ntheta * Nphi), 0.0);
+        };
+        LiDARcloud source;
+        source.disableMessages();
+        add_scan(source);
+        source.syntheticScan(&scene, false, false);
+        ChunkReturns returns;
+        returns.labels = {"timestamp", "origin_x", "origin_y", "origin_z"};
+        for (uint i = 0; i < source.getHitCount(); i++) {
+            const vec3 o = source.getHitOrigin(i);
+            returns.add(source.getHitXYZ(i), {source.getHitData(i, "timestamp"), double(o.x), double(o.y), double(o.z)});
+        }
+        const ChunkReturns sorted = sortedByTimestamp(returns);
+        const size_t misses = checkStreamedGapfillMatches(add_scan, sorted, false, false, "moving scan", 300);
+        DOCTEST_CHECK(misses > 1000);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill - Errors and What a Source May Supply") {
+    TimestampRaster raster;
+    raster.line_period = 173.0 * raster.period;
+    const ChunkReturns returns = timestampRasterReturns(raster, [](int row, int col) { return (row * 7 + col * 3) % 5 == 0 ? 0 : 1; });
+    auto new_cloud = [&](LiDARcloud &cloud) {
+        cloud.disableMessages();
+        ScanMetadata scan(raster.origin, raster.Ntheta, raster.thetaMin, raster.thetaMax, raster.Nphi, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+        cloud.addScan(scan);
+    };
+    auto error_of = [&](const std::function<void()> &call) -> std::string {
+        try {
+            call();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "";
+    };
+
+    DOCTEST_SUBCASE("the timestamp route needs the returns in time order") {
+        ChunkReturns swapped = returns;
+        std::swap(swapped.values[100], swapped.values[4000]);
+        LiDARcloud cloud;
+        new_cloud(cloud);
+        const std::string message = error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(swapped))); });
+        DOCTEST_CHECK(message.find("are not supplied in time order") != std::string::npos);
+        DOCTEST_CHECK(cloud.getVirtualMissCount() == 0);
+        // The same returns stored in a cloud are sorted for the caller, and give what the sorted source gives.
+        const ChunkReturns sorted = sortedByTimestamp(swapped);
+        LiDARcloud whole, streamed;
+        new_cloud(whole);
+        new_cloud(streamed);
+        sorted.store(whole, 0);
+        DOCTEST_CHECK(whole.gapfillMissesCount(0, false, false) == streamed.gapfillMissesStreamed(0, sourceOf(sorted)));
+    }
+
+    DOCTEST_SUBCASE("timestamps that do not identify pulses raise the whole-scan gap-fill's error") {
+        // Rounded to 20 pulse periods: neighbouring pulses, pointing different ways, share a time.
+        ChunkReturns rounded = returns;
+        for (size_t i = 0; i < rounded.count(); i++) {
+            rounded.values[i] = raster.epoch + std::floor((rounded.values[i] - raster.epoch) / (20.0 * raster.period)) * (20.0 * raster.period);
+        }
+        LiDARcloud whole, streamed;
+        new_cloud(whole);
+        new_cloud(streamed);
+        rounded.store(whole, 0);
+        const std::string whole_message = error_of([&]() { static_cast<void>(whole.gapfillMissesCount(0, false, false)); });
+        const std::string streamed_message = error_of([&]() { static_cast<void>(streamed.gapfillMissesStreamed(0, sourceOf(rounded))); });
+        DOCTEST_CHECK(whole_message.find("do not identify its pulses") != std::string::npos);
+        DOCTEST_CHECK_MESSAGE(streamed_message == whole_message, "streamed:\n" << streamed_message << "\nwhole scan:\n" << whole_message);
+    }
+
+    DOCTEST_SUBCASE("what the source must and may supply") {
+        LiDARcloud cloud;
+        new_cloud(cloud);
+        // Neither timestamps nor row/column: placing returns by direction alone needs the whole scan.
+        ChunkReturns bare;
+        bare.xyz = returns.xyz;
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(bare))); }).find("supplies neither 'timestamp' nor 'row' and 'column'") != std::string::npos);
+        // A return without a timestamp.
+        ChunkReturns missing = returns;
+        missing.values[777] = std::numeric_limits<double>::quiet_NaN();
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(missing))); }).find("return 777 of scan 0 is missing required 'timestamp' data") != std::string::npos);
+        // No read function, an unknown scan, a repeated label, a partial origin.
+        LiDARcloud::ScanReturnSource no_read;
+        no_read.count = 10;
+        no_read.labels = {"timestamp"};
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, no_read)); }).find("has no read function") != std::string::npos);
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(4, sourceOf(returns))); }).find("Invalid scanID 4") != std::string::npos);
+        ChunkReturns repeated = returns;
+        repeated.labels = {"timestamp", "timestamp"};
+        repeated.values.resize(2 * repeated.count(), 0.0);
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(repeated))); }).find("listed more than once") != std::string::npos);
+        repeated.labels = {"timestamp", "origin_x"};
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(repeated))); }).find("needs all three") != std::string::npos);
+        DOCTEST_CHECK(cloud.getVirtualMissCount() == 0);
+        // An empty source is a scan with nothing to reconstruct, as for gapfillMisses().
+        ChunkReturns none;
+        none.labels = {"timestamp"};
+        DOCTEST_CHECK(cloud.gapfillMissesStreamed(0, sourceOf(none)) == 0);
+
+        // A label gap-filling does not read is ignored, wherever it sits.
+        ChunkReturns extra;
+        extra.labels = {"intensity", "timestamp"};
+        extra.xyz = returns.xyz;
+        for (size_t i = 0; i < returns.count(); i++) {
+            extra.values.push_back(0.5);
+            extra.values.push_back(returns.values[i]);
+        }
+        LiDARcloud plain, with_extra;
+        new_cloud(plain);
+        new_cloud(with_extra);
+        const size_t misses = plain.gapfillMissesStreamed(0, sourceOf(returns));
+        DOCTEST_REQUIRE(misses > 3000);
+        DOCTEST_CHECK(with_extra.gapfillMissesStreamed(0, sourceOf(extra)) == misses);
+        DOCTEST_CHECK(sameVirtualMissData(plain.getVirtualMisses(0), with_extra.getVirtualMisses(0)));
+
+        // A scan with hit points stored in the cloud is refused: its stored returns would not be seen.
+        LiDARcloud occupied;
+        new_cloud(occupied);
+        returns.store(occupied, 0);
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(occupied.gapfillMissesStreamed(0, sourceOf(returns))); }).find("hit points stored in the cloud") != std::string::npos);
+    }
+
+    DOCTEST_SUBCASE("a source must supply the same returns on every pass") {
+        // The measured raster's medians are found over several passes when the scan is too large to hold; a source whose
+        // positions change after the first pass would make them meaningless, so it is refused.
+        LiDARcloud cloud;
+        new_cloud(cloud);
+        LiDARTestHelper::setGapfillLimits(cloud, 4096, 50);
+        size_t position_calls = 0;
+        LiDARcloud::ScanReturnSource drifting = sourceOf(returns);
+        const std::function<void(size_t, size_t, double *, double *)> honest = drifting.read;
+        const size_t blocks = (returns.count() + 4095) / 4096;
+        drifting.read = [&](size_t first, size_t n, double *xyz, double *values) {
+            honest(first, n, xyz, values);
+            if (xyz != nullptr && ++position_calls > blocks) {
+                for (size_t i = 0; i < n; i++) {
+                    xyz[3 * i + 2] = -xyz[3 * i + 2] - 40.0; // every later pass: the returns far below where they were
+                }
+            }
+        };
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, drifting)); }).find("were not the same on every pass") != std::string::npos);
+        DOCTEST_CHECK(cloud.getVirtualMissCount() == 0);
+    }
+
+    DOCTEST_SUBCASE("a moving-platform scan needs timestamps") {
+        std::vector<double> traj_t = {0.0, 1.0};
+        std::vector<vec3> traj_pos = {make_vec3(0, 0, 5), make_vec3(3, 0, 5)}, traj_rpy = {make_vec3(0, 0, 0), make_vec3(0, 0, 0)};
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan(make_vec3(0, 0, 5), 20, 0.8f * float(M_PI), float(M_PI), 30, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, std::vector<std::string>());
+        cloud.addScanMoving(scan, traj_t, traj_pos, traj_rpy, make_vec3(0, 0, 0), make_vec3(0, 0, 0), 600.f, 0.0);
+        ChunkReturns rowcol;
+        rowcol.labels = {"row", "column"};
+        for (int i = 0; i < 50; i++) {
+            rowcol.add(make_vec3(float(i) * 0.1f, 0.f, 0.f), {double(i % 20), double(i % 30)});
+        }
+        DOCTEST_CHECK(error_of([&]() { static_cast<void>(cloud.gapfillMissesStreamed(0, sourceOf(rowcol))); }).find("moving-platform scan whose source supplies no 'timestamp'") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill - Reads Blocks of Fixed Size Whatever the Scan's Size") {
+    // The point of the streamed gap-fill: it never asks the source for more than one block, and keeps nothing per return
+    // between passes, so its memory is set by the block, the raster and the number of columns -- not by the number of
+    // returns. Checked on two scans, the second with nine times the returns of the first, at a selection limit far below
+    // either so that the medians over the scan are found by passes rather than by holding the values.
+    const size_t block = 2000, select_limit = 500;
+    size_t largest_request[2] = {0, 0}, returns_in_scan[2] = {0, 0}, passes[2] = {0, 0}, timestamp_only_calls[2] = {0, 0};
+    for (int size = 0; size < 2; size++) {
+        TimestampRaster raster;
+        raster.Ntheta = size == 0 ? 100 : 300;
+        raster.Nphi = size == 0 ? 120 : 360;
+        raster.line_period = double(raster.Ntheta + 17) * raster.period;
+        const ChunkReturns returns = timestampRasterReturns(raster, [](int row, int col) { return (row * 5 + col * 3) % 7 == 0 ? 0 : 1; });
+        returns_in_scan[size] = returns.count();
+        LiDARcloud cloud;
+        cloud.disableMessages();
+        ScanMetadata scan(raster.origin, raster.Ntheta, raster.thetaMin, raster.thetaMax, raster.Nphi, raster.phiMin, raster.phiMax, 0.f, 0.f, 0.f, 0.f, {});
+        cloud.addScan(scan);
+        LiDARTestHelper::setGapfillLimits(cloud, block, select_limit);
+        SourceUse use;
+        const size_t misses = cloud.gapfillMissesStreamed(0, sourceOf(returns, &use));
+        // One pulse in seven returned nothing, and the gap-fill found exactly those.
+        DOCTEST_CHECK(misses == size_t(raster.Ntheta) * size_t(raster.Nphi) - returns.count());
+        largest_request[size] = use.largest_request;
+        passes[size] = LiDARTestHelper::gapfillPasses(cloud);
+        timestamp_only_calls[size] = use.calls_without_positions;
+        DOCTEST_CHECK(LiDARTestHelper::gapfillMaxBlock(cloud) == block);
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(cloud) == 0);
+    }
+    DOCTEST_REQUIRE(returns_in_scan[1] > 8 * returns_in_scan[0]);
+    DOCTEST_CHECK(largest_request[0] == block);
+    DOCTEST_CHECK(largest_request[1] == block); // nine times the returns, the same block
+    // The scan is read many times -- more for the longer scan, whose pulse period is refined over longer baselines -- and
+    // the passes that refine the period ask for the timestamps alone.
+    DOCTEST_CHECK(passes[0] >= 15);
+    DOCTEST_CHECK(passes[1] > passes[0]);
+    DOCTEST_CHECK(passes[1] <= 40);
+    DOCTEST_CHECK(timestamp_only_calls[0] > 0);
+}
+
+DOCTEST_TEST_CASE("LiDAR Chunked Leaf Area - A Scan's Gap-Filled Misses Must Not Change Under an Inversion") {
+    // REGRESSION: adding or deleting hit points turns every scan's virtualized misses into stored points, which the
+    // chunked inversion does not read. Done between beginLeafArea() and the scan's chunks, it left the scan with no
+    // misses to trace: its transmitted beams vanished from the inversion, which finished without complaint and reported
+    // more leaf area than there is. The inversion now notices that the scan's misses are not the ones it began with.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    ChunkRaster raster;
+    raster.line_period = 61.0 * raster.period;
+    ChunkSceneOptions opt;
+    opt.stored_misses = false;
+    const ChunkReturns returns = makeChunkReturns(raster, opt);
+    auto error_of = [&](const std::function<void()> &call) -> std::string {
+        try {
+            call();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "";
+    };
+    auto new_cloud = [&](LiDARcloud &cloud) {
+        cloud.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        cloud.addScan(scan);
+        addChunkSceneGrid(cloud);
+        DOCTEST_REQUIRE(cloud.gapfillMissesStreamed(0, sourceOf(returns)) > 500);
+    };
+    const double one_point[3] = {30.0, 0.0, 0.0};
+
+    DOCTEST_SUBCASE("hit points added before the scan's chunks") {
+        LiDARcloud cloud;
+        new_cloud(cloud);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addHitPoints(0, 1, one_point, nullptr, {}, nullptr); // materializes the scan's misses
+        DOCTEST_REQUIRE(cloud.getVirtualMissCount(0) == 0);
+        const std::string message = error_of([&]() {
+            feedLeafAreaChunks(cloud, 0, returns, 400);
+            cloud.endLeafAreaScan(0);
+            cloud.finishLeafArea();
+        });
+        DOCTEST_CHECK_MESSAGE(message.find("gap-filled misses changed after beginLeafArea()") != std::string::npos, "got: " << message);
+    }
+
+    DOCTEST_SUBCASE("hit points added after the scan was closed, or a scan gap-filled again") {
+        LiDARcloud cloud;
+        new_cloud(cloud);
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        feedLeafAreaChunks(cloud, 0, returns, 400);
+        cloud.endLeafAreaScan(0);
+        cloud.finishLeafArea(); // an undisturbed inversion finishes
+        cloud.beginLeafArea(0.5f, 1, 0.05f);
+        cloud.addHitPoints(0, 1, one_point, nullptr, {}, nullptr);
+        DOCTEST_CHECK(error_of([&]() { cloud.endLeafAreaScan(0); }).find("gap-filled misses changed after beginLeafArea()") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill and Chunked Leaf Area - A Scan That Is Never Stored") {
+    // The whole large-scan workflow on a cloud that holds no hit point at any time: the scan is gap-filled from a source,
+    // its miss record is read out and attached to a second cloud (as a client that keeps the record with its session
+    // would), and the leaf area is inverted from chunks. The result must be what storing the scan, gap-filling it and
+    // inverting it gives.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    ChunkRaster raster;
+    raster.Ntheta = 90;
+    raster.Nphi = 130;
+    raster.thetaMin = 0.6f;
+    raster.thetaMax = 2.4f;
+    raster.phiMin = 0.6f;
+    raster.phiMax = 2.5f;
+    raster.line_period = 107.0 * raster.period;
+    ChunkSceneOptions opt;
+    opt.stored_misses = false;
+    opt.multi_return = true;
+    const ChunkReturns returns = makeChunkReturns(raster, opt); // generated in firing order: already sorted by time
+
+    LiDARcloud stored;
+    stored.disableMessages();
+    ScanMetadata scan_stored = raster.metadata();
+    stored.addScan(scan_stored);
+    returns.store(stored, 0);
+    addChunkSceneGrid(stored);
+    const size_t misses = stored.gapfillMissesCount(0, false, false);
+    DOCTEST_REQUIRE(misses > 2000);
+    stored.calculateLeafArea(&context, 0.5f, 1, 0.05f);
+    const LeafAreaResults reference = readLeafAreaResults(stored);
+
+    LiDARcloud filler;
+    filler.disableMessages();
+    ScanMetadata scan_filler = raster.metadata();
+    filler.addScan(scan_filler);
+    LiDARTestHelper::setGapfillLimits(filler, 1500, 200);
+    DOCTEST_CHECK(filler.gapfillMissesStreamed(0, sourceOf(returns)) == misses);
+    const LiDARcloud::VirtualMissData record = filler.getVirtualMisses(0);
+
+    LiDARcloud lean;
+    lean.disableMessages();
+    ScanMetadata scan_lean = raster.metadata();
+    lean.addScan(scan_lean);
+    addChunkSceneGrid(lean);
+    lean.setVirtualMisses(0, record);
+    LiDARTestHelper::setLeafAreaSliceLimit(lean, 500);
+    lean.beginLeafArea(0.5f, 1, 0.05f);
+    feedLeafAreaChunks(lean, 0, returns, 350);
+    lean.endLeafAreaScan(0);
+    lean.finishLeafArea();
+    const size_t with_leaves = checkLeafAreaResultsMatch(reference, readLeafAreaResults(lean), "never stored");
+    DOCTEST_CHECK(with_leaves >= 40);
+    DOCTEST_CHECK(LiDARTestHelper::storedHitCount(filler) == 0);
+    DOCTEST_CHECK(LiDARTestHelper::storedHitCount(lean) == 0);
 }
