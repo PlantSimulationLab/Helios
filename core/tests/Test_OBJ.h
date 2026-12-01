@@ -1961,3 +1961,56 @@ TEST_CASE("OBJ materials carry normal and bump maps") {
 
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("OBJ loadOBJ records 'o' and 'g' names as object_label per face") {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "helios_test_obj_groups";
+    std::filesystem::create_directories(dir);
+
+    // All vertices are written first and shared between groups, the layout most 'g'-writing exporters produce.
+    auto writeModel = [&](const std::string &name, const std::string &faces) {
+        std::ofstream obj((dir / (name + ".obj")).string());
+        obj << "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n" << faces;
+        return (dir / (name + ".obj")).string();
+    };
+    auto label = [](Context &ctx, uint UUID) {
+        std::string value;
+        if (ctx.doesPrimitiveDataExist(UUID, "object_label")) {
+            ctx.getPrimitiveData(UUID, "object_label", value);
+        }
+        return value;
+    };
+
+    SUBCASE("g names label faces when there is no o") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("g_only", "g left\nf 1 2 3\ng right\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "left");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "right");
+    }
+
+    SUBCASE("o names written after shared vertices label faces") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("o_after_v", "o A\nf 1 2 3\no B\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "A");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "B");
+    }
+
+    SUBCASE("o takes precedence over g") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("o_and_g", "o tree\ng bark\nf 1 2 3\ng leaf\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "tree");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "tree");
+    }
+
+    SUBCASE("no o or g leaves object_label unset") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("ungrouped", "f 1 2 3\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(!ctx.doesPrimitiveDataExist(UUIDs.at(0), "object_label"));
+        DOCTEST_CHECK(!ctx.doesPrimitiveDataExist(UUIDs.at(1), "object_label"));
+    }
+
+    std::filesystem::remove_all(dir);
+}

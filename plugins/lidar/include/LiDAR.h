@@ -739,14 +739,15 @@ public:
         uint64_t standins_ignored = 0; //!< Stand-in misses left out of the counts because the inference covered them
     };
 
-    //! A scan's returns held outside the point cloud, read by \ref gapfillMissesStreamed() through a callback
+    //! A scan's returns held outside the point cloud, read by \ref gapfillMissesStreamed() and \ref triangulateHitPointsStreamed() through a callback
     /** \c read is asked for the returns in a range of positions, and must write the position of each into \p xyz (x,y,z per
         return) and one value per label into \p values (row-major, the labels in the order of \c labels), leaving NaN for a
         value a return does not carry. \p xyz is null on the passes that need only the values. The same range may be asked
         for any number of times and must give the same returns each time. */
     struct ScanReturnSource {
         size_t count = 0; //!< Number of returns in the scan
-        std::vector<std::string> labels; //!< Values supplied per return: "timestamp", or "row" and "column", or both; "origin_x", "origin_y", "origin_z" for a moving-platform scan. Other labels are ignored.
+        std::vector<std::string> labels; //!< Values supplied per return. Gap-filling reads "timestamp", or "row" and "column", or both, and "origin_x", "origin_y", "origin_z" for a moving-platform scan. Triangulation reads "target_index",
+                                         //!< "target_count", "timestamp" and "is_miss", and the scalar field of a filter. Other labels are ignored.
         std::function<void(size_t first, size_t n, double *xyz, double *values)> read; //!< Supply returns [first, first+n)
     };
 
@@ -889,6 +890,8 @@ private:
         void swapAndPop(size_t i);
         //! Remove rows [first, first+count) preserving the order of the rest (mirrors deleteHitPoints).
         void eraseRange(size_t first, size_t count);
+        //! Give back the storage of a column that has no rows left; the column keeps its label and type.
+        void releaseStorage();
         //! Bytes of value storage per row for a column of the given type.
         static size_t valueBytes(HitDataType t) {
             return t == HitDataType::FLOAT64 ? sizeof(double) : 4;
@@ -1245,6 +1248,7 @@ private:
     // inversion is bit-identical). Consumers that need the mesh itself throw while triangles_streamed is set.
     std::function<void(uint, const std::vector<Triangulation> &)> triangulation_sink;
     bool triangles_streamed = false; //!< True once a run has streamed its triangles to the sink (cleared by clearTriangulation)
+    bool triangles_from_sources = false; //!< True when the sums are those of \ref triangulateHitPointsStreamed(), which never retains the mesh (cleared by clearTriangulation)
     std::vector<float> gtheta_stream_num; //!< Per cell: sum of |n.r| * area * |sin(theta)| over streamed triangles
     std::vector<float> gtheta_stream_den; //!< Per cell: sum of |sin(theta)| * area
     std::vector<uint> gtheta_stream_count; //!< Per cell: streamed triangles counted
@@ -1273,31 +1277,89 @@ private:
     std::size_t triangulation_dropped_aspect;
     std::size_t triangulation_dropped_degenerate;
 
-    //! Triangulate a single scan's hit points (the per-scan "second pass" shared by both \ref triangulateHitPoints
-    //! overloads). Gathers scan \p s's hits into (zenith,azimuth) points, de-duplicates, runs the Delaunay
-    //! tessellation, applies the edge-length/aspect/separation filters, and appends the surviving triangles to
-    //! \ref triangles while accumulating the triangulation_* diagnostics counters.
-    /**
-     * \param[in] s Scan index to triangulate.
+    // ---- Triangulation shared by the stored and the source-fed forms ----
+    // A run takes each scan's points from a provider (the stored hit points, or a ScanReturnSource per scan) and puts
+    // them through the same per-scan code, so the two forms give the same mesh from the same returns. The providers
+    // and the point lists they fill are defined in LiDAR.cpp.
+    struct StoredTriangulationPoints;
+    struct SourceTriangulationPoints;
+    struct StoredTriangulationScans;
+    struct SourceTriangulationScans;
+
+    //! Run a triangulation over every scan of \p source (see \ref triangulateHitPoints() and \ref triangulateHitPointsStreamed())
+    /** Checks the memory each scan's tessellation needs before changing anything, runs the multi-return calibration
+        pass when the data is multi-return, then builds the mesh a scan at a time.
+     * \param[in] source Provider of each scan's points.
      * \param[in] Lmax Maximum triangle edge length; longer triangles are dropped.
      * \param[in] max_aspect_ratio Maximum triangle aspect ratio; more elongated triangles are dropped.
-     * \param[in] use_adaptive_threshold True for multi-return data, enabling the separation-ratio filter and
-     *            (when \p scalar_field is nullptr) the first-return auto-filter during gather.
-     * \param[in] adaptive_sep_threshold Separation-ratio threshold from the multi-return first pass.
-     * \param[in] scalar_field Named hit-data field for the filtered overload's gather-time gate, or nullptr for the
-     *            two-argument overload (which instead auto-filters first returns when \p use_adaptive_threshold).
-     * \param[in] threshold Comparison value for the scalar-field gate (ignored when \p scalar_field is nullptr).
-     * \param[in] comparator Comparison operator ("<", ">", "=") for the scalar-field gate (ignored when nullptr).
-     * \param[in,out] Ntriangles Running count of kept triangles across all scans in the current run; incremented for
-     *            each triangle appended to \ref triangles (used only for the end-of-run summary print).
-     * \return false if the run was cancelled via \ref cancel_flag (the caller must discard the mesh and return);
-     *         true otherwise, including scans that were skipped because they contained no triangulable points.
+     * \param[in] caller Name of the public method, for error messages.
      */
-    bool triangulateScanSecondPass(uint s, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, const char *scalar_field, float threshold, const char *comparator, int &Ntriangles);
+    template<class Scans>
+    void triangulateScans(Scans &source, float Lmax, float max_aspect_ratio, const char *caller);
 
-    //! Gather one scan's in-grid stored returns as (zenith, azimuth) points for the multi-return calibration pass of
-    //! \ref triangulateHitPoints(). \p hit_indices receives the global hit index of each point.
-    void gatherFirstReturnsForTriangulation(uint s, bool skip_non_first_returns, std::vector<Shx> &pts, std::vector<int> &hit_indices) const;
+    //! Add to \p ratios the separation ratio of every candidate triangle of one scan that the edge-length filter keeps
+    /** The multi-return calibration pass for one scan: \p pts are its gathered points as (zenith, azimuth) and
+        \p points gives what else is needed of each. Both are consumed. */
+    template<class Points>
+    void collectSeparationRatios(uint s, std::vector<Shx> &pts, Points &points, float Lmax, std::vector<float> &ratios, const char *caller);
+
+    //! Raise an error if a gathered point of scan \p s has no (zenith, azimuth): a return at the scan origin, or one whose position is not a number
+    template<class Points>
+    void requireTriangulableDirections(uint s, const std::vector<Shx> &pts, const Points &points, const char *caller) const;
+
+    //! Run the Delaunay tessellation of scan \p s's points, raising an error if it fails
+    /** \p pts is consumed. \return 1 on success, 0 if there are fewer than three points to triangulate. */
+    int tessellateScan(uint s, std::vector<Shx> &pts, std::vector<Triad> &triads, const char *caller);
+
+    //! Triangulate one scan's gathered points and keep the triangles that pass the filters
+    /**
+     * \param[in] s Scan index.
+     * \param[in,out] pts The scan's gathered points as (zenith, azimuth); consumed.
+     * \param[in,out] points Position, beam direction, voxel and identity of each gathered point; consumed.
+     * \param[in] Lmax Maximum triangle edge length; longer triangles are dropped.
+     * \param[in] max_aspect_ratio Maximum triangle aspect ratio; more elongated triangles are dropped.
+     * \param[in] use_adaptive_threshold True for multi-return data, enabling the separation-ratio filter.
+     * \param[in] adaptive_sep_threshold Separation-ratio threshold from the calibration pass.
+     * \param[in] sums_only True to keep only the per-voxel leaf-angle sums: the scan's triangles are then held only
+     *            if a sink is set to take them. False to retain the mesh, or hand it to the sink, as
+     *            \ref triangulateHitPoints() does.
+     * \param[in,out] Ntriangles Running count of kept triangles across the scans of the run.
+     * \param[in] caller Name of the public method, for error messages.
+     * \return false if the run was cancelled via \ref cancel_flag (the triangulation has been cleared);
+     *         true otherwise, including scans that were skipped because they had fewer than three points to triangulate.
+     */
+    template<class Points>
+    bool triangulateGatheredScan(uint s, std::vector<Shx> &pts, Points &points, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, bool sums_only, int &Ntriangles, const char *caller);
+
+    //! Both \ref triangulateHitPoints() overloads; \p scalar_field is nullptr for the two-argument one
+    void triangulateStoredHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Both \ref triangulateHitPointsStreamed() overloads; \p scalar_field is nullptr for the unfiltered one
+    void triangulateSourceReturns(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Add one triangle to the per-cell G(theta) sums, as \ref computeGtheta() forms them from a retained mesh
+    void addTriangleToGthetaSums(const Triangulation &tri);
+
+    //! Whether a scan's triangulated returns straddle the 0 / 2 pi azimuth seam
+    /** A scan is triangulated in the (zenith, azimuth) plane, which is cut along azimuth 0. When more than 40% of the
+        returns lie in the first or the last quarter turn they are taken to span that cut.
+     * \param[in] count Number of returns.
+     * \param[in] azimuth_of Azimuth of return i, in [0, 2 pi).
+     */
+    static bool azimuthsSpanSeam(size_t count, const std::function<float(size_t)> &azimuth_of);
+
+    //! Move a scan's azimuths half a turn when its points straddle the 0 / 2 pi seam, so that the seam falls outside them
+    /** \return True if the azimuths were shifted (see \ref azimuthsSpanSeam()). */
+    static bool shiftAzimuthsOffSeam(std::vector<Shx> &pts);
+
+    //! Limit on the memory a triangulation may need (see \ref setMaxTriangulationMemory); 0 disables the check
+    size_t max_triangulation_memory = defaultMaxTriangulationMemory();
+
+    //! The default of \ref max_triangulation_memory: four fifths of the machine's physical memory, or 0 if it is not known
+    static size_t defaultMaxTriangulationMemory();
+
+    //! Returns \ref triangulateHitPointsStreamed() asks a source for at a time
+    size_t triangulation_block_size = 1u << 18;
 
     //! Return the index of the grid cell containing point \p p, or -1 if \p p lies outside every
     //! cell. Uses the same axis-aligned containment test (with inverse rotation for rotated cells)
@@ -1611,6 +1673,25 @@ private:
     /** \return A \ref VoxelLattice with \p valid set appropriately. When valid, the DDA fast path in
         \ref calculateLeafArea_inner() is used; otherwise the brute-force fallback is used. */
     VoxelLattice detectVoxelLattice() const;
+
+    //! Finds the grid cell that contains a point, as \ref calculateHitGridCell() assigns it
+    /** Holds the voxel geometry in flat arrays so that locating a point costs no lookups: arithmetically on a
+        regular lattice, otherwise by testing the cells in index order. Built once for a pass over many points
+        (see \ref buildGridCellLocator()); it is a snapshot of the grid at that moment. */
+    struct GridCellLocator {
+        std::vector<helios::vec3> cell_min, cell_max, cell_anchor; //!< Per cell: bounds in its un-rotated frame and its rotation pivot
+        std::vector<float> cell_rotation; //!< Per cell: azimuthal rotation about z [rad]
+        std::vector<bool> cell_rotated; //!< Per cell: whether that rotation is non-zero
+        helios::vec3 grid_lo, grid_hi; //!< Box outside which a point is in no cell
+        VoxelLattice lattice; //!< The grid as a regular lattice, when it is one
+        bool lattice_rotated = false; //!< Whether the lattice is rotated about z
+
+        //! Index of the cell containing \p point (the lowest index if it lies on a shared face), or -1 if none does
+        int locate(const helios::vec3 &point) const;
+    };
+
+    //! Build a \ref GridCellLocator for the current grid
+    GridCellLocator buildGridCellLocator() const;
 
     //! Whether a scan's target_index values count from 0 or from 1
     /** Decided over the scan's real (non-miss) returns: 0 if any of them has target_index 0, otherwise 1 (every LAS/LAZ
@@ -2469,6 +2550,10 @@ public:
         cloud -- the drain step of a streaming \ref syntheticScan(), see \ref setSyntheticScanHitSink() --
         costs O(count) and leaves earlier indices unchanged. Gap-filled misses held in virtualized form are
         materialized first, as for \ref deleteHitPoint().
+
+        The storage of the deleted points is kept for the points added next, except when the call leaves the
+        cloud empty: then the storage of the points and of their scalar data is released (the scalar-data
+        columns themselves remain, with their types).
      * \param[in] first Index of the first hit to delete
      * \param[in] count Number of hits to delete
      */
@@ -3349,8 +3434,11 @@ public:
     /**
      * \param[in] Lmax Maximum allowable length of triangle sides.
      * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \note A return inside the grid that lies at its scan's origin, or whose position is not a number, has no direction from the scanner and raises an error, as does a scan whose Delaunay tessellation fails. A scan with fewer than three
+     * returns inside the grid contributes no triangles.
      * \note This call honors the cancellation flag registered via \ref setCancelFlag(): if the flag becomes non-zero (set from another thread) the triangulation aborts, discards any partial mesh, and returns an empty triangulation
-     * (\ref getTriangleCount() == 0) rather than running to completion.
+     * (\ref getTriangleCount() == 0) rather than running to completion. The point cloud is then not triangulated: a leaf-area inversion that takes G(theta) from the
+     * triangulation raises an error until a triangulation has run to completion.
      */
     void triangulateHitPoints(float Lmax, float max_aspect_ratio);
 
@@ -3360,15 +3448,16 @@ public:
      * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
      * \param[in] scalar_field Name of a scalar field defined in the ASCII point cloud data (e.g., "deviation")
      * \param[in] threshold Value for filter threshold
-     * \param[in] comparator Points will not be used in triangulation if "scalar (comparator) threshold", where (comparator) is one of ">", "<", or "="
+     * \param[in] comparator Points will not be used in triangulation if "scalar (comparator) threshold", where (comparator) is one of ">", "<", or "=". Any other comparator raises an error.
      * \note As an example, imagine we wanted to remove all hit points where the deviation is greater than 15 for the purposes of the triangulation. In this case we would call triangulateHitPoints(Lmax, max_aspect_ratio, "deviation", 15, ">" );
      * \note This call honors the cancellation flag registered via \ref setCancelFlag(): if the flag becomes non-zero (set from another thread) the triangulation aborts, discards any partial mesh, and returns an empty triangulation
-     * (\ref getTriangleCount() == 0) rather than running to completion.
+     * (\ref getTriangleCount() == 0) rather than running to completion. The point cloud is then not triangulated: a leaf-area inversion that takes G(theta) from the
+     * triangulation raises an error until a triangulation has run to completion.
      */
     void triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
 
     //! Stream each scan's triangles to a callback instead of retaining the mesh in memory
-    /** A 30-million-return scan triangulates to tens of millions of triangles, each 64 bytes, which the cloud
+    /** A 30-million-return scan triangulates to tens of millions of triangles, each 72 bytes, which the cloud
         would otherwise hold until it is destroyed. With a sink set, \ref triangulateHitPoints() calls it once
         per scan with that scan's finished triangles (after every filter, in the order they would have been
         stored) and then releases them, keeping only the per-voxel leaf-angle sums the leaf-area inversion needs,
@@ -3382,6 +3471,85 @@ public:
      * \param[in] sink Callback receiving (scanID, triangles) once per scan; pass an empty std::function to clear it
      */
     void setTriangulationSink(std::function<void(uint scanID, const std::vector<Triangulation> &triangles)> sink);
+
+    //! Triangulate scans whose returns are read through callbacks instead of being stored in the point cloud
+    /** Gives each voxel the leaf-angle sums \ref triangulateHitPoints() gives it, from which
+        \ref beginLeafArea() and \ref calculateLeafArea() get G(theta), without a single hit point being stored.
+        Each scan's returns are read from its \ref ScanReturnSource in blocks, and only what the triangulation needs
+        of the returns inside the grid is kept while that scan is triangulated (see
+        \ref estimateTriangulationMemory()). The mesh is not retained: set a callback with
+        \ref setTriangulationSink() to receive each scan's triangles.
+
+        The result is that of \ref triangulateHitPoints() on a point cloud that stores every return of every scan
+        in the order its source supplies them: the same triangles, kept by the same filters, and the same sums to
+        the last bit. In particular the decisions that depend on a whole scan or on every scan are made from all of
+        their returns, inside the grid or not: whether the data is multi-return (any \c target_count above 1),
+        whether a scan numbers a pulse's returns from 0 or 1, and the multi-return separation threshold.
+
+        A source supplies each return's position and, for multi-return data, its \c "target_index",
+        \c "target_count" and \c "timestamp"; \c "is_miss" if the source includes misses. Each source is read up
+        to three times (once to make the decisions above, once more for multi-return data, and once to build the
+        mesh), always with positions. Every scan is triangulated in one call because the multi-return decisions are
+        shared between scans.
+
+        An error is raised, and the previous triangulation left as it was, if the point cloud has hit points
+        stored, has no grid, or has a moving-platform scan; if a source lists \c "origin_x", \c "origin_y" or
+        \c "origin_z"; or if a scan's triangulation would need more memory than
+        \ref setMaxTriangulationMemory() allows.
+     * \param[in] sources One source per scan, in scan order. A scan with no returns takes a source whose \c count is 0.
+     * \param[in] Lmax Maximum allowable length of triangle sides.
+     * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \note This call honors the cancellation flag registered via \ref setCancelFlag(), as \ref triangulateHitPoints() does: a cancelled run returns with no triangulation.
+     * \note With a sink set, each triangle's \c ID0, \c ID1 and \c ID2 are the positions of its vertices in the scan's source.
+     */
+    void triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio);
+
+    //! Triangulate scans read through callbacks, leaving out returns by a comparison on scalar data
+    /** The form of \ref triangulateHitPointsStreamed() that corresponds to the filtered overload of
+        \ref triangulateHitPoints(): a return is not triangulated if "scalar (comparator) threshold". The source
+        supplies the scalar as one of its labels; a return whose value is NaN is kept, as is every return when the
+        source does not list the label.
+     * \param[in] sources One source per scan, in scan order. A scan with no returns takes a source whose \c count is 0.
+     * \param[in] Lmax Maximum allowable length of triangle sides.
+     * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \param[in] scalar_field Label of the scalar the sources supply (e.g., "deviation")
+     * \param[in] threshold Value for filter threshold
+     * \param[in] comparator One of ">", "<", or "="; any other raises an error
+     */
+    void triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Estimate the memory triangulating one scan needs, in bytes
+    /** The Delaunay tessellation of a scan needs all of the scan's triangulated returns at once, and its working
+        memory is several times what the returns themselves occupy. This is the peak for a scan of \p point_count
+        triangulated returns, on top of the hit points the cloud stores (see \ref estimateHitPointMemory()). The
+        triangulated returns are those inside the grid: the first return of each pulse for multi-return data, or the
+        returns a scalar-field filter keeps.
+     * \param[in] point_count Number of returns of the scan that are triangulated.
+     * \param[in] triangles_held True if the scan's triangles are held while it is triangulated, which
+     *            \ref triangulateHitPoints() always does and \ref triangulateHitPointsStreamed() does only when a
+     *            sink is set (see \ref setTriangulationSink()).
+     * \return Approximate bytes
+     */
+    [[nodiscard]] size_t estimateTriangulationMemory(size_t point_count, bool triangles_held) const;
+
+    //! Limit the memory a triangulation may need before it is refused with an error
+    /** Before triangulating, \ref triangulateHitPoints() and \ref triangulateHitPointsStreamed() add up what each
+        scan will need -- the stored hit points, the triangles retained from earlier scans, and the scan's own
+        tessellation (\ref estimateTriangulationMemory()) -- and raise an error naming the scan and the amounts if
+        that exceeds this limit, leaving the triangulation the point cloud already held as it was. Without the check a triangulation too large
+        for the machine does not fail cleanly: the allocation succeeds and the process is later swapped out or
+        killed.
+
+        The default is four fifths of the machine's physical memory. The check is a prediction from the number of
+        returns; it does not see what other processes are using, nor a memory limit placed on the process (a
+        container's, for example), which is lower than the machine's memory and should be set here by hand.
+     * \param[in] max_bytes Limit in bytes, or 0 to disable the check
+     */
+    void setMaxTriangulationMemory(size_t max_bytes);
+
+    //! Current limit on the memory a triangulation may need (see \ref setMaxTriangulationMemory()); 0 if there is none
+    /** 0 is also the default on a machine whose operating system does not report its physical memory. */
+    [[nodiscard]] size_t getMaxTriangulationMemory() const;
 
     //! Replace the internal triangulation with an externally-supplied world-space mesh
     /**

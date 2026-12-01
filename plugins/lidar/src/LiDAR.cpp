@@ -17,6 +17,7 @@
 */
 
 #include "LiDAR.h"
+#include "SystemMemory.h"
 
 #include <limits> // numeric_limits, for the ray/slab intersection bounds
 #include <random> // per-beam range-noise RNG in the parallelized syntheticScan post-processing
@@ -201,6 +202,17 @@ namespace {
     //! iteration-count guard so the read happens only every ~128k iterations.
     inline bool triangulationCancelled(volatile int *cancel_flag) {
         return cancel_flag != nullptr && *cancel_flag != 0;
+    }
+
+    //! Keep a triangulation's hit indices in step with its points after de_duplicate() has removed some of them.
+    /** The Delaunay step returns positions in the de-duplicated point array, so the array that maps a position to
+        a hit point must lose the same entries. Each remaining point's id is its position before the removal, and
+        the points keep their order, so the entries can be moved down in place. */
+    inline void keepIndicesOfRemainingPoints(const std::vector<Shx> &pts, std::vector<int> &hit_indices) {
+        for (size_t i = 0; i < pts.size(); i++) {
+            hit_indices[i] = hit_indices[size_t(pts[i].id)];
+        }
+        hit_indices.resize(pts.size());
     }
 } // namespace
 
@@ -1177,6 +1189,16 @@ void LiDARcloud::HitDataColumn::eraseRange(size_t first, size_t count) {
     resize(n - count);
 }
 
+void LiDARcloud::HitDataColumn::releaseStorage() {
+    if (length != 0) {
+        helios_runtime_error("ERROR (LiDARcloud::HitDataColumn::releaseStorage): the column still holds " + std::to_string(length) + " rows.");
+    }
+    std::vector<double>().swap(f64);
+    std::vector<float>().swap(f32);
+    std::vector<int32_t>().swap(i32);
+    std::vector<uint64_t>().swap(present);
+}
+
 HitDataType LiDARcloud::defaultHitDataType(const std::string &label) {
     // The starting type of an implicitly created column, for the standard labels the plug-in itself produces. It is
     // only a starting point: such a column widens to double on the first value it does not hold exactly (see
@@ -1553,6 +1575,14 @@ void LiDARcloud::deleteHitPoints(size_t first, size_t count) {
     hits.erase(hits.begin() + std::ptrdiff_t(first), hits.begin() + std::ptrdiff_t(first + count));
     for (size_t sl = 0; sl < hit_data_columns.size(); sl++) {
         hit_data_columns[sl].eraseRange(first, count);
+    }
+    if (hits.empty()) {
+        // An erase keeps a vector's storage. A cloud that has been emptied -- one that held a scan's returns only to
+        // triangulate them, say -- gives it back, so what follows does not carry the memory of points that are gone.
+        std::vector<HitPoint>().swap(hits);
+        for (HitDataColumn &column: hit_data_columns) {
+            column.releaseStorage();
+        }
     }
     invalidateScanIndex();
 }
@@ -2324,12 +2354,18 @@ Triangulation LiDARcloud::getTriangle(uint index) const {
 void LiDARcloud::clearTriangulation() {
     triangles.clear();
     triangles_streamed = false;
+    triangles_from_sources = false;
     gtheta_stream_num.clear();
     gtheta_stream_den.clear();
     gtheta_stream_count.clear();
 }
 
 void LiDARcloud::requireRetainedTriangles(const char *caller) const {
+    if (triangles_from_sources) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) +
+                             "): the triangulation was made by triangulateHitPointsStreamed(), which keeps the per-voxel leaf-angle sums and not the mesh. Set a callback with setTriangulationSink() to receive the triangles as they are formed, or "
+                             "store the returns in the point cloud and call triangulateHitPoints() to keep the mesh.");
+    }
     if (triangles_streamed) {
         helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) +
                              "): the triangulation was streamed to the callback set by setTriangulationSink() and is not retained in the point cloud. Clear the sink and triangulate again to keep the mesh.");
@@ -6417,133 +6453,576 @@ std::string LiDARcloud::roundedTimestampRemedy(uint scanID, bool has_target_inde
     return remedy;
 }
 
-void LiDARcloud::gatherFirstReturnsForTriangulation(uint s, bool skip_non_first_returns, std::vector<Shx> &pts, std::vector<int> &hit_indices) const {
-    // The gather used by the multi-return calibration pass of both triangulateHitPoints overloads: this
-    // scan's stored returns that lie inside a grid cell, projected into (zenith, azimuth) from the scan
-    // origin. Located through the per-scan index and read directly from the hit, with the target_index
-    // slot resolved once, so the cost is O(hits in this scan) with no per-hit string lookups.
-    ensureScanIndex();
-    const size_t Nreal_s = scanRealHitCount(s);
-    const int slot_tindex = getHitDataColumnIndex("target_index");
-    const int min_tindex = (skip_non_first_returns && slot_tindex >= 0) ? scanTargetIndexBase(s) : 0;
-    const helios::vec3 scan_origin = getScanOrigin(s);
-    pts.clear();
-    hit_indices.clear();
-    for (size_t local = 0; local < Nreal_s; local++) {
-        const uint r = scanRealHitIndex(s, local);
-        const HitPoint &hit = hits[r];
-        if (hit.gridcell < 0) {
-            continue;
+namespace {
+
+    //! Largest ratio of an edge's length to the angle between its two beams, over a triangle's three edges
+    /** Returns of one surface are about as far apart as their beams; an edge that joins two surfaces is much longer
+        than that. \p L0, \p L1 and \p L2 are the lengths of edges 0-1, 0-2 and 1-2. */
+    float maxSeparationRatio(float L0, float L1, float L2, const helios::SphericalCoord &raydir0, const helios::SphericalCoord &raydir1, const helios::SphericalCoord &raydir2) {
+        float ang01 = sqrt(pow(raydir0.zenith - raydir1.zenith, 2) + pow(raydir0.azimuth - raydir1.azimuth, 2));
+        float ang02 = sqrt(pow(raydir0.zenith - raydir2.zenith, 2) + pow(raydir0.azimuth - raydir2.azimuth, 2));
+        float ang12 = sqrt(pow(raydir1.zenith - raydir2.zenith, 2) + pow(raydir1.azimuth - raydir2.azimuth, 2));
+
+        float ratio01 = L0 / (ang01 + 1e-6);
+        float ratio02 = L1 / (ang02 + 1e-6);
+        float ratio12 = L2 / (ang12 + 1e-6);
+        return max(max(ratio01, ratio02), ratio12);
+    }
+
+    //! Refuse a filtered triangulation whose field or comparator is missing, or whose comparator is not one of the three
+    /** A comparator the filter does not know used to leave every return in, as if no filter had been asked for. */
+    void requireTriangulationFilter(const char *caller, const char *scalar_field, const char *comparator) {
+        if (scalar_field == nullptr || comparator == nullptr) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the scalar field and the comparator of the filtered overload must not be null.");
         }
-        if (skip_non_first_returns && slot_tindex >= 0 && hit_data_columns[size_t(slot_tindex)].isPresent(r) && hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
-            continue; // Skip non-first returns
+        if (strcmp(comparator, "<") != 0 && strcmp(comparator, ">") != 0 && strcmp(comparator, "=") != 0) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the comparator '" + std::string(comparator) + "' is not one of '<', '>' and '='. A return is left out of the triangulation when its '" + std::string(scalar_field) +
+                                 "' is less than, greater than or equal to the threshold.");
         }
-        const helios::SphericalCoord direction = cart2sphere(hit.position - scan_origin);
-        Shx pt;
-        pt.id = int(pts.size());
-        pt.r = direction.zenith;
-        pt.c = direction.azimuth;
-        pts.push_back(pt);
-        hit_indices.push_back(int(r));
+    }
+
+    //! Whether a return is left out of a triangulation by the scalar-field filter of the filtered overloads
+    bool excludedByScalarFilter(double value, float threshold, const char *comparator) {
+        if (strcmp(comparator, "<") == 0) {
+            return value < threshold;
+        }
+        if (strcmp(comparator, ">") == 0) {
+            return value > threshold;
+        }
+        if (strcmp(comparator, "=") == 0) {
+            return value == threshold;
+        }
+        return false;
+    }
+
+    //! Bytes a scan's Delaunay tessellation needs at its peak for each point it triangulates
+    /** Measured as the heap in use while triangulating scans of 3 to 20 million points, synthetic and real: what is
+        kept of each point, the tessellation's own arrays, and the copy of its triangles handed back. A real scan's
+        uneven point density costs somewhat more than an even raster, and the value covers it. */
+    const size_t TRIANGULATION_BYTES_PER_POINT = 190;
+
+    //! Bytes still held for each point once the tessellation's arrays are released, while its triangles are filtered
+    const size_t TRIANGULATION_BYTES_PER_POINT_AFTER = 48;
+
+    //! Candidate triangles a tessellation forms for each point (twice the points, less the hull)
+    const size_t TRIANGULATION_TRIANGLES_PER_POINT = 2;
+
+} // namespace
+
+// The returns of one scan that a triangulation pass works on, read where they are stored. The tessellation is of the
+// returns' (zenith, azimuth) from the scan origin; everything else about a return -- its position, its beam direction,
+// its voxel -- is looked up by its place in the gathered list.
+struct LiDARcloud::StoredTriangulationPoints {
+    const LiDARcloud *cloud = nullptr;
+    std::vector<int> hit; //!< Index in the cloud of each gathered return
+
+    helios::vec3 xyz(int i) const {
+        return cloud->getHitXYZ(uint(hit.at(size_t(i))));
+    }
+    helios::SphericalCoord raydir(int i) const {
+        return cloud->getHitRaydir(uint(hit.at(size_t(i))));
+    }
+    int gridcell(int i) const {
+        return cloud->getHitGridCell(uint(hit.at(size_t(i))));
+    }
+    helios::RGBcolor color(int i) const {
+        return cloud->hits.at(size_t(hit.at(size_t(i)))).color;
+    }
+    int id(int i) const {
+        return hit.at(size_t(i));
+    }
+    //! How an error message names gathered point \p i
+    std::string describe(int i) const {
+        return "hit point " + std::to_string(id(i));
+    }
+    //! Drop the entries of the points de_duplicate() removed from \p pts
+    void keepRemaining(const std::vector<Shx> &pts) {
+        keepIndicesOfRemainingPoints(pts, hit);
+    }
+};
+
+// The same, for returns read from a ScanReturnSource: only what the triangulation needs of each in-grid return is kept.
+struct LiDARcloud::SourceTriangulationPoints {
+    helios::vec3 origin; //!< Scan origin
+    std::vector<helios::vec3> position; //!< Position of each gathered return, narrowed to float as a stored hit's is
+    std::vector<int> cell; //!< Grid cell of each gathered return
+    std::vector<int> ordinal; //!< Position of each gathered return in its scan's source
+
+    helios::vec3 xyz(int i) const {
+        return position.at(size_t(i));
+    }
+    helios::SphericalCoord raydir(int i) const {
+        return cart2sphere(position.at(size_t(i)) - origin);
+    }
+    int gridcell(int i) const {
+        return cell.at(size_t(i));
+    }
+    helios::RGBcolor color(int) const {
+        return helios::RGB::red; // the color addHitPoints() gives a stored return
+    }
+    int id(int i) const {
+        return ordinal.at(size_t(i));
+    }
+    //! How an error message names gathered point \p i
+    std::string describe(int i) const {
+        return "return " + std::to_string(id(i)) + " of the source";
+    }
+    void keepRemaining(const std::vector<Shx> &pts) {
+        for (size_t i = 0; i < pts.size(); i++) {
+            const size_t from = size_t(pts[i].id);
+            position[i] = position[from];
+            cell[i] = cell[from];
+            ordinal[i] = ordinal[from];
+        }
+        position.resize(pts.size());
+        cell.resize(pts.size());
+        ordinal.resize(pts.size());
+    }
+};
+
+// Where a triangulation run gets each scan's points from. A run asks three things of it: whether the data is
+// multi-return, how many points a pass over a scan will triangulate (for the memory check, before anything is
+// changed), and the points themselves. Pass 1 is the multi-return calibration pass; pass 2 builds the mesh.
+struct LiDARcloud::StoredTriangulationScans {
+    typedef StoredTriangulationPoints Points;
+
+    LiDARcloud &cloud;
+    const char *scalar_field; //!< Field of the filtered overload, or nullptr for the two-argument overload
+    float threshold;
+    const char *comparator;
+    bool multi_return = false;
+
+    static const bool from_sources = false;
+
+    StoredTriangulationScans(LiDARcloud &cloud, const char *scalar_field, float threshold, const char *comparator) : cloud(cloud), scalar_field(scalar_field), threshold(threshold), comparator(comparator) {
+        multi_return = cloud.isMultiReturnData();
+    }
+
+    //! Visit, in stored order, the returns of scan \p s that pass \p pass triangulates. \return False if cancelled.
+    template<class Visit>
+    bool forEachGathered(uint s, int pass, bool poll_cancel, bool warn, size_t &filtered_out, Visit visit) const {
+        // Only this scan's STORED returns, through the per-scan index (a virtualized miss sits at LIDAR_MISS_DISTANCE,
+        // outside every voxel, so it can never qualify). The label slots are resolved once here rather than by a
+        // string lookup per hit, and the hit's fields are read directly.
+        //
+        // The two-argument overload keeps the first return of each pulse when the data is multi-return, in both
+        // passes. The filtered overload applies its scalar-field comparison instead, and only when it builds the
+        // mesh: its calibration pass works on every in-grid return.
+        const bool first_returns_only = (scalar_field == nullptr) && multi_return;
+        const bool use_scalar_filter = (scalar_field != nullptr) && pass == 2;
+        cloud.ensureScanIndex();
+        const size_t Nreal_s = cloud.scanRealHitCount(s);
+        const int slot_field = use_scalar_filter ? cloud.getHitDataColumnIndex(scalar_field) : -1;
+        const int slot_tindex = cloud.getHitDataColumnIndex("target_index");
+        const int min_tindex = (first_returns_only && slot_tindex >= 0) ? cloud.scanTargetIndexBase(s) : 0;
+        bool warned_unset_cell = false;
+        filtered_out = 0;
+        for (size_t local = 0; local < Nreal_s; local++) {
+
+            // Coarse cancellation poll (~every 128k hits) so a huge single scan can be aborted before it even reaches
+            // the Delaunay call.
+            if (poll_cancel && (local & 0x1FFFF) == 0 && triangulationCancelled(cloud.cancel_flag)) {
+                return false;
+            }
+
+            const uint r = cloud.scanRealHitIndex(s, local);
+            const HitPoint &hit = cloud.hits[r];
+            if (warn && hit.gridcell == -2 && !warned_unset_cell) {
+                warned_unset_cell = true;
+                std::cerr << "WARNING (LiDARcloud::triangulateHitPoints): hit grid cells for scan " << s << " were never set. Treating those points as outside the grid. Did you forget to call calculateHitGridCell[*] first?" << std::endl;
+            }
+            if (hit.gridcell < 0) {
+                continue;
+            }
+            if (use_scalar_filter) {
+                if (slot_field >= 0 && cloud.hit_data_columns[size_t(slot_field)].isPresent(r) && excludedByScalarFilter(cloud.hit_data_columns[size_t(slot_field)].get(r), threshold, comparator)) {
+                    filtered_out++;
+                    continue;
+                }
+            } else if (first_returns_only) {
+                // target_index may count from 0 or 1; see scanTargetIndexBase
+                if (slot_tindex >= 0 && cloud.hit_data_columns[size_t(slot_tindex)].isPresent(r) && cloud.hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
+                    continue;
+                }
+            }
+            visit(r, hit);
+        }
+        return true;
+    }
+
+    size_t pointCount(uint s, int pass) const {
+        size_t count = 0, filtered_out = 0;
+        forEachGathered(s, pass, false, false, filtered_out, [&](uint, const HitPoint &) { count++; });
+        return count;
+    }
+
+    bool gather(uint s, int pass, std::vector<Shx> &pts, Points &points) const {
+        const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+        points.cloud = &cloud;
+        size_t filtered_out = 0;
+        const bool completed = forEachGathered(s, pass, pass == 2, pass == 2, filtered_out, [&](uint r, const HitPoint &hit) {
+            // Project into the scan's (zenith, azimuth) grid from the scan origin.
+            const helios::SphericalCoord direction = cart2sphere(hit.position - scan_origin);
+            Shx pt;
+            pt.id = int(pts.size());
+            pt.r = direction.zenith;
+            pt.c = direction.azimuth;
+            pts.push_back(pt);
+            points.hit.push_back(int(r));
+        });
+        if (completed && pass == 2 && cloud.printmessages && scalar_field != nullptr) {
+            std::cout << "Scan " << s << " triangulation: " << pts.size() << " points used, " << filtered_out << " points filtered out";
+            if (strlen(scalar_field) > 0) {
+                std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+            }
+            std::cout << std::endl;
+        }
+        return completed;
+    }
+};
+
+struct LiDARcloud::SourceTriangulationScans {
+    typedef SourceTriangulationPoints Points;
+
+    //! Where in a source's values each label the triangulation reads is found (-1 if the source does not supply it)
+    struct LabelSlots {
+        int target_index = -1, target_count = -1, timestamp = -1, is_miss = -1, field = -1;
+    };
+    //! What a scan's in-grid returns hold, counted before anything is triangulated
+    struct Tally {
+        size_t in_grid = 0;
+        size_t target_index_zero = 0, target_index_one = 0, target_index_other = 0; //!< In-grid returns numbered 0, 1 and anything else
+        size_t excluded_by_filter = 0; //!< In-grid returns the scalar-field filter leaves out
+    };
+
+    LiDARcloud &cloud;
+    const std::vector<ScanReturnSource> &sources;
+    const char *scalar_field;
+    float threshold;
+    const char *comparator;
+    const char *caller;
+    GridCellLocator locator;
+    std::vector<LabelSlots> slots;
+    std::vector<Tally> tally;
+    std::vector<int> index_base; //!< Number each scan gives a pulse's first return
+    bool multi_return = false;
+    bool cancelled = false; //!< True if the cancellation flag was raised while the sources were first read
+
+    static const bool from_sources = true;
+
+    SourceTriangulationScans(LiDARcloud &cloud, const std::vector<ScanReturnSource> &sources, const char *scalar_field, float threshold, const char *comparator, const char *caller) :
+        cloud(cloud), sources(sources), scalar_field(scalar_field), threshold(threshold), comparator(comparator), caller(caller) {
+
+        const std::string prefix = "ERROR (LiDARcloud::" + std::string(caller) + "): ";
+        const uint Nscans = cloud.getScanCount();
+        slots.resize(Nscans);
+        for (uint s = 0; s < Nscans; s++) {
+            const ScanReturnSource &source = sources.at(s);
+            if (source.count > 0 && !source.read) {
+                helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " has no read function.");
+            }
+            if (source.count > size_t(std::numeric_limits<int>::max())) {
+                helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " holds " + std::to_string(source.count) + " returns, more than the " + std::to_string(std::numeric_limits<int>::max()) + " a triangulated scan can have.");
+            }
+            for (size_t k = 0; k < source.labels.size(); k++) {
+                const std::string &label = source.labels[k];
+                if (label == "origin_x" || label == "origin_y" || label == "origin_z") {
+                    helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " lists '" + label +
+                                         "'. A per-return origin belongs to a moving-platform scan, which has no fixed theta-phi scan grid to triangulate; every return of a triangulated scan is taken to come from the scan origin. Remove the label.");
+                }
+                const bool is_read = label == "target_index" || label == "target_count" || label == "timestamp" || label == "is_miss" || (scalar_field != nullptr && label == scalar_field);
+                if (!is_read) {
+                    continue; // a label the triangulation does not read
+                }
+                if (std::find(source.labels.begin(), source.labels.begin() + std::ptrdiff_t(k), label) != source.labels.begin() + std::ptrdiff_t(k)) {
+                    helios_runtime_error(prefix + "the label '" + label + "' is listed more than once in the source of scan " + std::to_string(s) + ".");
+                }
+                if (label == "target_index") {
+                    slots[s].target_index = int(k);
+                } else if (label == "target_count") {
+                    slots[s].target_count = int(k);
+                } else if (label == "timestamp") {
+                    slots[s].timestamp = int(k);
+                } else if (label == "is_miss") {
+                    slots[s].is_miss = int(k);
+                }
+                if (scalar_field != nullptr && label == scalar_field) {
+                    slots[s].field = int(k); // the filter's field may also be one of the labels above
+                }
+            }
+        }
+
+        // One read of every scan settles what the stored triangulation decides from the whole cloud: whether any pulse
+        // has several returns, and whether each scan numbers a pulse's returns from 0 or from 1. The same read counts
+        // the in-grid returns, so the memory each scan's tessellation needs is known before anything is changed.
+        locator = cloud.buildGridCellLocator();
+        tally.assign(Nscans, Tally());
+        index_base.assign(Nscans, 1);
+        for (uint s = 0; s < Nscans; s++) {
+            const LabelSlots &slot = slots[s];
+            const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+            if (slot.target_index < 0) {
+                index_base[s] = 0;
+            }
+            const bool completed = forEachReturn(s, true, [&](size_t ordinal, const helios::vec3 &position, const double *values) {
+                const double count = slot.target_count >= 0 ? values[slot.target_count] : std::numeric_limits<double>::quiet_NaN();
+                const double index = slot.target_index >= 0 ? values[slot.target_index] : std::numeric_limits<double>::quiet_NaN();
+                if (!multi_return && count > 1) {
+                    // As isMultiReturnData() requires of a stored cloud.
+                    if (slot.timestamp < 0 || std::isnan(values[slot.timestamp])) {
+                        helios_runtime_error(prefix + "multi-return data detected (target_count > 1 at return " + std::to_string(ordinal) + " of scan " + std::to_string(s) + ") but its 'timestamp' is missing. Cannot group hits into beams.");
+                    }
+                    if (std::isnan(index)) {
+                        helios_runtime_error(prefix + "multi-return data detected (target_count > 1 at return " + std::to_string(ordinal) + " of scan " + std::to_string(s) +
+                                             ") but its 'target_index' is missing. Cannot filter first returns for triangulation.");
+                    }
+                    multi_return = true;
+                }
+                if (index == 0.0 && index_base[s] != 0) {
+                    // A real return numbered 0 means the scan counts from 0. A miss's index is not a return number (see
+                    // scanTargetIndexBase), and a miss is known by its flag or, without one, by its distance.
+                    const double flag = slot.is_miss >= 0 ? values[slot.is_miss] : std::numeric_limits<double>::quiet_NaN();
+                    const bool miss = !std::isnan(flag) ? flag != 0.0 : (position - scan_origin).magnitude() >= 0.98f * LIDAR_MISS_DISTANCE;
+                    if (!miss) {
+                        index_base[s] = 0;
+                    }
+                }
+                if (locator.locate(position) < 0) {
+                    return;
+                }
+                Tally &t = tally[s];
+                t.in_grid++;
+                if (index == 0.0) {
+                    t.target_index_zero++;
+                } else if (index == 1.0) {
+                    t.target_index_one++;
+                } else if (!std::isnan(index)) {
+                    t.target_index_other++;
+                }
+                if (slot.field >= 0 && !std::isnan(values[slot.field]) && excludedByScalarFilter(values[slot.field], threshold, comparator)) {
+                    t.excluded_by_filter++;
+                }
+            });
+            if (!completed) {
+                cancelled = true;
+                return;
+            }
+        }
+    }
+
+    //! Read scan \p s from its source in blocks and visit every return in order. \return False if cancelled.
+    template<class Visit>
+    bool forEachReturn(uint s, bool poll_cancel, Visit visit) const {
+        const ScanReturnSource &source = sources.at(s);
+        const size_t K = source.labels.size();
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        std::vector<double> xyz, values;
+        for (size_t first = 0; first < source.count; first += cloud.triangulation_block_size) {
+            if (poll_cancel && triangulationCancelled(cloud.cancel_flag)) {
+                return false;
+            }
+            const size_t n = std::min(cloud.triangulation_block_size, source.count - first);
+            // Pre-filled with NaN, so a value the callback leaves unwritten reads as absent rather than as stale data.
+            xyz.assign(3 * n, absent);
+            values.assign(n * K, absent);
+            source.read(first, n, xyz.data(), K > 0 ? values.data() : nullptr);
+            for (size_t j = 0; j < n; j++) {
+                // Narrowed to float exactly as a stored hit's position is.
+                const helios::vec3 position = helios::make_vec3(float(xyz[3 * j]), float(xyz[3 * j + 1]), float(xyz[3 * j + 2]));
+                visit(first + j, position, K > 0 ? &values[j * K] : nullptr);
+            }
+        }
+        return true;
+    }
+
+    //! Whether pass \p pass triangulates an in-grid return of scan \p s with these values
+    bool gathered(uint s, int pass, const double *values) const {
+        const LabelSlots &slot = slots[s];
+        if (scalar_field != nullptr) {
+            return !(pass == 2 && slot.field >= 0 && !std::isnan(values[slot.field]) && excludedByScalarFilter(values[slot.field], threshold, comparator));
+        }
+        if (multi_return && slot.target_index >= 0) {
+            const double index = values[slot.target_index];
+            return std::isnan(index) || index == double(index_base[s]);
+        }
+        return true;
+    }
+
+    size_t pointCount(uint s, int pass) const {
+        const Tally &t = tally[s];
+        if (scalar_field != nullptr) {
+            return pass == 2 ? t.in_grid - t.excluded_by_filter : t.in_grid;
+        }
+        if (multi_return && slots[s].target_index >= 0) {
+            return t.in_grid - t.target_index_other - (index_base[s] == 0 ? t.target_index_one : t.target_index_zero);
+        }
+        return t.in_grid;
+    }
+
+    bool gather(uint s, int pass, std::vector<Shx> &pts, Points &points) const {
+        const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+        const size_t expected = pointCount(s, pass);
+        points.origin = scan_origin;
+        pts.reserve(expected);
+        points.position.reserve(expected);
+        points.cell.reserve(expected);
+        points.ordinal.reserve(expected);
+        const bool completed = forEachReturn(s, true, [&](size_t ordinal, const helios::vec3 &position, const double *values) {
+            const int cell = locator.locate(position);
+            if (cell < 0 || !gathered(s, pass, values)) {
+                return;
+            }
+            const helios::SphericalCoord direction = cart2sphere(position - scan_origin);
+            Shx pt;
+            pt.id = int(pts.size());
+            pt.r = direction.zenith;
+            pt.c = direction.azimuth;
+            pts.push_back(pt);
+            points.position.push_back(position);
+            points.cell.push_back(cell);
+            points.ordinal.push_back(int(ordinal));
+        });
+        if (completed && pts.size() != expected) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the returns of scan " + std::to_string(s) + " were not the same on every read of its source: " + std::to_string(expected) +
+                                 " of them were to be triangulated on the first read and " + std::to_string(pts.size()) + " on a later one. The source must give the same returns each time a range is asked for.");
+        }
+        if (completed && pass == 2 && cloud.printmessages && scalar_field != nullptr) {
+            std::cout << "Scan " << s << " triangulation: " << pts.size() << " points used, " << tally[s].excluded_by_filter << " points filtered out";
+            if (strlen(scalar_field) > 0) {
+                std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+            }
+            std::cout << std::endl;
+        }
+        return completed;
+    }
+};
+
+bool LiDARcloud::shiftAzimuthsOffSeam(std::vector<Shx> &pts) {
+    if (!azimuthsSpanSeam(pts.size(), [&pts](size_t i) { return pts[i].c; })) {
+        return false;
+    }
+    for (size_t r = 0; r < pts.size(); r++) {
+        pts[r].c += M_PI;
+        if (pts[r].c > 2.f * M_PI) {
+            pts[r].c -= 2.f * M_PI;
+        }
+    }
+    return true;
+}
+
+bool LiDARcloud::azimuthsSpanSeam(size_t count, const std::function<float(size_t)> &azimuth_of) {
+    // Counted in integers: a single-precision count stops at 2^24, which a large scan's returns exceed.
+    size_t first_quarter = 0, last_quarter = 0;
+    for (size_t r = 0; r < count; r++) {
+        const float azimuth = azimuth_of(r);
+        if (azimuth < 0.5 * M_PI) {
+            first_quarter++;
+        } else if (azimuth > 1.5 * M_PI) {
+            last_quarter++;
+        }
+    }
+    const float h[2] = {float(first_quarter) / float(count), float(last_quarter) / float(count)};
+    return h[0] + h[1] > 0.4;
+}
+
+int LiDARcloud::tessellateScan(uint s, std::vector<Shx> &pts, std::vector<Triad> &triads, const char *caller) {
+    // CDT uses robust geometric predicates, so the s_hull-era rotate-and-retry recovery is no longer needed: a failure
+    // is deterministic. It is raised as an error, since a scan left out of the mesh without one gives a G(theta) that
+    // looks like any other.
+    try {
+        return triangulate_CDT(pts, triads);
+    } catch (const std::bad_alloc &) {
+        throw; // reported by the run as a whole (see triangulateScans)
+    } catch (const std::exception &e) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the Delaunay tessellation of scan " + std::to_string(s) + " failed: " + e.what() + ". No triangulation was kept.");
+    }
+    return 0;
+}
+
+template<class Points>
+void LiDARcloud::requireTriangulableDirections(uint s, const std::vector<Shx> &pts, const Points &points, const char *caller) const {
+    // A return at the scan origin, or whose position is not a number, has no (zenith, azimuth): it cannot be ordered
+    // or tessellated with the rest, and used to take its whole scan out of the mesh.
+    for (size_t i = 0; i < pts.size(); i++) {
+        if (!std::isfinite(pts[i].r) || !std::isfinite(pts[i].c)) {
+            const helios::vec3 scan_origin = getScanOrigin(s);
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): " + points.describe(int(i)) + " of scan " + std::to_string(s) + " has no direction from the scanner: it lies at the scan origin (" + std::to_string(scan_origin.x) +
+                                 ", " + std::to_string(scan_origin.y) + ", " + std::to_string(scan_origin.z) + ") or its position is not a number. Such a return cannot be triangulated; remove it from the scan.");
+        }
     }
 }
 
-bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, const char *scalar_field, float threshold, const char *comparator, int &Ntriangles) {
+void LiDARcloud::addTriangleToGthetaSums(const Triangulation &tri) {
+    // What computeGtheta() forms from a retained mesh, one triangle at a time and in the same (scan, triangle) order.
+    const int cell = tri.gridcell;
+    if (cell < 0 || cell >= int(gtheta_stream_num.size())) {
+        return;
+    }
+    helios::vec3 v0 = tri.vertex1 - tri.vertex0;
+    helios::vec3 v1 = tri.vertex2 - tri.vertex0;
+    helios::vec3 v2 = tri.vertex2 - tri.vertex1;
+    float L0 = v0.magnitude();
+    float L1 = v1.magnitude();
+    float L2 = v2.magnitude();
+    float S = 0.5f * (L0 + L1 + L2);
+    float area = sqrt(S * (S - L0) * (S - L1) * (S - L2));
+    helios::vec3 normal = cross(v0, v1);
+    normal.normalize();
+    helios::vec3 raydir = tri.vertex0 - getScanOrigin(tri.scanID);
+    raydir.normalize();
+    float theta = fabs(acos_safe(raydir.z));
+    if (std::isfinite(area) && area > 0.f) {
+        float normal_dot_ray = fabs(normal * raydir);
+        gtheta_stream_num.at(cell) += normal_dot_ray * area * fabs(sin(theta));
+        gtheta_stream_den.at(cell) += fabs(sin(theta)) * area;
+        gtheta_stream_count.at(cell) += 1;
+    }
+}
 
-    // Shared per-scan "second pass" for both triangulateHitPoints overloads. The only behavioral difference between the
-    // two callers is the gather-time gate: the two-argument overload (scalar_field == nullptr) auto-filters first
-    // returns for multi-return data, while the filtered overload (scalar_field != nullptr) applies a scalar-field
-    // comparison. Everything downstream (wrap handling, coordinate snapping, de-duplication, the Delaunay call, and the
-    // edge-length/aspect/separation filtering) is identical, so it lives here once. Returns false only on cancellation.
+template<class Points>
+void LiDARcloud::collectSeparationRatios(uint s, std::vector<Shx> &pts, Points &points, float Lmax, std::vector<float> &ratios, const char *caller) {
 
-    const bool use_scalar_filter = (scalar_field != nullptr);
+    // The calibration pass for multi-return data: the separation ratio of every candidate triangle of one scan that the
+    // edge-length filter would keep. Unlike the pass that builds the mesh, it does not snap the coordinates.
+    requireTriangulableDirections(s, pts, points, caller);
+    shiftAzimuthsOffSeam(pts);
 
-    std::vector<int> Delaunay_inds;
+    std::vector<int> dupes;
+    if (de_duplicate(pts, dupes) > 0) {
+        points.keepRemaining(pts);
+    }
+    std::vector<int>().swap(dupes);
 
-    std::vector<Shx> pts;
-
-    std::size_t delete_count = 0;
-    int count = 0;
-
-    // Gather only this scan's STORED returns, through the per-scan index (a virtualized miss sits at
-    // LIDAR_MISS_DISTANCE, outside every voxel, so it can never qualify). The label slots are resolved
-    // once here rather than by a string lookup per hit, and the hit's fields are read directly.
-    ensureScanIndex();
-    const size_t Nreal_s = scanRealHitCount(s);
-    const int slot_field = use_scalar_filter ? getHitDataColumnIndex(scalar_field) : -1;
-    const int slot_tindex = getHitDataColumnIndex("target_index");
-    const int min_tindex = (!use_scalar_filter && use_adaptive_threshold && slot_tindex >= 0) ? scanTargetIndexBase(s) : 0;
-    const helios::vec3 scan_origin = getScanOrigin(s);
-    bool warned_unset_cell = false;
-    for (size_t local = 0; local < Nreal_s; local++) {
-
-        // Coarse cancellation poll inside the gather loop (~every 128k hits) so a huge single
-        // scan can be aborted before it even reaches the Delaunay call.
-        if ((local & 0x1FFFF) == 0 && triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return false;
-        }
-
-        const uint r = scanRealHitIndex(s, local);
-        const HitPoint &hit = hits[r];
-        if (hit.gridcell == -2 && !warned_unset_cell) {
-            warned_unset_cell = true;
-            std::cerr << "WARNING (LiDARcloud::triangulateHitPoints): hit grid cells for scan " << s << " were never set. Treating those points as outside the grid. Did you forget to call calculateHitGridCell[*] first?" << std::endl;
-        }
-        if (hit.gridcell >= 0) {
-
-            if (use_scalar_filter) {
-                if (slot_field >= 0 && hit_data_columns[size_t(slot_field)].isPresent(r)) {
-                    double R = hit_data_columns[size_t(slot_field)].get(r);
-                    if (strcmp(comparator, "<") == 0) {
-                        if (R < threshold) {
-                            delete_count++;
-                            continue;
-                        }
-                    } else if (strcmp(comparator, ">") == 0) {
-                        if (R > threshold) {
-                            delete_count++;
-                            continue;
-                        }
-                    } else if (strcmp(comparator, "=") == 0) {
-                        if (R == threshold) {
-
-                            delete_count++;
-                            continue;
-                        }
-                    }
-                }
-            } else if (use_adaptive_threshold) {
-                // Auto-filter first returns for multi-return data
-                if (slot_tindex >= 0 && hit_data_columns[size_t(slot_tindex)].isPresent(r) && hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
-                    continue; // Skip non-first returns (target_index may count from 0 or 1; see scanTargetIndexBase)
-                }
-            }
-
-            // Project into the scan's (zenith, azimuth) grid from the scan origin.
-            helios::vec3 direction_cart = hit.position - scan_origin;
-            helios::SphericalCoord direction = cart2sphere(direction_cart);
-
-            Shx pt;
-            pt.id = count;
-            pt.r = direction.zenith;
-            pt.c = direction.azimuth;
-
-            pts.push_back(pt);
-
-            Delaunay_inds.push_back(int(r));
-
-            count++;
-        }
+    std::vector<Triad> triads;
+    if (tessellateScan(s, pts, triads, caller) != 1) { // releases pts
+        return; // fewer than three points: nothing to triangulate
     }
 
-    if (printmessages && use_scalar_filter) {
-        std::cout << "Scan " << s << " triangulation: " << count << " points used, " << delete_count << " points filtered out";
-        if (strlen(scalar_field) > 0) {
-            std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+    for (size_t t = 0; t < triads.size(); t++) {
+        const int i0 = triads[t].a, i1 = triads[t].b, i2 = triads[t].c;
+
+        helios::vec3 v0 = points.xyz(i0);
+        helios::vec3 v1 = points.xyz(i1);
+        helios::vec3 v2 = points.xyz(i2);
+
+        float L0 = (v0 - v1).magnitude();
+        float L1 = (v0 - v2).magnitude();
+        float L2 = (v1 - v2).magnitude();
+
+        // Skip triangles that fail edge length filter
+        if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
+            continue;
         }
-        std::cout << std::endl;
+
+        ratios.push_back(maxSeparationRatio(L0, L1, L2, points.raydir(i0), points.raydir(i1), points.raydir(i2)));
     }
+}
+
+template<class Points>
+bool LiDARcloud::triangulateGatheredScan(uint s, std::vector<Shx> &pts, Points &points, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, bool sums_only, int &Ntriangles, const char *caller) {
+
+    // One scan of the pass that builds the mesh: wrap handling, coordinate snapping, de-duplication, the Delaunay call
+    // and the edge-length/aspect/separation filtering. Returns false only on cancellation.
 
     if (pts.size() == 0) {
         if (printmessages) {
@@ -6552,26 +7031,10 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
         return true;
     }
 
-    float h[2] = {0, 0};
-    for (int r = 0; r < pts.size(); r++) {
-        if (pts.at(r).c < 0.5 * M_PI) {
-            h[0] += 1.f;
-        } else if (pts.at(r).c > 1.5 * M_PI) {
-            h[1] += 1.f;
-        }
-    }
-    h[0] /= float(pts.size());
-    h[1] /= float(pts.size());
-    if (h[0] + h[1] > 0.4) {
-        if (printmessages) {
-            std::cout << "Shifting scan " << s << std::endl;
-        }
-        for (int r = 0; r < pts.size(); r++) {
-            pts.at(r).c += M_PI;
-            if (pts.at(r).c > 2.f * M_PI) {
-                pts.at(r).c -= 2.f * M_PI;
-            }
-        }
+    requireTriangulableDirections(s, pts, points, caller);
+
+    if (shiftAzimuthsOffSeam(pts) && printmessages) {
+        std::cout << "Shifting scan " << s << std::endl;
     }
 
     // Snap coordinates to fixed precision for cross-platform consistency.
@@ -6587,8 +7050,9 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
     }
 
     std::vector<int> dupes;
-    int nx = de_duplicate(pts, dupes);
-    (void) nx;
+    if (de_duplicate(pts, dupes) > 0) {
+        points.keepRemaining(pts);
+    }
     // dupes is dead once de_duplicate returns; release it before the (uninterruptible) Delaunay call.
     std::vector<int>().swap(dupes);
 
@@ -6605,10 +7069,9 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
         return false;
     }
 
-    // CDT uses robust geometric predicates, so the s_hull-era
-    // rotate-and-retry recovery is no longer needed; a failure here is
-    // deterministic and the scan is skipped.
-    int success = triangulate_CDT(pts, triads);
+    // The call releases pts once it has copied the coordinates: the loop below reads the points through `points`.
+    // A tessellation that fails raises an error; what comes back as "no success" is a scan with fewer than three points.
+    int success = tessellateScan(s, pts, triads, caller);
 
     // Cancellation poll immediately after CDT: bail before building the output mesh so a run
     // cancelled during the (one-scan-bounded) tessellation still aborts promptly.
@@ -6619,24 +7082,25 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
 
     if (success != 1) {
         if (printmessages) {
-            std::cout << "FAILED: could not triangulate scan " << s << ". Skipping this scan." << std::endl;
+            std::cout << "Scan " << s << " has fewer than three points to triangulate. Skipping this scan." << std::endl;
         }
         return true;
     } else if (printmessages) {
         std::cout << "finished triangulation" << std::endl;
     }
 
-    // pts is dead once the triads reference indices back through Delaunay_inds (the triad-build loop below
-    // uses Delaunay_inds + getHitXYZ/getHitRaydir, not pts). Release it across the entire triad-build loop.
-    std::vector<Shx>().swap(pts);
-
     triangulation_candidate_count += triads.size();
 
-    // This scan's kept triangles, appended to the retained mesh (or handed to the sink) once the loop finishes.
+    // A run that keeps only the per-cell sums adds each kept triangle to them as it is formed. The scan's triangles
+    // are held only when something will take them: the retained mesh, or a sink.
+    const bool streamed = sums_only || bool(triangulation_sink);
+    const bool hold_triangles = !sums_only || bool(triangulation_sink);
     std::vector<Triangulation> scan_triangles;
-    scan_triangles.reserve(triads.size());
+    if (hold_triangles) {
+        scan_triangles.reserve(triads.size());
+    }
 
-    for (int t = 0; t < triads.size(); t++) {
+    for (size_t t = 0; t < triads.size(); t++) {
 
         // Coarse cancellation poll inside the triad-build loop (~every 128k triangles).
         if ((t & 0x1FFFF) == 0 && triangulationCancelled(cancel_flag)) {
@@ -6644,18 +7108,13 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
             return false;
         }
 
-        int ID0 = Delaunay_inds.at(triads.at(t).a);
-        int ID1 = Delaunay_inds.at(triads.at(t).b);
-        int ID2 = Delaunay_inds.at(triads.at(t).c);
+        const int i0 = triads.at(t).a;
+        const int i1 = triads.at(t).b;
+        const int i2 = triads.at(t).c;
 
-        helios::vec3 vertex0 = getHitXYZ(ID0);
-        helios::SphericalCoord raydir0 = getHitRaydir(ID0);
-
-        helios::vec3 vertex1 = getHitXYZ(ID1);
-        helios::SphericalCoord raydir1 = getHitRaydir(ID1);
-
-        helios::vec3 vertex2 = getHitXYZ(ID2);
-        helios::SphericalCoord raydir2 = getHitRaydir(ID2);
+        helios::vec3 vertex0 = points.xyz(i0);
+        helios::vec3 vertex1 = points.xyz(i1);
+        helios::vec3 vertex2 = points.xyz(i2);
 
         helios::vec3 v;
         v = vertex0 - vertex1;
@@ -6676,14 +7135,7 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
 
         if (use_adaptive_threshold) {
             // Multi-return: use BOTH separation ratio filter AND aspect ratio filter
-            float ang01 = sqrt(pow(raydir0.zenith - raydir1.zenith, 2) + pow(raydir0.azimuth - raydir1.azimuth, 2));
-            float ang02 = sqrt(pow(raydir0.zenith - raydir2.zenith, 2) + pow(raydir0.azimuth - raydir2.azimuth, 2));
-            float ang12 = sqrt(pow(raydir1.zenith - raydir2.zenith, 2) + pow(raydir1.azimuth - raydir2.azimuth, 2));
-
-            float ratio01 = L0 / (ang01 + 1e-6);
-            float ratio02 = L1 / (ang02 + 1e-6);
-            float ratio12 = L2 / (ang12 + 1e-6);
-            float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
+            float max_sep_ratio = maxSeparationRatio(L0, L1, L2, points.raydir(i0), points.raydir(i1), points.raydir(i2));
 
             dropped_aspect = (max_sep_ratio > adaptive_sep_threshold) || (aspect_ratio > max_aspect_ratio);
         } else {
@@ -6700,60 +7152,39 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
             continue;
         }
 
-        int gridcell = getHitGridCell(ID0);
+        // A triangle belongs to the voxel of its first vertex.
+        int gridcell = points.gridcell(i0);
 
-        if (printmessages && gridcell == -2) {
-            cout << "WARNING (triangulateHitPoints): You typically want to define the hit grid cell for all hit points before performing triangulation." << endl;
-        }
-
+        const RGBcolor color0 = points.color(i0), color1 = points.color(i1), color2 = points.color(i2);
         RGBcolor color = make_RGBcolor(0, 0, 0);
-        color.r = (hits.at(ID0).color.r + hits.at(ID1).color.r + hits.at(ID2).color.r) / 3.f;
-        color.g = (hits.at(ID0).color.g + hits.at(ID1).color.g + hits.at(ID2).color.g) / 3.f;
-        color.b = (hits.at(ID0).color.b + hits.at(ID1).color.b + hits.at(ID2).color.b) / 3.f;
+        color.r = (color0.r + color1.r + color2.r) / 3.f;
+        color.g = (color0.g + color1.g + color2.g) / 3.f;
+        color.b = (color0.b + color1.b + color2.b) / 3.f;
 
-        Triangulation tri(s, vertex0, vertex1, vertex2, ID0, ID1, ID2, color, gridcell);
+        Triangulation tri(s, vertex0, vertex1, vertex2, points.id(i0), points.id(i1), points.id(i2), color, gridcell);
 
         if (tri.area != tri.area) {
             triangulation_dropped_degenerate++;
             continue;
         }
 
-        scan_triangles.push_back(tri);
+        if (streamed) {
+            // Keep what the leaf-area inversion needs of the mesh: the per-cell G(theta) sums, formed per triangle
+            // exactly as computeGtheta() forms them and in the same (scan, triangle) order.
+            addTriangleToGthetaSums(tri);
+        }
+        if (hold_triangles) {
+            scan_triangles.push_back(tri);
+        }
 
         Ntriangles++;
     }
 
-    if (triangulation_sink) {
-        // Keep only what the leaf-area inversion needs from this scan's mesh: the per-cell G(theta) sums, formed
-        // per triangle exactly as computeGtheta() forms them and in the same (scan, triangle) order.
-        const uint Ncells = getGridCellCount();
-        for (const Triangulation &tri: scan_triangles) {
-            const int cell = tri.gridcell;
-            if (cell < 0 || cell >= int(Ncells)) {
-                continue;
-            }
-            helios::vec3 v0 = tri.vertex1 - tri.vertex0;
-            helios::vec3 v1 = tri.vertex2 - tri.vertex0;
-            helios::vec3 v2 = tri.vertex2 - tri.vertex1;
-            float L0 = v0.magnitude();
-            float L1 = v1.magnitude();
-            float L2 = v2.magnitude();
-            float S = 0.5f * (L0 + L1 + L2);
-            float area = sqrt(S * (S - L0) * (S - L1) * (S - L2));
-            helios::vec3 normal = cross(v0, v1);
-            normal.normalize();
-            helios::vec3 raydir = tri.vertex0 - getScanOrigin(tri.scanID);
-            raydir.normalize();
-            float theta = fabs(acos_safe(raydir.z));
-            if (std::isfinite(area) && area > 0.f) {
-                float normal_dot_ray = fabs(normal * raydir);
-                gtheta_stream_num.at(cell) += normal_dot_ray * area * fabs(sin(theta));
-                gtheta_stream_den.at(cell) += fabs(sin(theta)) * area;
-                gtheta_stream_count.at(cell) += 1;
-            }
-        }
+    if (streamed) {
         triangles_streamed = true;
-        triangulation_sink(s, scan_triangles);
+        if (triangulation_sink) {
+            triangulation_sink(s, scan_triangles);
+        }
     } else {
         triangles.insert(triangles.end(), scan_triangles.begin(), scan_triangles.end());
     }
@@ -6761,7 +7192,184 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
     return true;
 }
 
-void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
+size_t LiDARcloud::estimateTriangulationMemory(size_t point_count, bool triangles_held) const {
+    // Two peaks, of which the larger counts: the tessellation itself, and then, with its arrays released, the scan's
+    // candidate triangles being filtered -- into a vector with room for all of them when the triangles are held.
+    const size_t tessellation = point_count * TRIANGULATION_BYTES_PER_POINT;
+    size_t filtering = point_count * TRIANGULATION_BYTES_PER_POINT_AFTER;
+    if (triangles_held) {
+        filtering += point_count * TRIANGULATION_TRIANGLES_PER_POINT * sizeof(Triangulation);
+    }
+    return std::max(tessellation, filtering);
+}
+
+size_t LiDARcloud::defaultMaxTriangulationMemory() {
+    // Four fifths of the machine's memory: the rest is left to the operating system and to whatever else is running.
+    return size_t(0.8 * double(lidarPhysicalMemoryBytes()));
+}
+
+void LiDARcloud::setMaxTriangulationMemory(size_t max_bytes) {
+    max_triangulation_memory = max_bytes;
+}
+
+size_t LiDARcloud::getMaxTriangulationMemory() const {
+    return max_triangulation_memory;
+}
+
+template<class Scans>
+void LiDARcloud::triangulateScans(Scans &source, float Lmax, float max_aspect_ratio, const char *caller) {
+
+    const uint Nscans = getScanCount();
+
+    // Multi-return data gets a calibration pass first, which sets the separation-ratio threshold of the pass that
+    // builds the mesh.
+    const bool use_adaptive_threshold = source.multi_return;
+
+    // A run that keeps only the per-cell sums never holds a scan's triangles unless a sink is there to take them.
+    const bool sums_only = Scans::from_sources;
+    const bool triangles_held = !sums_only || bool(triangulation_sink);
+    const bool mesh_retained = !sums_only && !triangulation_sink;
+
+    // Refuse a run whose tessellation would not fit in memory, before anything is changed: the previous triangulation,
+    // if there is one, is left as it was. An allocation that large does not fail cleanly on most systems; the process
+    // is swapped out or killed instead.
+    // The points each pass will triangulate in each scan, counted before anything is changed.
+    std::vector<size_t> mesh_points(Nscans, 0), calibration_points(Nscans, 0);
+    size_t ratio_count = 0; // room for the calibration pass's separation ratios, pooled over every scan
+    for (uint s = 0; s < Nscans; s++) {
+        mesh_points[s] = source.pointCount(s, 2);
+        if (use_adaptive_threshold) {
+            calibration_points[s] = source.pointCount(s, 1);
+            ratio_count += calibration_points[s] * TRIANGULATION_TRIANGLES_PER_POINT;
+        }
+    }
+
+    if (max_triangulation_memory > 0) {
+        const size_t megabyte = 1024 * 1024;
+        const size_t stored_bytes = estimateHitPointMemory(hits.size());
+        const size_t ratio_bytes = ratio_count * sizeof(float);
+        size_t retained_bytes = 0; // the mesh kept from the scans so far, this one included
+        for (uint s = 0; s < Nscans; s++) {
+            if (mesh_retained) {
+                retained_bytes += mesh_points[s] * TRIANGULATION_TRIANGLES_PER_POINT * sizeof(Triangulation);
+            }
+            const size_t calibration_bytes = use_adaptive_threshold ? ratio_bytes + estimateTriangulationMemory(calibration_points[s], false) : 0;
+            const size_t mesh_bytes = retained_bytes + estimateTriangulationMemory(mesh_points[s], triangles_held);
+            const size_t needed = stored_bytes + std::max(calibration_bytes, mesh_bytes);
+            if (needed > max_triangulation_memory) {
+                helios_runtime_error(
+                        "ERROR (LiDARcloud::" + std::string(caller) + "): triangulating scan " + std::to_string(s) + " (" + std::to_string(std::max(mesh_points[s], calibration_points[s])) + " returns inside the grid) would need about " +
+                        std::to_string(needed / megabyte) + " MB, of which " + std::to_string(stored_bytes / megabyte) + " MB is the stored hit points, more than the limit of " + std::to_string(max_triangulation_memory / megabyte) +
+                        " MB. The triangulation the point cloud already held, if any, was left as it was. Triangulate fewer returns (a smaller grid, or a filter), free memory held elsewhere, or, if the machine has the memory, raise the limit with setMaxTriangulationMemory(); 0 removes it.");
+            }
+        }
+    }
+
+    int Ntriangles = 0;
+
+    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
+    // (a run no longer appends to the triangles of a previous call).
+    triangulation_candidate_count = 0;
+    triangulation_dropped_lmax = 0;
+    triangulation_dropped_aspect = 0;
+    triangulation_dropped_degenerate = 0;
+    clearTriangulation();
+    // From here the previous triangulation is gone, and until this run finishes there is none: a run that is
+    // cancelled or fails part-way must not leave the cloud passing for triangulated.
+    triangulationcomputed = false;
+    if (sums_only || triangulation_sink) {
+        gtheta_stream_num.assign(getGridCellCount(), 0.f);
+        gtheta_stream_den.assign(getGridCellCount(), 0.f);
+        gtheta_stream_count.assign(getGridCellCount(), 0);
+    }
+    if (sums_only) {
+        triangles_streamed = true;
+        triangles_from_sources = true;
+    }
+
+    float adaptive_sep_threshold = 0.0f;
+
+    try {
+
+        if (use_adaptive_threshold) {
+            if (printmessages) {
+                std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
+            }
+
+            // First pass: collect separation ratios from all potential triangles. A tessellation forms fewer than two
+            // triangles per point, so this is room for all of them and the vector never has to grow.
+            std::vector<float> all_separation_ratios;
+            all_separation_ratios.reserve(ratio_count);
+
+            for (uint s = 0; s < Nscans; s++) {
+                std::vector<Shx> pts_pass1;
+                typename Scans::Points points_pass1;
+                if (!source.gather(s, 1, pts_pass1, points_pass1)) {
+                    clearTriangulation();
+                    return;
+                }
+                if (pts_pass1.size() == 0) {
+                    continue;
+                }
+                collectSeparationRatios(s, pts_pass1, points_pass1, Lmax, all_separation_ratios, caller);
+            }
+
+            // Calculate 25th percentile and set adaptive threshold
+            if (!all_separation_ratios.empty()) {
+                std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
+                size_t idx_25 = all_separation_ratios.size() / 4;
+                float percentile_25 = all_separation_ratios[idx_25];
+                adaptive_sep_threshold = 8.5f * percentile_25;
+
+                if (printmessages) {
+                    std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
+                    std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
+                }
+            }
+        }
+
+        // Second pass: perform triangulation with adaptive filtering.
+        for (uint s = 0; s < Nscans; s++) {
+
+            // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
+            // returns empty, with triangulationcomputed false, rather than starting the next scan.
+            if (triangulationCancelled(cancel_flag)) {
+                clearTriangulation();
+                return;
+            }
+
+            std::vector<Shx> pts;
+            typename Scans::Points points;
+            if (!source.gather(s, 2, pts, points)) {
+                clearTriangulation();
+                return; // cancelled while gathering
+            }
+            if (!triangulateGatheredScan(s, pts, points, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, sums_only, Ntriangles, caller)) {
+                return; // cancelled mid-scan (mesh already cleared)
+            }
+        }
+
+    } catch (const std::bad_alloc &) {
+        // The estimate above can fall short, and so can the machine. A triangulation that ran out of memory part-way
+        // leaves nothing behind for the leaf-area inversion to pick up by mistake.
+        clearTriangulation();
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the triangulation ran out of memory. No triangulation was kept. Triangulate fewer returns (a smaller grid, or a filter) or free memory held elsewhere.");
+    } catch (...) {
+        // Any other failure part-way (a source that changed between reads, an error raised by the sink) likewise leaves
+        // no partial triangulation behind.
+        clearTriangulation();
+        throw;
+    }
+
+    triangulationcomputed = true;
+
+    if (printmessages) {
+        cout << "\r                                           ";
+        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
+    }
+}
+
+void LiDARcloud::triangulateStoredHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
 
     // Triangulation projects hits into the scan's (zenith, azimuth) grid space from a single origin. A moving-platform
     // scan has no fixed theta-phi grid (each pulse fires from a different pose), so the projection is meaningless and
@@ -6788,146 +7396,62 @@ void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
         calculateHitGridCell();
     }
 
-    int Ntriangles = 0;
+    StoredTriangulationScans stored(*this, scalar_field, threshold, comparator);
+    triangulateScans(stored, Lmax, max_aspect_ratio, "triangulateHitPoints");
+}
 
-    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
-    // (a run no longer appends to the triangles of a previous call).
-    triangulation_candidate_count = 0;
-    triangulation_dropped_lmax = 0;
-    triangulation_dropped_aspect = 0;
-    triangulation_dropped_degenerate = 0;
-    clearTriangulation();
-    if (triangulation_sink) {
-        gtheta_stream_num.assign(getGridCellCount(), 0.f);
-        gtheta_stream_den.assign(getGridCellCount(), 0.f);
-        gtheta_stream_count.assign(getGridCellCount(), 0);
+void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
+    // The two-argument overload keeps the first return of each pulse when the data is multi-return.
+    triangulateStoredHitPoints(Lmax, max_aspect_ratio, nullptr, 0.f, nullptr);
+}
+
+void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+    requireTriangulationFilter("triangulateHitPoints", scalar_field, comparator);
+    triangulateStoredHitPoints(Lmax, max_aspect_ratio, scalar_field, threshold, comparator);
+}
+
+void LiDARcloud::triangulateSourceReturns(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+
+    const char *caller = "triangulateHitPointsStreamed";
+    const std::string prefix = "ERROR (LiDARcloud::triangulateHitPointsStreamed): ";
+
+    if (anyScanMoving()) {
+        helios_runtime_error(prefix + "triangulation is not supported for moving-platform scans (see addScanMoving), which have no fixed theta-phi scan grid to triangulate. For leaf-area inversion of a moving scan, give beginLeafArea() "
+                                      "a G(theta) argument (it does not require triangulation).");
+    }
+    if (leafarea_session.active) {
+        helios_runtime_error(prefix + "a chunked leaf-area inversion is in progress. Triangulate before beginLeafArea().");
+    }
+    if (sources.size() != getScanCount()) {
+        helios_runtime_error(prefix + std::to_string(sources.size()) + " sources were given for " + std::to_string(getScanCount()) + " scans. Give one source per scan, in scan order; a scan with no returns takes a source whose count is 0.");
+    }
+    if (getScanCount() == 0) {
+        helios_runtime_error(prefix + "no scans have been added to the point cloud.");
+    }
+    if (getGridCellCount() == 0) {
+        helios_runtime_error(prefix + "the point cloud has no grid. The triangulation is of the returns inside the grid and gives each voxel its G(theta), so the grid must be added first (see addGrid).");
+    }
+    if (!hits.empty()) {
+        helios_runtime_error(prefix + "the point cloud has " + std::to_string(hits.size()) + " hit points stored. Returns are triangulated either from the cloud, with triangulateHitPoints(), or from sources, not from both.");
     }
 
-    // For multi-return data, calculate adaptive separation ratio threshold
-    bool use_adaptive_threshold = isMultiReturnData();
-    float adaptive_sep_threshold = 0.0f;
-
-    if (use_adaptive_threshold) {
-        if (printmessages) {
-            std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
-        }
-
-        // First pass: collect separation ratios from all potential triangles
-        std::vector<float> all_separation_ratios;
-
-        for (uint s = 0; s < getScanCount(); s++) {
-            std::vector<int> Delaunay_inds_pass1;
-            std::vector<Shx> pts_pass1;
-            int count_pass1 = 0;
-
-            gatherFirstReturnsForTriangulation(s, use_adaptive_threshold, pts_pass1, Delaunay_inds_pass1);
-            count_pass1 = int(pts_pass1.size());
-
-            if (pts_pass1.size() == 0)
-                continue;
-
-            // Handle coordinate wrapping
-            float h[2] = {0, 0};
-            for (int r = 0; r < pts_pass1.size(); r++) {
-                if (pts_pass1.at(r).c < 0.5 * M_PI)
-                    h[0] += 1.f;
-                else if (pts_pass1.at(r).c > 1.5 * M_PI)
-                    h[1] += 1.f;
-            }
-            h[0] /= float(pts_pass1.size());
-            h[1] /= float(pts_pass1.size());
-            if (h[0] + h[1] > 0.4) {
-                for (int r = 0; r < pts_pass1.size(); r++) {
-                    pts_pass1.at(r).c += M_PI;
-                    if (pts_pass1.at(r).c > 2.f * M_PI)
-                        pts_pass1.at(r).c -= 2.f * M_PI;
-                }
-            }
-
-            std::vector<int> dupes_pass1;
-            de_duplicate(pts_pass1, dupes_pass1);
-
-            std::vector<Triad> triads_pass1;
-            // CDT uses robust geometric predicates, so the s_hull-era
-            // rotate-and-retry recovery is no longer needed; a failure here is
-            // deterministic and the scan is skipped.
-            int success = triangulate_CDT(pts_pass1, triads_pass1);
-
-            if (success != 1)
-                continue;
-
-            // Collect separation ratios (pre-filter by edge length)
-            for (int t = 0; t < triads_pass1.size(); t++) {
-                int ID0 = Delaunay_inds_pass1.at(triads_pass1.at(t).a);
-                int ID1 = Delaunay_inds_pass1.at(triads_pass1.at(t).b);
-                int ID2 = Delaunay_inds_pass1.at(triads_pass1.at(t).c);
-
-                helios::vec3 v0 = getHitXYZ(ID0);
-                helios::vec3 v1 = getHitXYZ(ID1);
-                helios::vec3 v2 = getHitXYZ(ID2);
-                helios::SphericalCoord r0 = getHitRaydir(ID0);
-                helios::SphericalCoord r1 = getHitRaydir(ID1);
-                helios::SphericalCoord r2 = getHitRaydir(ID2);
-
-                float L0 = (v0 - v1).magnitude();
-                float L1 = (v0 - v2).magnitude();
-                float L2 = (v1 - v2).magnitude();
-
-                // Skip triangles that fail edge length filter
-                if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
-                    continue;
-                }
-
-                float ang01 = sqrt(pow(r0.zenith - r1.zenith, 2) + pow(r0.azimuth - r1.azimuth, 2));
-                float ang02 = sqrt(pow(r0.zenith - r2.zenith, 2) + pow(r0.azimuth - r2.azimuth, 2));
-                float ang12 = sqrt(pow(r1.zenith - r2.zenith, 2) + pow(r1.azimuth - r2.azimuth, 2));
-
-                float ratio01 = L0 / (ang01 + 1e-6);
-                float ratio02 = L1 / (ang02 + 1e-6);
-                float ratio12 = L2 / (ang12 + 1e-6);
-                float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
-
-                all_separation_ratios.push_back(max_sep_ratio);
-            }
-        }
-
-        // Calculate 25th percentile and set adaptive threshold
-        if (!all_separation_ratios.empty()) {
-            std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
-            size_t idx_25 = all_separation_ratios.size() / 4;
-            float percentile_25 = all_separation_ratios[idx_25];
-            adaptive_sep_threshold = 8.5f * percentile_25;
-
-            if (printmessages) {
-                std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
-                std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
-            }
-        }
+    SourceTriangulationScans from_sources(*this, sources, scalar_field, threshold, comparator, caller);
+    if (from_sources.cancelled) {
+        // Cancelled while the sources were first read. As for any cancelled run, no triangulation is left.
+        clearTriangulation();
+        triangulationcomputed = false;
+        return;
     }
+    triangulateScans(from_sources, Lmax, max_aspect_ratio, caller);
+}
 
-    // Second pass: perform triangulation with adaptive filtering. The per-scan body is shared with the filtered
-    // overload via triangulateScanSecondPass(); passing scalar_field == nullptr selects the first-return auto-filter
-    // gather used by this two-argument overload.
-    for (uint s = 0; s < getScanCount(); s++) {
+void LiDARcloud::triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio) {
+    triangulateSourceReturns(sources, Lmax, max_aspect_ratio, nullptr, 0.f, nullptr);
+}
 
-        // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
-        // returns empty (triangulationcomputed stays false) rather than starting the next scan.
-        if (triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return;
-        }
-
-        if (!triangulateScanSecondPass(s, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, nullptr, 0.f, nullptr, Ntriangles)) {
-            return; // cancelled mid-scan (mesh already cleared by the helper)
-        }
-    }
-
-    triangulationcomputed = true;
-
-    if (printmessages) {
-        cout << "\r                                           ";
-        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
-    }
+void LiDARcloud::triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+    requireTriangulationFilter("triangulateHitPointsStreamed", scalar_field, comparator);
+    triangulateSourceReturns(sources, Lmax, max_aspect_ratio, scalar_field, threshold, comparator);
 }
 
 int LiDARcloud::getContainingGridCell(const helios::vec3 &p) const {
@@ -7019,172 +7543,6 @@ void LiDARcloud::setExternalTriangulation(const std::vector<helios::vec3> &trian
 
     if (printmessages) {
         std::cout << "Set external triangulation: " << triangles.size() << " triangles (" << triangulation_dropped_degenerate << " degenerate dropped)." << std::endl;
-    }
-}
-
-void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
-
-    // See the two-argument overload: triangulation requires a fixed theta-phi scan grid that moving-platform scans lack.
-    if (anyScanMoving()) {
-        helios_runtime_error("ERROR (LiDARcloud::triangulateHitPoints): triangulation is not supported for moving-platform scans (see addScanMoving), which have no fixed theta-phi scan grid to triangulate. For leaf-area inversion of a "
-                             "moving scan, call the calculateLeafArea overload that takes a G(theta) argument (it does not require triangulation).");
-    }
-
-    if (getScanCount() == 0) {
-        if (printmessages) {
-            cout << "WARNING (triangulateHitPoints): No scans have been added to the point cloud.  Skipping triangulation..." << endl;
-        }
-        return;
-    } else if (getHitCount() == 0) {
-        if (printmessages) {
-            cout << "WARNING (triangulateHitPoints): No hit points have been added to the point cloud.  Skipping triangulation..." << endl;
-        }
-        return;
-    }
-
-    if (!hitgridcellcomputed) {
-        calculateHitGridCell();
-    }
-
-    int Ntriangles = 0;
-
-    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
-    // (a run no longer appends to the triangles of a previous call).
-    triangulation_candidate_count = 0;
-    triangulation_dropped_lmax = 0;
-    triangulation_dropped_aspect = 0;
-    triangulation_dropped_degenerate = 0;
-    clearTriangulation();
-    if (triangulation_sink) {
-        gtheta_stream_num.assign(getGridCellCount(), 0.f);
-        gtheta_stream_den.assign(getGridCellCount(), 0.f);
-        gtheta_stream_count.assign(getGridCellCount(), 0);
-    }
-
-    // For multi-return data, calculate adaptive separation ratio threshold
-    bool use_adaptive_threshold = isMultiReturnData();
-    float adaptive_sep_threshold = 0.0f;
-
-    if (use_adaptive_threshold) {
-        if (printmessages) {
-            std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
-        }
-
-        // First pass: collect separation ratios from all potential triangles
-        std::vector<float> all_separation_ratios;
-
-        for (uint s = 0; s < getScanCount(); s++) {
-            std::vector<int> Delaunay_inds_pass1;
-            std::vector<Shx> pts_pass1;
-            int count_pass1 = 0;
-
-            gatherFirstReturnsForTriangulation(s, false, pts_pass1, Delaunay_inds_pass1);
-            count_pass1 = int(pts_pass1.size());
-
-            if (pts_pass1.size() == 0)
-                continue;
-
-            // Handle coordinate wrapping
-            float h[2] = {0, 0};
-            for (int r = 0; r < pts_pass1.size(); r++) {
-                if (pts_pass1.at(r).c < 0.5 * M_PI)
-                    h[0] += 1.f;
-                else if (pts_pass1.at(r).c > 1.5 * M_PI)
-                    h[1] += 1.f;
-            }
-            h[0] /= float(pts_pass1.size());
-            h[1] /= float(pts_pass1.size());
-            if (h[0] + h[1] > 0.4) {
-                for (int r = 0; r < pts_pass1.size(); r++) {
-                    pts_pass1.at(r).c += M_PI;
-                    if (pts_pass1.at(r).c > 2.f * M_PI)
-                        pts_pass1.at(r).c -= 2.f * M_PI;
-                }
-            }
-
-            std::vector<int> dupes_pass1;
-            de_duplicate(pts_pass1, dupes_pass1);
-
-            std::vector<Triad> triads_pass1;
-            // CDT uses robust geometric predicates, so the s_hull-era
-            // rotate-and-retry recovery is no longer needed; a failure here is
-            // deterministic and the scan is skipped.
-            int success = triangulate_CDT(pts_pass1, triads_pass1);
-
-            if (success != 1)
-                continue;
-
-            // Collect separation ratios (pre-filter by edge length)
-            for (int t = 0; t < triads_pass1.size(); t++) {
-                int ID0 = Delaunay_inds_pass1.at(triads_pass1.at(t).a);
-                int ID1 = Delaunay_inds_pass1.at(triads_pass1.at(t).b);
-                int ID2 = Delaunay_inds_pass1.at(triads_pass1.at(t).c);
-
-                helios::vec3 v0 = getHitXYZ(ID0);
-                helios::vec3 v1 = getHitXYZ(ID1);
-                helios::vec3 v2 = getHitXYZ(ID2);
-                helios::SphericalCoord r0 = getHitRaydir(ID0);
-                helios::SphericalCoord r1 = getHitRaydir(ID1);
-                helios::SphericalCoord r2 = getHitRaydir(ID2);
-
-                float L0 = (v0 - v1).magnitude();
-                float L1 = (v0 - v2).magnitude();
-                float L2 = (v1 - v2).magnitude();
-
-                // Skip triangles that fail edge length filter
-                if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
-                    continue;
-                }
-
-                float ang01 = sqrt(pow(r0.zenith - r1.zenith, 2) + pow(r0.azimuth - r1.azimuth, 2));
-                float ang02 = sqrt(pow(r0.zenith - r2.zenith, 2) + pow(r0.azimuth - r2.azimuth, 2));
-                float ang12 = sqrt(pow(r1.zenith - r2.zenith, 2) + pow(r1.azimuth - r2.azimuth, 2));
-
-                float ratio01 = L0 / (ang01 + 1e-6);
-                float ratio02 = L1 / (ang02 + 1e-6);
-                float ratio12 = L2 / (ang12 + 1e-6);
-                float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
-
-                all_separation_ratios.push_back(max_sep_ratio);
-            }
-        }
-
-        // Calculate 25th percentile and set adaptive threshold
-        if (!all_separation_ratios.empty()) {
-            std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
-            size_t idx_25 = all_separation_ratios.size() / 4;
-            float percentile_25 = all_separation_ratios[idx_25];
-            adaptive_sep_threshold = 8.5f * percentile_25;
-
-            if (printmessages) {
-                std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
-                std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
-            }
-        }
-    }
-
-    // Second pass: perform triangulation with adaptive filtering. The per-scan body is shared with the two-argument
-    // overload via triangulateScanSecondPass(); the scalar_field/threshold/comparator arguments select the gather-time
-    // scalar-field gate used by this filtered overload.
-    for (uint s = 0; s < getScanCount(); s++) {
-
-        // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
-        // returns empty (triangulationcomputed stays false) rather than starting the next scan.
-        if (triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return;
-        }
-
-        if (!triangulateScanSecondPass(s, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, scalar_field, threshold, comparator, Ntriangles)) {
-            return; // cancelled mid-scan (mesh already cleared by the helper)
-        }
-    }
-
-    triangulationcomputed = true;
-
-    if (printmessages) {
-        cout << "\r                                           ";
-        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
     }
 }
 
@@ -10096,36 +10454,24 @@ bool LiDARcloud::isGPUAccelerationEnabled() const {
     return collision_detection != nullptr ? collision_detection->isGPUAccelerationEnabled() : CollisionDetection::isGPUAvailable();
 }
 
-void LiDARcloud::calculateHitGridCell() {
+LiDARcloud::GridCellLocator LiDARcloud::buildGridCellLocator() const {
 
-    if (printmessages) {
-        std::cout << "Grouping hit points by grid cell (CPU)..." << std::flush;
-    }
-
-    // Only stored hits need binning. A virtualized gap-filled miss sits at LIDAR_MISS_DISTANCE, outside
-    // every voxel, so its grid cell is definitionally -1 and getHitGridCell() reports that without any
-    // storage. Iterating them here would also force materialization (setHitGridCell writes a stored
-    // HitPoint), which would defeat the whole point of virtualizing them.
-    //
-    // The loop below writes hits[r].gridcell directly rather than through setHitGridCell(): that setter
-    // carries the materialization barrier every index-space write needs, and calling it from inside the
-    // parallel region would let several threads race to materialize at once. Here r is always a stored
-    // index and each iteration owns a distinct element, so the direct write is both safe and correct.
-    const size_t total_hits = hits.size();
+    GridCellLocator locator;
     const uint Ncells = getGridCellCount();
-
-    if (total_hits == 0) {
-        std::cout << "WARNING (calculateHitGridCellCD): There are no hits currently in the point cloud. Skipping grid cell binning calculation." << std::endl;
-        return;
-    }
+    std::vector<helios::vec3> &cell_min = locator.cell_min, &cell_max = locator.cell_max, &cell_anchor = locator.cell_anchor;
+    std::vector<float> &cell_rotation = locator.cell_rotation;
+    std::vector<bool> &cell_rotated = locator.cell_rotated;
+    helios::vec3 &grid_lo = locator.grid_lo, &grid_hi = locator.grid_hi;
 
     // Hoist the (constant) voxel geometry out of the per-hit loop into flat arrays. The inner loop
     // below runs up to total_hits * Ncells times (billions for a dense scan), so re-fetching each
     // cell's center/anchor/size/rotation through the bounds-checked getters every iteration dominates
     // the cost. Caching them once in contiguous vectors keeps the hot loop reading from cache instead.
-    std::vector<helios::vec3> cell_min(Ncells), cell_max(Ncells), cell_anchor(Ncells);
-    std::vector<float> cell_rotation(Ncells);
-    std::vector<bool> cell_rotated(Ncells);
+    cell_min.resize(Ncells);
+    cell_max.resize(Ncells);
+    cell_anchor.resize(Ncells);
+    cell_rotation.resize(Ncells);
+    cell_rotated.resize(Ncells);
     for (uint c = 0; c < Ncells; c++) {
         helios::vec3 center = getCellCenterUnrotated(c);
         helios::vec3 size = getCellSize(c);
@@ -10144,8 +10490,8 @@ void LiDARcloud::calculateHitGridCell() {
     // no purpose. The bound is conservative -- a rotated cell's axis-aligned extent can exceed its
     // unrotated one, so each rotated cell contributes its anchor-to-farthest-corner radius -- which
     // keeps the reject exactly equivalent to the scan it replaces rather than merely close to it.
-    helios::vec3 grid_lo = helios::make_vec3(1e30f, 1e30f, 1e30f);
-    helios::vec3 grid_hi = helios::make_vec3(-1e30f, -1e30f, -1e30f);
+    grid_lo = helios::make_vec3(1e30f, 1e30f, 1e30f);
+    grid_hi = helios::make_vec3(-1e30f, -1e30f, -1e30f);
     for (uint c = 0; c < Ncells; c++) {
         helios::vec3 lo = cell_min[c];
         helios::vec3 hi = cell_max[c];
@@ -10181,96 +10527,117 @@ void LiDARcloud::calculateHitGridCell() {
     // starting point: the assignment itself is decided by the SAME containment test against the same
     // stored cell bounds as the brute-force loop, over the candidate and its neighbours in cell-index
     // order, so a hit on a shared face lands in the same cell it always did.
-    const VoxelLattice lattice = detectVoxelLattice();
+    locator.lattice = detectVoxelLattice();
+    locator.lattice_rotated = fabs(locator.lattice.rotation) > 1e-6f;
+    return locator;
+}
+
+int LiDARcloud::GridCellLocator::locate(const helios::vec3 &hit_xyz) const {
+
+    // Written so that a position that is not a number is rejected here too, rather than reaching the arithmetic below.
+    if (!(hit_xyz.x >= grid_lo.x && hit_xyz.x <= grid_hi.x && hit_xyz.y >= grid_lo.y && hit_xyz.y <= grid_hi.y && hit_xyz.z >= grid_lo.z && hit_xyz.z <= grid_hi.z)) {
+        return -1; // outside every voxel
+    }
+
     if (lattice.valid) {
-        const bool rotated = fabs(lattice.rotation) > 1e-6f;
         const int count_arr[3] = {lattice.count.x, lattice.count.y, lattice.count.z};
-#pragma omp parallel for schedule(static)
-        for (int r = 0; r < static_cast<int>(total_hits); r++) {
-            const helios::vec3 hit_xyz = hits[r].position;
-            if (hit_xyz.x < grid_lo.x || hit_xyz.x > grid_hi.x || hit_xyz.y < grid_lo.y || hit_xyz.y > grid_hi.y || hit_xyz.z < grid_lo.z || hit_xyz.z > grid_hi.z) {
-                hits[r].gridcell = -1;
-                continue;
-            }
-            helios::vec3 p = hit_xyz;
-            if (rotated) {
-                p = rotatePointAboutLine(hit_xyz - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
-            }
-            const float p_arr[3] = {p.x, p.y, p.z};
-            const float o_arr[3] = {lattice.origin.x, lattice.origin.y, lattice.origin.z};
-            const float e_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
-            int lo_ijk[3], hi_ijk[3];
-            for (int ax = 0; ax < 3; ax++) {
-                const int idx = (int) std::floor((p_arr[ax] - o_arr[ax]) / e_arr[ax]);
-                lo_ijk[ax] = std::max(idx - 1, 0);
-                hi_ijk[ax] = std::min(idx + 1, count_arr[ax] - 1);
-            }
-            // Candidate cells in ascending cell-index order, so the first containing cell is the one the
-            // brute-force scan (which iterates cells in index order) would have picked.
-            int assigned_cell = -1;
-            for (int k = lo_ijk[2]; k <= hi_ijk[2]; k++) {
-                for (int j = lo_ijk[1]; j <= hi_ijk[1]; j++) {
-                    for (int i = lo_ijk[0]; i <= hi_ijk[0]; i++) {
-                        const size_t flat = ((size_t) k * count_arr[1] + j) * count_arr[0] + i;
-                        const int c = lattice.ijk_to_index[flat];
-                        if (c < 0) {
-                            continue;
-                        }
-                        const helios::vec3 &lo = cell_min[c];
-                        const helios::vec3 &hi = cell_max[c];
-                        if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
-                            if (assigned_cell < 0 || c < assigned_cell) {
-                                assigned_cell = c;
-                            }
+        helios::vec3 p = hit_xyz;
+        if (lattice_rotated) {
+            p = rotatePointAboutLine(hit_xyz - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
+        }
+        const float p_arr[3] = {p.x, p.y, p.z};
+        const float o_arr[3] = {lattice.origin.x, lattice.origin.y, lattice.origin.z};
+        const float e_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
+        int lo_ijk[3], hi_ijk[3];
+        for (int ax = 0; ax < 3; ax++) {
+            const int idx = (int) std::floor((p_arr[ax] - o_arr[ax]) / e_arr[ax]);
+            lo_ijk[ax] = std::max(idx - 1, 0);
+            hi_ijk[ax] = std::min(idx + 1, count_arr[ax] - 1);
+        }
+        // Candidate cells in ascending cell-index order, so the first containing cell is the one the
+        // brute-force scan (which iterates cells in index order) would have picked.
+        int assigned_cell = -1;
+        for (int k = lo_ijk[2]; k <= hi_ijk[2]; k++) {
+            for (int j = lo_ijk[1]; j <= hi_ijk[1]; j++) {
+                for (int i = lo_ijk[0]; i <= hi_ijk[0]; i++) {
+                    const size_t flat = ((size_t) k * count_arr[1] + j) * count_arr[0] + i;
+                    const int c = lattice.ijk_to_index[flat];
+                    if (c < 0) {
+                        continue;
+                    }
+                    const helios::vec3 &lo = cell_min[c];
+                    const helios::vec3 &hi = cell_max[c];
+                    if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
+                        if (assigned_cell < 0 || c < assigned_cell) {
+                            assigned_cell = c;
                         }
                     }
                 }
             }
-            hits[r].gridcell = assigned_cell;
+        }
+        return assigned_cell;
+    }
+
+    // Test against each voxel. The original ray-from-origin slab test reduces exactly to a
+    // point-in-AABB containment test: the ray is cast from the origin through the hit point P,
+    // so it passes through P at parameter T = |P|, and "T lies within the box's [t0,t1] entry/exit
+    // interval" is true iff P lies within the box bounds. (The old t1 > 1e-6 guard only excluded a
+    // box containing the origin, which cannot happen for a hit point away from the origin.)
+    const uint Ncells = uint(cell_min.size());
+    for (uint c = 0; c < Ncells; c++) {
+
+        // Inverse rotate hit point into the voxel's local axis-aligned frame if the voxel is rotated.
+        helios::vec3 p = hit_xyz;
+        if (cell_rotated[c]) {
+            p = rotatePointAboutLine(hit_xyz - cell_anchor[c], helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -cell_rotation[c]) + cell_anchor[c];
         }
 
-        if (printmessages) {
-            std::cout << "done." << std::endl;
+        const helios::vec3 &lo = cell_min[c];
+        const helios::vec3 &hi = cell_max[c];
+        if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
+            return int(c); // Found the cell, stop searching
         }
-        hitgridcellcomputed = true;
+    }
+    return -1;
+}
+
+void LiDARcloud::calculateHitGridCell() {
+
+    if (printmessages) {
+        std::cout << "Grouping hit points by grid cell (CPU)..." << std::flush;
+    }
+
+    // Only stored hits need binning. A virtualized gap-filled miss sits at LIDAR_MISS_DISTANCE, outside
+    // every voxel, so its grid cell is definitionally -1 and getHitGridCell() reports that without any
+    // storage. Iterating them here would also force materialization (setHitGridCell writes a stored
+    // HitPoint), which would defeat the whole point of virtualizing them.
+    //
+    // The loop below writes hits[r].gridcell directly rather than through setHitGridCell(): that setter
+    // carries the materialization barrier every index-space write needs, and calling it from inside the
+    // parallel region would let several threads race to materialize at once. Here r is always a stored
+    // index and each iteration owns a distinct element, so the direct write is both safe and correct.
+    const size_t total_hits = hits.size();
+
+    if (total_hits == 0) {
+        std::cout << "WARNING (calculateHitGridCellCD): There are no hits currently in the point cloud. Skipping grid cell binning calculation." << std::endl;
         return;
     }
 
-// Process each hit point (parallelized with OpenMP)
+    // The voxel geometry is gathered once into flat arrays, and the containing cell of each hit is found by
+    // GridCellLocator::locate(): arithmetically on a regular lattice, otherwise by testing the cells in index order.
+    const GridCellLocator locator = buildGridCellLocator();
+
+    if (locator.lattice.valid) {
+#pragma omp parallel for schedule(static)
+        for (int r = 0; r < static_cast<int>(total_hits); r++) {
+            hits[r].gridcell = locator.locate(hits[r].position);
+        }
+    } else {
+        // Process each hit point (parallelized with OpenMP); thread-safe due to unique index per thread
 #pragma omp parallel for schedule(dynamic, 1000)
-    for (int r = 0; r < static_cast<int>(total_hits); r++) {
-
-        helios::vec3 hit_xyz = getHitXYZ(r);
-        int assigned_cell = -1; // Default: not in any cell
-
-        if (hit_xyz.x < grid_lo.x || hit_xyz.x > grid_hi.x || hit_xyz.y < grid_lo.y || hit_xyz.y > grid_hi.y || hit_xyz.z < grid_lo.z || hit_xyz.z > grid_hi.z) {
-            hits[r].gridcell = -1; // outside every voxel; skip the per-cell scan
-            continue;
+        for (int r = 0; r < static_cast<int>(total_hits); r++) {
+            hits[r].gridcell = locator.locate(hits[r].position);
         }
-
-        // Test against each voxel. The original ray-from-origin slab test reduces exactly to a
-        // point-in-AABB containment test: the ray is cast from the origin through the hit point P,
-        // so it passes through P at parameter T = |P|, and "T lies within the box's [t0,t1] entry/exit
-        // interval" is true iff P lies within the box bounds. (The old t1 > 1e-6 guard only excluded a
-        // box containing the origin, which cannot happen for a hit point away from the origin.)
-        for (uint c = 0; c < Ncells; c++) {
-
-            // Inverse rotate hit point into the voxel's local axis-aligned frame if the voxel is rotated.
-            helios::vec3 p = hit_xyz;
-            if (cell_rotated[c]) {
-                p = rotatePointAboutLine(hit_xyz - cell_anchor[c], helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -cell_rotation[c]) + cell_anchor[c];
-            }
-
-            const helios::vec3 &lo = cell_min[c];
-            const helios::vec3 &hi = cell_max[c];
-            if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
-                assigned_cell = c;
-                break; // Found the cell, stop searching
-            }
-        }
-
-        // Store result (thread-safe due to unique index per thread)
-        hits[r].gridcell = assigned_cell;
     }
 
     if (printmessages) {

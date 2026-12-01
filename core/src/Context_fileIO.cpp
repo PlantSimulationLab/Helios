@@ -4885,10 +4885,12 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
     std::string line, prop;
 
     std::vector<vec3> vertices;
-    std::vector<std::string> objects;
     std::vector<vec2> texture_uv;
     std::vector<vec3> vertex_normals;
     std::map<std::string, std::vector<std::vector<int>>> face_inds, texture_inds, normal_inds;
+    // The object/group label of each face, parallel to face_inds. Recorded per face (not per vertex) because OBJ grouping applies to elements: exporters commonly write every vertex
+    // first and the 'g'/'o' statements only ahead of the faces, and vertices may be shared between groups.
+    std::map<std::string, std::vector<std::string>> face_objects;
 
     std::map<std::string, OBJmaterial> materials;
 
@@ -4914,6 +4916,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
 
     std::string current_material = "none";
     std::string current_object = "none";
+    std::string current_group = "none";
 
     size_t lineno = 0;
     while (inputOBJ.good()) {
@@ -4935,6 +4938,18 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
         } else if (line == "o") {
             getline(inputOBJ, line);
             current_object = trim_whitespace(line);
+            if (current_object.empty()) {
+                current_object = "none";
+            }
+
+            // ------- GROUP ------- //
+            // Many exporters write 'g' rather than 'o'. A group name is used as the face's object label only when no 'o' name is in effect, so a file that has both keeps its 'o' names.
+        } else if (line == "g") {
+            getline(inputOBJ, line);
+            current_group = trim_whitespace(line);
+            if (current_group.empty()) {
+                current_group = "none";
+            }
 
             // ------- VERTICES --------- //
         } else if (line == "v") {
@@ -4942,7 +4957,6 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
             // parse vertices into points
             vec3 verts(string2vec3(line.c_str()));
             vertices.emplace_back(verts);
-            objects.emplace_back(current_object);
 
             if (verts.z < boxmin) {
                 boxmin = verts.z;
@@ -5050,6 +5064,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
             face_inds[current_material].push_back(f);
             texture_inds[current_material].push_back(u);
             normal_inds[current_material].push_back(n);
+            face_objects[current_material].push_back(current_object != "none" ? current_object : current_group);
 
             // ------ OTHER STUFF --------- //
         } else {
@@ -5158,6 +5173,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
         }
 
         const auto &material_faces = face_inds.at(materialname);
+        const auto &material_face_objects = face_objects.at(materialname);
         const auto &material_texture_inds = texture_inds.count(materialname) ? texture_inds.at(materialname) : std::vector<std::vector<int>>();
         const std::vector<std::vector<int>> empty_normal_inds;
         const auto &material_normal_inds = normal_inds.count(materialname) ? normal_inds.at(materialname) : empty_normal_inds;
@@ -5220,7 +5236,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
                         triangleData.color = color;
                         triangleData.textureColorIsOverridden = textureColorIsOverridden;
                         triangleData.materialname = mtl_to_context_material.count(materialname) ? mtl_to_context_material.at(materialname) : materialname;
-                        triangleData.object = objects.at(material_faces[i][0] - 1);
+                        triangleData.object = material_face_objects.at(i);
 
                         // Record which file vertices and normals this triangle came from. The fan uses corners 0, t-1 and t of the original face.
                         triangleData.vertex_index = make_int3(material_faces[i][0] - 1, material_faces[i][t - 1] - 1, material_faces[i][t] - 1);

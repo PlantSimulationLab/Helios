@@ -69,6 +69,28 @@ public:
     static size_t storedHitCount(const LiDARcloud &pointcloud) {
         return pointcloud.hits.size();
     }
+    //! Per-voxel leaf-angle sums a triangulation left for the leaf-area inversion (numerator, denominator, triangle count).
+    static void gthetaSums(const LiDARcloud &pointcloud, std::vector<float> &numerator, std::vector<float> &denominator, std::vector<uint> &count) {
+        numerator = pointcloud.gtheta_stream_num;
+        denominator = pointcloud.gtheta_stream_den;
+        count = pointcloud.gtheta_stream_count;
+    }
+    //! Whether returns with these azimuths are taken to straddle the 0 / 2 pi seam of the triangulation plane.
+    static bool azimuthsSpanSeam(size_t count, const std::function<float(size_t)> &azimuth_of) {
+        return LiDARcloud::azimuthsSpanSeam(count, azimuth_of);
+    }
+    //! Returns triangulateHitPointsStreamed() asks a source for at a time.
+    static void setTriangulationBlockSize(LiDARcloud &pointcloud, size_t block_size) {
+        pointcloud.triangulation_block_size = block_size;
+    }
+    //! Values the scalar-data columns have storage for, summed over the columns.
+    static size_t hitDataCapacity(const LiDARcloud &pointcloud) {
+        size_t capacity = 0;
+        for (const auto &column: pointcloud.hit_data_columns) {
+            capacity += column.f32.capacity() + column.i32.capacity() + column.f64.capacity();
+        }
+        return capacity;
+    }
     //! Number of times the per-scan index has been rebuilt.
     static size_t scanIndexBuilds(const LiDARcloud &pointcloud) {
         return pointcloud.scan_index_builds;
@@ -6457,6 +6479,42 @@ DOCTEST_TEST_CASE("LiDAR deleteHitPoints - Order-Preserving Range Erase Keeps Co
     DOCTEST_CHECK(cloud.doesHitDataExist(0, "intensity") == false);
 }
 
+DOCTEST_TEST_CASE("LiDAR deleteHitPoints - Emptying the Cloud Releases Its Storage") {
+    // A cloud used only to triangulate a scan's returns is emptied afterwards, and the leaf-area inversion that
+    // follows must not carry the storage of hit points that no longer exist.
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ScanMetadata scan(make_vec3(0, 0, 0), 10, 0.05, 0.95 * M_PI, 10, 0.0, 2.0 * M_PI, 0.0f, 0.0f, 0.0f, 0.0f, {});
+    cloud.addScan(scan);
+    const size_t N = 5000;
+    std::vector<double> xyz(3 * N), values(2 * N);
+    for (size_t i = 0; i < N; i++) {
+        xyz[3 * i] = double(i);
+        xyz[3 * i + 1] = 1.0;
+        xyz[3 * i + 2] = 2.0;
+        values[2 * i] = double(i) * 1e-3;
+        values[2 * i + 1] = double(i % 3);
+    }
+    cloud.addHitPoints(0, N, xyz.data(), nullptr, {"timestamp", "target_index"}, values.data());
+    DOCTEST_REQUIRE(cloud.getHitPointCapacity() >= N);
+    DOCTEST_REQUIRE(LiDARTestHelper::hitDataCapacity(cloud) >= 2 * N);
+
+    // Deleting part of the cloud keeps the storage (the drain step of a streaming scan reuses it).
+    cloud.deleteHitPoints(N / 2, N - N / 2);
+    DOCTEST_CHECK(cloud.getHitPointCapacity() >= N);
+
+    cloud.deleteHitPoints(0, cloud.getHitCount());
+    DOCTEST_CHECK(cloud.getHitCount() == 0);
+    DOCTEST_CHECK(cloud.getHitPointCapacity() == 0);
+    DOCTEST_CHECK(LiDARTestHelper::hitDataCapacity(cloud) == 0);
+
+    // The columns are still there and the cloud takes points again.
+    cloud.addHitPoints(0, 10, xyz.data(), nullptr, {"timestamp", "target_index"}, values.data());
+    DOCTEST_CHECK(cloud.getHitCount() == 10);
+    DOCTEST_CHECK(cloud.getHitData(9, "timestamp") == doctest::Approx(9e-3));
+    DOCTEST_CHECK(cloud.getHitData(7, "target_index") == 1.0);
+}
+
 // ---- Block-tiled leaf-area inversion ----
 
 DOCTEST_TEST_CASE("LiDAR Block-Tiled Leaf Area - Union of Block Inversions Equals the Whole-Grid Inversion") {
@@ -10629,6 +10687,88 @@ DOCTEST_TEST_CASE("LiDAR Triangulation Keeps First Returns Whether target_index 
     const uint triangles_one = one_based.getTriangleCount();
     DOCTEST_CHECK(triangles_zero > 0);
     DOCTEST_CHECK(triangles_one == triangles_zero);
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - Returns Sharing a Direction Leave the Mesh on the Right Hit Points") {
+    // The filtered overload triangulates every return of a pulse, and returns of one pulse can project to the same
+    // (zenith, azimuth). The copies are dropped before the Delaunay step, after which the triangles' vertices must
+    // still be the hit points that were kept: dropping a point used to shift every later vertex onto a neighbouring
+    // hit, which destroyed the mesh. The reference is the same scan holding only the returns that survive, so the two
+    // meshes must be the same triangle for triangle.
+    const vec3 origin = make_vec3(0, 0, 0);
+    ScanMetadata scan(origin, 40, 0.5f * float(M_PI) - 0.15f, 0.5f * float(M_PI) + 0.15f, 40, 0.5f * float(M_PI) - 0.15f, 0.5f * float(M_PI) + 0.15f, 0.f, 0.f, 0.f, 0.f, {});
+    LiDARcloud both_returns, first_returns;
+    for (LiDARcloud *cloud: {&both_returns, &first_returns}) {
+        cloud->disableMessages();
+        cloud->addScan(scan);
+        cloud->addGrid(make_vec3(7.5f, 0.f, 0.f), make_vec3(6.f, 4.f, 4.f), make_int3(2, 2, 2), 0.f);
+    }
+    size_t shared_directions = 0;
+    int pulse = 0;
+    for (int column = 0; column < 40; column++) {
+        for (int row = 0; row < 40; row++, pulse++) {
+            const SphericalCoord direction = scan.rc2direction(uint(row), uint(column));
+            const vec3 d = sphere2cart(direction);
+            const vec3 near_return = d * (5.f / d.x); // on the plane x = 5
+            const vec3 far_return = near_return * 2.f; // exactly twice as far, so in exactly the same direction
+            const bool two_returns = (row * 7 + column * 3) % 3 != 0;
+            std::map<std::string, double> data;
+            data["timestamp"] = double(pulse);
+            data["target_index"] = 0;
+            data["target_count"] = two_returns ? 2 : 1;
+            both_returns.addHitPoint(0, near_return, cart2sphere(near_return - origin), data);
+            first_returns.addHitPoint(0, near_return, cart2sphere(near_return - origin), data);
+            if (two_returns) {
+                const SphericalCoord near_direction = cart2sphere(near_return - origin), far_direction = cart2sphere(far_return - origin);
+                DOCTEST_REQUIRE(near_direction.zenith == far_direction.zenith);
+                DOCTEST_REQUIRE(near_direction.azimuth == far_direction.azimuth);
+                data["target_index"] = 1;
+                both_returns.addHitPoint(0, far_return, far_direction, data);
+                shared_directions++;
+            }
+        }
+    }
+    DOCTEST_REQUIRE(shared_directions > 1000);
+    both_returns.calculateHitGridCell();
+    for (uint i = 0; i < both_returns.getHitCount(); i++) {
+        DOCTEST_REQUIRE(both_returns.getHitGridCell(i) >= 0); // the far returns are in the grid too, so they are triangulated
+    }
+
+    for (int with_sink = 0; with_sink < 2; with_sink++) {
+        std::vector<Triangulation> mesh[2];
+        LiDARcloud *clouds[2] = {&both_returns, &first_returns};
+        for (int which = 0; which < 2; which++) {
+            LiDARcloud &cloud = *clouds[which];
+            if (with_sink) {
+                cloud.setTriangulationSink([&mesh, which](uint, const std::vector<Triangulation> &triangles) { mesh[which].insert(mesh[which].end(), triangles.begin(), triangles.end()); });
+            } else {
+                cloud.setTriangulationSink(nullptr);
+            }
+            cloud.triangulateHitPoints(0.2f, 5.f, "timestamp", -1.f, "<"); // a filter that drops nothing
+            if (!with_sink) {
+                for (uint t = 0; t < cloud.getTriangleCount(); t++) {
+                    mesh[which].push_back(cloud.getTriangle(t));
+                }
+            }
+        }
+        DOCTEST_REQUIRE(mesh[1].size() > 2000);
+        DOCTEST_REQUIRE(mesh[0].size() == mesh[1].size());
+        size_t different = 0, not_first_return = 0;
+        for (size_t t = 0; t < mesh[0].size(); t++) {
+            const Triangulation &a = mesh[0][t], &b = mesh[1][t];
+            if (a.vertex0 != b.vertex0 || a.vertex1 != b.vertex1 || a.vertex2 != b.vertex2 || a.gridcell != b.gridcell || a.area != b.area) {
+                different++;
+            }
+            // Of the returns in one direction, the one stored first is the one kept.
+            for (int id: {a.ID0, a.ID1, a.ID2}) {
+                if (both_returns.getHitData(uint(id), "target_index") != 0.0) {
+                    not_first_return++;
+                }
+            }
+        }
+        DOCTEST_CHECK(different == 0);
+        DOCTEST_CHECK(not_first_return == 0);
+    }
 }
 
 DOCTEST_TEST_CASE("LiDAR Path Length Binning Matches Exact Accumulation") {
@@ -15159,4 +15299,882 @@ DOCTEST_TEST_CASE("LiDAR Streamed Gap-Fill and Chunked Leaf Area - A Scan That I
     DOCTEST_CHECK(with_leaves >= 40);
     DOCTEST_CHECK(LiDARTestHelper::storedHitCount(filler) == 0);
     DOCTEST_CHECK(LiDARTestHelper::storedHitCount(lean) == 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Triangulation of scans read from sources (triangulateHitPointsStreamed) and the triangulation memory limit
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    struct TriangulationSceneOptions {
+        bool multi_return = false; //!< a pulse that meets both surfaces records two returns
+        int index_base = 0; //!< number a pulse's first return carries
+        uint64_t salt = 1;
+    };
+
+    //! A raster scan of two tilted surfaces that pass through the grid of \ref addChunkSceneGrid() and beyond it.
+    /** Returns lie inside and outside the grid, pulses that meet neither surface are recorded as misses, and every
+        return carries an "intensity" for the filtered triangulation to compare. */
+    ChunkReturns triangulationSceneReturns(const ChunkRaster &raster, const TriangulationSceneOptions &opt) {
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        ChunkReturns returns;
+        returns.labels = {"timestamp", "target_index", "target_count", "is_miss", "intensity"};
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                const vec3 d = raster.beam(row, col);
+                const double t = raster.time(row, col);
+                const float r1 = 9.5f / (d.x + 0.3f * d.y - 0.2f * d.z);
+                const float r2 = 11.f / (d.x - 0.4f * d.y + 0.5f * d.z);
+                const bool on1 = chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 31) < 0.55;
+                const bool on2 = chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 32) < 0.6;
+                const double intensity1 = chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 77);
+                const double intensity2 = chunkSceneUnit(uint64_t(row), uint64_t(col), opt.salt + 78);
+                const double first = double(opt.index_base);
+                if (opt.multi_return && on1 && on2 && r2 > r1) {
+                    returns.add(raster.origin + d * r1, {t, first, 2, 0, intensity1});
+                    returns.add(raster.origin + d * r2, {t, first + 1, 2, 0, intensity2});
+                } else if (on1) {
+                    returns.add(raster.origin + d * r1, {t, first, 1, 0, intensity1});
+                } else if (on2) {
+                    returns.add(raster.origin + d * r2, {t, first, 1, 0, intensity2});
+                } else {
+                    returns.add(raster.origin + d * LiDARcloud::LIDAR_MISS_DISTANCE, {t, absent, absent, 1, absent});
+                }
+            }
+        }
+        return returns;
+    }
+
+    //! What a triangulation run produced, as a test can see it.
+    struct TriangulationOutcome {
+        std::vector<Triangulation> triangles; //!< every triangle handed to the sink, in order
+        std::vector<float> numerator, denominator; //!< per-voxel leaf-angle sums
+        std::vector<uint> count;
+        size_t candidates = 0, dropped_lmax = 0, dropped_aspect = 0, dropped_degenerate = 0;
+    };
+
+    //! How a triangulation is asked for: the two-argument form, or the filtered one.
+    struct TriangulationRequest {
+        float Lmax = 0.5f, max_aspect_ratio = 5.f;
+        const char *field = nullptr;
+        float threshold = 0.f;
+        const char *comparator = nullptr;
+    };
+
+    void readTriangulationOutcome(const LiDARcloud &cloud, TriangulationOutcome &outcome) {
+        LiDARTestHelper::gthetaSums(cloud, outcome.numerator, outcome.denominator, outcome.count);
+        outcome.candidates = cloud.getTriangulationCandidateCount();
+        outcome.dropped_lmax = cloud.getTriangulationDroppedByLmax();
+        outcome.dropped_aspect = cloud.getTriangulationDroppedByAspect();
+        outcome.dropped_degenerate = cloud.getTriangulationDroppedByDegenerate();
+    }
+
+    //! Triangulate the hit points a cloud stores, collecting the mesh through a sink.
+    TriangulationOutcome triangulateStored(LiDARcloud &cloud, const TriangulationRequest &request) {
+        TriangulationOutcome outcome;
+        cloud.setTriangulationSink([&outcome](uint, const std::vector<Triangulation> &triangles) { outcome.triangles.insert(outcome.triangles.end(), triangles.begin(), triangles.end()); });
+        if (request.field != nullptr) {
+            cloud.triangulateHitPoints(request.Lmax, request.max_aspect_ratio, request.field, request.threshold, request.comparator);
+        } else {
+            cloud.triangulateHitPoints(request.Lmax, request.max_aspect_ratio);
+        }
+        readTriangulationOutcome(cloud, outcome);
+        cloud.setTriangulationSink(nullptr);
+        return outcome;
+    }
+
+    //! Triangulate scans from sources, collecting the mesh through a sink when \p with_sink.
+    TriangulationOutcome triangulateFromSources(LiDARcloud &cloud, const std::vector<LiDARcloud::ScanReturnSource> &sources, const TriangulationRequest &request, bool with_sink) {
+        TriangulationOutcome outcome;
+        if (with_sink) {
+            cloud.setTriangulationSink([&outcome](uint, const std::vector<Triangulation> &triangles) { outcome.triangles.insert(outcome.triangles.end(), triangles.begin(), triangles.end()); });
+        } else {
+            cloud.setTriangulationSink(nullptr);
+        }
+        if (request.field != nullptr) {
+            cloud.triangulateHitPointsStreamed(sources, request.Lmax, request.max_aspect_ratio, request.field, request.threshold, request.comparator);
+        } else {
+            cloud.triangulateHitPointsStreamed(sources, request.Lmax, request.max_aspect_ratio);
+        }
+        readTriangulationOutcome(cloud, outcome);
+        cloud.setTriangulationSink(nullptr);
+        return outcome;
+    }
+
+    //! Require a streamed triangulation to be the stored one: the same triangles in the same order and the same sums, bit for bit.
+    /** \p first_hit_of_scan is the stored index of each scan's first return, so that a streamed triangle's vertex IDs
+        (positions in the scan's source) can be compared with the stored triangle's (hit indices). */
+    void checkSameTriangulation(const TriangulationOutcome &stored, const TriangulationOutcome &streamed, const std::vector<size_t> &first_hit_of_scan, const std::string &what) {
+        DOCTEST_INFO(what);
+        DOCTEST_CHECK(streamed.candidates == stored.candidates);
+        DOCTEST_CHECK(streamed.dropped_lmax == stored.dropped_lmax);
+        DOCTEST_CHECK(streamed.dropped_aspect == stored.dropped_aspect);
+        DOCTEST_CHECK(streamed.dropped_degenerate == stored.dropped_degenerate);
+        DOCTEST_CHECK(streamed.numerator == stored.numerator);
+        DOCTEST_CHECK(streamed.denominator == stored.denominator);
+        DOCTEST_CHECK(streamed.count == stored.count);
+        DOCTEST_REQUIRE(streamed.triangles.size() == stored.triangles.size());
+        size_t different = 0;
+        for (size_t t = 0; t < stored.triangles.size(); t++) {
+            const Triangulation &a = stored.triangles[t], &b = streamed.triangles[t];
+            const int offset = int(first_hit_of_scan.at(size_t(a.scanID)));
+            const bool same = a.scanID == b.scanID && a.vertex0 == b.vertex0 && a.vertex1 == b.vertex1 && a.vertex2 == b.vertex2 && a.gridcell == b.gridcell && a.area == b.area && a.color.r == b.color.r && a.color.g == b.color.g &&
+                              a.color.b == b.color.b && a.ID0 == b.ID0 + offset && a.ID1 == b.ID1 + offset && a.ID2 == b.ID2 + offset;
+            different += same ? 0 : 1;
+        }
+        DOCTEST_CHECK(different == 0);
+    }
+
+    std::string triangulationErrorOf(const std::function<void()> &call) {
+        try {
+            call();
+        } catch (const std::exception &e) {
+            return e.what();
+        }
+        return "";
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("LiDAR Streamed Triangulation - Equals the Triangulation of a Cloud That Stores the Returns") {
+    // triangulateHitPointsStreamed() reads each scan from a callback and keeps only what the tessellation needs of the
+    // returns inside the grid. It must give what triangulateHitPoints() gives for a cloud that stores every return of
+    // every scan in the same order: the same triangles, dropped for the same reasons, and the same per-voxel sums.
+    ChunkRaster raster_a, raster_b;
+    raster_a.Ntheta = 150;
+    raster_a.Nphi = 200;
+    raster_b.Ntheta = 110;
+    raster_b.Nphi = 150;
+    raster_b.origin = make_vec3(0.5f, -1.f, 0.3f);
+
+    struct Case {
+        const char *name;
+        bool multi_return;
+        int index_base;
+    };
+    for (const Case &scene: {Case{"single-return", false, 0}, Case{"multi-return numbered from 0", true, 0}, Case{"multi-return numbered from 1", true, 1}}) {
+        TriangulationSceneOptions opt_a, opt_b;
+        opt_a.multi_return = opt_b.multi_return = scene.multi_return;
+        opt_a.index_base = opt_b.index_base = scene.index_base;
+        opt_b.salt = 5;
+        const ChunkReturns returns_a = triangulationSceneReturns(raster_a, opt_a), returns_b = triangulationSceneReturns(raster_b, opt_b);
+        const std::vector<size_t> first_hit_of_scan = {0, returns_a.count()};
+
+        TriangulationRequest plain, filtered;
+        filtered.field = "intensity";
+        filtered.threshold = 0.2f;
+        filtered.comparator = "<";
+        for (const TriangulationRequest &request: {plain, filtered}) {
+            const std::string name = std::string(scene.name) + (request.field != nullptr ? ", filtered" : ", unfiltered");
+
+            LiDARcloud stored;
+            stored.disableMessages();
+            ScanMetadata scan_a = raster_a.metadata(), scan_b = raster_b.metadata();
+            stored.addScan(scan_a);
+            stored.addScan(scan_b);
+            addChunkSceneGrid(stored);
+            returns_a.store(stored, 0);
+            returns_b.store(stored, 1);
+            const TriangulationOutcome reference = triangulateStored(stored, request);
+            DOCTEST_REQUIRE(reference.triangles.size() > 1000);
+            DOCTEST_REQUIRE(reference.dropped_lmax + reference.dropped_aspect > 100); // the filters have something to do
+            size_t in_grid = 0;
+            for (uint i = 0; i < stored.getHitCount(); i++) {
+                in_grid += stored.getHitGridCell(i) >= 0 ? 1 : 0;
+            }
+            DOCTEST_REQUIRE(in_grid > 2000);
+            DOCTEST_REQUIRE(in_grid < stored.getHitCount() / 2); // most of what the sources hold lies outside the grid
+
+            LiDARcloud streamed;
+            streamed.disableMessages();
+            streamed.addScan(scan_a);
+            streamed.addScan(scan_b);
+            addChunkSceneGrid(streamed);
+            LiDARTestHelper::setTriangulationBlockSize(streamed, 777);
+            SourceUse use_a, use_b;
+            const std::vector<LiDARcloud::ScanReturnSource> sources = {sourceOf(returns_a, &use_a), sourceOf(returns_b, &use_b)};
+
+            const TriangulationOutcome with_sink = triangulateFromSources(streamed, sources, request, true);
+            checkSameTriangulation(reference, with_sink, first_hit_of_scan, name + ", with a sink");
+            DOCTEST_CHECK(LiDARTestHelper::storedHitCount(streamed) == 0);
+            DOCTEST_CHECK(use_a.largest_request <= 777);
+            DOCTEST_CHECK(use_b.largest_request <= 777);
+            DOCTEST_CHECK(use_a.calls > returns_a.count() / 777); // read in blocks, not in one request
+            // Each source is read once to settle the scan-wide decisions, once more for multi-return data, and once for the mesh.
+            const size_t blocks_a = (returns_a.count() + 776) / 777;
+            DOCTEST_CHECK(use_a.calls == blocks_a * (scene.multi_return ? 3 : 2));
+
+            // Without a sink nothing of the mesh is kept, and the sums are the same.
+            const TriangulationOutcome sums_only = triangulateFromSources(streamed, sources, request, false);
+            DOCTEST_CHECK(sums_only.triangles.empty());
+            DOCTEST_CHECK(sums_only.numerator == reference.numerator);
+            DOCTEST_CHECK(sums_only.denominator == reference.denominator);
+            DOCTEST_CHECK(sums_only.count == reference.count);
+            DOCTEST_CHECK(sums_only.candidates == reference.candidates);
+            DOCTEST_CHECK(streamed.getTriangleCount() == 0);
+            const std::string no_mesh = triangulationErrorOf([&]() { static_cast<void>(streamed.getTriangle(0)); });
+            DOCTEST_CHECK(no_mesh.find("triangulateHitPointsStreamed") != std::string::npos);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Triangulation - Scan-Wide Decisions Are Made From Every Return") {
+    // Two things a triangulation decides from a whole scan can hinge on returns that lie outside the grid: whether the
+    // data is multi-return, and whether a pulse's returns are numbered from 0 or from 1. A cloud holding only the
+    // in-grid returns gets them wrong; a source supplies every return, so the streamed form must not.
+    ChunkRaster raster;
+    raster.Ntheta = 90;
+    raster.Nphi = 120;
+    TriangulationRequest request;
+    request.Lmax = 3.f; // wide enough that only the multi-return separation filter drops the triangles joining the surfaces
+    request.max_aspect_ratio = 200.f;
+
+    for (int which = 0; which < 2; which++) {
+        ChunkReturns returns;
+        returns.labels = {"timestamp", "target_index", "target_count", "is_miss"};
+        for (int col = 0; col < raster.Nphi; col++) {
+            for (int row = 0; row < raster.Ntheta; row++) {
+                const vec3 d = raster.beam(row, col);
+                const double t = raster.time(row, col);
+                const float r1 = 9.5f / (d.x + 0.3f * d.y - 0.2f * d.z);
+                const float r2 = 11.f / (d.x - 0.4f * d.y + 0.5f * d.z);
+                const bool on1 = (row / 8 + col / 8) % 2 == 0; // patches of either surface, joined along their edges
+                if (which == 0) {
+                    // One pulse far outside the grid has two returns; every other pulse has one, on either surface.
+                    if (row == 0 && col == 0) {
+                        returns.add(raster.origin + d * 30.f, {t, 0, 2, 0});
+                        returns.add(raster.origin + d * 31.f, {t, 1, 2, 0});
+                    } else {
+                        returns.add(raster.origin + d * (on1 ? r1 : r2), {t, 0, 1, 0});
+                    }
+                } else {
+                    // Every pulse first meets a screen in front of the grid (return 0) and then a surface in it
+                    // (return 1): in the grid there are only returns numbered 1, which are not first returns.
+                    returns.add(raster.origin + d * (5.f / d.x), {t, 0, 2, 0});
+                    returns.add(raster.origin + d * (on1 ? r1 : r2), {t, 1, 2, 0});
+                }
+            }
+        }
+        const std::string name = which == 0 ? "the only multi-return pulse is outside the grid" : "the only returns numbered 0 are outside the grid";
+
+        LiDARcloud stored;
+        stored.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        stored.addScan(scan);
+        addChunkSceneGrid(stored);
+        returns.store(stored, 0);
+        const TriangulationOutcome reference = triangulateStored(stored, request);
+
+        // What a cloud holding only the in-grid returns would give: a different mesh, so the case does discriminate.
+        LiDARcloud lean;
+        lean.disableMessages();
+        lean.addScan(scan);
+        addChunkSceneGrid(lean);
+        ChunkReturns in_grid;
+        in_grid.labels = returns.labels;
+        const size_t K = returns.labels.size();
+        for (size_t i = 0; i < returns.count(); i++) {
+            if (stored.getHitGridCell(uint(i)) >= 0) {
+                in_grid.xyz.insert(in_grid.xyz.end(), returns.xyz.begin() + std::ptrdiff_t(3 * i), returns.xyz.begin() + std::ptrdiff_t(3 * i + 3));
+                in_grid.values.insert(in_grid.values.end(), returns.values.begin() + std::ptrdiff_t(K * i), returns.values.begin() + std::ptrdiff_t(K * i + K));
+            }
+        }
+        DOCTEST_REQUIRE(in_grid.count() > 1000);
+        in_grid.store(lean, 0);
+        const TriangulationOutcome lean_outcome = triangulateStored(lean, request);
+        DOCTEST_REQUIRE(lean_outcome.triangles.size() > 1000);
+        DOCTEST_REQUIRE(lean_outcome.triangles.size() != reference.triangles.size());
+        if (which == 0) {
+            DOCTEST_REQUIRE(reference.triangles.size() > 1000);
+        } else {
+            DOCTEST_REQUIRE(reference.triangles.empty()); // no first return lies in the grid
+        }
+
+        LiDARcloud streamed;
+        streamed.disableMessages();
+        streamed.addScan(scan);
+        addChunkSceneGrid(streamed);
+        const TriangulationOutcome outcome = triangulateFromSources(streamed, {sourceOf(returns)}, request, true);
+        checkSameTriangulation(reference, outcome, {0}, name);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Triangulation - Returns Sharing a Direction") {
+    // Returns of one pulse that project to the same (zenith, azimuth) are dropped before the Delaunay step in the
+    // streamed form as in the stored one, and the triangles stay on the returns that were kept.
+    ChunkRaster raster;
+    raster.Ntheta = 40;
+    raster.Nphi = 40;
+    raster.thetaMin = 0.5f * float(M_PI) - 0.15f;
+    raster.thetaMax = 0.5f * float(M_PI) + 0.15f;
+    raster.phiMin = 0.5f * float(M_PI) - 0.15f;
+    raster.phiMax = 0.5f * float(M_PI) + 0.15f;
+    ChunkReturns returns;
+    returns.labels = {"timestamp", "target_index", "target_count"};
+    size_t shared_directions = 0;
+    for (int col = 0; col < raster.Nphi; col++) {
+        for (int row = 0; row < raster.Ntheta; row++) {
+            const vec3 d = raster.beam(row, col);
+            const vec3 near_return = d * (5.f / d.x);
+            const bool two_returns = (row * 7 + col * 3) % 3 != 0;
+            returns.add(near_return, {raster.time(row, col), 0, two_returns ? 2.0 : 1.0});
+            if (two_returns) {
+                returns.add(near_return * 2.f, {raster.time(row, col), 1, 2}); // exactly twice as far: exactly the same direction
+                shared_directions++;
+            }
+        }
+    }
+    DOCTEST_REQUIRE(shared_directions > 1000);
+    TriangulationRequest request;
+    request.Lmax = 0.2f;
+    request.field = "timestamp";
+    request.threshold = -1.f;
+    request.comparator = "<"; // a filter that drops nothing, so every return of a pulse is triangulated
+
+    LiDARcloud stored, streamed;
+    ScanMetadata scan = raster.metadata();
+    for (LiDARcloud *cloud: {&stored, &streamed}) {
+        cloud->disableMessages();
+        cloud->addScan(scan);
+        cloud->addGrid(make_vec3(7.5f, 0.f, 0.f), make_vec3(6.f, 4.f, 4.f), make_int3(2, 2, 2), 0.f);
+    }
+    returns.store(stored, 0);
+    const TriangulationOutcome reference = triangulateStored(stored, request);
+    DOCTEST_REQUIRE(reference.triangles.size() > 2000);
+    const TriangulationOutcome outcome = triangulateFromSources(streamed, {sourceOf(returns)}, request, true);
+    checkSameTriangulation(reference, outcome, {0}, "returns sharing a direction");
+    for (const Triangulation &tri: outcome.triangles) {
+        for (int id: {tri.ID0, tri.ID1, tri.ID2}) {
+            DOCTEST_REQUIRE(returns.values[3 * size_t(id) + 1] == 0.0); // the return of a direction that comes first is the one kept
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Triangulation - Leaf Area of a Scan Whose Returns Are Never Stored") {
+    // The whole large-scan workflow with nothing stored at any step: G(theta) from a triangulation read from a source,
+    // then the chunked inversion. It must give what triangulating and inverting a cloud that stores the scan gives.
+    Context context;
+    context.addPatch(make_vec3(0, 0, -50), make_vec2(1, 1));
+    ChunkRaster raster;
+    raster.Ntheta = 120;
+    raster.Nphi = 160;
+    for (int multi = 0; multi < 2; multi++) {
+        TriangulationSceneOptions opt;
+        opt.multi_return = multi != 0;
+        ChunkReturns all = triangulationSceneReturns(raster, opt);
+        // The inversion reads these four labels; the scene's "intensity" is not one of them.
+        ChunkReturns returns;
+        returns.labels = {"timestamp", "target_index", "target_count", "is_miss"};
+        returns.xyz = all.xyz;
+        for (size_t i = 0; i < all.count(); i++) {
+            returns.values.insert(returns.values.end(), all.values.begin() + std::ptrdiff_t(5 * i), all.values.begin() + std::ptrdiff_t(5 * i + 4));
+        }
+
+        LiDARcloud full;
+        full.disableMessages();
+        ScanMetadata scan = raster.metadata();
+        full.addScan(scan);
+        addChunkSceneGrid(full);
+        returns.store(full, 0);
+        full.triangulateHitPoints(0.5f, 5.f);
+        DOCTEST_REQUIRE(full.getTriangleCount() > 1000);
+        full.calculateLeafArea(&context, 1, 0.05f);
+        const LeafAreaResults whole = readLeafAreaResults(full);
+        size_t with_G = 0;
+        for (float G: whole.Gtheta) {
+            with_G += (G > 0.f && G < 1.f) ? 1 : 0;
+        }
+        DOCTEST_REQUIRE(with_G > 20);
+
+        LiDARcloud lean;
+        lean.disableMessages();
+        lean.addScan(scan);
+        addChunkSceneGrid(lean);
+        lean.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f);
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(lean) == 0);
+        lean.beginLeafArea(1, 0.05f);
+        feedLeafAreaChunks(lean, 0, returns, 500);
+        lean.endLeafAreaScan(0);
+        lean.finishLeafArea();
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(lean) == 0);
+        checkLeafAreaResultsMatch(whole, readLeafAreaResults(lean), multi ? "multi-return, never stored" : "single-return, never stored");
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Streamed Triangulation - Errors and What a Source May Supply") {
+    ChunkRaster raster;
+    raster.Ntheta = 40;
+    raster.Nphi = 50;
+    TriangulationSceneOptions opt;
+    opt.multi_return = true;
+    const ChunkReturns returns = triangulationSceneReturns(raster, opt);
+    ScanMetadata scan = raster.metadata();
+    auto fresh = [&](LiDARcloud &cloud) {
+        cloud.disableMessages();
+        cloud.addScan(scan);
+        addChunkSceneGrid(cloud);
+    };
+    auto error_of = [&](LiDARcloud &cloud, const std::vector<LiDARcloud::ScanReturnSource> &sources) { return triangulationErrorOf([&]() { cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f); }); };
+
+    DOCTEST_SUBCASE("an error leaves the previous triangulation as it was") {
+        LiDARcloud cloud;
+        fresh(cloud);
+        cloud.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f);
+        TriangulationOutcome before;
+        readTriangulationOutcome(cloud, before);
+        DOCTEST_REQUIRE(before.candidates > 500);
+
+        DOCTEST_CHECK(error_of(cloud, {}).find("0 sources were given for 1 scans") != std::string::npos);
+        LiDARcloud::ScanReturnSource no_read = sourceOf(returns);
+        no_read.read = nullptr;
+        DOCTEST_CHECK(error_of(cloud, {no_read}).find("has no read function") != std::string::npos);
+        ChunkReturns with_origin = returns;
+        with_origin.labels[4] = "origin_x"; // the scene's fifth label, "intensity", which the triangulation does not read
+        DOCTEST_CHECK(error_of(cloud, {sourceOf(with_origin)}).find("lists 'origin_x'") != std::string::npos);
+        ChunkReturns repeated = returns;
+        repeated.labels[4] = "target_index";
+        DOCTEST_CHECK(error_of(cloud, {sourceOf(repeated)}).find("'target_index' is listed more than once") != std::string::npos);
+        // Multi-return data must say which pulse each return belongs to.
+        ChunkReturns untimed = returns;
+        untimed.labels[0] = "unused";
+        DOCTEST_CHECK(error_of(cloud, {sourceOf(untimed)}).find("'timestamp' is missing") != std::string::npos);
+        ChunkReturns unnumbered = returns;
+        unnumbered.labels[1] = "unused";
+        DOCTEST_CHECK(error_of(cloud, {sourceOf(unnumbered)}).find("'target_index' is missing") != std::string::npos);
+        DOCTEST_CHECK_THROWS_AS(cloud.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f, nullptr, 0.f, "<"), std::runtime_error);
+
+        TriangulationOutcome after;
+        readTriangulationOutcome(cloud, after);
+        DOCTEST_CHECK(after.candidates == before.candidates);
+        DOCTEST_CHECK(after.numerator == before.numerator);
+        DOCTEST_CHECK(after.denominator == before.denominator);
+        DOCTEST_CHECK(after.count == before.count);
+    }
+
+    DOCTEST_SUBCASE("a cloud that cannot be triangulated from sources") {
+        LiDARcloud with_hits;
+        fresh(with_hits);
+        returns.store(with_hits, 0);
+        DOCTEST_CHECK(error_of(with_hits, {sourceOf(returns)}).find("hit points stored") != std::string::npos);
+
+        LiDARcloud no_grid;
+        no_grid.disableMessages();
+        no_grid.addScan(scan);
+        DOCTEST_CHECK(error_of(no_grid, {sourceOf(returns)}).find("has no grid") != std::string::npos);
+
+        LiDARcloud no_scans;
+        no_scans.disableMessages();
+        DOCTEST_CHECK(error_of(no_scans, {}).find("no scans") != std::string::npos);
+
+        LiDARcloud inverting;
+        fresh(inverting);
+        inverting.beginLeafArea(0.5f, 1, 0.05f);
+        DOCTEST_CHECK(error_of(inverting, {sourceOf(returns)}).find("leaf-area inversion is in progress") != std::string::npos);
+        inverting.cancelLeafArea();
+    }
+
+    DOCTEST_SUBCASE("a source that changes between reads") {
+        LiDARcloud cloud;
+        fresh(cloud);
+        LiDARcloud::ScanReturnSource drifting = sourceOf(returns);
+        size_t reads = 0;
+        const size_t blocks = (returns.count() + (size_t(1) << 18) - 1) >> 18;
+        const std::function<void(size_t, size_t, double *, double *)> honest = drifting.read;
+        drifting.read = [&, honest](size_t first, size_t n, double *xyz, double *values) {
+            honest(first, n, xyz, values);
+            if (reads++ >= blocks) {
+                for (size_t j = 0; j < n; j++) {
+                    xyz[3 * j] += 100.0; // after the first read of the scan, every return has moved out of the grid
+                }
+            }
+        };
+        DOCTEST_CHECK(error_of(cloud, {drifting}).find("were not the same on every read") != std::string::npos);
+    }
+
+    DOCTEST_SUBCASE("a scan with no returns, and labels the triangulation does not read") {
+        LiDARcloud cloud;
+        fresh(cloud);
+        ChunkRaster other = raster;
+        other.origin = make_vec3(0.f, 0.5f, 0.f);
+        ScanMetadata second = other.metadata();
+        cloud.addScan(second);
+        LiDARcloud::ScanReturnSource empty; // count 0 and no read function: a scan that returned nothing
+        ChunkReturns extra = returns;
+        extra.labels[4] = "reflectance";
+        DOCTEST_CHECK_NOTHROW(cloud.triangulateHitPointsStreamed({sourceOf(extra), empty}, 0.5f, 5.f));
+        DOCTEST_CHECK(cloud.getTriangulationCandidateCount() > 500);
+    }
+
+    DOCTEST_SUBCASE("a scan's gap-filled misses are left as they are") {
+        // The triangulation stores nothing, so it can follow the gap-fill as well as precede it.
+        ChunkSceneOptions unfilled;
+        unfilled.stored_misses = false;
+        const ChunkReturns timed = makeChunkReturns(raster, unfilled);
+        LiDARcloud cloud, untouched;
+        fresh(cloud);
+        fresh(untouched);
+        const size_t misses = cloud.gapfillMissesStreamed(0, sourceOf(timed));
+        DOCTEST_REQUIRE(misses > 100);
+        cloud.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f);
+        untouched.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f);
+        DOCTEST_CHECK(cloud.getVirtualMissCount(0) == misses);
+        DOCTEST_CHECK(LiDARTestHelper::storedHitCount(cloud) == 0);
+        TriangulationOutcome after_gapfill, without_gapfill;
+        readTriangulationOutcome(cloud, after_gapfill);
+        readTriangulationOutcome(untouched, without_gapfill);
+        DOCTEST_CHECK(after_gapfill.candidates > 500);
+        DOCTEST_CHECK(after_gapfill.numerator == without_gapfill.numerator);
+        DOCTEST_CHECK(after_gapfill.count == without_gapfill.count);
+    }
+
+    DOCTEST_SUBCASE("cancellation leaves no triangulation") {
+        LiDARcloud cloud;
+        fresh(cloud);
+        volatile int cancel = 1;
+        cloud.setCancelFlag(&cancel);
+        cloud.triangulateHitPointsStreamed({sourceOf(returns)}, 0.5f, 5.f);
+        TriangulationOutcome outcome;
+        readTriangulationOutcome(cloud, outcome);
+        DOCTEST_CHECK(outcome.numerator.empty());
+        cloud.setCancelFlag(nullptr);
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - A Run That Does Not Finish Leaves No Triangulation Behind") {
+    // A triangulation that is cancelled, or that fails part-way, has discarded its mesh and its per-voxel sums. The
+    // cloud must then not pass for triangulated: a leaf-area inversion that takes G(theta) from the triangulation has
+    // to refuse, not run on nothing.
+    ChunkRaster raster;
+    raster.Ntheta = 40;
+    raster.Nphi = 50;
+    const ChunkReturns returns = triangulationSceneReturns(raster, TriangulationSceneOptions());
+    ScanMetadata scan = raster.metadata();
+    volatile int cancel = 0;
+
+    LiDARcloud stored;
+    stored.disableMessages();
+    stored.addScan(scan);
+    addChunkSceneGrid(stored);
+    returns.store(stored, 0);
+    stored.triangulateHitPoints(0.5f, 5.f);
+    DOCTEST_REQUIRE(stored.getTriangleCount() > 100);
+    stored.setCancelFlag(&cancel);
+    cancel = 1;
+    stored.triangulateHitPoints(0.5f, 5.f);
+    cancel = 0;
+    DOCTEST_CHECK(stored.getTriangleCount() == 0);
+    DOCTEST_CHECK(triangulationErrorOf([&]() { stored.beginLeafArea(1, 0.05f); }).find("triangulat") != std::string::npos);
+    stored.cancelLeafArea();
+    stored.triangulateHitPoints(0.5f, 5.f); // and a run that finishes is accepted again
+    DOCTEST_CHECK_NOTHROW(stored.beginLeafArea(1, 0.05f));
+    stored.cancelLeafArea();
+
+    LiDARcloud streamed;
+    streamed.disableMessages();
+    streamed.addScan(scan);
+    addChunkSceneGrid(streamed);
+    const std::vector<LiDARcloud::ScanReturnSource> sources = {sourceOf(returns)};
+    streamed.triangulateHitPointsStreamed(sources, 0.5f, 5.f);
+    streamed.setCancelFlag(&cancel);
+    cancel = 1;
+    streamed.triangulateHitPointsStreamed(sources, 0.5f, 5.f);
+    cancel = 0;
+    DOCTEST_CHECK(triangulationErrorOf([&]() { streamed.beginLeafArea(1, 0.05f); }).find("triangulat") != std::string::npos);
+    streamed.cancelLeafArea();
+
+    // A source that changes between reads fails the run after it has started.
+    streamed.triangulateHitPointsStreamed(sources, 0.5f, 5.f);
+    LiDARcloud::ScanReturnSource drifting = sourceOf(returns);
+    size_t reads = 0;
+    const std::function<void(size_t, size_t, double *, double *)> honest = drifting.read;
+    drifting.read = [&, honest](size_t first, size_t n, double *xyz, double *values) {
+        honest(first, n, xyz, values);
+        if (reads++ >= 1) {
+            for (size_t j = 0; j < n; j++) {
+                xyz[3 * j] += 100.0;
+            }
+        }
+    };
+    DOCTEST_CHECK_THROWS_AS(streamed.triangulateHitPointsStreamed({drifting}, 0.5f, 5.f), std::runtime_error);
+    DOCTEST_CHECK(triangulationErrorOf([&]() { streamed.beginLeafArea(1, 0.05f); }).find("triangulat") != std::string::npos);
+    streamed.cancelLeafArea();
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation Memory Limit - A Scan Too Large Is Refused Before Anything Is Changed") {
+    // The Delaunay tessellation needs all of a scan's triangulated returns at once and several times their size in
+    // working memory. A run that would not fit is refused up front, with the amounts, instead of exhausting the machine.
+    ChunkRaster raster;
+    raster.Ntheta = 60;
+    raster.Nphi = 80;
+    ScanMetadata scan = raster.metadata();
+
+    LiDARcloud defaults;
+    // Four fifths of the machine's memory by default: far more than any test scene, and known on every supported system.
+    DOCTEST_CHECK(defaults.getMaxTriangulationMemory() > size_t(256) * 1024 * 1024);
+    DOCTEST_CHECK(defaults.estimateTriangulationMemory(1000, false) > 0);
+    DOCTEST_CHECK(defaults.estimateTriangulationMemory(2000, false) == 2 * defaults.estimateTriangulationMemory(1000, false));
+    // Holding a scan's triangles costs at least the vector they are filtered into: two candidates per point.
+    DOCTEST_CHECK(defaults.estimateTriangulationMemory(1000, true) > defaults.estimateTriangulationMemory(1000, false));
+    DOCTEST_CHECK(defaults.estimateTriangulationMemory(1000, true) > 2000 * sizeof(Triangulation));
+
+    for (int multi = 0; multi < 2; multi++) {
+        TriangulationSceneOptions opt;
+        opt.multi_return = multi != 0;
+        const ChunkReturns returns = triangulationSceneReturns(raster, opt);
+        const std::string name = multi ? "multi-return" : "single-return";
+        DOCTEST_INFO(name);
+
+        // The returns a run triangulates: those inside the grid, and for multi-return data only each pulse's first.
+        LiDARcloud stored;
+        stored.disableMessages();
+        stored.addScan(scan);
+        addChunkSceneGrid(stored);
+        returns.store(stored, 0);
+        stored.calculateHitGridCell();
+        size_t triangulated = 0;
+        for (uint i = 0; i < stored.getHitCount(); i++) {
+            if (stored.getHitGridCell(i) >= 0 && (!multi || stored.getHitData(i, "target_index") == 0.0)) {
+                triangulated++;
+            }
+        }
+        DOCTEST_REQUIRE(triangulated > 500);
+
+        {
+            DOCTEST_INFO("from sources");
+            LiDARcloud cloud;
+            cloud.disableMessages();
+            cloud.addScan(scan);
+            addChunkSceneGrid(cloud);
+            const std::vector<LiDARcloud::ScanReturnSource> sources = {sourceOf(returns)};
+            cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f);
+            TriangulationOutcome before;
+            readTriangulationOutcome(cloud, before);
+
+            // Nothing is stored and no mesh is held, so the need is the tessellation of the triangulated returns -- and for
+            // multi-return data, whose calibration pass comes first, the separation ratios of its candidate triangles.
+            const size_t needed = cloud.estimateTriangulationMemory(triangulated, false) + (multi ? 2 * triangulated * sizeof(float) : 0);
+            cloud.setMaxTriangulationMemory(needed - 1);
+            const std::string message = triangulationErrorOf([&]() { cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f); });
+            DOCTEST_CHECK(message.find("triangulating scan 0 (" + std::to_string(triangulated) + " returns inside the grid)") != std::string::npos);
+            DOCTEST_CHECK(message.find("setMaxTriangulationMemory()") != std::string::npos);
+            TriangulationOutcome after;
+            readTriangulationOutcome(cloud, after);
+            DOCTEST_CHECK(after.candidates == before.candidates);
+            DOCTEST_CHECK(after.numerator == before.numerator);
+            DOCTEST_CHECK(after.count == before.count);
+
+            cloud.setMaxTriangulationMemory(needed);
+            DOCTEST_CHECK_NOTHROW(cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f));
+
+            // A sink means the scan's triangles are held while it is triangulated, which the limit has to cover too.
+            cloud.setTriangulationSink([](uint, const std::vector<Triangulation> &) {});
+            const size_t needed_with_sink = std::max(needed, cloud.estimateTriangulationMemory(triangulated, true));
+            if (!multi) {
+                DOCTEST_REQUIRE(needed_with_sink > needed);
+                DOCTEST_CHECK_THROWS_AS(cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f), std::runtime_error);
+            }
+            cloud.setMaxTriangulationMemory(needed_with_sink - 1);
+            DOCTEST_CHECK_THROWS_AS(cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f), std::runtime_error);
+            cloud.setMaxTriangulationMemory(needed_with_sink);
+            DOCTEST_CHECK_NOTHROW(cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f));
+
+            cloud.setMaxTriangulationMemory(0); // no limit
+            DOCTEST_CHECK(cloud.getMaxTriangulationMemory() == 0);
+            DOCTEST_CHECK_NOTHROW(cloud.triangulateHitPointsStreamed(sources, 0.5f, 5.f));
+        }
+
+        {
+            DOCTEST_INFO("from the stored hit points");
+            stored.triangulateHitPoints(0.5f, 5.f);
+            const uint triangles_before = stored.getTriangleCount();
+            DOCTEST_REQUIRE(triangles_before > 500);
+            const Triangulation first_before = stored.getTriangle(0);
+
+            // The stored hit points count against the limit, the scan's triangles are always held, and without a sink
+            // they are then kept in the cloud: room for two candidate triangles per point, twice over.
+            const size_t needed = stored.estimateHitPointMemory(stored.getHitCount()) + 2 * triangulated * sizeof(Triangulation) + stored.estimateTriangulationMemory(triangulated, true);
+            stored.setMaxTriangulationMemory(needed - 1);
+            const std::string message = triangulationErrorOf([&]() { stored.triangulateHitPoints(0.5f, 5.f); });
+            DOCTEST_CHECK(message.find("triangulating scan 0 (" + std::to_string(triangulated) + " returns inside the grid)") != std::string::npos);
+            DOCTEST_CHECK(message.find("was left as it was") != std::string::npos);
+            DOCTEST_CHECK(stored.getTriangleCount() == triangles_before);
+            DOCTEST_CHECK(stored.getTriangle(0).vertex0 == first_before.vertex0);
+
+            stored.setMaxTriangulationMemory(needed);
+            DOCTEST_CHECK_NOTHROW(stored.triangulateHitPoints(0.5f, 5.f));
+            DOCTEST_CHECK(stored.getTriangleCount() == triangles_before);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - The Azimuth Seam Decision Counts Every Return of a Large Scan") {
+    // A scan is triangulated in the (zenith, azimuth) plane, cut along azimuth 0; when more than 40% of its returns lie
+    // in the first or last quarter turn the azimuths are moved half a turn so that the cut falls outside them. The
+    // returns in each quarter were counted in single precision, which stops at 2^24: in a scan with more than 16.7
+    // million returns in one quarter the fraction came out too low, and the scan could be cut through its returns.
+    const size_t near_seam = 18000000, elsewhere = 26000000; // 40.9% in the first quarter turn
+    auto azimuth_of = [&](size_t i) { return i < near_seam ? 0.1f : float(M_PI); };
+    DOCTEST_CHECK(LiDARTestHelper::azimuthsSpanSeam(near_seam + elsewhere, azimuth_of));
+
+    // Small scans decide as they always have, on either side of the 40%.
+    DOCTEST_CHECK(LiDARTestHelper::azimuthsSpanSeam(1000, [](size_t i) { return i < 401 ? 0.1f : float(M_PI); }));
+    DOCTEST_CHECK_FALSE(LiDARTestHelper::azimuthsSpanSeam(1000, [](size_t i) { return i < 399 ? 0.1f : float(M_PI); }));
+    DOCTEST_CHECK(LiDARTestHelper::azimuthsSpanSeam(1000, [](size_t i) { return i < 250 ? 0.1f : (i < 500 ? 6.f : float(M_PI)); })); // both quarters count
+    DOCTEST_CHECK_FALSE(LiDARTestHelper::azimuthsSpanSeam(1000, [](size_t) { return 2.f; }));
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - A Comparator That Is Not One of the Three Is an Error") {
+    // The filtered triangulation leaves out a return when "scalar (comparator) threshold", with "<", ">" or "=".
+    // Any other comparator used to filter nothing, without a word: a call written with ">=" triangulated every return.
+    ChunkRaster raster;
+    raster.Ntheta = 40;
+    raster.Nphi = 50;
+    const ChunkReturns returns = triangulationSceneReturns(raster, TriangulationSceneOptions());
+    ScanMetadata scan = raster.metadata();
+    LiDARcloud stored, streamed;
+    for (LiDARcloud *cloud: {&stored, &streamed}) {
+        cloud->disableMessages();
+        cloud->addScan(scan);
+        addChunkSceneGrid(*cloud);
+    }
+    returns.store(stored, 0);
+    const std::vector<LiDARcloud::ScanReturnSource> sources = {sourceOf(returns)};
+    stored.triangulateHitPoints(0.5f, 5.f, "intensity", 0.2f, "<");
+    const uint triangles_before = stored.getTriangleCount();
+    DOCTEST_REQUIRE(triangles_before > 50);
+
+    for (const char *comparator: {">=", "<=", "==", "", "less"}) {
+        DOCTEST_INFO("comparator '" << comparator << "'");
+        const std::string stored_error = triangulationErrorOf([&]() { stored.triangulateHitPoints(0.5f, 5.f, "intensity", 0.2f, comparator); });
+        DOCTEST_CHECK(stored_error.find("comparator") != std::string::npos);
+        const std::string streamed_error = triangulationErrorOf([&]() { streamed.triangulateHitPointsStreamed(sources, 0.5f, 5.f, "intensity", 0.2f, comparator); });
+        DOCTEST_CHECK(streamed_error.find("comparator") != std::string::npos);
+    }
+    DOCTEST_CHECK(stored.getTriangleCount() == triangles_before); // refused before anything was changed
+    for (const char *comparator: {"<", ">", "="}) {
+        DOCTEST_CHECK_NOTHROW(stored.triangulateHitPoints(0.5f, 5.f, "intensity", 0.2f, comparator));
+        DOCTEST_CHECK_NOTHROW(streamed.triangulateHitPointsStreamed(sources, 0.5f, 5.f, "intensity", 0.2f, comparator));
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - A Scan That Cannot Be Tessellated Is an Error, Not a Scan Left Out") {
+    // A scan whose Delaunay tessellation failed used to be left out of the mesh with nothing but a message on the
+    // screen, so one bad return could empty a scan's part of the triangulation unnoticed. A return at the scan origin
+    // is such a return: it has no direction from the scanner.
+    const vec3 origin = make_vec3(0, 0, 0);
+    ChunkRaster raster;
+    raster.Ntheta = 30;
+    raster.Nphi = 30;
+    raster.thetaMin = 0.5f * float(M_PI) - 0.2f;
+    raster.thetaMax = 0.5f * float(M_PI) + 0.2f;
+    raster.phiMin = 0.5f * float(M_PI) - 0.2f;
+    raster.phiMax = 0.5f * float(M_PI) + 0.2f;
+    ChunkReturns good, bad;
+    good.labels = bad.labels = {"timestamp"};
+    size_t bad_return = 0;
+    for (int col = 0; col < raster.Nphi; col++) {
+        for (int row = 0; row < raster.Ntheta; row++) {
+            const vec3 d = raster.beam(row, col);
+            const vec3 p = d * (3.f / d.x);
+            good.add(p, {raster.time(row, col)});
+            if (row == 11 && col == 17) {
+                bad_return = bad.count();
+                bad.add(origin, {raster.time(row, col)});
+            } else {
+                bad.add(p, {raster.time(row, col)});
+            }
+        }
+    }
+    ScanMetadata scan = raster.metadata();
+    auto fresh = [&](LiDARcloud &cloud) {
+        cloud.disableMessages();
+        cloud.addScan(scan);
+        cloud.addGrid(make_vec3(2.5f, 0.f, 0.f), make_vec3(6.f, 4.f, 4.f), make_int3(1, 1, 1), 0.f); // a grid that holds the scanner
+    };
+
+    LiDARcloud reference;
+    fresh(reference);
+    good.store(reference, 0);
+    reference.triangulateHitPoints(0.5f, 5.f);
+    DOCTEST_REQUIRE(reference.getTriangleCount() > 1000);
+
+    LiDARcloud stored;
+    fresh(stored);
+    bad.store(stored, 0);
+    const std::string stored_error = triangulationErrorOf([&]() { stored.triangulateHitPoints(0.5f, 5.f); });
+    DOCTEST_CHECK(stored_error.find("hit point " + std::to_string(bad_return)) != std::string::npos);
+    DOCTEST_CHECK(stored_error.find("scan origin") != std::string::npos);
+
+    LiDARcloud streamed;
+    fresh(streamed);
+    const std::string streamed_error = triangulationErrorOf([&]() { streamed.triangulateHitPointsStreamed({sourceOf(bad)}, 0.5f, 5.f); });
+    DOCTEST_CHECK(streamed_error.find("return " + std::to_string(bad_return)) != std::string::npos);
+    DOCTEST_CHECK(streamed_error.find("scan origin") != std::string::npos);
+
+    // The tessellation itself reports a failure instead of returning as if the scan had nothing to triangulate.
+    std::vector<Shx> pts;
+    for (int i = 0; i < 100; i++) {
+        Shx p;
+        p.id = i;
+        p.r = 1.f + 0.01f * float(i % 10);
+        p.c = 1.f + 0.01f * float(i / 10);
+        pts.push_back(p);
+    }
+    pts[37] = pts[12]; // two points in one place, which the Delaunay library refuses
+    std::vector<Triad> triads;
+    DOCTEST_CHECK_THROWS(static_cast<void>(triangulate_CDT(pts, triads)));
+
+    // Fewer than three points is not a failure: there is nothing to triangulate.
+    std::vector<Shx> two(2);
+    two[1].r = 1.f;
+    DOCTEST_CHECK(triangulate_CDT(two, triads) == 0);
+}
+
+DOCTEST_TEST_CASE("LiDAR Triangulation - Repeated Directions Are All Removed Whatever Their Zenith") {
+    // Points with the same (zenith, azimuth) are dropped before the Delaunay step, which fails on a repeated point.
+    // They were found by a sort that treated zeniths within 1e-9 of each other as equal. Within a degree of straight
+    // up from the scanner, single-precision zeniths can be that close without being equal, the order was then
+    // inconsistent, and repeated points could end up apart and be left in.
+    uint64_t state = 1;
+    auto next = [&state]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return state >> 33;
+    };
+    size_t cases_with_duplicates = 0;
+    for (int trial = 0; trial < 200; trial++) {
+        const int n = 6 + int(next() % 40);
+        std::vector<Shx> pts;
+        for (int i = 0; i < n; i++) {
+            Shx p;
+            p.id = i;
+            p.r = 0.005f; // 0.29 degrees from the zenith, where neighbouring floats are 4.7e-10 apart
+            for (uint64_t k = next() % 6; k > 0; k--) {
+                p.r = std::nextafter(p.r, 1.f);
+            }
+            p.c = 1.f + 0.25f * float(next() % 5);
+            pts.push_back(p);
+        }
+        // What must remain: the first point of each distinct (zenith, azimuth), in the original order.
+        std::vector<Shx> expected;
+        std::set<std::pair<float, float>> seen;
+        for (const Shx &p: pts) {
+            if (seen.insert({p.r, p.c}).second) {
+                expected.push_back(p);
+            }
+        }
+        cases_with_duplicates += expected.size() < pts.size() ? 1 : 0;
+
+        std::vector<Shx> remaining = pts;
+        std::vector<int> removed;
+        const int removed_count = de_duplicate(remaining, removed);
+        DOCTEST_REQUIRE(remaining.size() == expected.size());
+        DOCTEST_CHECK(size_t(removed_count) == pts.size() - expected.size());
+        bool same = true;
+        for (size_t i = 0; i < expected.size(); i++) {
+            same = same && remaining[i].id == expected[i].id && remaining[i].r == expected[i].r && remaining[i].c == expected[i].c;
+        }
+        DOCTEST_CHECK(same);
+    }
+    DOCTEST_CHECK(cases_with_duplicates > 150);
 }
