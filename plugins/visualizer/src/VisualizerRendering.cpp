@@ -24,6 +24,7 @@
 
 #include "Visualizer.h"
 #include "annotation_io.h"
+#include "PathTracer.h"
 
 #include <algorithm>
 #include <array>
@@ -2351,6 +2352,54 @@ void Visualizer::getPixelUUIDsAndDepth(std::vector<uint> &pixel_UUIDs, std::vect
     const helios::int4 pixel_window = makePixelWindow(x0, y0, width, height, "Visualizer::getPixelUUIDsAndDepth");
     uint width_returned, height_returned;
     renderAnnotationBuffers(pixel_UUIDs, depth_pixels, width_returned, height_returned, &pixel_window, "Visualizer::getPixelUUIDsAndDepth");
+}
+
+void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<PathTracerPrimitive> &primitives, size_t &skipped_geometry_count) {
+    makeContextCurrent("Visualizer::preparePathTracerView");
+
+    // As for the annotation pass: pick up Context changes and settle the default camera, so that the description matches a saved image
+    buildContextGeometry_private();
+    prepareFrameGeometry();
+
+    camera.position = camera_eye_location;
+    camera.lookat = camera_lookat_center;
+    const glm::vec3 up = cameraUpVector();
+    camera.up = make_vec3(up.x, up.y, up.z);
+    camera.vertical_fov_degrees = camera_FOV;
+    camera.resolution = make_uint2(Wframebuffer, Hframebuffer);
+    camera.principal_point_set = camera_principal_point_set;
+    camera.principal_point = make_vec2(camera_principal_column, camera_principal_row);
+
+    primitives.clear();
+    skipped_geometry_count = 0;
+    for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
+        if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID) || geometry_handler.isSkyGeometry(geometry_ID)) {
+            continue;
+        }
+        const auto &index_map = geometry_handler.getIndexMap(geometry_ID);
+        if (geometry_handler.getCoordinateFlagData_ptr(index_map.geometry_type)->at(index_map.coordinate_flag_index) == COORDINATES_WINDOW_NORMALIZED) {
+            continue; // an overlay (colorbar, watermark, text, navigation gizmo), not part of the scene
+        }
+        if (!geometry_handler.isContextGeometry(geometry_ID)) {
+            skipped_geometry_count++;
+            continue;
+        }
+        if (GeometryHandler::getContextFaceNumber(geometry_ID) != 0) {
+            continue; // a further face of a voxel, which is listed once through its first face
+        }
+        PathTracerPrimitive primitive;
+        primitive.UUID = GeometryHandler::getContextUUID(geometry_ID);
+        primitive.color = geometry_handler.getColor(geometry_ID);
+        // Texture flag 1: the texture gives the color; 2: the color is used and the texture's alpha cuts out the shape; 0: plain color.
+        // GeometryHandler::useTextureColor() sets flag 1 without checking for a texture, so a color texture is required as well.
+        primitive.use_texture_color = geometry_handler.getTextureFlagData_ptr(index_map.geometry_type)->at(index_map.texture_flag_index) == 1 && !context->getPrimitiveColorTextureFile(primitive.UUID).empty();
+        primitives.push_back(primitive);
+    }
+
+    if (skipped_geometry_count > 0 && message_flag) {
+        std::cerr << "WARNING (Visualizer path tracer): " << skipped_geometry_count
+                  << " visible geometry element(s) were added directly to the Visualizer rather than to the Context (rectangles, triangles, points or lines in 3D). They are not path traced and do not appear in the rendered image." << std::endl;
+    }
 }
 
 void Visualizer::writeImageBoundingBoxes(const std::string &primitive_data_label, uint object_class_ID, const std::string &image_file, const std::string &classes_txt_file, const std::string &image_path) {

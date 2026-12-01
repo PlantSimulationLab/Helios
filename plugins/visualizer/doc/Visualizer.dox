@@ -7,7 +7,7 @@
  <table>
    <tr>	
       <th>Dependencies</th>
-      <td>X11/xorg (Mac/Linux)</td>
+      <td>X11/xorg (Mac/Linux)<br>CollisionDetection plug-in (loaded automatically)</td>
    </tr>
    <tr>	
       <th>CMakeLists.txt</th>

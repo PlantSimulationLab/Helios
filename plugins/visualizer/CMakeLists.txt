@@ -11,6 +11,7 @@ set( VISUALIZER_SOURCES
 	"src/VisualizerRendering.cpp"
 	"src/VisualizerContext.cpp"
 	"src/GeometryHandler.cpp"
+	"src/PathTracer.cpp"
 	"tests/selfTest.cpp"
 )
 
@@ -23,6 +24,15 @@ endif()
 add_library(visualizer STATIC ${VISUALIZER_SOURCES})
 
 target_include_directories(visualizer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/lib/glm" )
+
+# The path-traced render mode traces its rays with the collision detection plug-in. Load it automatically when the project
+# does not list it, as the LiDAR plug-in does. Visualizer.h does not include CollisionDetection.h, so the link is private.
+if(NOT "collisiondetection" IN_LIST PLUGINS AND NOT TARGET collisiondetection)
+	message(STATUS "[Visualizer] Automatically loading collision detection dependency")
+	add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../collisiondetection" "${CMAKE_BINARY_DIR}/plugins/collisiondetection_auto")
+	target_link_libraries(collisiondetection PUBLIC helios)
+endif()
+target_link_libraries(visualizer PRIVATE collisiondetection)
 
 #External libraries
 set(SAVED_LOG_LEVEL ${CMAKE_MESSAGE_LOG_LEVEL})

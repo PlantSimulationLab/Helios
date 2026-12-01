@@ -40,6 +40,12 @@
 
 class Visualizer;
 
+namespace helios {
+    // Path-traced rendering (src/PathTracer.h, internal to the plug-in)
+    struct PathTracerCamera;
+    struct PathTracerPrimitive;
+} // namespace helios
+
 
 /**
  * \brief Validates the given texture file.
@@ -2353,6 +2359,20 @@ private:
      */
     void renderAnnotationBuffers(std::vector<uint> &pixel_UUIDs, std::vector<float> &pixel_depth, uint &width_pixels, uint &height_pixels, const helios::int4 *pixel_window = nullptr,
                                  const char *caller = "Visualizer::renderAnnotationBuffers");
+
+    //! Describe the current view for the path tracer: its camera and the Context primitives drawn, with their appearance
+    /**
+     * Brings the Context geometry up to date and settles the default camera as rendering does (see prepareFrameGeometry()), so that
+     * the description matches an image saved by printWindow(). Only visible Context primitives are listed, each once (a voxel's six
+     * faces are one primitive). Geometry added directly to the Visualizer in 3D (rectangles, triangles, points, lines) cannot be traced,
+     * and is counted; overlays drawn in window coordinates (colorbar, watermark, text, navigation gizmo) and the sky dome are neither
+     * listed nor counted.
+     *
+     * \param[out] camera Camera of the current view, at the framebuffer resolution.
+     * \param[out] primitives Visible Context primitives with their displayed color and whether their texture colors them.
+     * \param[out] skipped_geometry_count Number of visible 3D geometry elements that were added directly to the Visualizer and are not traced.
+     */
+    void preparePathTracerView(helios::PathTracerCamera &camera, std::vector<helios::PathTracerPrimitive> &primitives, size_t &skipped_geometry_count);
 
     //! Check that a Context has been given to the Visualizer and return it, for the methods that annotate Context primitives
     [[nodiscard]] helios::Context *getContextForAnnotation(const std::string &caller) const;

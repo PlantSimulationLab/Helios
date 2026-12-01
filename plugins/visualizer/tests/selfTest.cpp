@@ -6,6 +6,7 @@
 #include "annotation_io.h"
 #include "doctest_utils.h"
 #include "../src/VisualizerMacOS.h"
+#include "../src/PathTracer.h"
 
 using namespace helios;
 
@@ -77,6 +78,10 @@ class VisualizerTestHelper {
 public:
     static double niceNumber(double value, bool round) {
         return Visualizer::niceNumber(value, round);
+    }
+
+    static void preparePathTracerView(Visualizer &visualizer, PathTracerCamera &camera, std::vector<PathTracerPrimitive> &primitives, size_t &skipped_geometry_count) {
+        visualizer.preparePathTracerView(camera, primitives, skipped_geometry_count);
     }
 
     static std::string formatTickLabel(double value, double spacing, bool isIntegerData) {
@@ -8035,4 +8040,675 @@ DOCTEST_TEST_CASE("Visualizer - point culling uses the camera of the frame being
     visualizer.plotUpdate(true);
     const std::vector<char> visible_behind = VisualizerTestHelper::getPointVisibilityFlags(visualizer);
     DOCTEST_CHECK(std::count(visible_behind.begin(), visible_behind.end(), char(1)) == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path-traced rendering (src/PathTracer.h).
+//
+// The tracer's core is given a camera and a scene directly, so its tests construct no Visualizer
+// and run in CI (the "no_opengl" suite). The tests comparing it with the Visualizer's own view
+// need an OpenGL context and run only where one can be created.
+// ---------------------------------------------------------------------------------------------
+
+namespace PathTracerTests {
+
+    //! Camera 5 above the origin looking straight down, +x to the right and +y up in a 64 x 48 image with a 90 degree vertical field of view
+    PathTracerCamera overheadCamera() {
+        PathTracerCamera camera;
+        camera.position = make_vec3(0, 0, 5);
+        camera.lookat = make_vec3(0, 0, 0);
+        camera.up = make_vec3(0, 1, 0);
+        camera.vertical_fov_degrees = 90.f;
+        camera.resolution = make_uint2(64, 48);
+        return camera;
+    }
+
+    //! Where the ray through the centre of a pixel of overheadCamera() meets the plane at height z
+    vec2 overheadPixelGround(uint column, uint row, float z) {
+        const float x_ndc = 2.f * (float(column) + 0.5f) / 64.f - 1.f;
+        const float y_ndc = 1.f - 2.f * (float(row) + 0.5f) / 48.f;
+        const float distance_below = 5.f - z;
+        return make_vec2(distance_below * x_ndc * 64.f / 48.f, distance_below * y_ndc); // tan(45 degrees) = 1
+    }
+
+    //! Write a 4 x 4 PNG, row 0 at the top, from four quadrant colors (top-left, top-right, bottom-left, bottom-right)
+    std::string writeQuadrantTexture(const std::filesystem::path &directory, const std::string &name, const std::array<RGBAcolor, 4> &quadrants) {
+        std::vector<RGBAcolor> pixels(16);
+        for (uint row = 0; row < 4; row++) {
+            for (uint column = 0; column < 4; column++) {
+                pixels[row * 4 + column] = quadrants[(row < 2 ? 0 : 2) + (column < 2 ? 0 : 1)];
+            }
+        }
+        const std::string file = (directory / name).string();
+        writePNG(file, 4, 4, pixels);
+        return file;
+    }
+
+    std::filesystem::path makeTextureDirectory(const std::string &name) {
+        std::filesystem::path directory = std::filesystem::temp_directory_path() / ("helios_pathtracer_" + name);
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+        return directory;
+    }
+
+    //! How closely a path-traced first-hit map matches the Visualizer's pixel-to-primitive map
+    struct MapAgreement {
+        double all_pixels = 0; //!< Fraction of all pixels showing the same primitive (or none)
+        double interior_pixels = 0; //!< Fraction of the pixels whose 3x3 neighbourhood shows one primitive in the Visualizer's map that agree
+        float worst_depth_error = 0; //!< Largest relative depth difference over agreeing pixels that show a primitive
+    };
+
+    MapAgreement compareWithVisualizer(const std::vector<uint> &visualizer_UUIDs, const std::vector<float> &visualizer_depth, const PathTracerFirstHit &traced, uint width, uint height) {
+        MapAgreement agreement;
+        size_t agree = 0, interior = 0, interior_agree = 0;
+        for (uint row = 0; row < height; row++) {
+            for (uint column = 0; column < width; column++) {
+                const size_t pixel = size_t(row) * width + column;
+                const bool same = visualizer_UUIDs[pixel] == traced.pixel_UUIDs[pixel];
+                agree += same ? 1 : 0;
+                if (same && visualizer_UUIDs[pixel] != 0) {
+                    agreement.worst_depth_error = std::max(agreement.worst_depth_error, std::fabs(traced.depth[pixel] - visualizer_depth[pixel]) / visualizer_depth[pixel]);
+                }
+                if (row == 0 || column == 0 || row + 1 == height || column + 1 == width) {
+                    continue;
+                }
+                bool uniform = true;
+                for (int dy = -1; dy <= 1 && uniform; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (visualizer_UUIDs[size_t(int(row) + dy) * width + size_t(int(column) + dx)] != visualizer_UUIDs[pixel]) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                }
+                if (uniform) {
+                    interior++;
+                    interior_agree += same ? 1 : 0;
+                }
+            }
+        }
+        agreement.all_pixels = double(agree) / double(size_t(width) * height);
+        agreement.interior_pixels = interior > 0 ? double(interior_agree) / double(interior) : 0.0;
+        return agreement;
+    }
+
+    //! A finely tiled ground with small patches scattered above it in an asymmetric layout, untextured
+    void buildCameraMatchScene(Context &context) {
+        static_cast<void>(context.addTile(make_vec3(0.3f, -0.2f, 0), make_vec2(6, 4), make_SphericalCoord(0, 0), make_int2(60, 40), make_RGBcolor(0.4f, 0.3f, 0.2f)));
+        std::minstd_rand0 generator(3);
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        for (int i = 0; i < 400; i++) {
+            const vec3 center((unit(generator) - 0.35f) * 5.f, (unit(generator) - 0.6f) * 3.5f, 0.2f + 1.5f * unit(generator));
+            const vec2 size(0.08f + 0.2f * unit(generator), 0.05f + 0.2f * unit(generator));
+            const SphericalCoord rotation(1.f, PI_F * unit(generator), 2.f * PI_F * unit(generator));
+            context.addPatch(center, size, rotation, make_RGBcolor(unit(generator), unit(generator), unit(generator)));
+        }
+    }
+
+    //! Trace the Visualizer's current view with the path tracer
+    void traceVisualizerView(Visualizer &visualizer, Context &context, PathTracerCamera &camera, PathTracerFirstHit &result) {
+        std::vector<PathTracerPrimitive> primitives;
+        size_t skipped = 0;
+        VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+        PathTracer tracer(&context);
+        tracer.setScene(primitives);
+        tracer.renderFirstHit(camera, result);
+    }
+
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer sRGB decoding matches the IEC 61966-2-1 transfer function" * doctest::test_suite("no_opengl")) {
+    DOCTEST_CHECK(srgbToLinear(0.f) == 0.f);
+    DOCTEST_CHECK(srgbToLinear(1.f) == doctest::Approx(1.f).epsilon(1e-6));
+    DOCTEST_CHECK(srgbToLinear(0.04045f) == doctest::Approx(0.04045f / 12.92f).epsilon(1e-6));
+    DOCTEST_CHECK(srgbToLinear(0.5f) == doctest::Approx(0.214041f).epsilon(1e-5));
+    DOCTEST_CHECK(srgbToLinear(-0.2f) == 0.f);
+    DOCTEST_CHECK(srgbToLinear(1.5f) == doctest::Approx(1.f).epsilon(1e-6));
+}
+
+DOCTEST_TEST_CASE("PathTracer first hit of a patch at a known distance" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), make_RGBcolor(0.5f, 0.5f, 0.5f));
+    const uint right_marker = context.addPatch(make_vec3(3, 0, 0), make_vec2(0.5f, 0.5f));
+    const uint top_marker = context.addPatch(make_vec3(0, 3, 0), make_vec2(0.5f, 0.5f));
+
+    PathTracer tracer(&context);
+    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1.f), false}, {right_marker, make_RGBAcolor(1, 0, 0, 1), false}, {top_marker, make_RGBAcolor(0, 1, 0, 1), false}});
+    DOCTEST_CHECK(tracer.getScenePrimitiveCount() == 3);
+    PathTracerFirstHit result;
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_REQUIRE(result.pixel_UUIDs.size() == 64 * 48);
+
+    // Every pixel whose centre ray meets the plane inside the 2 x 2 patch sees it at depth 5 with the decoded color, and no other pixel near it does
+    size_t covered = 0, mismatched = 0, wrong_depth = 0, wrong_albedo = 0;
+    for (uint row = 0; row < 48; row++) {
+        for (uint column = 0; column < 64; column++) {
+            const vec2 ground = PathTracerTests::overheadPixelGround(column, row, 0.f);
+            const size_t pixel = row * 64 + column;
+            const bool inside = std::fabs(ground.x) < 1.f && std::fabs(ground.y) < 1.f;
+            if (inside) {
+                covered++;
+                mismatched += (result.pixel_UUIDs[pixel] != patch + 1) ? 1 : 0;
+                wrong_depth += (std::fabs(result.depth[pixel] - 5.f) > 1e-4f) ? 1 : 0;
+                wrong_albedo += (std::fabs(result.albedo[pixel].r - srgbToLinear(0.5f)) > 1e-5f) ? 1 : 0;
+            } else if (std::fabs(ground.x) < 2.f && std::fabs(ground.y) < 2.f) {
+                mismatched += (result.pixel_UUIDs[pixel] != 0) ? 1 : 0;
+            }
+        }
+    }
+    DOCTEST_CHECK(covered > 0);
+    DOCTEST_CHECK(mismatched == 0);
+    DOCTEST_CHECK(wrong_depth == 0);
+    DOCTEST_CHECK(wrong_albedo == 0);
+
+    // World +x is to the right of the image and +y at the top
+    DOCTEST_CHECK(result.pixel_UUIDs[24 * 64 + 46] == right_marker + 1);
+    DOCTEST_CHECK(result.pixel_UUIDs[9 * 64 + 32] == top_marker + 1);
+    // A pixel that sees nothing
+    DOCTEST_CHECK(result.pixel_UUIDs[0] == 0);
+    DOCTEST_CHECK(result.depth[0] == -1.f);
+    DOCTEST_CHECK(result.albedo[0].r == 0.f);
+}
+
+DOCTEST_TEST_CASE("PathTracer places the optical axis on the principal point" * doctest::test_suite("no_opengl")) {
+    // A point on the optical axis must land on the principal point (see Visualizer::updatePerspectiveTransformation()). A patch at the
+    // look-at point, small enough to cover only the pixel whose centre the axis passes through, must appear in that pixel alone.
+    Context context;
+    const uint marker = context.addPatch(make_vec3(0, 0, 0), make_vec2(0.05f, 0.05f));
+    PathTracer tracer(&context);
+    tracer.setScene({{marker, make_RGBAcolor(1, 1, 1, 1), false}});
+
+    PathTracerCamera camera = PathTracerTests::overheadCamera();
+    camera.principal_point_set = true;
+    camera.principal_point = make_vec2(42.5f, 18.5f); // the centre of the pixel in column 42, row 18
+    PathTracerFirstHit result;
+    tracer.renderFirstHit(camera, result);
+    DOCTEST_CHECK(result.pixel_UUIDs[18 * 64 + 42] == marker + 1);
+    DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), marker + 1) == 1);
+}
+
+DOCTEST_TEST_CASE("PathTracer colors a primitive by its texture or by its color" * doctest::test_suite("no_opengl")) {
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("texture_color");
+    const std::string texture = PathTracerTests::writeQuadrantTexture(directory, "quadrants.png", {make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 0, 1, 1), make_RGBAcolor(1, 1, 1, 1)});
+    Context context;
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), texture.c_str());
+    // Pixels seeing world (-0.5, 0.5) and (0.5, -0.5): the top-left (red) and bottom-right (white) quadrants of the image
+    const size_t top_left_pixel = 21 * 64 + 29;
+    const size_t bottom_right_pixel = 26 * 64 + 34;
+
+    PathTracer tracer(&context);
+    PathTracerFirstHit result;
+    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), true}});
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(1.f).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(0.f).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(0.f).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[bottom_right_pixel].g == doctest::Approx(1.f).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[bottom_right_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
+
+    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), false}});
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(srgbToLinear(0.25f)).epsilon(1e-5));
+    DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer sees through transparent texels and ignores primitives outside the scene" * doctest::test_suite("no_opengl")) {
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("transparency");
+    const RGBAcolor transparent = make_RGBAcolor(0, 0, 0, 0);
+    const RGBAcolor opaque = make_RGBAcolor(0, 1, 0, 1);
+    const std::string texture = PathTracerTests::writeQuadrantTexture(directory, "left_transparent.png", {transparent, opaque, transparent, opaque});
+    Context context;
+    const uint cutout = context.addPatch(make_vec3(0, 0, 1), make_vec2(2, 2), make_SphericalCoord(0, 0), texture.c_str());
+    const uint backdrop = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_RGBcolor(0.2f, 0.2f, 0.2f));
+    // Pixels seeing world x of about -0.42 and +0.42 at the height of the cut-out patch
+    const size_t left_pixel = 24 * 64 + 29;
+    const size_t right_pixel = 24 * 64 + 34;
+
+    PathTracer tracer(&context);
+    PathTracerFirstHit result;
+    tracer.setScene({{cutout, make_RGBAcolor(1, 1, 1, 1), true}, {backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_CHECK(result.pixel_UUIDs[left_pixel] == backdrop + 1);
+    DOCTEST_CHECK(result.depth[left_pixel] == doctest::Approx(5.f).epsilon(1e-5));
+    DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == cutout + 1);
+    DOCTEST_CHECK(result.depth[right_pixel] == doctest::Approx(4.f).epsilon(1e-5));
+
+    // A primitive not given to setScene() is invisible to the tracer
+    tracer.setScene({{backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == backdrop + 1);
+
+    // An empty scene shows nothing
+    tracer.setScene({});
+    DOCTEST_CHECK(tracer.getScenePrimitiveCount() == 0);
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), 0u) == 64 * 48);
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer traces voxels" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint voxel = context.addVoxel(make_vec3(0, 0, 0), make_vec3(2, 2, 2), 0.f, make_RGBcolor(0.5f, 0.5f, 0.5f));
+    PathTracer tracer(&context);
+    tracer.setScene({{voxel, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1), false}});
+    PathTracerFirstHit result;
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
+    const size_t centre_pixel = 24 * 64 + 32;
+    DOCTEST_CHECK(result.pixel_UUIDs[centre_pixel] == voxel + 1);
+    DOCTEST_CHECK(result.depth[centre_pixel] == doctest::Approx(4.f).epsilon(1e-5)); // the top face is at z = 1
+    DOCTEST_CHECK(result.albedo[centre_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
+}
+
+DOCTEST_TEST_CASE("PathTracer rejects invalid cameras and scenes" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint patch = context.addPatch();
+    PathTracer tracer(&context);
+    tracer.setScene({{patch, make_RGBAcolor(1, 1, 1, 1), false}});
+    PathTracerFirstHit result;
+
+    PathTracerCamera camera = PathTracerTests::overheadCamera();
+    camera.resolution = make_uint2(0, 48);
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderFirstHit(camera, result), doctest::Contains("resolution"), std::runtime_error);
+    camera = PathTracerTests::overheadCamera();
+    camera.vertical_fov_degrees = 0.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderFirstHit(camera, result), doctest::Contains("field of view"), std::runtime_error);
+    camera.vertical_fov_degrees = 180.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderFirstHit(camera, result), doctest::Contains("field of view"), std::runtime_error);
+    camera = PathTracerTests::overheadCamera();
+    camera.lookat = camera.position;
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderFirstHit(camera, result), doctest::Contains("looks at its own position"), std::runtime_error);
+    camera = PathTracerTests::overheadCamera();
+    camera.up = make_vec3(0, 0, 1); // parallel to the view straight down
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderFirstHit(camera, result), doctest::Contains("parallel"), std::runtime_error);
+
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setScene({{patch + 100, make_RGBAcolor(1, 1, 1, 1), false}}), doctest::Contains("does not exist"), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setScene({{patch, make_RGBAcolor(1, 1, 1, 1), false}, {patch, make_RGBAcolor(1, 1, 1, 1), false}}), doctest::Contains("more than once"), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setScene({{patch, make_RGBAcolor(1, 1, 1, 1), true}}), doctest::Contains("has none"), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracer(nullptr), doctest::Contains("null"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer first hits match the Visualizer's pixel-to-primitive map") {
+    Context context;
+    PathTracerTests::buildCameraMatchScene(context);
+    Visualizer visualizer(320, 200, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+
+    struct CameraCase {
+        const char *name;
+        vec3 position;
+        vec3 lookat;
+        bool set_up;
+        vec3 up;
+        bool set_principal_point;
+        vec2 principal_point;
+    };
+    const std::vector<CameraCase> cases = {
+            {"oblique", make_vec3(2.5f, -6.f, 4.f), make_vec3(0.2f, 0.1f, 0.4f), false, make_vec3(0, 0, 1), false, make_vec2(0, 0)},
+            {"near vertical (automatic up is +y)", make_vec3(0.4f, -0.2f, 8.f), make_vec3(0.4f, -0.199f, 0.f), false, make_vec3(0, 0, 1), false, make_vec2(0, 0)},
+            {"explicit up direction", make_vec3(-4.f, 3.f, 5.f), make_vec3(0.3f, -0.2f, 0.3f), true, make_vec3(1, 1, 0.5f), false, make_vec2(0, 0)},
+            {"shifted principal point", make_vec3(2.5f, -6.f, 4.f), make_vec3(0.2f, 0.1f, 0.4f), false, make_vec3(0, 0, 1), true, make_vec2(140.25f, 113.5f)},
+    };
+
+    for (const CameraCase &camera_case: cases) {
+        DOCTEST_INFO("camera: " << std::string(camera_case.name));
+        visualizer.setCameraPosition(camera_case.position, camera_case.lookat);
+        if (camera_case.set_up) {
+            visualizer.setCameraUpDirection(camera_case.up);
+        } else {
+            visualizer.clearCameraUpDirection();
+        }
+        if (camera_case.set_principal_point) {
+            visualizer.setCameraPrincipalPoint(camera_case.principal_point.x, camera_case.principal_point.y);
+        }
+
+        std::vector<uint> visualizer_UUIDs;
+        std::vector<float> visualizer_depth;
+        uint width = 0, height = 0;
+        visualizer.getPixelUUIDsAndDepth(visualizer_UUIDs, visualizer_depth, width, height);
+
+        std::vector<PathTracerPrimitive> primitives;
+        size_t skipped = 0;
+        PathTracerCamera camera;
+        VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+        DOCTEST_REQUIRE(camera.resolution.x == width);
+        DOCTEST_REQUIRE(camera.resolution.y == height);
+        PathTracer tracer(&context);
+        tracer.setScene(primitives);
+        PathTracerFirstHit traced;
+        tracer.renderFirstHit(camera, traced);
+        const PathTracerTests::MapAgreement agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, traced, width, height);
+
+        // Negative controls, each of which must break the agreement: a 1% wider field of view, the principal point one pixel to the right, and a mirrored image
+        PathTracerFirstHit perturbed;
+        PathTracerCamera wider = camera;
+        wider.vertical_fov_degrees *= 1.01f;
+        tracer.renderFirstHit(wider, perturbed);
+        const double wider_agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, perturbed, width, height).all_pixels;
+        PathTracerCamera shifted = camera;
+        shifted.principal_point_set = true;
+        shifted.principal_point = (camera.principal_point_set ? camera.principal_point : make_vec2(0.5f * float(width), 0.5f * float(height))) + make_vec2(1.f, 0.f);
+        tracer.renderFirstHit(shifted, perturbed);
+        const double shifted_agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, perturbed, width, height).all_pixels;
+        PathTracerFirstHit mirrored = traced;
+        for (uint row = 0; row < height; row++) {
+            std::reverse(mirrored.pixel_UUIDs.begin() + std::ptrdiff_t(size_t(row) * width), mirrored.pixel_UUIDs.begin() + std::ptrdiff_t(size_t(row + 1) * width));
+        }
+        const double mirrored_agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, mirrored, width, height).all_pixels;
+        DOCTEST_MESSAGE(std::string(camera_case.name) << ": all pixels " << agreement.all_pixels << ", interior " << agreement.interior_pixels << ", worst depth error " << agreement.worst_depth_error << "; controls: wider FOV " << wider_agreement
+                                                      << ", principal point +1 px " << shifted_agreement << ", mirrored " << mirrored_agreement);
+
+        DOCTEST_CHECK(agreement.all_pixels > 0.99);
+        DOCTEST_CHECK(agreement.interior_pixels > 0.999);
+        DOCTEST_CHECK(agreement.worst_depth_error < 1e-3f);
+        DOCTEST_CHECK(wider_agreement < 0.99);
+        DOCTEST_CHECK(shifted_agreement < 0.99);
+        DOCTEST_CHECK(mirrored_agreement < 0.99);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer first hits match the Visualizer for alpha-masked leaves") {
+    // The Visualizer discards a texel whose bilinearly filtered alpha is below 0.5, while the tracer (through the Context mask) keeps a
+    // texel whose 8-bit alpha is at least 250, so the two can disagree along leaf outlines and the bound is looser than for plain
+    // geometry. Measured on 2026-12-01: 99.87% of all pixels and 99.98% of interior pixels agree.
+    Context context;
+    static_cast<void>(context.addTile(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_int2(20, 20), make_RGBcolor(0.4f, 0.3f, 0.2f)));
+    std::minstd_rand0 generator(9);
+    helios::uniform_real_distribution<float> unit(0.f, 1.f);
+    for (int i = 0; i < 600; i++) {
+        const vec3 center((unit(generator) - 0.5f) * 3.f, (unit(generator) - 0.5f) * 3.f, 0.1f + unit(generator));
+        const SphericalCoord rotation(1.f, PI_F * unit(generator), 2.f * PI_F * unit(generator));
+        context.addPatch(center, make_vec2(0.25f, 0.15f), rotation, "plugins/visualizer/textures/AlmondLeaf.png");
+    }
+    Visualizer visualizer(320, 200, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(1.f, -4.5f, 3.5f), make_vec3(0, 0, 0.4f));
+
+    std::vector<uint> visualizer_UUIDs;
+    std::vector<float> visualizer_depth;
+    uint width = 0, height = 0;
+    visualizer.getPixelUUIDsAndDepth(visualizer_UUIDs, visualizer_depth, width, height);
+    PathTracerCamera camera;
+    PathTracerFirstHit traced;
+    PathTracerTests::traceVisualizerView(visualizer, context, camera, traced);
+    const PathTracerTests::MapAgreement agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, traced, width, height);
+    DOCTEST_MESSAGE("alpha-masked leaves: all pixels " << agreement.all_pixels << ", interior " << agreement.interior_pixels);
+    DOCTEST_CHECK(agreement.all_pixels > 0.99);
+    DOCTEST_CHECK(agreement.interior_pixels > 0.998);
+}
+
+DOCTEST_TEST_CASE("PathTracer view lists visible Context primitives with their displayed colors and counts geometry it cannot trace") {
+    Context context;
+    const uint shown = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), make_RGBcolor(0.2f, 0.4f, 0.6f));
+    const uint hidden = context.addPatch(make_vec3(2, 0, 0), make_vec2(1, 1));
+    const uint voxel = context.addVoxel(make_vec3(-2, 0, 0.5f), make_vec3(1, 1, 1));
+    context.setPrimitiveData(shown, "value", 1.f);
+    context.setPrimitiveData(hidden, "value", 2.f);
+    context.setPrimitiveData(voxel, "value", 3.f);
+    context.hidePrimitive(hidden);
+
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    // Geometry added to the Visualizer in 3D is counted; text in window coordinates and the colorbar are overlays, neither listed nor counted
+    const size_t rectangle = visualizer.addRectangleByCenter(make_vec3(0, 2, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), RGB::red, Visualizer::COORDINATES_CARTESIAN);
+    const std::vector<size_t> text = visualizer.addTextboxByCenter("label", make_vec3(0.5f, 0.9f, 0), make_SphericalCoord(0, 0), RGB::black, 12, "OpenSans-Regular", Visualizer::COORDINATES_WINDOW_NORMALIZED);
+    DOCTEST_REQUIRE(rectangle != 0);
+    DOCTEST_REQUIRE(!text.empty());
+    visualizer.enableColorbar();
+
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped = 0;
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    DOCTEST_CHECK(skipped == 1);
+    std::vector<uint> listed;
+    for (const PathTracerPrimitive &primitive: primitives) {
+        listed.push_back(primitive.UUID);
+    }
+    std::sort(listed.begin(), listed.end());
+    DOCTEST_CHECK(listed == std::vector<uint>{std::min(shown, voxel), std::max(shown, voxel)});
+    for (const PathTracerPrimitive &primitive: primitives) {
+        if (primitive.UUID == shown) {
+            DOCTEST_CHECK(primitive.color.r == doctest::Approx(0.2f).epsilon(1e-6));
+            DOCTEST_CHECK(primitive.color.b == doctest::Approx(0.6f).epsilon(1e-6));
+            DOCTEST_CHECK_FALSE(primitive.use_texture_color);
+        }
+    }
+
+    // Colored by data, the listed color is the colormap color the Visualizer draws
+    visualizer.colorContextPrimitivesByData("value");
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    size_t found = 0;
+    for (const PathTracerPrimitive &primitive: primitives) {
+        if (primitive.UUID == shown) {
+            found++;
+            const bool still_material_color = std::fabs(primitive.color.r - 0.2f) < 1e-6f && std::fabs(primitive.color.g - 0.4f) < 1e-6f && std::fabs(primitive.color.b - 0.6f) < 1e-6f;
+            DOCTEST_CHECK_FALSE(still_material_color);
+        }
+    }
+    DOCTEST_CHECK(found == 1);
+
+    // With messages enabled the untraceable geometry is reported
+    visualizer.enableMessages();
+    std::string errors;
+    {
+        capture_cerr capture;
+        VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+        errors = capture.get_captured_output();
+    }
+    DOCTEST_CHECK(errors.find("not path traced") != std::string::npos);
+}
+
+namespace PathTracerTests {
+
+    //! The color the Visualizer draws for an unlit surface of linear albedo, with its default settings (primaryShader.frag)
+    /**
+     * The Visualizer does not draw a primitive's color as it is: an untextured color is multiplied by colorBoost (1.5 by default) in
+     * sRGB, every color is decoded to linear light, multiplied by the exposure (1), passed through an ACES tone curve with a 0.6
+     * pre-exposure, and encoded again. This reproduces that pipeline so that the tracer's albedo can be compared with the
+     * Visualizer's image pixel by pixel. If the shader's defaults change, this must change with them.
+     */
+    float visualizerUnlitComponent(float linear_albedo, bool textured) {
+        auto encode = [](float value) {
+            value = std::min(std::max(value, 0.f), 1.f);
+            return value <= 0.0031308f ? 12.92f * value : 1.055f * std::pow(value, 1.f / 2.4f) - 0.055f;
+        };
+        float linear = linear_albedo;
+        if (!textured) {
+            linear = srgbToLinear(std::min(encode(linear) * 1.5f, 1.f));
+        }
+        const float x = 0.6f * linear;
+        const float toned = std::min(std::max((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f), 1.f);
+        return encode(toned);
+    }
+
+    //! Differences between the Visualizer's image and the tracer's albedo through the Visualizer's pipeline, over interior pixels where both see the same primitive
+    /**
+     * \param[out] mean_difference Mean absolute difference over all channels.
+     * \param[out] max_difference Largest absolute difference.
+     * \param[out] mean_bias Mean signed difference (tracer minus Visualizer) of each channel, which is near zero when the colors agree on average.
+     * \param[out] compared Number of pixels compared.
+     */
+    void compareColorsWithVisualizer(Visualizer &visualizer, Context &context, const std::string &image_name, double &mean_difference, double &max_difference, std::array<double, 3> &mean_bias, size_t &compared) {
+        std::vector<uint> visualizer_UUIDs;
+        std::vector<float> visualizer_depth;
+        uint width = 0, height = 0;
+        visualizer.getPixelUUIDsAndDepth(visualizer_UUIDs, visualizer_depth, width, height);
+        const std::string image_file = (std::filesystem::temp_directory_path() / image_name).string();
+        visualizer.printWindow(image_file.c_str(), "png");
+        uint image_width = 0, image_height = 0;
+        std::vector<RGBAcolor> image;
+        readPNG(image_file, image_width, image_height, image);
+        std::filesystem::remove(image_file);
+        DOCTEST_REQUIRE(image_width == width);
+        DOCTEST_REQUIRE(image_height == height);
+
+        PathTracerCamera camera;
+        PathTracerFirstHit traced;
+        traceVisualizerView(visualizer, context, camera, traced);
+
+        double sum = 0;
+        std::array<double, 3> signed_sum = {0, 0, 0};
+        max_difference = 0;
+        compared = 0;
+        for (uint row = 1; row + 1 < height; row++) {
+            for (uint column = 1; column + 1 < width; column++) {
+                const size_t pixel = size_t(row) * width + column;
+                if (visualizer_UUIDs[pixel] == 0 || traced.pixel_UUIDs[pixel] != visualizer_UUIDs[pixel]) {
+                    continue;
+                }
+                bool uniform = true;
+                for (int dy = -1; dy <= 1 && uniform; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        uniform = uniform && visualizer_UUIDs[size_t(int(row) + dy) * width + size_t(int(column) + dx)] == visualizer_UUIDs[pixel];
+                    }
+                }
+                if (!uniform) {
+                    continue;
+                }
+                const bool textured = !context.getPrimitiveColorTextureFile(visualizer_UUIDs[pixel] - 1).empty() && !context.isPrimitiveTextureColorOverridden(visualizer_UUIDs[pixel] - 1);
+                const float predicted[3] = {visualizerUnlitComponent(traced.albedo[pixel].r, textured), visualizerUnlitComponent(traced.albedo[pixel].g, textured), visualizerUnlitComponent(traced.albedo[pixel].b, textured)};
+                const float drawn[3] = {image[pixel].r, image[pixel].g, image[pixel].b};
+                for (int channel = 0; channel < 3; channel++) {
+                    const double difference = std::fabs(double(predicted[channel]) - double(drawn[channel]));
+                    signed_sum[channel] += double(predicted[channel]) - double(drawn[channel]);
+                    sum += difference;
+                    max_difference = std::max(max_difference, difference);
+                }
+                compared++;
+            }
+        }
+        mean_difference = compared > 0 ? sum / double(3 * compared) : 0.0;
+        for (int channel = 0; channel < 3; channel++) {
+            mean_bias[channel] = compared > 0 ? signed_sum[channel] / double(compared) : 0.0;
+        }
+    }
+
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer albedo through the Visualizer's unlit color pipeline reproduces the Visualizer's image") {
+    // Checks the colors the Visualizer hands the tracer, not only which primitive each pixel sees: the tracer's albedo, passed through
+    // the Visualizer's own unlit color pipeline, must give the pixels the Visualizer draws.
+    DOCTEST_SUBCASE("untextured primitives colored by data") {
+        Context context;
+        PathTracerTests::buildCameraMatchScene(context);
+        std::minstd_rand0 generator(21);
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        for (uint UUID: context.getAllUUIDs()) {
+            context.setPrimitiveData(UUID, "value", unit(generator));
+        }
+        Visualizer visualizer(320, 200, 0, false, true);
+        visualizer.disableMessages();
+        visualizer.hideWatermark();
+        visualizer.hideNavigationGizmo();
+        visualizer.buildContextGeometry(&context);
+        visualizer.colorContextPrimitivesByData("value");
+        visualizer.disableColorbar();
+        visualizer.setCameraPosition(make_vec3(2.5f, -6.f, 4.f), make_vec3(0.2f, 0.1f, 0.4f));
+        double mean_difference = 0, max_difference = 0;
+        std::array<double, 3> bias{};
+        size_t compared = 0;
+        PathTracerTests::compareColorsWithVisualizer(visualizer, context, "helios_pathtracer_colormap.png", mean_difference, max_difference, bias, compared);
+        DOCTEST_MESSAGE("colormapped: " << compared << " pixels, mean difference " << mean_difference << ", largest " << max_difference);
+        DOCTEST_CHECK(compared > 1000); // the ground tiles are a few pixels across, so few pixels are interior
+        DOCTEST_CHECK(mean_difference < 1.0 / 255.0);
+        DOCTEST_CHECK(max_difference < 3.0 / 255.0);
+    }
+
+    DOCTEST_SUBCASE("textured leaves") {
+        Context context;
+        static_cast<void>(context.addTile(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_int2(4, 4), "plugins/visualizer/textures/dirt.jpg"));
+        std::minstd_rand0 generator(9);
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        for (int i = 0; i < 300; i++) {
+            const vec3 center((unit(generator) - 0.5f) * 3.f, (unit(generator) - 0.5f) * 3.f, 0.1f + unit(generator));
+            const SphericalCoord rotation(1.f, 0.4f * PI_F * unit(generator), 2.f * PI_F * unit(generator));
+            context.addPatch(center, make_vec2(0.5f, 0.3f), rotation, "plugins/visualizer/textures/AlmondLeaf.png");
+        }
+        Visualizer visualizer(320, 200, 0, false, true);
+        visualizer.disableMessages();
+        visualizer.hideWatermark();
+        visualizer.hideNavigationGizmo();
+        visualizer.buildContextGeometry(&context);
+        visualizer.setCameraPosition(make_vec3(1.f, -4.5f, 3.5f), make_vec3(0, 0, 0.4f));
+        double mean_difference = 0, max_difference = 0;
+        std::array<double, 3> bias{};
+        size_t compared = 0;
+        PathTracerTests::compareColorsWithVisualizer(visualizer, context, "helios_pathtracer_textured.png", mean_difference, max_difference, bias, compared);
+        // The Visualizer samples a texture without mip-mapping at its own resolution limit, and the tracer bilinearly at full
+        // resolution, so single pixels of a detailed texture differ by much more than a quantization step. On average the colors
+        // must still agree: the mean signed difference of each channel is checked tightly, the mean absolute difference loosely.
+        DOCTEST_MESSAGE("textured: " << compared << " pixels, mean difference " << mean_difference << ", largest " << max_difference << ", mean bias " << bias[0] << " " << bias[1] << " " << bias[2]);
+        DOCTEST_CHECK(compared > 5000);
+        DOCTEST_CHECK(mean_difference < 0.05);
+        for (int channel = 0; channel < 3; channel++) {
+            DOCTEST_CHECK(std::fabs(bias[channel]) < 0.01);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer view flags texture coloring correctly after recoloring by data and back") {
+    // GeometryHandler::useTextureColor() marks a primitive as colored by its texture without checking that it has one, so the flags
+    // the tracer receives are checked after the recoloring path that calls it.
+    const std::string normal_map = writeTestNormalMap("helios_pathtracer_flat_normal.png", 4, 128, 128, 255);
+    Context context;
+    const uint plain = context.addPatch(make_vec3(-1.5f, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), make_RGBcolor(0.5f, 0.5f, 0.5f));
+    context.addMaterial("normal_mapped");
+    const uint normal_mapped = context.addPatch(make_vec3(-0.5f, 0, 0), make_vec2(1, 1));
+    context.assignMaterialToPrimitive(normal_mapped, "normal_mapped");
+    context.setMaterialNormalMap("normal_mapped", normal_map);
+    const uint textured = context.addPatch(make_vec3(0.5f, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), "plugins/visualizer/textures/AlmondLeaf.png");
+    const uint overridden = context.addPatch(make_vec3(1.5f, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), "plugins/visualizer/textures/AlmondLeaf.png");
+    context.overridePrimitiveTextureColor(overridden);
+    for (uint UUID: {plain, normal_mapped, textured, overridden}) {
+        context.setPrimitiveData(UUID, "value", float(UUID));
+    }
+
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.colorContextPrimitivesByData("value");
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped = 0;
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    visualizer.clearColor();
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+
+    std::map<uint, bool> texture_colored;
+    for (const PathTracerPrimitive &primitive: primitives) {
+        texture_colored[primitive.UUID] = primitive.use_texture_color;
+    }
+    DOCTEST_REQUIRE(texture_colored.size() == 4);
+    DOCTEST_CHECK_FALSE(texture_colored.at(plain));
+    DOCTEST_CHECK_FALSE(texture_colored.at(normal_mapped));
+    DOCTEST_CHECK(texture_colored.at(textured));
+    DOCTEST_CHECK_FALSE(texture_colored.at(overridden));
+    PathTracer tracer(&context);
+    DOCTEST_CHECK_NOTHROW(tracer.setScene(primitives));
+    std::filesystem::remove(normal_map);
+}
+
+DOCTEST_TEST_CASE("PathTracer first hits match the Visualizer's default camera fitted to the scene") {
+    // A Visualizer whose camera was never set fits one to the scene when it renders; the tracer must be handed that camera.
+    Context context;
+    PathTracerTests::buildCameraMatchScene(context);
+    Visualizer visualizer(320, 200, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    PathTracerCamera camera;
+    PathTracerFirstHit traced;
+    PathTracerTests::traceVisualizerView(visualizer, context, camera, traced);
+    std::vector<uint> visualizer_UUIDs;
+    std::vector<float> visualizer_depth;
+    uint width = 0, height = 0;
+    visualizer.getPixelUUIDsAndDepth(visualizer_UUIDs, visualizer_depth, width, height);
+    const PathTracerTests::MapAgreement agreement = PathTracerTests::compareWithVisualizer(visualizer_UUIDs, visualizer_depth, traced, width, height);
+    DOCTEST_MESSAGE("default camera: all pixels " << agreement.all_pixels << ", interior " << agreement.interior_pixels);
+    DOCTEST_CHECK(agreement.all_pixels > 0.99);
+    DOCTEST_CHECK(agreement.interior_pixels > 0.999);
 }
