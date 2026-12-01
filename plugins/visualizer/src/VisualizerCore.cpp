@@ -1451,6 +1451,16 @@ void Visualizer::renderToOffscreenBuffer() {
 }
 
 void Visualizer::initialize(uint window_width_pixels, uint window_height_pixels, int aliasing_samples, bool window_decorations, bool headless_mode) {
+    // run_tests.sh --visbuildonly sets HELIOS_FORBID_OPENGL=1 while it runs the "no_opengl" test suite, whose tests must pass on
+    // runners that cannot create an OpenGL context (the CI runners). Refusing before any OpenGL call turns a test wrongly placed in
+    // that suite into a clear failure instead of a crash or hang inside the driver.
+    const char *forbid_opengl = std::getenv("HELIOS_FORBID_OPENGL");
+    if (forbid_opengl != nullptr && std::string(forbid_opengl) == "1") {
+        helios_runtime_error("ERROR (Visualizer::initialize): A Visualizer was constructed while HELIOS_FORBID_OPENGL=1. run_tests.sh --visbuildonly sets this variable while it runs the "
+                             "visualizer tests in the \"no_opengl\" test suite, which must not create an OpenGL context because the CI runners cannot provide one. Move the test out of that "
+                             "suite, or unset HELIOS_FORBID_OPENGL.");
+    }
+
     Wdisplay = window_width_pixels;
     Hdisplay = window_height_pixels;
 

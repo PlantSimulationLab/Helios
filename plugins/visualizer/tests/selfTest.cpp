@@ -9,6 +9,15 @@
 
 using namespace helios;
 
+// CI coverage: every CI workflow runs `run_tests.sh --visbuildonly`, which runs only the test cases of this file that are in the
+// "no_opengl" doctest test suite, with HELIOS_FORBID_OPENGL=1 so that constructing a Visualizer raises an error. Put a test case
+// that never constructs a Visualizer (directly or through a helper) in that suite, so that it runs in CI:
+//
+//     DOCTEST_TEST_CASE("..." * doctest::test_suite("no_opengl")) { ... }
+//
+// Every other test case runs only on machines that can create an OpenGL context. Reproduce the CI run with
+// `run_tests.sh --test visualizer --visbuildonly`.
+
 //! Returns true if a windowed OpenGL context can be created on this machine
 /**
  * The test cases that construct a non-headless Visualizer cannot run where no OpenGL context can be
@@ -860,7 +869,7 @@ TEST_CASE("Visualizer::formatTickLabel - Integer data") {
     DOCTEST_CHECK(label == "9000");
 }
 
-DOCTEST_TEST_CASE("Visualizer::formatTickLabel - decimals must not misstate the value") {
+DOCTEST_TEST_CASE("Visualizer::formatTickLabel - decimals must not misstate the value" * doctest::test_suite("no_opengl")) {
     // Decimal places were chosen from the spacing alone, so a tick value carrying more precision
     // than the spacing was rendered as a different number rather than a rounded one.
 
@@ -915,7 +924,7 @@ static float colorbarRangeEpsilon(float cmin, float cmax) {
     return 1e-4f * std::max(std::fabs(cmax - cmin), 1.0f);
 }
 
-DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - reported single-tick collapse") {
+DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - reported single-tick collapse" * doctest::test_suite("no_opengl")) {
     // Regression: an auto-ranged colorbar over surface-temperature data (~305-312 K) rendered a
     // single tick label, "310". generateNiceTicks() extends outward to the next nice number past
     // the data, and addColorbarByCenter() then deleted every tick outside [cmin, cmax] - which is
@@ -938,7 +947,7 @@ DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - reported single-tick coll
     }
 }
 
-DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - narrow-range sweep") {
+DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - narrow-range sweep" * doctest::test_suite("no_opengl")) {
     // The collapse is not an edge case: it fires for any auto-ranged colorbar whose data does not
     // land on nice boundaries. This sweep reproduced 203 collapsing cases against the pre-fix
     // generate-then-delete path. It is run at targetTicks=3 - the value the default colorbar size
@@ -986,7 +995,7 @@ DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - narrow-range sweep") {
     DOCTEST_CHECK_MESSAGE(non_monotonic_count == 0, non_monotonic_count << " tick sequences were not strictly increasing");
 }
 
-DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - nice-boundary ranges") {
+DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - nice-boundary ranges" * doctest::test_suite("no_opengl")) {
     // Ranges that already land on nice boundaries worked before the fix and must keep working.
     // These are the cases that mask the bug during casual testing.
     const std::vector<std::pair<float, float>> nice_ranges = {{300.0f, 320.0f}, {0.0f, 1.0f}, {295.0f, 330.0f}};
@@ -1007,7 +1016,7 @@ DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - nice-boundary ranges") {
     }
 }
 
-DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - integer data") {
+DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - integer data" * doctest::test_suite("no_opengl")) {
     std::vector<float> ticks = VisualizerTestHelper::generateColorbarTicks(0.0f, 20.0f, true, 3);
     DOCTEST_CHECK(ticks.size() >= 2);
     for (float tick: ticks) {
@@ -1032,7 +1041,7 @@ DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - integer data") {
     }
 }
 
-DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - reports the generating spacing") {
+DOCTEST_TEST_CASE("Visualizer::generateColorbarTicks - reports the generating spacing" * doctest::test_suite("no_opengl")) {
     // tick_spacing feeds formatTickLabel()'s decimal-place selection. Deriving it from the
     // returned vector (as addColorbarByCenter used to) leaves it at a default of 1.0 whenever
     // filtering left fewer than 2 ticks, which is why the reported label rendered as "310" rather
@@ -2199,7 +2208,64 @@ DOCTEST_TEST_CASE("Visualizer::Navigation Gizmo") {
     }
 }
 
-DOCTEST_TEST_CASE("GeometryHandler draws geometry re-added under the ID of geometry it deleted") {
+//! Set an environment variable for the lifetime of the object, restoring its previous value (or absence) afterwards
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(const char *variable_name, const std::string &value) : name(variable_name) {
+        const char *previous = std::getenv(variable_name);
+        had_previous_value = previous != nullptr;
+        if (had_previous_value) {
+            previous_value = previous;
+        }
+        setValue(value);
+    }
+    ~ScopedEnvironmentVariable() {
+        if (had_previous_value) {
+            setValue(previous_value);
+        } else {
+#ifdef _MSC_VER
+            _putenv_s(name.c_str(), ""); // an empty value deletes the variable on Windows
+#else
+            unsetenv(name.c_str());
+#endif
+        }
+    }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable &) = delete;
+    ScopedEnvironmentVariable &operator=(const ScopedEnvironmentVariable &) = delete;
+
+private:
+    void setValue(const std::string &value) const {
+#ifdef _MSC_VER
+        _putenv_s(name.c_str(), value.c_str());
+#else
+        setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+
+    std::string name;
+    std::string previous_value;
+    bool had_previous_value = false;
+};
+
+DOCTEST_TEST_CASE("Visualizer refuses to create an OpenGL context while HELIOS_FORBID_OPENGL is set" * doctest::test_suite("no_opengl")) {
+    // run_tests.sh --visbuildonly runs the "no_opengl" suite with HELIOS_FORBID_OPENGL=1, so that a test placed in the suite
+    // that constructs a Visualizer fails with a clear message on a runner without OpenGL instead of crashing in the driver.
+    // The check comes before any OpenGL call, so this test itself creates no context.
+    ScopedEnvironmentVariable forbid_opengl("HELIOS_FORBID_OPENGL", "1");
+    bool threw = false;
+    std::string message;
+    try {
+        Visualizer visualizer(16, 16, 0, false, true);
+    } catch (const std::runtime_error &error) {
+        threw = true;
+        message = error.what();
+    }
+    DOCTEST_CHECK(threw);
+    DOCTEST_CHECK(message.find("HELIOS_FORBID_OPENGL") != std::string::npos);
+    DOCTEST_CHECK(message.find("no_opengl") != std::string::npos);
+}
+
+DOCTEST_TEST_CASE("GeometryHandler draws geometry re-added under the ID of geometry it deleted" * doctest::test_suite("no_opengl")) {
     // Deleted geometry keeps its slot until the buffers are defragmented, so adding geometry under the same ID again takes over the slot
     GeometryHandler geometry_handler;
     const size_t geometry_ID = 7;

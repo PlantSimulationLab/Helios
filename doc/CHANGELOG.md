@@ -34,6 +34,9 @@
 - The Vulkan backend now raises an error naming the device when it supports fewer than the 5 bound descriptor sets the radiation shaders need (`maxBoundDescriptorSets`), instead of crashing in the first launch. SwiftShader, which supports 4, is such a device.
 - Fixed the Vulkan backend failing to create a device on macOS with any Vulkan driver other than MoltenVK (e.g. SwiftShader), because it always requested the MoltenVK-only `VK_KHR_portability_subset` extension.
 
+## Utilities
+- `utilities/run_tests.sh --visbuildonly`, which every CI workflow uses, now runs the visualizer tests in the new `no_opengl` doctest test suite instead of skipping the visualizer test executable entirely, so tests that create no OpenGL context run in CI. While they run it sets `HELIOS_FORBID_OPENGL=1`, which makes the `Visualizer` constructor raise an error, so a test placed in that suite that does construct a `Visualizer` fails with a clear message.
+
 # [1.3.99] 2026-11-25
 
 ## Core
