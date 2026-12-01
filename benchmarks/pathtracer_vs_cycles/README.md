@@ -73,6 +73,30 @@ The mean coverage is the sensitive metric. Rendering Cycles with `--alpha-thresh
 Visualizer discards below) instead of the Helios mask threshold raises the `leaf_field` coverage by 0.38%, more than
 20 times the 0.017% difference with matched thresholds. The per-pixel difference is dominated by edge sampling noise.
 
+## Comparing path-traced renders with Cycles
+
+`--render <file.exr>` renders the view with `Visualizer::renderPathTraced()` under a uniform white sky (`--sky-strength`)
+and, with `--sun-irradiance`, a sun in the scene's sun direction. `blender_render.py --world-strength ... --sun-irradiance
+... --match-helios-pathtracer` renders the same lighting in Cycles with Diffuse BSDF materials, a 1-pixel box filter and
+no clamping, and `compare_exr.py` reports region means:
+
+```bash
+./pathtracer_vs_cycles leaf_field_nomask --export export_lf --render helios.exr --width 960 --height 540 --samples 64 --bounces 4 --sky-strength 30 --sun-irradiance 800
+blender -b --factory-startup --python blender_render.py -- export_lf out --world-strength 30 --sun-irradiance 800 --bounces 4 --match-helios-pathtracer --samples 64 --label match
+blender -b --factory-startup --python compare_exr.py -- helios.exr out/leaf_field_nomask_match.exr --grid 4
+```
+
+The `flat_ground` scene (a 4 x 4 m patch of albedo 0.5, nothing else) has the exact radiance
+0.5 (E cos(theta) / pi + L_sky) and calibrates the lighting conventions of both renderers.
+
+Measured on 2026-12-01 (sky 30, sun 800 W/m^2 at 50 degrees elevation, 4 bounces, 64 spp, 960 x 540 unless noted):
+
+| Scene | Whole image | Worst 4 x 4 cell |
+|---|---|---|
+| `flat_ground` (480 x 270, sky 1) | ground median 98.036 in both; analytic 98.04 | < 0.06% |
+| `leaf_field_nomask` (untextured dense canopy) | 0.002% | 0.08% |
+| `bean_canopy` (textured leaves) | +0.07..0.10% | +1.0% blue, from the texture filtering order above |
+
 ## Matching the two renderers
 
 `blender_render.py` reproduces the Helios conventions that affect the image:
@@ -93,6 +117,11 @@ Visualizer discards below) instead of the Helios mask threshold raises the `leaf
 - Bounces: total 8, diffuse 4, glossy 4, transmission 8 and transparent 64. Cycles counts every alpha pass-through
   as a transparent bounce, so the default of 8 turns overlapping leaves black. Caustics are off and adaptive
   sampling is off.
+- Texture colour is read as stored (straight alpha): textures are loaded channel-packed, because Blender would otherwise
+  premultiply by alpha and darken the colour beside every leaf cut-out.
+- One difference remains by design: Cycles filters 8-bit sRGB textures before decoding them, while the Helios path tracer
+  decodes texels to linear light and then filters, which is the physically correct order. Helios therefore reads up to
+  about 1% brighter in the darkest channel of a detailed texture (measured in the blue channel of a bean canopy).
 - Timing: a 1-sample render measures the fixed cost (scene sync and BVH build, with no persistent data). The
   seconds per sample are `(T_N - T_1) / (N - 1)`. A Metal run first renders a tiny warm-up frame so that kernel
   compilation is not timed.

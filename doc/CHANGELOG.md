@@ -35,7 +35,8 @@
 - Fixed the Vulkan backend failing to create a device on macOS with any Vulkan driver other than MoltenVK (e.g. SwiftShader), because it always requested the MoltenVK-only `VK_KHR_portability_subset` extension.
 
 ## Visualizer
-- The Visualizer plug-in now depends on the collision detection plug-in, in preparation for a path-traced render mode. A project that uses the Visualizer builds collision detection automatically when it does not list it, and with the CUDA toolkit installed that build includes collision detection's CUDA code.
+- Added path-traced rendering of the current view, `Visualizer::renderPathTraced()`, which writes a PNG, JPEG or linear EXR image of the same camera, Context primitives, colors and textures as the OpenGL view, lit by a uniform sky (`setPathTraceSkyUniform()`) and optionally a sun disc in the light direction (`setPathTraceSun()`, `disablePathTraceSun()`), with diffuse reflection between surfaces. It runs on the CPU, is deterministic for a given seed, and skips geometry added directly to the Visualizer with a warning.
+- The Visualizer plug-in now depends on the collision detection plug-in, which traces the rays of path-traced rendering. A project that uses the Visualizer builds collision detection automatically when it does not list it, and with the CUDA toolkit installed that build includes collision detection's CUDA code.
 
 ## Utilities
 - `utilities/run_tests.sh --visbuildonly`, which every CI workflow uses, now runs the visualizer tests in the new `no_opengl` doctest test suite instead of skipping the visualizer test executable entirely, so tests that create no OpenGL context run in CI. While they run it sets `HELIOS_FORBID_OPENGL=1`, which makes the `Visualizer` constructor raise an error, so a test placed in that suite that does construct a `Visualizer` fails with a clear message.

@@ -1458,6 +1458,62 @@ public:
      */
     void printWindow(const char *outfile, const std::string &image_format = "jpeg");
 
+    //! Settings of a path-traced render, for renderPathTraced
+    struct PathTraceSettings {
+        //! Number of light paths traced through each pixel. More samples give less noise; the noise falls as one over the square root of the number.
+        uint samples_per_pixel = 64;
+        //! Number of times a light path may reflect after the first surface it meets. 0 gives direct lighting only.
+        uint max_bounces = 8;
+        //! Exposure in stops applied to the radiance before it is encoded in a PNG or JPEG image, each stop doubling the brightness. It is not applied to an EXR image. The OpenGL exposure set by setExposure, a linear multiplier, does not affect path-traced images.
+        float exposure_stops = 0.f;
+        //! Seed of the random numbers. The same scene, view, lighting and settings give the same image.
+        uint seed = 0;
+    };
+
+    //! Light the path-traced render with a sky of the same radiance in every direction
+    /**
+     * The sky surrounds the scene and lights it from every direction that geometry does not block; the camera sees it where no geometry
+     * is in view. The default sky is white with strength 1.
+     * \param[in] color Color of the sky, sRGB-encoded as other Helios colors are.
+     * \param[in] strength Radiance of the sky for a white color, in W m^-2 sr^-1 (or any consistent unit, with the exposure adjusted to suit). It must not be negative.
+     * \sa renderPathTraced()
+     */
+    void setPathTraceSkyUniform(const helios::RGBcolor &color, float strength = 1.f);
+
+    //! Light the path-traced render with the sun, a disc in the direction of the light source
+    /**
+     * The sun lies in the direction set by \ref setLightDirection(), which also lights the OpenGL view.
+     * \param[in] color Color of the sunlight, sRGB-encoded as other Helios colors are.
+     * \param[in] irradiance Irradiance of the sun for a white color on a surface facing it, in W m^-2 (or any consistent unit). It must not be negative.
+     * \param[in] angular_diameter_degrees Angular diameter of the sun disc in degrees, which sets how soft the edges of shadows are. The real sun's is about 0.545. It must lie strictly between 0 and 180.
+     * \note The sun disc lights the scene but is not drawn where the camera sees the sky.
+     * \sa disablePathTraceSun(), renderPathTraced()
+     */
+    void setPathTraceSun(const helios::RGBcolor &color, float irradiance, float angular_diameter_degrees = 0.545f);
+
+    //! Stop lighting the path-traced render with the sun, which is the default
+    void disablePathTraceSun();
+
+    //! Render the current view by path tracing and write it to an image file
+    /**
+     * The scene is traced as the Visualizer shows it: the same camera (including the default camera fitted to the scene), the same
+     * Context primitives with the same colors (colormap colors when primitives are colored by data) and textures, and texture transparency.
+     * Surfaces reflect light diffusely on both faces, with their color as albedo, and are lit by the sky (\ref setPathTraceSkyUniform())
+     * and the sun (\ref setPathTraceSun()), including light reflected between surfaces.
+     *
+     * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops, clipped to 1 and
+     * sRGB-encoded; ".exr" holds the radiance itself as linear floating-point R, G and B channels.
+     *
+     * \param[in] output_file Path of the image file to write, relative to the working directory.
+     * \param[in] settings Number of samples, bounce limit, exposure and seed.
+     * \note Only Context primitives are traced. Geometry added directly to the Visualizer in 3D (rectangles, triangles, points, lines) does not
+     * appear, and a warning gives its count; overlays such as the colorbar, text and watermark are not drawn.
+     * \note Colors are used as reflectances. The OpenGL view brightens untextured colors and applies a tone curve, so a path-traced image
+     * does not match it pixel for pixel even where lighting is flat.
+     * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). Rendering is done on the CPU.
+     */
+    void renderPathTraced(const std::string &output_file, const PathTraceSettings &settings);
+
     /**
      * \brief Displays an image using the provided pixel data and dimensions.
      *
@@ -2561,6 +2617,15 @@ private:
 
     //! Unit vector pointing from the scene toward the light source
     helios::vec3 light_direction;
+
+    //! Linear radiance of the uniform sky of path-traced renders, (r, g, b) in (x, y, z)
+    helios::vec3 path_trace_sky_radiance = helios::make_vec3(1, 1, 1);
+    //! Whether the sun lights path-traced renders
+    bool path_trace_sun_enabled = false;
+    //! Linear irradiance of the sun on a surface facing it, (r, g, b) in (x, y, z)
+    helios::vec3 path_trace_sun_irradiance = helios::make_vec3(0, 0, 0);
+    //! Angular diameter of the sun disc in degrees
+    float path_trace_sun_angular_diameter = 0.545f;
 
     //! Vector containing UUIDs of the coordinate axes
     std::vector<size_t> coordinate_axes_IDs;

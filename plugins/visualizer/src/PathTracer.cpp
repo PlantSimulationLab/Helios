@@ -38,6 +38,163 @@ float helios::srgbToLinear(float encoded) {
     return (encoded <= 0.04045f) ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
 }
 
+float helios::linearToSrgb(float linear) {
+    linear = std::min(std::max(linear, 0.f), 1.f);
+    return (linear <= 0.0031308f) ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
+}
+
+float helios::pathTracerRandom(uint seed, uint pixel, uint sample, uint dimension) {
+    // SplitMix64 finalizer of a key that combines the four indices; integer arithmetic only, so the same on every platform
+    uint64_t key = (uint64_t(seed) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pixel) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(sample) * 0x165667B19E3779F9ull) ^ (uint64_t(dimension) * 0x27D4EB2F165667C5ull);
+    key += 0x9E3779B97F4A7C15ull;
+    key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull;
+    key = (key ^ (key >> 27)) * 0x94D049BB133111EBull;
+    key ^= key >> 31;
+    // The top 24 bits give a float in [0,1) that can never round up to 1
+    return float(key >> 40) * (1.f / 16777216.f);
+}
+
+namespace {
+    //! Luminance of a linear Rec. 709 color held as (r, g, b) in (x, y, z)
+    float luminance(const vec3 &color) {
+        return 0.2126f * color.x + 0.7152f * color.y + 0.0722f * color.z;
+    }
+
+    //! Component-wise product of a radiometric quantity and a color
+    vec3 times(const vec3 &value, const RGBcolor &color) {
+        return make_vec3(value.x * color.r, value.y * color.g, value.z * color.b);
+    }
+
+    //! Component-wise product of two radiometric quantities
+    vec3 times(const vec3 &a, const vec3 &b) {
+        return make_vec3(a.x * b.x, a.y * b.y, a.z * b.z);
+    }
+
+    //! Two unit vectors completing a unit normal to an orthonormal basis
+    void orthonormalBasis(const vec3 &normal, vec3 &tangent, vec3 &bitangent) {
+        const vec3 helper = (std::fabs(normal.x) > 0.9f) ? make_vec3(0, 1, 0) : make_vec3(1, 0, 0);
+        tangent = cross(helper, normal);
+        tangent = tangent / tangent.magnitude();
+        bitangent = cross(normal, tangent);
+    }
+
+    //! Direction distributed as cos(theta)/pi about a unit normal
+    vec3 cosineHemisphereDirection(const vec3 &normal, float u1, float u2) {
+        vec3 tangent, bitangent;
+        orthonormalBasis(normal, tangent, bitangent);
+        const float radius = std::sqrt(u1);
+        const float phi = 2.f * PI_F * u2;
+        return radius * std::cos(phi) * tangent + radius * std::sin(phi) * bitangent + std::sqrt(std::max(0.f, 1.f - u1)) * normal;
+    }
+
+    bool isFiniteNonNegative(const vec3 &value) {
+        return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && value.x >= 0.f && value.y >= 0.f && value.z >= 0.f;
+    }
+
+    //! The sun as the integrator sees it: a cone of uniform radiance about a direction
+    struct SunDisc {
+        bool enabled = false;
+        vec3 direction;
+        vec3 tangent, bitangent;
+        // The real sun's half-angle is 0.0048 rad, for which 1 - cos is 1.1e-5: computed as such in single precision it would be off by
+        // a few tenths of a percent, so it is kept as 2 sin^2(a/2), and directions are tested against the disc through their sine.
+        float half_angle = 0.f;
+        float one_minus_cos_half_angle = 0.f;
+        float sin_half_angle_squared = 0.f;
+        float cos_half_angle = 1.f;
+        float solid_angle = 0.f;
+        vec3 radiance;
+        float sampling_weight = 0.f;
+
+        explicit SunDisc(const PathTracerLighting &lighting) {
+            if (!lighting.sun_enabled) {
+                return;
+            }
+            const float length = lighting.sun_direction.magnitude();
+            if (!(length > 0.f) || !std::isfinite(length)) {
+                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun direction is zero or not finite. Give a direction toward the sun.");
+            }
+            if (!(lighting.sun_angular_diameter_degrees > 0.f && lighting.sun_angular_diameter_degrees < 180.f)) {
+                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun's angular diameter is " + std::to_string(lighting.sun_angular_diameter_degrees) + " degrees; it must lie strictly between 0 and 180.");
+            }
+            if (!isFiniteNonNegative(lighting.sun_irradiance)) {
+                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun irradiance must be finite and not negative.");
+            }
+            enabled = true;
+            direction = lighting.sun_direction / length;
+            orthonormalBasis(direction, tangent, bitangent);
+            half_angle = 0.5f * deg2rad(lighting.sun_angular_diameter_degrees);
+            const float sin_quarter_angle = std::sin(0.5f * half_angle);
+            one_minus_cos_half_angle = 2.f * sin_quarter_angle * sin_quarter_angle;
+            cos_half_angle = std::cos(half_angle);
+            solid_angle = 2.f * PI_F * one_minus_cos_half_angle;
+            // A disc of uniform radiance L and half-angle a gives irradiance L pi sin^2(a) on a surface facing it
+            const float sin_half_angle = std::sin(half_angle);
+            sin_half_angle_squared = sin_half_angle * sin_half_angle;
+            radiance = lighting.sun_irradiance / (PI_F * sin_half_angle_squared);
+            sampling_weight = luminance(lighting.sun_irradiance);
+        }
+
+        [[nodiscard]] bool contains(const vec3 &unit_direction) const {
+            if (!enabled) {
+                return false;
+            }
+            const float cosine = unit_direction * direction;
+            if (half_angle < 0.5f * PI_F) {
+                const vec3 perpendicular = cross(unit_direction, direction);
+                return cosine > 0.f && perpendicular * perpendicular <= sin_half_angle_squared;
+            }
+            return cosine >= cos_half_angle;
+        }
+
+        //! Direction uniform in solid angle within the disc
+        [[nodiscard]] vec3 sample(float u1, float u2) const {
+            const float one_minus_cos_theta = u1 * one_minus_cos_half_angle;
+            const float cos_theta = 1.f - one_minus_cos_theta;
+            const float sin_theta = std::sqrt(std::max(0.f, one_minus_cos_theta * (2.f - one_minus_cos_theta)));
+            const float phi = 2.f * PI_F * u2;
+            return sin_theta * std::cos(phi) * tangent + sin_theta * std::sin(phi) * bitangent + cos_theta * direction;
+        }
+    };
+
+    //! Random-number dimensions of a path: two for the position in the pixel, then this many for each surface the path meets
+    constexpr uint DIMENSIONS_PER_VERTEX = 7;
+    enum VertexDimension : uint { SUN_U1 = 0, SUN_U2, SKY_U1, SKY_U2, REFLECTION_U1, REFLECTION_U2, ROULETTE };
+
+    //! Light sampled by a shadow ray: each surface point samples the sun and the sky separately
+    enum LightSlot : size_t { SUN_SLOT = 0, SKY_SLOT = 1, LIGHT_SLOT_COUNT = 2 };
+    uint vertexDimension(uint vertex, VertexDimension which) {
+        return 2 + (vertex - 1) * DIMENSIONS_PER_VERTEX + uint(which);
+    }
+} // namespace
+
+PathTracerEnvironment::PathTracerEnvironment(const vec3 &radiance) : uniform_radiance(radiance) {
+    if (!isFiniteNonNegative(radiance)) {
+        helios_runtime_error("ERROR (PathTracerEnvironment): The environment radiance must be finite and not negative.");
+    }
+}
+
+vec3 PathTracerEnvironment::radiance(const vec3 &) const {
+    return uniform_radiance;
+}
+
+vec3 PathTracerEnvironment::sample(float u1, float u2, float &pdf) const {
+    // Uniform over the sphere, which is exact importance sampling for a uniform environment
+    const float z = 1.f - 2.f * u1;
+    const float radius = std::sqrt(std::max(0.f, 1.f - z * z));
+    const float phi = 2.f * PI_F * u2;
+    pdf = 1.f / (4.f * PI_F);
+    return make_vec3(radius * std::cos(phi), radius * std::sin(phi), z);
+}
+
+float PathTracerEnvironment::pdf(const vec3 &) const {
+    return 1.f / (4.f * PI_F);
+}
+
+float PathTracerEnvironment::samplingWeight() const {
+    return PI_F * luminance(uniform_radiance);
+}
+
 PathTracer::PathTracer(Context *context_ptr) : context(context_ptr) {
     if (context == nullptr) {
         helios_runtime_error("ERROR (PathTracer::PathTracer): The Context pointer is null.");
@@ -231,6 +388,25 @@ RGBcolor PathTracer::surfaceAlbedo(const ShadingRecord &record, const vec3 &poin
     return make_RGBcolor(blend(c00.r, c10.r, c01.r, c11.r), blend(c00.g, c10.g, c01.g, c11.g), blend(c00.b, c10.b, c01.b, c11.b));
 }
 
+vec3 PathTracer::cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row) {
+    // The projection of Visualizer::updatePerspectiveTransformation(): normalized device coordinates run from -1 at the left (bottom)
+    // to +1 at the right (top), the principal point is where the optical axis lands, and a point at depth d along the viewing direction
+    // and offsets (a, b) d along right and up lands at x = principal_x + a / (aspect tan(fov/2)), y = principal_y + b / tan(fov/2).
+    const float width = float(camera.resolution.x);
+    const float height = float(camera.resolution.y);
+    const float tan_half_fov = std::tan(0.5f * deg2rad(camera.vertical_fov_degrees));
+    float principal_x = 0.f, principal_y = 0.f;
+    if (camera.principal_point_set) {
+        principal_x = 2.f * camera.principal_point.x / width - 1.f;
+        principal_y = 1.f - 2.f * camera.principal_point.y / height;
+    }
+    const float x_ndc = 2.f * column / width - 1.f;
+    const float y_ndc = 1.f - 2.f * row / height;
+    const float a = (x_ndc - principal_x) * (width / height) * tan_half_fov;
+    const float b = (y_ndc - principal_y) * tan_half_fov;
+    return forward + a * right + b * up;
+}
+
 void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstHit &result) {
     vec3 forward, right, up;
     cameraBasis(camera, forward, right, up);
@@ -245,28 +421,14 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
         return; // empty scene
     }
 
-    // The projection of Visualizer::updatePerspectiveTransformation(): normalized device coordinates run from -1 at the left (bottom)
-    // to +1 at the right (top), the principal point is where the optical axis lands, and a point at depth d along the viewing direction
-    // and offsets (a, b) d along right and up lands at x = principal_x + a / (aspect tan(fov/2)), y = principal_y + b / tan(fov/2).
-    const float tan_half_fov = std::tan(0.5f * deg2rad(camera.vertical_fov_degrees));
-    const float aspect = float(width) / float(height);
-    float principal_x = 0.f, principal_y = 0.f;
-    if (camera.principal_point_set) {
-        principal_x = 2.f * camera.principal_point.x / float(width) - 1.f;
-        principal_y = 1.f - 2.f * camera.principal_point.y / float(height);
-    }
-
     std::vector<vec3> origins(pixel_count, camera.position);
     std::vector<vec3> directions(pixel_count);
 #pragma omp parallel for
     for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
         const uint row = static_cast<uint>(pixel / width);
         const uint column = static_cast<uint>(pixel % width);
-        const float x_ndc = 2.f * (float(column) + 0.5f) / float(width) - 1.f;
-        const float y_ndc = 1.f - 2.f * (float(row) + 0.5f) / float(height);
-        const float a = (x_ndc - principal_x) * aspect * tan_half_fov;
-        const float b = (y_ndc - principal_y) * tan_half_fov;
-        directions[pixel] = forward + a * right + b * up; // unit length along the viewing direction, so depth = distance / |direction|
+        // Unit length along the viewing direction, so depth = distance / |direction|
+        directions[pixel] = cameraRayDirection(camera, forward, right, up, float(column) + 0.5f, float(row) + 0.5f);
     }
 
     std::vector<float> hit_distance(pixel_count);
@@ -296,5 +458,268 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     }
     if (UUID_outside_scene != MISS_UUID) {
         helios_runtime_error("ERROR (PathTracer::renderFirstHit): A ray hit primitive " + std::to_string(UUID_outside_scene) + ", which is not in the scene given to setScene(). This is a bug in the path tracer.");
+    }
+}
+
+void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance) {
+    vec3 forward, right, up;
+    cameraBasis(camera, forward, right, up);
+    if (settings.samples_per_pixel == 0) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The number of samples per pixel must be at least 1.");
+    }
+    const PathTracerEnvironment environment(lighting.sky_radiance);
+    const SunDisc sun(lighting);
+
+    const uint width = camera.resolution.x;
+    const uint height = camera.resolution.y;
+    const size_t pixel_count = size_t(width) * height;
+    std::vector<double> sum_r(pixel_count, 0.0), sum_g(pixel_count, 0.0), sum_b(pixel_count, 0.0);
+
+    // Every surface point samples each light that shines -- one direction in the sun disc and one in the sky -- and continues the path by
+    // sampling its reflection. The three estimates of the direct light are combined by multiple importance sampling (power heuristic, one
+    // sample per strategy): a sample is weighted by its strategy's density squared over the sum of the squared densities of all the
+    // strategies in use, for its direction. Sampling every light, rather than one chosen at random, keeps a sunlit surface from going dark
+    // in the samples that would have chosen the sky. The radiance seen in a direction is that of the sky plus, inside the disc, the sun.
+    const bool sun_shines = sun.enabled && sun.sampling_weight > 0.f;
+    const bool sky_shines = environment.samplingWeight() > 0.f;
+    const bool sample_lights = settings.sampling != PathTracerSampling::REFLECTION_ONLY;
+    const bool count_escapes = settings.sampling != PathTracerSampling::LIGHT_ONLY;
+    auto sunPdf = [&](const vec3 &direction) { return (sun_shines && sun.contains(direction)) ? 1.f / sun.solid_angle : 0.f; };
+    auto skyPdf = [&](const vec3 &direction) { return sky_shines ? environment.pdf(direction) : 0.f; };
+    auto misWeight = [&](float own_pdf, const vec3 &direction, float reflection_pdf) {
+        const float sun_pdf = sample_lights ? sunPdf(direction) : 0.f;
+        const float sky_pdf = sample_lights ? skyPdf(direction) : 0.f;
+        const float reflected_pdf = count_escapes ? reflection_pdf : 0.f;
+        const float denominator = sun_pdf * sun_pdf + sky_pdf * sky_pdf + reflected_pdf * reflected_pdf;
+        return (denominator > 0.f) ? own_pdf * own_pdf / denominator : 0.f;
+    };
+    auto lightRadiance = [&](const vec3 &direction) {
+        vec3 light = environment.radiance(direction);
+        if (sun.contains(direction)) {
+            light = light + sun.radiance;
+        }
+        return light;
+    };
+
+    struct PathState {
+        uint pixel = 0;
+        vec3 throughput; //!< Product of the path's reflection weights, (r, g, b) in (x, y, z) and not limited to [0,1] (Russian roulette divides it)
+        float reflection_pdf = 0.f; //!< Density of the reflected direction this ray was sampled with, for multiple importance sampling
+    };
+    std::vector<vec3> origins, directions, next_origins, next_directions, shadow_origins, shadow_directions;
+    std::vector<PathState> paths, next_paths;
+    std::vector<char> continues, casts_shadow_ray;
+    std::vector<vec3> shadow_contribution;
+    std::vector<size_t> shadow_owner;
+    std::vector<float> hit_distance, shadow_distance;
+    std::vector<vec3> hit_normal, shadow_normal;
+    std::vector<uint> hit_UUID, shadow_UUID;
+
+    for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
+        // Camera rays through a point spread uniformly over each pixel
+        paths.resize(pixel_count);
+        origins.assign(pixel_count, camera.position);
+        directions.resize(pixel_count);
+#pragma omp parallel for
+        for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
+            const uint row = static_cast<uint>(pixel / width);
+            const uint column = static_cast<uint>(pixel % width);
+            const float jitter_x = pathTracerRandom(settings.seed, uint(pixel), sample, 0);
+            const float jitter_y = pathTracerRandom(settings.seed, uint(pixel), sample, 1);
+            const vec3 direction = cameraRayDirection(camera, forward, right, up, float(column) + jitter_x, float(row) + jitter_y);
+            directions[pixel] = direction / direction.magnitude();
+            paths[pixel] = {uint(pixel), make_vec3(1, 1, 1), 0.f};
+        }
+
+        for (uint vertex = 1; !paths.empty(); vertex++) {
+            const size_t path_count = paths.size();
+            hit_distance.resize(path_count);
+            hit_normal.resize(path_count);
+            hit_UUID.resize(path_count);
+            if (collision != nullptr) {
+                collision->castRaysSoA(origins.data(), directions.data(), path_count, -1.f, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+            } else {
+                std::fill(hit_UUID.begin(), hit_UUID.end(), MISS_UUID); // empty scene
+            }
+
+            // Shadow rays in slots LIGHT_SLOT_COUNT * path + light
+            shadow_origins.resize(LIGHT_SLOT_COUNT * path_count);
+            shadow_directions.resize(LIGHT_SLOT_COUNT * path_count);
+            shadow_contribution.resize(LIGHT_SLOT_COUNT * path_count);
+            casts_shadow_ray.assign(LIGHT_SLOT_COUNT * path_count, 0);
+            next_origins.resize(path_count);
+            next_directions.resize(path_count);
+            next_paths.resize(path_count);
+            continues.assign(path_count, 0);
+
+            // An exception cannot leave an OpenMP parallel region, so a hit on a primitive outside the scene is recorded and raised afterwards
+            uint UUID_outside_scene = MISS_UUID;
+            // Each path of this sample belongs to a different pixel, so each per-pixel sum is written by one thread
+#pragma omp parallel for
+            for (long long i = 0; i < static_cast<long long>(path_count); i++) {
+                const PathState &path = paths[i];
+                const vec3 &direction = directions[i];
+                const uint UUID = hit_UUID[i];
+
+                if (UUID == MISS_UUID) {
+                    // The ray leaves the scene. A camera ray sees the sky; a reflected ray brings light from the sky and the sun.
+                    vec3 arriving;
+                    if (vertex == 1) {
+                        arriving = environment.radiance(direction);
+                    } else if (count_escapes) {
+                        arriving = misWeight(path.reflection_pdf, direction, path.reflection_pdf) * lightRadiance(direction);
+                    } else {
+                        continue;
+                    }
+                    const vec3 contribution = times(path.throughput, arriving);
+                    sum_r[path.pixel] += double(contribution.x);
+                    sum_g[path.pixel] += double(contribution.y);
+                    sum_b[path.pixel] += double(contribution.z);
+                    continue;
+                }
+
+                if (vertex - 1 > settings.max_bounces) { // written so that max_bounces = UINT_MAX does not wrap around
+                    continue; // the path has reflected as often as allowed; this ray was traced only for light it might bring from the sky
+                }
+                if (UUID >= record_of_UUID.size() || record_of_UUID[UUID] == 0) {
+#pragma omp critical(path_tracer_outside_scene)
+                    UUID_outside_scene = UUID;
+                    continue;
+                }
+                const ShadingRecord &record = records[record_of_UUID[UUID] - 1];
+                const vec3 point = origins[i] + hit_distance[i] * direction;
+                // Surfaces reflect on both faces: use the face the ray arrived at
+                vec3 normal = hit_normal[i];
+                if (normal * direction > 0.f) {
+                    normal = -1.f * normal;
+                }
+                const RGBcolor albedo = surfaceAlbedo(record, point);
+                // Lift new rays off the surface by an amount that grows with the coordinates, so that rounding does not make them hit it again
+                const float offset = 1e-5f * (1.f + std::max(std::fabs(point.x), std::max(std::fabs(point.y), std::fabs(point.z))));
+                const vec3 leaving_point = point + offset * normal;
+
+                // Light sampling: one direction in the sun disc and one in the sky, each tested for occlusion by a shadow ray
+                if (sample_lights) {
+                    for (size_t slot = 0; slot < LIGHT_SLOT_COUNT; slot++) {
+                        if ((slot == SUN_SLOT && !sun_shines) || (slot == SKY_SLOT && !sky_shines)) {
+                            continue;
+                        }
+                        vec3 light_direction;
+                        float own_pdf;
+                        if (slot == SUN_SLOT) {
+                            light_direction = sun.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SUN_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SUN_U2)));
+                            own_pdf = sunPdf(light_direction);
+                        } else {
+                            float sampled_pdf;
+                            light_direction = environment.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U2)), sampled_pdf);
+                            own_pdf = skyPdf(light_direction);
+                        }
+                        const float cosine = normal * light_direction;
+                        if (!(cosine > 0.f && own_pdf > 0.f)) {
+                            continue;
+                        }
+                        const float weight = misWeight(own_pdf, light_direction, cosine / PI_F);
+                        const float scale = cosine * weight / (PI_F * own_pdf); // the Lambertian BRDF is albedo / pi
+                        const vec3 contribution = scale * times(times(path.throughput, albedo), lightRadiance(light_direction));
+                        if (contribution.x > 0.f || contribution.y > 0.f || contribution.z > 0.f) {
+                            const size_t shadow_slot = LIGHT_SLOT_COUNT * size_t(i) + slot;
+                            shadow_origins[shadow_slot] = leaving_point;
+                            shadow_directions[shadow_slot] = light_direction;
+                            shadow_contribution[shadow_slot] = contribution;
+                            casts_shadow_ray[shadow_slot] = 1;
+                        }
+                    }
+                }
+
+                // Reflection sampling: continue the path in a cosine-distributed direction, for which the Lambertian weight is the albedo
+                const vec3 reflected =
+                        cosineHemisphereDirection(normal, pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U2)));
+                const float reflected_cosine = normal * reflected;
+                if (!(reflected_cosine > 0.f)) {
+                    continue;
+                }
+                vec3 throughput = times(path.throughput, albedo);
+                if (vertex >= 3) {
+                    // Russian roulette: continue with probability q and divide by it, which leaves the expected value unchanged
+                    const float survival = std::min(0.95f, std::max(throughput.x, std::max(throughput.y, throughput.z)));
+                    if (pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, ROULETTE)) >= survival) {
+                        continue;
+                    }
+                    throughput = throughput / survival;
+                }
+                if (!(throughput.x > 0.f || throughput.y > 0.f || throughput.z > 0.f)) {
+                    continue;
+                }
+                next_origins[i] = leaving_point;
+                next_directions[i] = reflected;
+                next_paths[i] = {path.pixel, throughput, reflected_cosine / PI_F};
+                continues[i] = 1;
+            }
+            if (UUID_outside_scene != MISS_UUID) {
+                helios_runtime_error("ERROR (PathTracer::renderRadiance): A ray hit primitive " + std::to_string(UUID_outside_scene) + ", which is not in the scene given to setScene(). This is a bug in the path tracer.");
+            }
+
+            // Shadow rays: the sampled light reaches the surface unless something lies between them. The rays are packed for tracing,
+            // and each slot records where its ray went (shadow_owner maps packed ray to slot).
+            shadow_owner.clear();
+            size_t shadow_count = 0;
+            for (size_t slot = 0; slot < LIGHT_SLOT_COUNT * path_count; slot++) {
+                if (casts_shadow_ray[slot]) {
+                    shadow_origins[shadow_count] = shadow_origins[slot];
+                    shadow_directions[shadow_count] = shadow_directions[slot];
+                    shadow_owner.push_back(slot);
+                    shadow_count++;
+                }
+            }
+            if (shadow_count > 0) {
+                shadow_distance.resize(shadow_count);
+                shadow_normal.resize(shadow_count);
+                shadow_UUID.resize(shadow_count);
+                if (collision != nullptr) {
+                    collision->castRaysSoA(shadow_origins.data(), shadow_directions.data(), shadow_count, -1.f, shadow_distance.data(), shadow_normal.data(), shadow_UUID.data());
+                } else {
+                    std::fill(shadow_UUID.begin(), shadow_UUID.end(), MISS_UUID);
+                }
+                // Mark each slot whose ray was blocked; casts_shadow_ray is reused for "lit"
+                for (size_t s = 0; s < shadow_count; s++) {
+                    if (shadow_UUID[s] != MISS_UUID) {
+                        casts_shadow_ray[shadow_owner[s]] = 0;
+                    }
+                }
+                // Both slots of a path add to its pixel, so they are added in one iteration, in a fixed order
+#pragma omp parallel for
+                for (long long i = 0; i < static_cast<long long>(path_count); i++) {
+                    for (size_t slot = LIGHT_SLOT_COUNT * size_t(i); slot < LIGHT_SLOT_COUNT * size_t(i + 1); slot++) {
+                        if (!casts_shadow_ray[slot]) {
+                            continue;
+                        }
+                        const uint pixel = paths[i].pixel;
+                        sum_r[pixel] += double(shadow_contribution[slot].x);
+                        sum_g[pixel] += double(shadow_contribution[slot].y);
+                        sum_b[pixel] += double(shadow_contribution[slot].z);
+                    }
+                }
+            }
+
+            // Keep the paths that continue, in order
+            size_t continuing = 0;
+            for (size_t i = 0; i < path_count; i++) {
+                if (continues[i]) {
+                    origins[continuing] = next_origins[i];
+                    directions[continuing] = next_directions[i];
+                    paths[continuing] = next_paths[i];
+                    continuing++;
+                }
+            }
+            paths.resize(continuing);
+            origins.resize(continuing);
+            directions.resize(continuing);
+        }
+    }
+
+    radiance.resize(pixel_count);
+    const double inverse_samples = 1.0 / double(settings.samples_per_pixel);
+    for (size_t pixel = 0; pixel < pixel_count; pixel++) {
+        radiance[pixel] = make_vec3(float(sum_r[pixel] * inverse_samples), float(sum_g[pixel] * inverse_samples), float(sum_b[pixel] * inverse_samples));
     }
 }

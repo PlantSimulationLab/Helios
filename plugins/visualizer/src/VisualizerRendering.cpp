@@ -2402,6 +2402,102 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
     }
 }
 
+void Visualizer::setPathTraceSkyUniform(const RGBcolor &color, float strength) {
+    if (!(strength >= 0.f) || !std::isfinite(strength)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSkyUniform): The sky strength is " + std::to_string(strength) + "; it must be finite and not negative.");
+    }
+    path_trace_sky_radiance = strength * make_vec3(srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b));
+}
+
+void Visualizer::setPathTraceSun(const RGBcolor &color, float irradiance, float angular_diameter_degrees) {
+    if (!(irradiance >= 0.f) || !std::isfinite(irradiance)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSun): The sun irradiance is " + std::to_string(irradiance) + "; it must be finite and not negative.");
+    }
+    if (!(angular_diameter_degrees > 0.f && angular_diameter_degrees < 180.f)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSun): The sun's angular diameter is " + std::to_string(angular_diameter_degrees) + " degrees; it must lie strictly between 0 and 180.");
+    }
+    path_trace_sun_enabled = true;
+    path_trace_sun_irradiance = irradiance * make_vec3(srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b));
+    path_trace_sun_angular_diameter = angular_diameter_degrees;
+}
+
+void Visualizer::disablePathTraceSun() {
+    path_trace_sun_enabled = false;
+}
+
+void Visualizer::renderPathTraced(const std::string &output_file, const PathTraceSettings &settings) {
+    if (output_file.empty()) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The output file name is empty.");
+    }
+    std::string extension = getFileExtension(output_file);
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" && extension != ".exr") {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The output file '" + output_file + "' must end in .png, .jpg, .jpeg or .exr, which sets the image format.");
+    }
+    if (!std::isfinite(settings.exposure_stops)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The exposure must be finite.");
+    }
+    if (context == nullptr) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): No Context geometry has been given to the Visualizer. Call buildContextGeometry() first.");
+    }
+
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped_geometry_count = 0;
+    preparePathTracerView(camera, primitives, skipped_geometry_count);
+
+    PathTracerLighting lighting;
+    lighting.sky_radiance = path_trace_sky_radiance;
+    lighting.sun_enabled = path_trace_sun_enabled;
+    lighting.sun_direction = light_direction;
+    lighting.sun_irradiance = path_trace_sun_irradiance;
+    lighting.sun_angular_diameter_degrees = path_trace_sun_angular_diameter;
+    PathTracerRenderSettings render_settings;
+    render_settings.samples_per_pixel = settings.samples_per_pixel;
+    render_settings.max_bounces = settings.max_bounces;
+    render_settings.seed = settings.seed;
+
+    if (message_flag) {
+        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel..." << std::flush;
+    }
+    Timer timer;
+    timer.tic();
+    PathTracer tracer(context);
+    tracer.setScene(primitives);
+    std::vector<vec3> radiance;
+    tracer.renderRadiance(camera, lighting, render_settings, radiance);
+
+    const uint width = camera.resolution.x;
+    const uint height = camera.resolution.y;
+    if (extension == ".exr") {
+        std::vector<std::vector<float>> channels(3, std::vector<float>(radiance.size()));
+        for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
+            channels[0][pixel] = radiance[pixel].x;
+            channels[1][pixel] = radiance[pixel].y;
+            channels[2][pixel] = radiance[pixel].z;
+        }
+        writeEXR(output_file, width, height, channels, {"R", "G", "B"});
+    } else {
+        const float scale = std::pow(2.f, settings.exposure_stops);
+        std::vector<RGBcolor> pixels(radiance.size());
+        for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
+            pixels[pixel] = make_RGBcolor(linearToSrgb(scale * radiance[pixel].x), linearToSrgb(scale * radiance[pixel].y), linearToSrgb(scale * radiance[pixel].z));
+        }
+        if (extension == ".png") {
+            std::vector<RGBAcolor> rgba(pixels.size());
+            for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+                rgba[pixel] = make_RGBAcolor(pixels[pixel], 1.f);
+            }
+            writePNG(output_file, width, height, rgba);
+        } else {
+            writeJPEG(output_file, width, height, pixels);
+        }
+    }
+    if (message_flag) {
+        std::cout << "done (" << timer.toc("mute") << " s). Wrote " << output_file << std::endl;
+    }
+}
+
 void Visualizer::writeImageBoundingBoxes(const std::string &primitive_data_label, uint object_class_ID, const std::string &image_file, const std::string &classes_txt_file, const std::string &image_path) {
     writeImageBoundingBoxes(std::vector<std::string>{primitive_data_label}, std::vector<uint>{object_class_ID}, image_file, classes_txt_file, image_path);
 }

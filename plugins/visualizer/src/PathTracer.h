@@ -71,6 +71,68 @@ namespace helios {
         std::vector<float> depth;
     };
 
+    //! Light reaching the scene: an environment (sky) surrounding it, and optionally the sun as a small disc
+    struct PathTracerLighting {
+        //! Radiance of the environment, the same from every direction, as linear (r, g, b) in (x, y, z); not limited to [0,1]. Camera rays that leave the scene see it.
+        vec3 sky_radiance = make_vec3(0, 0, 0);
+        //! Whether the sun lights the scene
+        bool sun_enabled = false;
+        //! Direction toward the sun (need not be unit length)
+        vec3 sun_direction = make_vec3(0, 0, 1);
+        //! Angular diameter of the sun disc in degrees (0 to 180, exclusive)
+        float sun_angular_diameter_degrees = 0.545f;
+        //! Irradiance from the sun on a surface facing it, as linear (r, g, b) in (x, y, z); the disc's radiance is this divided by pi sin^2 of its half-angle
+        vec3 sun_irradiance = make_vec3(0, 0, 0);
+    };
+
+    //! How light paths are estimated at each surface they meet
+    enum class PathTracerSampling {
+        //! Combine sampling the lights and sampling the surface's reflection with multiple importance sampling (the normal mode)
+        MULTIPLE_IMPORTANCE,
+        //! Direct light only from sampling the lights; a reflected ray that leaves the scene adds nothing (for testing)
+        LIGHT_ONLY,
+        //! Direct light only from reflected rays that leave the scene; the lights are not sampled (for testing)
+        REFLECTION_ONLY
+    };
+
+    //! Settings of a radiance render
+    struct PathTracerRenderSettings {
+        //! Paths traced through each pixel
+        uint samples_per_pixel = 16;
+        //! Number of times a path may reflect after the first surface it meets; 0 gives direct lighting only
+        uint max_bounces = 8;
+        //! Seed of the random sequence; the same seed, scene and settings give the same image
+        uint seed = 0;
+        //! How light is estimated at each surface
+        PathTracerSampling sampling = PathTracerSampling::MULTIPLE_IMPORTANCE;
+    };
+
+    //! Environment light of the path tracer: radiance, sampling and sampling density by direction
+    /**
+     * The integrator uses only this interface, so that the uniform environment can be replaced by an importance-sampled sky map
+     * without changing it.
+     */
+    class PathTracerEnvironment {
+    public:
+        //! An environment of the same radiance in every direction
+        explicit PathTracerEnvironment(const vec3 &uniform_radiance = make_vec3(0, 0, 0));
+
+        //! Radiance arriving from a direction (unit vector pointing away from the scene)
+        [[nodiscard]] vec3 radiance(const vec3 &direction) const;
+
+        //! Sample a direction from two uniform random numbers in [0,1), returning it with its density per steradian
+        [[nodiscard]] vec3 sample(float u1, float u2, float &pdf) const;
+
+        //! Density per steradian with which \ref sample() produces a direction
+        [[nodiscard]] float pdf(const vec3 &direction) const;
+
+        //! Luminance of the irradiance the environment would give an unobstructed horizontal surface; zero when the environment gives no light, which is then not sampled
+        [[nodiscard]] float samplingWeight() const;
+
+    private:
+        vec3 uniform_radiance;
+    };
+
     //! Ray tracer of the Context primitives the Visualizer draws, using the BVH of the collision detection plug-in on the CPU
     /**
      * The tracer knows nothing about the Visualizer: it is given the primitives to trace with their appearance (\ref setScene())
@@ -110,6 +172,19 @@ namespace helios {
          */
         void renderFirstHit(const PathTracerCamera &camera, PathTracerFirstHit &result);
 
+        //! Render the radiance reaching the camera through each pixel by path tracing
+        /**
+         * Surfaces reflect diffusely (Lambertian) on both faces with their albedo. Each pixel averages \ref PathTracerRenderSettings::samples_per_pixel
+         * paths through points spread uniformly over the pixel. Paths are cut short at random once they are three bounces deep (Russian roulette),
+         * which does not bias the result. The result is deterministic: the same scene, camera, lighting and settings give the same image on any number of threads.
+         * \param[in] camera Camera to render from.
+         * \param[in] lighting Environment and sun.
+         * \param[in] settings Sample count, bounce limit, seed and sampling mode.
+         * \param[out] radiance Linear radiance of each pixel as (r, g, b) in (x, y, z), not limited to [0,1], row-major with row 0 at the top.
+         * \note The sun disc is not drawn where the camera sees the sky directly; it lights the scene only.
+         */
+        void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance);
+
     private:
         //! Image held in linear color, row 0 at the top
         struct LinearTexture {
@@ -135,6 +210,9 @@ namespace helios {
         //! Validate a camera and compute its basis; raises an error naming what is wrong
         static void cameraBasis(const PathTracerCamera &camera, vec3 &forward, vec3 &right, vec3 &up);
 
+        //! Direction of the ray through a point of the image plane, in continuous pixel coordinates ((0,0) is the top-left corner), scaled so that its component along the viewing direction is 1
+        [[nodiscard]] static vec3 cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row);
+
         //! Index into textures of an image, loading it on first use
         int loadTexture(const std::string &texture_file);
 
@@ -155,6 +233,20 @@ namespace helios {
 
     //! sRGB decoding of one color component in [0,1] (IEC 61966-2-1), as the Visualizer's shaders apply it
     [[nodiscard]] float srgbToLinear(float encoded);
+
+    //! sRGB encoding of one linear color component, clamped to [0,1] (IEC 61966-2-1)
+    [[nodiscard]] float linearToSrgb(float linear);
+
+    //! Uniform random number in [0,1) for one dimension of one sample of one pixel, the same on every platform and thread
+    /**
+     * The path tracer draws every random number from this function, keyed by what the number is for rather than by the order in which
+     * numbers are drawn, so a render does not depend on how the work is divided among threads.
+     * \param[in] seed Seed of the render.
+     * \param[in] pixel Index of the pixel (row * width + column).
+     * \param[in] sample Index of the sample within the pixel.
+     * \param[in] dimension Which random number of the sample's path.
+     */
+    [[nodiscard]] float pathTracerRandom(uint seed, uint pixel, uint sample, uint dimension);
 
 } // namespace helios
 

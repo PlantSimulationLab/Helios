@@ -24,10 +24,16 @@
 //
 // Usage: pathtracer_vs_cycles <scene> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N]
 //                                     [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]
-//   scene: bean_canopy | almond_tree | leaf_field | leaf_field_nomask
+//   scene: bean_canopy | almond_tree | leaf_field | leaf_field_nomask | flat_ground
+//
+// --render <file> renders the view with Visualizer::renderPathTraced() (".exr" for linear radiance), lit by a uniform white sky of
+// radiance --sky-strength and, when --sun-irradiance is positive, the sun in the scene's sun direction; --samples and --bounces set
+// the samples per pixel and the bounce limit. The flat_ground scene is a single 4 x 4 m patch of albedo 0.5 with no plants and no extra
+// ground, whose radiance under that lighting is known exactly: 0.5 (E cos(theta) / pi + L_sky).
 
 #include "CollisionDetection.h"
 #include "PlantArchitecture.h"
+#include "Visualizer.h"
 
 using namespace helios;
 
@@ -56,12 +62,18 @@ namespace {
         std::string coverage_file;
         uint coverage_samples = 8; //!< Sub-pixel rays per axis for the coverage image
         bool add_ground = true; //!< false (--no-ground) leaves the plants alone, so a coverage check tests leaf alpha against an empty background
+        std::string render_file; //!< Path-traced render through the Visualizer
+        uint render_samples = 64;
+        float sky_strength = 0.f; //!< Radiance of the uniform white sky
+        float sun_irradiance = 0.f; //!< Irradiance of the sun on a surface facing it; 0 for no sun
+        float sun_diameter = 0.545f; //!< Angular diameter of the sun in degrees
+        float exposure = 0.f; //!< Exposure in stops for a PNG or JPEG render
     };
 
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -94,6 +106,18 @@ namespace {
                 options.results_file = nextValue();
             } else if (argument == "--coverage") {
                 options.coverage_file = nextValue();
+            } else if (argument == "--render") {
+                options.render_file = nextValue();
+            } else if (argument == "--samples") {
+                options.render_samples = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--sky-strength") {
+                options.sky_strength = std::stof(nextValue());
+            } else if (argument == "--sun-irradiance") {
+                options.sun_irradiance = std::stof(nextValue());
+            } else if (argument == "--exposure") {
+                options.exposure = std::stof(nextValue());
+            } else if (argument == "--sun-diameter") {
+                options.sun_diameter = std::stof(nextValue());
             } else if (argument == "--no-ground") {
                 options.add_ground = false;
             } else if (argument == "--coverage-samples") {
@@ -102,8 +126,8 @@ namespace {
                 usageError("Unknown option " + argument + ".");
             }
         }
-        if (!options.throughput && options.export_directory.empty() && options.coverage_file.empty()) {
-            usageError("Nothing to do: give --throughput, --export <directory> and/or --coverage <png>.");
+        if (!options.throughput && options.export_directory.empty() && options.coverage_file.empty() && options.render_file.empty()) {
+            usageError("Nothing to do: give --throughput, --export <directory>, --coverage <png> and/or --render <file>.");
         }
         if (options.width == 0 || options.height == 0 || options.repeats == 0 || options.coverage_samples == 0) {
             usageError("--width, --height, --repeats and --coverage-samples must be positive.");
@@ -173,6 +197,9 @@ namespace {
             buildLeafField(context, true);
         } else if (scene == "leaf_field_nomask") {
             buildLeafField(context, false);
+        } else if (scene == "flat_ground") {
+            const float encoded = 0.735356983f; // sRGB encoding of albedo 0.5
+            static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
         } else {
             usageError("Unknown scene '" + scene + "'.");
         }
@@ -396,6 +423,35 @@ namespace {
         std::cout << "Wrote coverage image " << options.coverage_file << " (" << samples << "x" << samples << " rays per pixel)" << std::endl;
     }
 
+    //! Render the view with Visualizer::renderPathTraced(), timing a 1-sample render (fixed cost) and the full render
+    void renderWithVisualizer(Context &context, const SceneView &view, const BenchmarkOptions &options) {
+        Visualizer visualizer(options.width, options.height, 0, false, true);
+        visualizer.disableMessages();
+        visualizer.buildContextGeometry(&context);
+        visualizer.setCameraPosition(view.camera_position, view.camera_lookat);
+        visualizer.setCameraFieldOfView(view.vertical_fov_degrees);
+        visualizer.setLightDirection(view.sun_direction);
+        visualizer.setPathTraceSkyUniform(RGB::white, options.sky_strength);
+        if (options.sun_irradiance > 0.f) {
+            visualizer.setPathTraceSun(RGB::white, options.sun_irradiance, options.sun_diameter);
+        }
+        Visualizer::PathTraceSettings settings;
+        settings.max_bounces = options.bounces;
+        settings.exposure_stops = options.exposure;
+        settings.samples_per_pixel = 1;
+        Timer timer;
+        timer.tic();
+        visualizer.renderPathTraced(options.render_file, settings);
+        const double one_sample_seconds = timer.toc("mute");
+        settings.samples_per_pixel = options.render_samples;
+        timer.tic();
+        visualizer.renderPathTraced(options.render_file, settings);
+        const double render_seconds = timer.toc("mute");
+        std::cout << "HELIOS_RENDER_TIMING {\"scene\": \"" << options.scene << "\", \"samples\": " << options.render_samples << ", \"bounces\": " << options.bounces << ", \"render_seconds_1spp\": " << one_sample_seconds
+                  << ", \"render_seconds\": " << render_seconds << ", \"seconds_per_sample\": " << (options.render_samples > 1 ? (render_seconds - one_sample_seconds) / double(options.render_samples - 1) : render_seconds)
+                  << ", \"threads\": " << omp_get_max_threads() << "}" << std::endl;
+    }
+
     void writeSceneJSON(const std::string &path, const std::string &scene, const SceneView &view, uint width, uint height, size_t primitive_count) {
         std::ofstream file(path);
         if (!file.is_open()) {
@@ -543,7 +599,7 @@ int main(int argc, char **argv) {
     std::cout << "Built scene " << options.scene << " (" << context.getPrimitiveCount() << " primitives) in " << timer.toc("mute") << " s" << std::endl;
 
     const SceneView view = frameScene(context, float(options.width) / float(options.height));
-    if (options.add_ground) {
+    if (options.add_ground && options.scene != "flat_ground") {
         addGround(context);
     }
 
@@ -567,6 +623,10 @@ int main(int argc, char **argv) {
 
     if (!options.coverage_file.empty()) {
         writeCoverage(context, view, options);
+    }
+
+    if (!options.render_file.empty()) {
+        renderWithVisualizer(context, view, options);
     }
 
     if (options.throughput) {

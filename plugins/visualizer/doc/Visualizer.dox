@@ -1279,6 +1279,35 @@
   Text and blended image overlays are authored in display space and are deliberately excluded from
   the tone-mapping stage, as is all 2D screen-space geometry.
 
+  \subsection PathTraced Path-Traced Rendering
+
+  The OpenGL view is made for interactive viewing. For a still image with realistic lighting -- soft sun shadows, light from the whole sky, and light reflected between leaves and the ground -- the %Visualizer can also render its current view by path tracing, with \ref Visualizer::renderPathTraced() "renderPathTraced()". The rendering uses the same camera, the same Context primitives and the same colors and textures as the OpenGL view (including colormap colors), and needs no set-up beyond choosing the light. It runs on the CPU, tracing rays with the collision detection plug-in.
+
+  The scene is lit by a sky of the same radiance in every direction (\ref Visualizer::setPathTraceSkyUniform() "setPathTraceSkyUniform()"; white with strength 1 by default) and, optionally, by the sun (\ref Visualizer::setPathTraceSun() "setPathTraceSun()"), a disc of a given angular diameter in the direction set by \ref Visualizer::setLightDirection() "setLightDirection()". Sky strength is a radiance and sun strength an irradiance on a surface facing the sun, so for example a sky of strength 30 and a sun of 800 W m<sup>-2</sup> give a sunlit scene whose brightness the exposure then adjusts.
+
+  ~~~~~~{.cpp}
+   Visualizer vis(1200, 800);
+   vis.buildContextGeometry(&context);
+   vis.setCameraPosition(make_vec3(3, -4, 2), make_vec3(0, 0, 0.5));
+
+   vis.setLightDirection(make_vec3(0.4, -0.3, 0.8));            // toward the sun
+   vis.setPathTraceSkyUniform(make_RGBcolor(0.55, 0.7, 1.0), 30.f);  // blue sky
+   vis.setPathTraceSun(RGB::white, 800.f);                       // sunlight, 0.545 degree disc
+
+   Visualizer::PathTraceSettings settings;
+   settings.samples_per_pixel = 128;
+   settings.exposure_stops = -6.f;
+   vis.renderPathTraced("canopy.png", settings);                 // or "canopy.exr" for linear radiance
+  ~~~~~~
+
+  Surfaces reflect light diffusely (Lambertian) on both faces, with their color as albedo. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The noise of the image falls as one over the square root of \ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel", and \ref Visualizer::PathTraceSettings::max_bounces "max_bounces" limits how many times light may reflect (0 gives direct lighting only). The same scene, view, lighting and settings always give the same image.
+
+  A PNG or JPEG image holds the radiance multiplied by 2 to the power \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops", clipped to 1 and sRGB-encoded. (The exposure of the OpenGL view, \ref Visualizer::setExposure(), does not apply.) An EXR image holds the radiance itself in linear R, G and B channels, for tone mapping elsewhere.
+
+  \note Only Context primitives are path traced. Geometry added directly to the %Visualizer in 3D (rectangles, triangles, points and lines) does not appear, and a warning reports how many such elements were skipped. Overlays such as the colorbar, text and the watermark are not drawn.
+  \note A path-traced image does not match the OpenGL view pixel for pixel, even under flat lighting: the OpenGL view brightens untextured colors by a factor of 1.5 and applies a tone curve, whereas the path tracer uses colors as reflectances.
+  \note The sun disc lights the scene but is not drawn where the camera sees the sky.
+
   \subsection Options View Options
 
   The default camera position is at an elevation angle of 20 degrees and to the North, with the camera looking toward the origin.  The distance of the camera from the origin is automatically adjusted to fit all primitives in view.

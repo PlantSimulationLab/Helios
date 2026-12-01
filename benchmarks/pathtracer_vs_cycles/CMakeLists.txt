@@ -5,6 +5,6 @@ project(helios)
 set( BASE_DIRECTORY "../.." )
 set( EXECUTABLE_NAME "pathtracer_vs_cycles" )
 set( SOURCE_FILES "main.cpp" )
-set( PLUGINS "collisiondetection;plantarchitecture" )
+set( PLUGINS "collisiondetection;plantarchitecture;visualizer" )
 
 include( "${BASE_DIRECTORY}/core/CMake_project.cmake" )
