@@ -5452,6 +5452,132 @@ DOCTEST_TEST_CASE("CollisionDetection Voxel Primitive Intersection - GPU vs CPU 
     }
 }
 
+DOCTEST_TEST_CASE("CollisionDetection Voxel Primitive Intersection - Rotated voxel is hit only within its rotated faces") {
+    // A unit voxel rotated 45 degrees about z has the horizontal cross-section |x| + |y| <= sqrt(2)/2, whose axis-aligned
+    // bounding box is [-sqrt(2)/2, sqrt(2)/2]^2. Rays through the empty corners of that box must miss, and a hit must land
+    // on the rotated face with that face's normal.
+    Context context;
+    const uint voxel_UUID = context.addVoxel(make_vec3(0, 0, 0), make_vec3(1, 1, 1), 0.25f * PI_F);
+    CollisionDetection collision(&context);
+    collision.disableMessages();
+    collision.disableGPUAcceleration();
+    collision.buildBVH();
+
+    const float half_diagonal = 0.5f * std::sqrt(2.f);
+
+    DOCTEST_SUBCASE("vertical ray through an empty bounding-box corner misses") {
+        const CollisionDetection::HitResult result = collision.castRay(make_vec3(0.6f, 0.6f, -5.f), make_vec3(0, 0, 1));
+        DOCTEST_CHECK_FALSE(result.hit);
+    }
+
+    DOCTEST_SUBCASE("vertical ray inside the rotated cross-section hits the bottom face") {
+        const CollisionDetection::HitResult result = collision.castRay(make_vec3(0.2f, 0.2f, -5.f), make_vec3(0, 0, 1));
+        DOCTEST_REQUIRE(result.hit);
+        DOCTEST_CHECK(result.primitive_UUID == voxel_UUID);
+        DOCTEST_CHECK(result.distance == doctest::Approx(4.5f).epsilon(1e-5));
+        DOCTEST_CHECK(result.normal.z == doctest::Approx(-1.f).epsilon(1e-5));
+    }
+
+    DOCTEST_SUBCASE("horizontal ray hits the slanted face, not the bounding box") {
+        // At y = 0.5 the rotated cross-section starts at x = 0.5 - sqrt(2)/2; its bounding box starts at x = -sqrt(2)/2.
+        const CollisionDetection::HitResult result = collision.castRay(make_vec3(-5.f, 0.5f, 0.f), make_vec3(1, 0, 0));
+        DOCTEST_REQUIRE(result.hit);
+        DOCTEST_CHECK(result.distance == doctest::Approx(5.f + 0.5f - half_diagonal).epsilon(1e-5));
+        // The face between the corners (-sqrt(2)/2, 0) and (0, sqrt(2)/2) faces (-1, 1, 0) / sqrt(2)
+        DOCTEST_CHECK(result.normal.x == doctest::Approx(-0.5f * std::sqrt(2.f)).epsilon(1e-5));
+        DOCTEST_CHECK(result.normal.y == doctest::Approx(0.5f * std::sqrt(2.f)).epsilon(1e-5));
+        DOCTEST_CHECK(result.normal.z == doctest::Approx(0.f).epsilon(1e-5));
+    }
+
+    DOCTEST_SUBCASE("ray starting inside leaves through the rotated face") {
+        // From the centre along (1, 1, 0) the ray meets the face 0.5 away at right angles; the bounding box would let it run on
+        // to its corner (sqrt(2)/2, sqrt(2)/2), 1 away
+        const CollisionDetection::HitResult result = collision.castRay(make_vec3(0, 0, 0), make_vec3(1, 1, 0));
+        DOCTEST_REQUIRE(result.hit);
+        DOCTEST_CHECK(result.distance == doctest::Approx(0.5f).epsilon(1e-5));
+    }
+}
+
+DOCTEST_TEST_CASE("CollisionDetection GPU-Specific - Rotated voxel gives the same hits on the GPU as on the CPU") {
+    // The GPU counterpart of "Rotated voxel is hit only within its rotated faces": a batch large enough to take the GPU
+    // path must report the same hits, distances and normals as the CPU traversal, including misses through the empty
+    // corners of the voxel's axis-aligned bounding box.
+    Context context;
+    const uint voxel_UUID = context.addVoxel(make_vec3(0, 0, 0), make_vec3(1, 1, 1), 0.25f * PI_F);
+    for (int i = 0; i < 600; i++) { // far-away filler so the scene exceeds the GPU primitive threshold
+        const float x = 100.0f + float(i % 30);
+        const float y = float(i / 30);
+        context.addTriangle(make_vec3(x, y, 0), make_vec3(x + 0.5f, y, 0), make_vec3(x, y + 0.5f, 0));
+    }
+
+    CollisionDetection collision(&context);
+    collision.disableMessages();
+    collision.enableGPUAcceleration();
+    collision.buildBVH();
+    if (!CollisionTests::gpuPathActive(collision, "GPU rotated voxel intersection")) {
+        return;
+    }
+
+    // Near-vertical rays on a grid covering the voxel's bounding box and a margin around it, tilted slightly so that none is
+    // parallel to a face. About a third of them hit the voxel and another third cross the empty corners of its bounding box.
+    const int grid = 1001;
+    const float extent = 0.9f;
+    std::vector<CollisionDetection::RayQuery> queries;
+    queries.reserve(size_t(grid) * grid);
+    for (int i = 0; i < grid; i++) {
+        for (int j = 0; j < grid; j++) {
+            const float x = -extent + 2.f * extent * float(i) / float(grid - 1);
+            const float y = -extent + 2.f * extent * float(j) / float(grid - 1);
+            queries.emplace_back(make_vec3(x, y, -5.f), make_vec3(0.05f, 0.03f, 1.f));
+        }
+    }
+
+    const std::vector<CollisionDetection::HitResult> gpu_results = collision.castRays(queries);
+    collision.disableGPUAcceleration();
+    const std::vector<CollisionDetection::HitResult> cpu_results = collision.castRays(queries);
+    DOCTEST_REQUIRE(gpu_results.size() == queries.size());
+    DOCTEST_REQUIRE(cpu_results.size() == queries.size());
+
+    size_t hit_mismatches = 0;
+    size_t distance_mismatches = 0;
+    size_t normal_mismatches = 0;
+    size_t voxel_hits = 0;
+    size_t bounding_box_corner_hits = 0;
+    const float half_diagonal = 0.5f * std::sqrt(2.f);
+    for (size_t r = 0; r < queries.size(); r++) {
+        const CollisionDetection::HitResult &gpu = gpu_results[r];
+        const CollisionDetection::HitResult &cpu = cpu_results[r];
+        if (gpu.hit != cpu.hit || (gpu.hit && gpu.primitive_UUID != cpu.primitive_UUID)) {
+            hit_mismatches++;
+            continue;
+        }
+        if (!cpu.hit || cpu.primitive_UUID != voxel_UUID) {
+            continue;
+        }
+        voxel_hits++;
+        const vec3 hit_point = queries[r].origin + cpu.distance * normalize(queries[r].direction);
+        if (std::fabs(hit_point.x) + std::fabs(hit_point.y) > half_diagonal + 1e-3f) {
+            bounding_box_corner_hits++;
+        }
+        if (std::fabs(gpu.distance - cpu.distance) > 1e-4f) {
+            distance_mismatches++;
+        }
+        if ((gpu.normal - cpu.normal).magnitude() > 1e-4f) {
+            normal_mismatches++;
+        }
+    }
+    // The CPU slab test divides while the kernel multiplies by a fast-math reciprocal, so a ray grazing the voxel's silhouette
+    // or meeting an edge can land on the other side of it, or on the neighbouring face, by one rounding step. Allow 0.1% of
+    // the rays for that; tracing the voxel as its bounding box would mismatch every ray through the empty corners, about a
+    // third of the grid.
+    const size_t mismatch_budget = queries.size() / 1000;
+    DOCTEST_CHECK(voxel_hits > queries.size() / 10);
+    DOCTEST_CHECK(bounding_box_corner_hits == 0);
+    DOCTEST_CHECK(hit_mismatches <= mismatch_budget);
+    DOCTEST_CHECK(distance_mismatches <= mismatch_budget);
+    DOCTEST_CHECK(normal_mismatches <= mismatch_budget);
+}
+
 // -------- ENHANCED MATHEMATICAL ACCURACY VALIDATION TESTS --------
 
 DOCTEST_TEST_CASE("CollisionDetection Mathematical Accuracy - Ray-Triangle Intersection Algorithms") {

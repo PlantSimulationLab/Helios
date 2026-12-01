@@ -2,6 +2,9 @@
 
 # [1.3.100] YYYY-XX-XX
 
+## Collision Detection
+- Fixed ray casting (`CollisionDetection::castRay()`, `castRays()`, `castRaysSoA()` and the other ray queries, on the CPU and the GPU) treating a voxel rotated about z as its axis-aligned bounding box. Rays through the empty corners of that box hit the voxel, and hits on its slanted faces were reported at the wrong distance with an axis-aligned normal. Unrotated voxels are not affected.
+
 ## LiDAR
 - Fixed `LiDARcloud::gapfillMisses()` and `LiDARcloud::calculateLeafArea()` rejecting real multi-return scans that carry exact per-pulse timestamps as if their timestamps had been rounded. The returns of each pulse had to point the same way from the scan origin to within a quarter of the raster step, but the returns of a real pulse lie on a line that passes a few millimeters from that point, so on a fine raster half or more of the multi-return pulses of a RIEGL scan failed and both methods raised an error blaming 32-bit timestamps. Directions now count as different only when they are farther apart than both a quarter of the raster step and the angle 5 mm subtends at the pulse's nearest return.
 - Fixed `LiDARcloud::gapfillMisses()` synthesizing a miss that was never fired at one end of many columns of a fine raster scanned at close range. Each column's rows are anchored from the beam angle of its returns, which a real beam's few-millimeter emission offset shifts by up to about a raster step for near returns, so a column could be placed one row off: its end return fell outside the raster and the cell at its other end was filled with a miss, up to one miss per column. A column whose returns all fit inside the raster one row away is now placed there.

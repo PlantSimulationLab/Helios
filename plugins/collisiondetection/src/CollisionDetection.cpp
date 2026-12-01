@@ -2648,20 +2648,25 @@ void CollisionDetection::buildGPUGeometrySoA(std::vector<int> &primitive_types, 
                 }
             }
         } else if (ptype == PRIMITIVE_TYPE_VOXEL) {
-            vec3 voxel_min = vertices.empty() ? make_vec3(0, 0, 0) : vertices[0];
-            vec3 voxel_max = voxel_min;
-            for (const auto &vertex: vertices) {
-                voxel_min.x = std::min(voxel_min.x, vertex.x);
-                voxel_min.y = std::min(voxel_min.y, vertex.y);
-                voxel_min.z = std::min(voxel_min.z, vertex.z);
-                voxel_max.x = std::max(voxel_max.x, vertex.x);
-                voxel_max.y = std::max(voxel_max.y, vertex.y);
-                voxel_max.z = std::max(voxel_max.z, vertex.z);
+            // A voxel may be rotated about z, so it is stored as an oriented box, as the CPU intersectCachedPrimitive() reads
+            // it: v0 = vertex 0 and v1 = the opposite corner (vertex 6), and v2, v3 = the unit x and y axes along the edges
+            // from vertex 0 to vertices 1 and 3. The kernel takes z as their cross product. A zero-length edge (a voxel scaled
+            // to nothing) stores a zero axis, which the kernel treats as a voxel that cannot be hit.
+            if (vertices.size() == 8) {
+                auto unitEdge = [](const vec3 &edge) {
+                    const float edge_length = edge.magnitude();
+                    return (edge_length == 0.f) ? make_vec3(0, 0, 0) : make_vec3(edge.x / edge_length, edge.y / edge_length, edge.z / edge_length);
+                };
+                push_vertex(vertices[0]);
+                push_vertex(vertices[6]);
+                push_vertex(unitEdge(vertices[1] - vertices[0]));
+                push_vertex(unitEdge(vertices[3] - vertices[0]));
+            } else {
+                primitive_vertex_warnings.addWarning("voxel_wrong_vertex_count", "Voxel primitive " + std::to_string(primitive_indices[i]) + " has " + std::to_string(vertices.size()) + " vertices");
+                for (int v = 0; v < 4; v++) {
+                    push_zero();
+                }
             }
-            push_vertex(voxel_min); // v0 = min
-            push_vertex(voxel_max); // v1 = max
-            push_zero();
-            push_zero();
         } else {
             for (int v = 0; v < 4; v++) {
                 push_zero();

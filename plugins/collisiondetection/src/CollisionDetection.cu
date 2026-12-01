@@ -367,13 +367,61 @@ __device__ __forceinline__ bool rayPatchIntersect(const float3 &origin, const fl
     return false;
 }
 
-// Ray-AABB intersection for voxel primitives
-__device__ bool rayVoxelIntersect(const float3 &ray_origin, const float3 &ray_direction, const float3 &aabb_min, const float3 &aabb_max, float &distance) {
-    const float EPSILON = 1e-6f; // matches the CPU voxel branch of intersectCachedPrimitive()
-
-    float t_enter, t_exit;
-    if (!raySlabInterval(ray_origin, ray_direction, aabb_min, aabb_max, t_enter, t_exit)) {
+//! Axes and slab bounds of a voxel stored as an oriented box (see the voxel packing in CollisionDetection.cpp): the unit x
+//! and y axes are stored, z is their cross product, and the slab along each axis spans the plane offsets of the two stored
+//! corners. Returns false for a voxel with a zero axis or a zero-thickness slab, which cannot be hit. For a voxel that is not
+//! rotated the axes are exactly the world axes and the bounds are its axis-aligned box, as before rotation was supported.
+__device__ __forceinline__ bool voxelFrame(const float3 &lower_corner, const float3 &upper_corner, const float3 &axis_x, const float3 &axis_y, float3 axes[3], float slab_min[3], float slab_max[3]) {
+    if (dot(axis_x, axis_x) == 0.0f || dot(axis_y, axis_y) == 0.0f) {
         return false;
+    }
+    axes[0] = axis_x;
+    axes[1] = axis_y;
+    axes[2] = cross(axis_x, axis_y);
+    for (int axis = 0; axis < 3; axis++) {
+        const float offset_lower = dot(lower_corner, axes[axis]);
+        const float offset_upper = dot(upper_corner, axes[axis]);
+        slab_min[axis] = fminf(offset_lower, offset_upper);
+        slab_max[axis] = fmaxf(offset_lower, offset_upper);
+        if (slab_max[axis] == slab_min[axis]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Ray intersection for voxel primitives: the slab test of raySlabInterval() in the voxel's own frame
+__device__ bool rayVoxelIntersect(const float3 &ray_origin, const float3 &ray_direction, const float3 &lower_corner, const float3 &upper_corner, const float3 &axis_x, const float3 &axis_y, float &distance) {
+    const float EPSILON = 1e-6f; // matches the CPU voxel branch of intersectCachedPrimitive()
+    constexpr float PARALLEL_EPS = 1e-8f;
+
+    float3 axes[3];
+    float slab_min[3], slab_max[3];
+    if (!voxelFrame(lower_corner, upper_corner, axis_x, axis_y, axes, slab_min, slab_max)) {
+        return false;
+    }
+
+    float t_enter = -INFINITY;
+    float t_exit = INFINITY;
+    for (int axis = 0; axis < 3; axis++) {
+        const float direction_component = dot(ray_direction, axes[axis]);
+        const float origin_component = dot(ray_origin, axes[axis]);
+        if (fabsf(direction_component) < PARALLEL_EPS) {
+            if (origin_component < slab_min[axis] || origin_component > slab_max[axis]) {
+                return false;
+            }
+            continue;
+        }
+        const float inverse_direction = 1.0f / direction_component;
+        float t_near = (slab_min[axis] - origin_component) * inverse_direction;
+        float t_far = (slab_max[axis] - origin_component) * inverse_direction;
+        if (t_near > t_far) {
+            const float swap = t_near;
+            t_near = t_far;
+            t_far = swap;
+        }
+        t_enter = fmaxf(t_enter, t_near);
+        t_exit = fminf(t_exit, t_far);
     }
 
     // Check for intersection
@@ -414,23 +462,33 @@ __device__ __forceinline__ float3 computeHitNormal(int ptype, const float3 *d_pr
             return n;
         }
         return fallback;
-    } else if (ptype == 2) { // voxel: axis-aligned face normal of the hit face
-        float3 vmin = d_primitive_vertices[vertex_offset + 0];
-        float3 vmax = d_primitive_vertices[vertex_offset + 1];
-        float3 hit_point = make_float3(ray_origin.x + ray_direction.x * hit_distance, ray_origin.y + ray_direction.y * hit_distance, ray_origin.z + ray_direction.z * hit_distance);
-        float3 center = make_float3((vmin.x + vmax.x) * 0.5f, (vmin.y + vmax.y) * 0.5f, (vmin.z + vmax.z) * 0.5f);
-        float3 extent = make_float3((vmax.x - vmin.x) * 0.5f, (vmax.y - vmin.y) * 0.5f, (vmax.z - vmin.z) * 0.5f);
-        float3 local = make_float3(hit_point.x - center.x, hit_point.y - center.y, hit_point.z - center.z);
-        float rel_x = fabsf(local.x) / extent.x;
-        float rel_y = fabsf(local.y) / extent.y;
-        float rel_z = fabsf(local.z) / extent.z;
-        if (rel_x >= rel_y && rel_x >= rel_z) {
-            return make_float3((local.x > 0.0f) ? 1.0f : -1.0f, 0.0f, 0.0f);
-        } else if (rel_y >= rel_z) {
-            return make_float3(0.0f, (local.y > 0.0f) ? 1.0f : -1.0f, 0.0f);
-        } else {
-            return make_float3(0.0f, 0.0f, (local.z > 0.0f) ? 1.0f : -1.0f);
+    } else if (ptype == 2) { // voxel: outward normal of the hit face, in the voxel's (possibly rotated) frame, as on the CPU
+        const float3 lower_corner = d_primitive_vertices[vertex_offset + 0];
+        const float3 upper_corner = d_primitive_vertices[vertex_offset + 1];
+        float3 axes[3];
+        float slab_min[3], slab_max[3];
+        if (!voxelFrame(lower_corner, upper_corner, d_primitive_vertices[vertex_offset + 2], d_primitive_vertices[vertex_offset + 3], axes, slab_min, slab_max)) {
+            return fallback; // not reached: rayVoxelIntersect() reports no hit for such a voxel
         }
+        float3 hit_point = make_float3(ray_origin.x + ray_direction.x * hit_distance, ray_origin.y + ray_direction.y * hit_distance, ray_origin.z + ray_direction.z * hit_distance);
+        float3 center = make_float3((lower_corner.x + upper_corner.x) * 0.5f, (lower_corner.y + upper_corner.y) * 0.5f, (lower_corner.z + upper_corner.z) * 0.5f);
+        float3 offset = make_float3(hit_point.x - center.x, hit_point.y - center.y, hit_point.z - center.z);
+        float local[3], relative[3];
+        for (int axis = 0; axis < 3; axis++) {
+            local[axis] = dot(offset, axes[axis]);
+            relative[axis] = fabsf(local[axis]) / ((slab_max[axis] - slab_min[axis]) * 0.5f);
+        }
+        int face_axis;
+        if (relative[0] >= relative[1] && relative[0] >= relative[2]) {
+            face_axis = 0;
+        } else if (relative[1] >= relative[2]) {
+            face_axis = 1;
+        } else {
+            face_axis = 2;
+        }
+        // Adding +0 turns a negated zero component back into +0, as the CPU path does
+        const float sign = (local[face_axis] > 0.0f) ? 1.0f : -1.0f;
+        return make_float3(sign * axes[face_axis].x + 0.0f, sign * axes[face_axis].y + 0.0f, sign * axes[face_axis].z + 0.0f);
     }
     return fallback;
 }
@@ -626,16 +684,12 @@ __global__ void rayPrimitiveBVHKernel(GPUBVHNode *d_bvh_nodes, unsigned int *d_p
                     hit = rayPatchIntersect(ray_origin, ray_direction, v0, v1, v2, v3, hit_distance);
 
                 } else if (ptype == 2) { // PRIMITIVE_TYPE_VOXEL
-                    // Voxel intersection using AABB intersection
-                    // For voxels, vertices store min/max coordinates: [min.x, min.y, min.z, max.x, max.y, max.z, 0, 0]
-                    if (vertex_offset + 1 >= total_vertex_count) {
+                    // Voxels are stored as oriented boxes: [corner vertex 0, opposite corner vertex 6, unit x axis, unit y axis]
+                    if (vertex_offset + 3 >= total_vertex_count) {
                         continue; // Skip this primitive, don't exit the entire kernel!
                     }
 
-                    float3 voxel_min = d_primitive_vertices[vertex_offset + 0];
-                    float3 voxel_max = d_primitive_vertices[vertex_offset + 1];
-
-                    hit = rayVoxelIntersect(ray_origin, ray_direction, voxel_min, voxel_max, hit_distance);
+                    hit = rayVoxelIntersect(ray_origin, ray_direction, d_primitive_vertices[vertex_offset + 0], d_primitive_vertices[vertex_offset + 1], d_primitive_vertices[vertex_offset + 2], d_primitive_vertices[vertex_offset + 3], hit_distance);
                 }
 
                 // Process hit if found

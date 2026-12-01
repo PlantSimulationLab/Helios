@@ -1427,30 +1427,41 @@ CollisionDetection::HitResult CollisionDetection::intersectCachedPrimitive(const
             }
         }
     } else if (cached.type == PRIMITIVE_TYPE_VOXEL && cached.vertices.size() == 8) {
-        // Voxel (AABB) intersection using slab method
-        // Calculate AABB from 8 vertices
-        vec3 aabb_min = cached.vertices[0];
-        vec3 aabb_max = cached.vertices[0];
-
-        for (int i = 1; i < 8; i++) {
-            aabb_min.x = std::min(aabb_min.x, cached.vertices[i].x);
-            aabb_min.y = std::min(aabb_min.y, cached.vertices[i].y);
-            aabb_min.z = std::min(aabb_min.z, cached.vertices[i].z);
-            aabb_max.x = std::max(aabb_max.x, cached.vertices[i].x);
-            aabb_max.y = std::max(aabb_max.y, cached.vertices[i].y);
-            aabb_max.z = std::max(aabb_max.z, cached.vertices[i].z);
+        // Voxel intersection: slab test in the voxel's own (possibly rotated) frame. A voxel is the unit cube transformed by
+        // its transform matrix, with vertices 0-3 the bottom face (-x-y, +x-y, +x+y, -x+y) and 4-7 the top face above them,
+        // so its edges from vertex 0 to vertices 1, 3 and 4 give its axes, and vertices 0 and 6 are opposite corners. Voxels
+        // rotate only about z, so the axes are orthogonal and each pair of faces is perpendicular to one axis. For a voxel
+        // that is not rotated the axes are exactly the world axes and every quantity below equals the plain axis-aligned slab
+        // test bit for bit.
+        const vec3 &lower_corner = cached.vertices[0];
+        const vec3 &upper_corner = cached.vertices[6];
+        const vec3 edges[3] = {cached.vertices[1] - lower_corner, cached.vertices[3] - lower_corner, cached.vertices[4] - lower_corner};
+        vec3 axes[3];
+        for (int axis = 0; axis < 3; axis++) {
+            const float edge_length = edges[axis].magnitude();
+            if (edge_length == 0.f) {
+                return result; // a voxel scaled to zero thickness has no volume to hit
+            }
+            axes[axis] = make_vec3(edges[axis].x / edge_length, edges[axis].y / edge_length, edges[axis].z / edge_length);
         }
 
-        // Ray-AABB intersection using slab method
+        // Slab bounds along each axis, as plane offsets measured along that axis
+        float slab_min[3], slab_max[3];
+        for (int axis = 0; axis < 3; axis++) {
+            const float offset_lower = lower_corner * axes[axis];
+            const float offset_upper = upper_corner * axes[axis];
+            slab_min[axis] = std::min(offset_lower, offset_upper);
+            slab_max[axis] = std::max(offset_lower, offset_upper);
+        }
+
         float t_near = -std::numeric_limits<float>::max();
         float t_far = std::numeric_limits<float>::max();
 
-        // Check intersection with each slab (X, Y, Z)
         for (int axis = 0; axis < 3; axis++) {
-            float ray_dir_component = (axis == 0) ? direction.x : (axis == 1) ? direction.y : direction.z;
-            float ray_orig_component = (axis == 0) ? origin.x : (axis == 1) ? origin.y : origin.z;
-            float aabb_min_component = (axis == 0) ? aabb_min.x : (axis == 1) ? aabb_min.y : aabb_min.z;
-            float aabb_max_component = (axis == 0) ? aabb_max.x : (axis == 1) ? aabb_max.y : aabb_max.z;
+            const float ray_dir_component = direction * axes[axis];
+            const float ray_orig_component = origin * axes[axis];
+            const float aabb_min_component = slab_min[axis];
+            const float aabb_max_component = slab_max[axis];
 
             if (std::abs(ray_dir_component) < 1e-8f) {
                 // Ray is parallel to slab
@@ -1488,31 +1499,28 @@ CollisionDetection::HitResult CollisionDetection::intersectCachedPrimitive(const
                 result.primitive_UUID = cached.UUID;
                 result.intersection_point = origin + direction * intersection_distance;
 
-                // Calculate normal based on which face was hit
-                // Determine which face of the voxel was hit by examining intersection point
-                vec3 hit_point = result.intersection_point;
-                vec3 box_center = (aabb_min + aabb_max) * 0.5f;
-                vec3 box_extent = (aabb_max - aabb_min) * 0.5f;
-
-                // Find which face the hit point is closest to
-                vec3 local_hit = hit_point - box_center;
-                vec3 abs_local_hit = make_vec3(std::abs(local_hit.x), std::abs(local_hit.y), std::abs(local_hit.z));
-
-                // Determine which axis has the largest relative coordinate (closest to face)
-                float rel_x = abs_local_hit.x / box_extent.x;
-                float rel_y = abs_local_hit.y / box_extent.y;
-                float rel_z = abs_local_hit.z / box_extent.z;
-
-                if (rel_x >= rel_y && rel_x >= rel_z) {
-                    // Hit X face
-                    result.normal = make_vec3((local_hit.x > 0) ? 1.0f : -1.0f, 0.0f, 0.0f);
-                } else if (rel_y >= rel_z) {
-                    // Hit Y face
-                    result.normal = make_vec3(0.0f, (local_hit.y > 0) ? 1.0f : -1.0f, 0.0f);
-                } else {
-                    // Hit Z face
-                    result.normal = make_vec3(0.0f, 0.0f, (local_hit.z > 0) ? 1.0f : -1.0f);
+                // Outward normal of the face that was hit: the face whose axis has the largest coordinate of the hit point
+                // relative to the voxel's half-extent along that axis, in the voxel's frame
+                const vec3 box_center = (lower_corner + upper_corner) * 0.5f;
+                const vec3 local_offset = result.intersection_point - box_center;
+                float local_hit[3], relative[3];
+                for (int axis = 0; axis < 3; axis++) {
+                    local_hit[axis] = local_offset * axes[axis];
+                    relative[axis] = std::abs(local_hit[axis]) / ((slab_max[axis] - slab_min[axis]) * 0.5f);
                 }
+                int face_axis;
+                if (relative[0] >= relative[1] && relative[0] >= relative[2]) {
+                    face_axis = 0;
+                } else if (relative[1] >= relative[2]) {
+                    face_axis = 1;
+                } else {
+                    face_axis = 2;
+                }
+                // Adding +0 turns the -0 that negating a zero component gives back into +0, so an unrotated voxel's
+                // normal is written exactly as (+-1, 0, 0) and so on, as it always was
+                const float sign = (local_hit[face_axis] > 0) ? 1.0f : -1.0f;
+                const vec3 &face_axis_direction = axes[face_axis];
+                result.normal = make_vec3(sign * face_axis_direction.x + 0.0f, sign * face_axis_direction.y + 0.0f, sign * face_axis_direction.z + 0.0f);
             }
         }
     }
