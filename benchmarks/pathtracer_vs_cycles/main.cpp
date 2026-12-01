@@ -1,0 +1,577 @@
+/** \file "main.cpp" Ray-throughput benchmark and Blender export for the Visualizer path tracer (Stage 0).
+
+    Copyright (C) 2016-2026 Brian Bailey
+
+    This library is free software; you can redistribute it and/or
+    modify it under the terms of the GNU Lesser General Public
+    License as published by the Free Software Foundation; either
+    version 2.1 of the License, or (at your option) any later version.
+
+    This library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+    Lesser General Public License for more details.
+
+    SPDX-License-Identifier: LGPL-2.1-or-later
+
+*/
+
+// Builds the reference scenes used to compare the planned Visualizer path tracer against Blender Cycles, and either
+//  (a) measures how fast CollisionDetection traces the ray waves a path tracer would issue for one sample per pixel, or
+//  (b) exports the scene (OBJ + MTL + textures) and a JSON description of camera and sun for blender_render.py, and/or
+//  (c) writes the fraction of each pixel covered by geometry (supersampled camera rays) as a PNG, which
+//      blender_render.py --coverage-check compares with Cycles' film alpha to confirm both see the same pixels.
+//
+// Usage: pathtracer_vs_cycles <scene> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N]
+//                                     [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]
+//   scene: bean_canopy | almond_tree | leaf_field | leaf_field_nomask
+
+#include "CollisionDetection.h"
+#include "PlantArchitecture.h"
+
+using namespace helios;
+
+namespace {
+
+    constexpr uint MISS_UUID = 0xFFFFFFFFu;
+
+    //! Camera and sun shared by the throughput benchmark and the Blender export, so both see the same view.
+    struct SceneView {
+        vec3 camera_position;
+        vec3 camera_lookat;
+        vec3 camera_up = make_vec3(0, 0, 1);
+        float vertical_fov_degrees = 35.f;
+        vec3 sun_direction; //!< Unit vector pointing toward the sun
+    };
+
+    struct BenchmarkOptions {
+        std::string scene;
+        bool throughput = false;
+        std::string export_directory;
+        uint width = 1920;
+        uint height = 1080;
+        uint repeats = 3;
+        uint bounces = 4; //!< Diffuse bounces per path, matching the Cycles diffuse bounce limit in blender_render.py
+        std::string results_file = "../results/ray_throughput.csv";
+        std::string coverage_file;
+        uint coverage_samples = 8; //!< Sub-pixel rays per axis for the coverage image
+        bool add_ground = true; //!< false (--no-ground) leaves the plants alone, so a coverage check tests leaf alpha against an empty background
+    };
+
+    void usageError(const std::string &message) {
+        helios_runtime_error(
+                "ERROR (pathtracer_vs_cycles): " + message +
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+    }
+
+    BenchmarkOptions parseArguments(int argc, char **argv) {
+        BenchmarkOptions options;
+        if (argc < 2) {
+            usageError("No scene given.");
+        }
+        options.scene = argv[1];
+        for (int i = 2; i < argc; i++) {
+            const std::string argument = argv[i];
+            auto nextValue = [&]() -> std::string {
+                if (i + 1 >= argc) {
+                    usageError("Option " + argument + " needs a value.");
+                }
+                return argv[++i];
+            };
+            if (argument == "--throughput") {
+                options.throughput = true;
+            } else if (argument == "--export") {
+                options.export_directory = nextValue();
+            } else if (argument == "--width") {
+                options.width = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--height") {
+                options.height = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--bounces") {
+                options.bounces = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--repeats") {
+                options.repeats = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--results") {
+                options.results_file = nextValue();
+            } else if (argument == "--coverage") {
+                options.coverage_file = nextValue();
+            } else if (argument == "--no-ground") {
+                options.add_ground = false;
+            } else if (argument == "--coverage-samples") {
+                options.coverage_samples = static_cast<uint>(std::stoul(nextValue()));
+            } else {
+                usageError("Unknown option " + argument + ".");
+            }
+        }
+        if (!options.throughput && options.export_directory.empty() && options.coverage_file.empty()) {
+            usageError("Nothing to do: give --throughput, --export <directory> and/or --coverage <png>.");
+        }
+        if (options.width == 0 || options.height == 0 || options.repeats == 0 || options.coverage_samples == 0) {
+            usageError("--width, --height, --repeats and --coverage-samples must be positive.");
+        }
+        return options;
+    }
+
+    //! Square ground tile centred below the plants, three times their horizontal extent, in 0.5 m subdivisions.
+    void addGround(Context &context) {
+        vec2 xbounds, ybounds, zbounds;
+        context.getDomainBoundingBox(xbounds, ybounds, zbounds);
+        const float side = 3.f * std::max(xbounds.y - xbounds.x, ybounds.y - ybounds.x);
+        const vec3 center(0.5f * (xbounds.x + xbounds.y), 0.5f * (ybounds.x + ybounds.y), 0.f);
+        const int subdivisions = std::max(1, int(side / 0.5f));
+        context.addTile(center, make_vec2(side, side), make_SphericalCoord(0, 0), make_int2(subdivisions, subdivisions), make_RGBcolor(0.35f, 0.27f, 0.2f));
+    }
+
+    //! Canopy of bean plants: PlantArchitecture geometry with alpha-masked leaf textures.
+    void buildBeanCanopy(Context &context) {
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("bean");
+        plantarchitecture.buildPlantCanopyFromLibrary(make_vec3(0, 0, 0), make_vec2(0.3f, 0.3f), make_int2(8, 8), 45.f);
+    }
+
+    //! Single almond tree in leaf.
+    void buildAlmondTree(Context &context) {
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("almond");
+        plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 913.f);
+    }
+
+    //! Dense field of randomly oriented leaf patches (LAI 3): the alpha-test-heavy case. Without masks the same patches are solid.
+    void buildLeafField(Context &context, bool use_alpha_masks) {
+        const float domain_width = 6.f;
+        const float canopy_height = 1.f;
+        const float leaf_area_index = 3.f;
+        const vec2 leaf_size = make_vec2(0.06f, 0.04f);
+        const char *leaf_texture = "plugins/plantarchitecture/assets/textures/AppleLeaf.png";
+
+        // The masked leaf covers only part of its patch, so the patch count is set from the masked (one-sided) area.
+        const uint prototype_UUID = context.addPatch(make_vec3(0, 0, 0), leaf_size, make_SphericalCoord(0, 0), leaf_texture);
+        const float leaf_area = context.getPrimitiveArea(prototype_UUID);
+        context.deletePrimitive(prototype_UUID);
+        const uint leaf_count = static_cast<uint>(std::round(leaf_area_index * domain_width * domain_width / leaf_area));
+
+        std::minstd_rand0 generator(17);
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        for (uint i = 0; i < leaf_count; i++) {
+            const vec3 position((unit(generator) - 0.5f) * domain_width, (unit(generator) - 0.5f) * domain_width, 0.5f * leaf_size.x + unit(generator) * canopy_height);
+            const SphericalCoord rotation(1.f, std::acos(1.f - unit(generator)), 2.f * PI_F * unit(generator));
+            if (use_alpha_masks) {
+                context.addPatch(position, leaf_size, rotation, leaf_texture);
+            } else {
+                context.addPatch(position, leaf_size, rotation, make_RGBcolor(0.2f, 0.45f, 0.15f));
+            }
+        }
+    }
+
+    void buildScene(Context &context, const std::string &scene) {
+        if (scene == "bean_canopy") {
+            buildBeanCanopy(context);
+        } else if (scene == "almond_tree") {
+            buildAlmondTree(context);
+        } else if (scene == "leaf_field") {
+            buildLeafField(context, true);
+        } else if (scene == "leaf_field_nomask") {
+            buildLeafField(context, false);
+        } else {
+            usageError("Unknown scene '" + scene + "'.");
+        }
+    }
+
+    //! Oblique view that frames the bounding sphere of the plants (call before adding the ground), and a sun at 50 degrees elevation.
+    SceneView frameScene(const Context &context, float aspect_ratio) {
+        vec2 xbounds, ybounds, zbounds;
+        context.getDomainBoundingBox(xbounds, ybounds, zbounds);
+        const vec3 box_min(xbounds.x, ybounds.x, zbounds.x);
+        const vec3 box_max(xbounds.y, ybounds.y, zbounds.y);
+        const vec3 center = 0.5f * (box_min + box_max);
+        const float radius = 0.5f * (box_max - box_min).magnitude();
+
+        SceneView view;
+        view.camera_lookat = center;
+        const float half_fov = 0.5f * deg2rad(view.vertical_fov_degrees);
+        // Fit the bounding sphere in the narrower of the vertical and horizontal fields of view.
+        const float half_fov_narrow = (aspect_ratio >= 1.f) ? half_fov : std::atan(std::tan(half_fov) * aspect_ratio);
+        const float distance = 0.65f * radius / std::sin(half_fov_narrow); // slightly inside the sphere, so the plants fill the frame
+        const float elevation = deg2rad(25.f);
+        const float azimuth = deg2rad(30.f);
+        view.camera_position = center + distance * make_vec3(std::cos(elevation) * std::sin(azimuth), -std::cos(elevation) * std::cos(azimuth), std::sin(elevation));
+
+        const float sun_elevation = deg2rad(50.f);
+        const float sun_azimuth = deg2rad(140.f); // clockwise from +y (north)
+        view.sun_direction = make_vec3(std::cos(sun_elevation) * std::sin(sun_azimuth), std::cos(sun_elevation) * std::cos(sun_azimuth), std::sin(sun_elevation));
+        return view;
+    }
+
+    //! Orthonormal basis (tangent, bitangent) completing a unit normal.
+    void orthonormalBasis(const vec3 &normal, vec3 &tangent, vec3 &bitangent) {
+        const vec3 helper = (std::fabs(normal.x) > 0.9f) ? make_vec3(0, 1, 0) : make_vec3(1, 0, 0);
+        tangent = cross(helper, normal);
+        tangent.normalize();
+        bitangent = cross(normal, tangent);
+    }
+
+    //! A batch of rays and the results of tracing it.
+    struct RayWave {
+        std::string name;
+        std::vector<vec3> origins;
+        std::vector<vec3> directions;
+        std::vector<float> distance;
+        std::vector<vec3> normal;
+        std::vector<uint> UUID;
+
+        void resizeResults() {
+            distance.resize(origins.size());
+            normal.resize(origins.size());
+            UUID.resize(origins.size());
+        }
+        [[nodiscard]] size_t hitCount() const {
+            return static_cast<size_t>(std::count_if(UUID.begin(), UUID.end(), [](uint id) { return id != MISS_UUID; }));
+        }
+    };
+
+    //! Pinhole camera with a vertical field of view; image row 0 is the top of the image.
+    struct PinholeCamera {
+        vec3 forward, right, up;
+        float half_width = 0, half_height = 0;
+        uint width = 0, height = 0;
+
+        PinholeCamera(const SceneView &view, uint image_width, uint image_height) : width(image_width), height(image_height) {
+            forward = view.camera_lookat - view.camera_position;
+            forward.normalize();
+            right = cross(forward, view.camera_up);
+            right.normalize();
+            up = cross(right, forward);
+            half_height = std::tan(0.5f * deg2rad(view.vertical_fov_degrees));
+            half_width = half_height * float(width) / float(height);
+        }
+
+        //! Unit direction through a point of the image plane, in continuous pixel coordinates ((0,0) is the top-left corner).
+        [[nodiscard]] vec3 direction(float column, float row) const {
+            const float x = (2.f * column / float(width) - 1.f) * half_width;
+            const float y = (1.f - 2.f * row / float(height)) * half_height;
+            vec3 ray_direction = forward + x * right + y * up;
+            ray_direction.normalize();
+            return ray_direction;
+        }
+    };
+
+    //! Pinhole camera rays, one per pixel, ordered in 8x8 pixel tiles so that a packet of 64 consecutive rays is one tile.
+    RayWave cameraRays(const SceneView &view, uint width, uint height) {
+        RayWave wave;
+        wave.name = "camera";
+        wave.origins.reserve(size_t(width) * height);
+        wave.directions.reserve(size_t(width) * height);
+        const PinholeCamera camera(view, width, height);
+
+        constexpr uint tile = 8;
+        for (uint tile_row = 0; tile_row < height; tile_row += tile) {
+            for (uint tile_column = 0; tile_column < width; tile_column += tile) {
+                for (uint row = tile_row; row < std::min(tile_row + tile, height); row++) {
+                    for (uint column = tile_column; column < std::min(tile_column + tile, width); column++) {
+                        wave.origins.push_back(view.camera_position);
+                        wave.directions.push_back(camera.direction(float(column) + 0.5f, float(row) + 0.5f));
+                    }
+                }
+            }
+        }
+        wave.resizeResults();
+        return wave;
+    }
+
+    //! Offset distance used to lift secondary-ray origins off the surface they leave.
+    constexpr float SURFACE_OFFSET = 1e-4f;
+
+    //! Shadow rays toward the sun from every hit of a wave (order of the hits is kept, so tile coherence survives).
+    RayWave shadowRays(const RayWave &source, const vec3 &sun_direction, const std::string &name) {
+        RayWave wave;
+        wave.name = name;
+        for (size_t i = 0; i < source.UUID.size(); i++) {
+            if (source.UUID[i] == MISS_UUID) {
+                continue;
+            }
+            const vec3 hit_point = source.origins[i] + source.distance[i] * source.directions[i];
+            // The returned normal faces the incoming ray; leave from the side the sun is on (thin two-sided surfaces).
+            const float side = (source.normal[i] * sun_direction >= 0.f) ? 1.f : -1.f;
+            wave.origins.push_back(hit_point + side * SURFACE_OFFSET * source.normal[i]);
+            wave.directions.push_back(sun_direction);
+        }
+        wave.resizeResults();
+        return wave;
+    }
+
+    //! Cosine-distributed diffuse bounce from every hit of a wave, on the side the ray arrived from.
+    RayWave bounceRays(const RayWave &source, std::minstd_rand0 &generator, const std::string &name) {
+        RayWave wave;
+        wave.name = name;
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        for (size_t i = 0; i < source.UUID.size(); i++) {
+            if (source.UUID[i] == MISS_UUID) {
+                continue;
+            }
+            const vec3 hit_point = source.origins[i] + source.distance[i] * source.directions[i];
+            const vec3 &normal = source.normal[i];
+            vec3 tangent, bitangent;
+            orthonormalBasis(normal, tangent, bitangent);
+            const float u1 = unit(generator);
+            const float u2 = unit(generator);
+            const float radius = std::sqrt(u1);
+            const float phi = 2.f * PI_F * u2;
+            const vec3 direction = radius * std::cos(phi) * tangent + radius * std::sin(phi) * bitangent + std::sqrt(std::max(0.f, 1.f - u1)) * normal;
+            wave.origins.push_back(hit_point + SURFACE_OFFSET * normal);
+            wave.directions.push_back(direction);
+        }
+        wave.resizeResults();
+        return wave;
+    }
+
+    struct WaveTiming {
+        double seconds = 0; //!< Median wall time over the repeats
+        double nodes_per_ray = 0; //!< BVH nodes visited per ray, as counted by CollisionDetection
+    };
+
+    //! Trace a wave with per-ray traversal (packet_size 0) or packet traversal, several times.
+    WaveTiming traceWave(CollisionDetection &collision, RayWave &wave, size_t packet_size, uint repeats) {
+        std::vector<double> times;
+        CollisionDetection::RayTracingStats stats;
+        for (uint r = 0; r < repeats; r++) {
+            Timer timer;
+            timer.tic();
+            if (packet_size == 0) {
+                collision.castRaysSoA(wave.origins.data(), wave.directions.data(), wave.origins.size(), -1.f, wave.distance.data(), wave.normal.data(), wave.UUID.data(), &stats);
+            } else {
+                collision.castRaysSoA_packets(wave.origins.data(), wave.directions.data(), wave.origins.size(), packet_size, -1.f, wave.distance.data(), wave.normal.data(), wave.UUID.data(), &stats);
+            }
+            times.push_back(timer.toc("mute"));
+        }
+        std::sort(times.begin(), times.end());
+        WaveTiming timing;
+        timing.seconds = times[times.size() / 2];
+        timing.nodes_per_ray = wave.origins.empty() ? 0.0 : double(stats.bvh_nodes_visited) / double(wave.origins.size());
+        return timing;
+    }
+
+    //! Fraction of each pixel covered by geometry, from samples x samples stratified rays per pixel, written as a grey PNG.
+    void writeCoverage(Context &context, const SceneView &view, const BenchmarkOptions &options) {
+        CollisionDetection collision(&context);
+        collision.disableMessages();
+        collision.disableGPUAcceleration();
+        collision.disableAutomaticBVHRebuilds();
+        collision.buildBVH(context.getAllUUIDs());
+
+        const PinholeCamera camera(view, options.width, options.height);
+        const uint samples = options.coverage_samples;
+        std::vector<RGBAcolor> pixels(size_t(options.width) * options.height);
+        constexpr uint rows_per_block = 16;
+        RayWave block;
+        for (uint first_row = 0; first_row < options.height; first_row += rows_per_block) {
+            const uint last_row = std::min(first_row + rows_per_block, options.height);
+            block.origins.clear();
+            block.directions.clear();
+            for (uint row = first_row; row < last_row; row++) {
+                for (uint column = 0; column < options.width; column++) {
+                    for (uint sy = 0; sy < samples; sy++) {
+                        for (uint sx = 0; sx < samples; sx++) {
+                            block.origins.push_back(view.camera_position);
+                            block.directions.push_back(camera.direction(float(column) + (float(sx) + 0.5f) / float(samples), float(row) + (float(sy) + 0.5f) / float(samples)));
+                        }
+                    }
+                }
+            }
+            block.resizeResults();
+            collision.castRaysSoA(block.origins.data(), block.directions.data(), block.origins.size(), -1.f, block.distance.data(), block.normal.data(), block.UUID.data());
+            size_t ray = 0;
+            for (uint row = first_row; row < last_row; row++) {
+                for (uint column = 0; column < options.width; column++) {
+                    uint hits = 0;
+                    for (uint s = 0; s < samples * samples; s++, ray++) {
+                        hits += (block.UUID[ray] != MISS_UUID) ? 1u : 0u;
+                    }
+                    const float coverage = float(hits) / float(samples * samples);
+                    pixels[size_t(row) * options.width + column] = make_RGBAcolor(coverage, coverage, coverage, 1.f);
+                }
+            }
+        }
+        writePNG(options.coverage_file, options.width, options.height, pixels);
+        std::cout << "Wrote coverage image " << options.coverage_file << " (" << samples << "x" << samples << " rays per pixel)" << std::endl;
+    }
+
+    void writeSceneJSON(const std::string &path, const std::string &scene, const SceneView &view, uint width, uint height, size_t primitive_count) {
+        std::ofstream file(path);
+        if (!file.is_open()) {
+            helios_runtime_error("ERROR (pathtracer_vs_cycles): Could not open " + path + " for writing.");
+        }
+        // Blender's Nishita sky places the sun at (-cos(e) sin(r), cos(e) cos(r), sin(e)) for elevation e and rotation r
+        // (Cycles kernel/svm/sky.h: geographical_to_direction(e, r + pi/2)), so invert that for the given direction.
+        const float sun_elevation = std::asin(view.sun_direction.z);
+        const float sun_rotation = std::atan2(-view.sun_direction.x, view.sun_direction.y);
+        file << std::setprecision(9);
+        file << "{\n";
+        file << "  \"scene\": \"" << scene << "\",\n";
+        file << "  \"primitive_count\": " << primitive_count << ",\n";
+        file << "  \"obj_file\": \"scene.obj\",\n";
+        file << "  \"resolution\": [" << width << ", " << height << "],\n";
+        file << "  \"camera\": {\n";
+        file << "    \"position\": [" << view.camera_position.x << ", " << view.camera_position.y << ", " << view.camera_position.z << "],\n";
+        file << "    \"lookat\": [" << view.camera_lookat.x << ", " << view.camera_lookat.y << ", " << view.camera_lookat.z << "],\n";
+        file << "    \"up\": [" << view.camera_up.x << ", " << view.camera_up.y << ", " << view.camera_up.z << "],\n";
+        file << "    \"vertical_fov_degrees\": " << view.vertical_fov_degrees << "\n";
+        file << "  },\n";
+        file << "  \"sun\": {\n";
+        file << "    \"direction\": [" << view.sun_direction.x << ", " << view.sun_direction.y << ", " << view.sun_direction.z << "],\n";
+        file << "    \"blender_sun_elevation_radians\": " << sun_elevation << ",\n";
+        file << "    \"blender_sun_rotation_radians\": " << sun_rotation << "\n";
+        file << "  }\n";
+        file << "}\n";
+    }
+
+    void runThroughput(Context &context, const SceneView &view, const BenchmarkOptions &options) {
+        const std::vector<uint> all_UUIDs = context.getAllUUIDs();
+
+        CollisionDetection collision(&context);
+        collision.disableMessages();
+        collision.disableGPUAcceleration();
+        collision.disableAutomaticBVHRebuilds();
+
+        Timer timer;
+        timer.tic();
+        collision.buildBVH(all_UUIDs);
+        const double bvh_build_seconds = timer.toc("mute");
+
+        // The first trace also builds the SoA node layout and the primitive cache; time it separately from tracing.
+        timer.tic();
+        {
+            vec3 origin = view.camera_position;
+            vec3 direction = view.camera_lookat - view.camera_position;
+            float distance;
+            vec3 normal;
+            uint UUID;
+            collision.castRaysSoA(&origin, &direction, 1, -1.f, &distance, &normal, &UUID);
+        }
+        const double layout_seconds = timer.toc("mute");
+
+        std::cout << "Scene " << options.scene << ": " << all_UUIDs.size() << " primitives, BVH build " << bvh_build_seconds << " s, SoA layout + primitive cache " << layout_seconds << " s, " << omp_get_max_threads() << " threads" << std::endl;
+
+        struct Row {
+            std::string wave;
+            std::string method;
+            size_t rays;
+            double hit_fraction;
+            double seconds;
+            double nodes_per_ray;
+        };
+        std::vector<Row> rows;
+        auto record = [&](RayWave &wave, size_t packet_size) {
+            const WaveTiming timing = traceWave(collision, wave, packet_size, options.repeats);
+            const double seconds = timing.seconds;
+            const std::string method = (packet_size == 0) ? "per-ray" : "packet" + std::to_string(packet_size);
+            const double hit_fraction = wave.origins.empty() ? 0.0 : double(wave.hitCount()) / double(wave.origins.size());
+            rows.push_back({wave.name, method, wave.origins.size(), hit_fraction, seconds, timing.nodes_per_ray});
+            std::cout << "  " << std::left << std::setw(10) << wave.name << std::setw(10) << method << std::right << std::setw(10) << wave.origins.size() << " rays  hit " << std::fixed << std::setprecision(3) << hit_fraction << "  " << std::setw(8)
+                      << seconds << " s  " << std::setw(8) << std::setprecision(2) << (double(wave.origins.size()) / seconds * 1e-6) << " Mrays/s  " << std::setprecision(1) << timing.nodes_per_ray << " nodes/ray" << std::defaultfloat << std::endl;
+        };
+
+        // One sample per pixel of a path tracer with next-event estimation and options.bounces diffuse bounces (every
+        // path continues until it escapes; no Russian roulette). Packet variants are timed for the coherent waves and
+        // the first bounce; the per-ray result is traced last so the following wave is built from it.
+        RayWave camera = cameraRays(view, options.width, options.height);
+        record(camera, 64);
+        record(camera, 16);
+        record(camera, 0);
+
+        RayWave shadow0 = shadowRays(camera, view.sun_direction, "shadow0");
+        record(shadow0, 64);
+        record(shadow0, 0);
+
+        std::minstd_rand0 generator(5);
+        RayWave previous = std::move(camera);
+        for (uint bounce = 1; bounce <= options.bounces; bounce++) {
+            RayWave bounce_wave = bounceRays(previous, generator, "bounce" + std::to_string(bounce));
+            if (bounce == 1) {
+                record(bounce_wave, 16);
+            }
+            record(bounce_wave, 0);
+            RayWave shadow_wave = shadowRays(bounce_wave, view.sun_direction, "shadow" + std::to_string(bounce));
+            record(shadow_wave, 0);
+            previous = std::move(bounce_wave);
+        }
+
+        // Fastest method per wave gives the tracing time of one sample per pixel.
+        std::map<std::string, double> fastest_seconds;
+        size_t rays_per_sample = 0;
+        for (const Row &row: rows) {
+            auto it = fastest_seconds.find(row.wave);
+            if (it == fastest_seconds.end()) {
+                fastest_seconds[row.wave] = row.seconds;
+                rays_per_sample += row.rays;
+            } else {
+                it->second = std::min(it->second, row.seconds);
+            }
+        }
+        double seconds_per_sample = 0;
+        for (const auto &entry: fastest_seconds) {
+            seconds_per_sample += entry.second;
+        }
+        std::cout << "  Tracing one sample per pixel at " << options.width << "x" << options.height << ": " << rays_per_sample << " rays, " << seconds_per_sample << " s (" << (double(rays_per_sample) / seconds_per_sample * 1e-6)
+                  << " Mrays/s overall); 128 spp would take " << 128.0 * seconds_per_sample << " s of tracing alone" << std::endl;
+
+        const bool write_header = !std::filesystem::exists(options.results_file);
+        std::ofstream results(options.results_file, std::ios::app);
+        if (!results.is_open()) {
+            helios_runtime_error("ERROR (pathtracer_vs_cycles): Could not open results file " + options.results_file + " for writing.");
+        }
+        if (write_header) {
+            results << "scene,primitives,threads,width,height,wave,method,rays,hit_fraction,seconds,mrays_per_second,nodes_per_ray,bvh_build_seconds,layout_seconds\n";
+        }
+        for (const Row &row: rows) {
+            results << options.scene << "," << all_UUIDs.size() << "," << omp_get_max_threads() << "," << options.width << "," << options.height << "," << row.wave << "," << row.method << "," << row.rays << "," << row.hit_fraction << ","
+                    << row.seconds << "," << (double(row.rays) / row.seconds * 1e-6) << "," << row.nodes_per_ray << "," << bvh_build_seconds << "," << layout_seconds << "\n";
+        }
+    }
+
+} // namespace
+
+int main(int argc, char **argv) {
+    const BenchmarkOptions options = parseArguments(argc, argv);
+
+    Context context;
+    context.seedRandomGenerator(42);
+
+    Timer timer;
+    timer.tic();
+    buildScene(context, options.scene);
+    std::cout << "Built scene " << options.scene << " (" << context.getPrimitiveCount() << " primitives) in " << timer.toc("mute") << " s" << std::endl;
+
+    const SceneView view = frameScene(context, float(options.width) / float(options.height));
+    if (options.add_ground) {
+        addGround(context);
+    }
+
+    // The path tracer will read per-material render parameters, so report how primitives map onto materials.
+    {
+        std::map<std::string, size_t> primitives_per_material;
+        for (uint UUID: context.getAllUUIDs()) {
+            primitives_per_material[context.getPrimitiveMaterialLabel(UUID)]++;
+        }
+        const size_t unlabelled = primitives_per_material.count("") ? primitives_per_material.at("") : 0;
+        std::cout << "Materials: " << primitives_per_material.size() << " distinct labels over " << context.getPrimitiveCount() << " primitives, " << unlabelled << " primitives without a label" << std::endl;
+    }
+
+    if (!options.export_directory.empty()) {
+        std::filesystem::create_directories(options.export_directory);
+        const std::string obj_path = (std::filesystem::path(options.export_directory) / "scene.obj").string();
+        context.writeOBJ(obj_path, false, true);
+        writeSceneJSON((std::filesystem::path(options.export_directory) / "scene.json").string(), options.scene, view, options.width, options.height, context.getPrimitiveCount());
+        std::cout << "Exported " << options.scene << " to " << options.export_directory << std::endl;
+    }
+
+    if (!options.coverage_file.empty()) {
+        writeCoverage(context, view, options);
+    }
+
+    if (options.throughput) {
+        runThroughput(context, view, options);
+    }
+
+    return EXIT_SUCCESS;
+}
