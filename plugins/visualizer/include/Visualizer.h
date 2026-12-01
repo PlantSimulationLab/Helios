@@ -1480,6 +1480,65 @@ public:
      */
     void setPathTraceSkyUniform(const helios::RGBcolor &color, float strength = 1.f);
 
+    //! Settings of the physical sky of path-traced renders, for setPathTraceSkyNishita
+    /**
+     * The parameters have the meanings of those of the Nishita sky texture in Blender, so a Blender setting gives a similar sky (see
+     * \ref setPathTraceSkyNishita() for how the two differ). The sun lies in the direction set by \ref setLightDirection().
+     */
+    struct PathTraceNishitaSky {
+        //! Multiplier of the whole sky, sun included
+        float strength = 1.f;
+        //! Multiplier of the sun disc only
+        float sun_intensity = 1.f;
+        //! Whether the sky includes the sun disc, which then lights the scene and is seen by the camera
+        bool sun_disc = true;
+        //! Angular diameter of the sun disc in degrees, which sets how soft the edges of shadows are. It must lie strictly between 0 and 180.
+        float sun_angular_diameter_degrees = 0.545f;
+        //! Height of the observer above sea level in meters, from 0 to below the 60 km top of the atmosphere
+        float altitude = 0.f;
+        //! Multiplier of the density of air molecules, whose scattering makes the sky blue. Not negative.
+        float air_density = 1.f;
+        //! Multiplier of the density of aerosols: 1 is a clear day, and larger values give a whiter, hazier sky and a dimmer sun. Not negative.
+        float dust_density = 1.f;
+        //! Multiplier of the density of ozone, whose absorption keeps the sky blue when the sun is low. Not negative.
+        float ozone_density = 1.f;
+        //! Color of the ground the sky model places below the horizon, sRGB-encoded as other Helios colors are, used as its albedo. It reflects the sun and sky onto surfaces from below. The default is a mid soil brown.
+        helios::RGBcolor ground_color = helios::make_RGBcolor(0.55f, 0.45f, 0.35f);
+        //! Whether the camera, looking below the horizon past the scene, sees the horizon's color continued downward, blending into the ground's and fading to black about 24 degrees down, as below the horizon of Blender's sky, rather than the ground
+        //! itself. Light reaching surfaces from the ground is the same either way.
+        bool fade_ground_in_view = true;
+    };
+
+    //! Light the path-traced render with a physical sky computed for the sun's position
+    /**
+     * Sunlight is scattered once by air molecules and aerosols in a spherical atmosphere and absorbed by ozone (after Nishita et al.,
+     * 1993), giving a blue sky that whitens toward the horizon and brightens around the sun, and a sun that dims and reddens as it sets.
+     * The sky replaces a uniform sky set by \ref setPathTraceSkyUniform(). Below the horizon is a ground of the given color, lit by the
+     * sun and sky, which lights surfaces from below. Where the camera looks below the horizon past the scene it sees, by default, the
+     * horizon's color continued downward, blending into the ground's and fading to black about 24 degrees down, as Blender's sky does.
+     *
+     * Radiance is on the scale of Blender's Nishita sky (photometric luminance divided by 683 lm/W): a white surface in noon sun is
+     * near 50, so an exposure of about -5 stops suits a sunlit scene.
+     *
+     * Compared with Blender's sky with the same settings, the dome is about 5% brighter in red and green and 10% in blue high in the
+     * sky, because the spectral data differ (solar spectrum and Rayleigh scattering from documented sources here), and up to 20-60%
+     * brighter within a few degrees of the horizon, where Blender's coarser integration along the view darkens it. The sun gives about
+     * 25% more light, because Blender darkens the limb of the disc without keeping its total irradiance; a low sun is redder here,
+     * because ozone absorbs its light, which Blender leaves out. A sun_intensity of 0.8 brings the sun's light close to Blender's.
+     * Below the horizon Blender has no ground, so its sky gives surfaces no light from below.
+     * \param[in] sky Densities, sun settings and the ground albedo.
+     * \note The sky includes its own sun, so a render with this sky and a sun from \ref setPathTraceSun() raises an error; call
+     * \ref disablePathTraceSun() first.
+     * \sa renderPathTraced()
+     */
+    void setPathTraceSkyNishita(const PathTraceNishitaSky &sky);
+
+    //! Light the path-traced render with the physical sky of a clear day at sea level
+    /**
+     * Equivalent to \ref setPathTraceSkyNishita(const PathTraceNishitaSky &sky) with default settings.
+     */
+    void setPathTraceSkyNishita();
+
     //! Light the path-traced render with the sun, a disc in the direction of the light source
     /**
      * The sun lies in the direction set by \ref setLightDirection(), which also lights the OpenGL view.
@@ -1498,8 +1557,9 @@ public:
     /**
      * The scene is traced as the Visualizer shows it: the same camera (including the default camera fitted to the scene), the same
      * Context primitives with the same colors (colormap colors when primitives are colored by data) and textures, and texture transparency.
-     * Surfaces reflect light diffusely on both faces, with their color as albedo, and are lit by the sky (\ref setPathTraceSkyUniform())
-     * and the sun (\ref setPathTraceSun()), including light reflected between surfaces.
+     * Surfaces reflect light diffusely on both faces, with their color as albedo, and are lit by the sky (\ref setPathTraceSkyUniform()
+     * or \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected
+     * between surfaces.
      *
      * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops, clipped to 1 and
      * sRGB-encoded; ".exr" holds the radiance itself as linear floating-point R, G and B channels.
@@ -2626,6 +2686,10 @@ private:
     helios::vec3 path_trace_sun_irradiance = helios::make_vec3(0, 0, 0);
     //! Angular diameter of the sun disc in degrees
     float path_trace_sun_angular_diameter = 0.545f;
+    //! Whether path-traced renders are lit by the physical sky rather than the uniform one
+    bool path_trace_sky_is_nishita = false;
+    //! Settings of the physical sky of path-traced renders
+    PathTraceNishitaSky path_trace_nishita_sky;
 
     //! Vector containing UUIDs of the coordinate axes
     std::vector<size_t> coordinate_axes_IDs;

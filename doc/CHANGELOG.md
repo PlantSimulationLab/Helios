@@ -36,6 +36,7 @@
 
 ## Visualizer
 - Added path-traced rendering of the current view, `Visualizer::renderPathTraced()`, which writes a PNG, JPEG or linear EXR image of the same camera, Context primitives, colors and textures as the OpenGL view, lit by a uniform sky (`setPathTraceSkyUniform()`) and optionally a sun disc in the light direction (`setPathTraceSun()`, `disablePathTraceSun()`), with diffuse reflection between surfaces. It runs on the CPU, is deterministic for a given seed, and skips geometry added directly to the Visualizer with a warning.
+- Added a physical sky for path-traced rendering, `Visualizer::setPathTraceSkyNishita()`: single scattering by air molecules and aerosols with ozone absorption (after Nishita et al., 1993), computed for the sun in the light direction, with its own sun disc and a ground of adjustable color below the horizon that lights surfaces from below. Its settings (`Visualizer::PathTraceNishitaSky`) have the meanings of those of Blender's Nishita sky texture and its radiance the same scale; the documentation lists how the two differ.
 - The Visualizer plug-in now depends on the collision detection plug-in, which traces the rays of path-traced rendering. A project that uses the Visualizer builds collision detection automatically when it does not list it, and with the CUDA toolkit installed that build includes collision detection's CUDA code.
 
 ## Utilities

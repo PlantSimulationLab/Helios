@@ -25,6 +25,7 @@
 #include "Visualizer.h"
 #include "annotation_io.h"
 #include "PathTracer.h"
+#include "NishitaSky.h"
 
 #include <algorithm>
 #include <array>
@@ -2407,6 +2408,36 @@ void Visualizer::setPathTraceSkyUniform(const RGBcolor &color, float strength) {
         helios_runtime_error("ERROR (Visualizer::setPathTraceSkyUniform): The sky strength is " + std::to_string(strength) + "; it must be finite and not negative.");
     }
     path_trace_sky_radiance = strength * make_vec3(srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b));
+    path_trace_sky_is_nishita = false;
+}
+
+namespace {
+    //! Parameters of the sky model for the Visualizer's settings and light direction
+    NishitaSkyParameters nishitaParameters(const Visualizer::PathTraceNishitaSky &sky, const vec3 &sun_direction) {
+        NishitaSkyParameters parameters;
+        parameters.sun_direction = sun_direction;
+        parameters.strength = sky.strength;
+        parameters.sun_intensity = sky.sun_intensity;
+        parameters.sun_disc = sky.sun_disc;
+        parameters.sun_angular_diameter_degrees = sky.sun_angular_diameter_degrees;
+        parameters.altitude = sky.altitude;
+        parameters.air_density = sky.air_density;
+        parameters.dust_density = sky.dust_density;
+        parameters.ozone_density = sky.ozone_density;
+        parameters.ground_albedo = make_vec3(srgbToLinear(sky.ground_color.r), srgbToLinear(sky.ground_color.g), srgbToLinear(sky.ground_color.b));
+        return parameters;
+    }
+} // namespace
+
+void Visualizer::setPathTraceSkyNishita(const PathTraceNishitaSky &sky) {
+    // The light direction is checked when rendering, since it may still change
+    validateNishitaSkyParameters(nishitaParameters(sky, make_vec3(0, 0, 1)), "Visualizer::setPathTraceSkyNishita");
+    path_trace_nishita_sky = sky;
+    path_trace_sky_is_nishita = true;
+}
+
+void Visualizer::setPathTraceSkyNishita() {
+    setPathTraceSkyNishita(PathTraceNishitaSky());
 }
 
 void Visualizer::setPathTraceSun(const RGBcolor &color, float irradiance, float angular_diameter_degrees) {
@@ -2440,6 +2471,11 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     if (context == nullptr) {
         helios_runtime_error("ERROR (Visualizer::renderPathTraced): No Context geometry has been given to the Visualizer. Call buildContextGeometry() first.");
     }
+    if (path_trace_sky_is_nishita && path_trace_sun_enabled) {
+        helios_runtime_error(
+                "ERROR (Visualizer::renderPathTraced): Both a physical sky (setPathTraceSkyNishita), which includes the sun, and a separate sun (setPathTraceSun) are set, which would light the scene with two suns. Call disablePathTraceSun(), "
+                "or use setPathTraceSkyUniform() with the separate sun.");
+    }
 
     PathTracerCamera camera;
     std::vector<PathTracerPrimitive> primitives;
@@ -2447,11 +2483,21 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     preparePathTracerView(camera, primitives, skipped_geometry_count);
 
     PathTracerLighting lighting;
-    lighting.sky_radiance = path_trace_sky_radiance;
-    lighting.sun_enabled = path_trace_sun_enabled;
     lighting.sun_direction = light_direction;
-    lighting.sun_irradiance = path_trace_sun_irradiance;
-    lighting.sun_angular_diameter_degrees = path_trace_sun_angular_diameter;
+    if (path_trace_sky_is_nishita) {
+        const NishitaSky sky = computeNishitaSky(nishitaParameters(path_trace_nishita_sky, light_direction));
+        lighting.sky_map = sky.map;
+        lighting.sun_enabled = sky.sun_irradiance.x > 0.f || sky.sun_irradiance.y > 0.f || sky.sun_irradiance.z > 0.f;
+        lighting.sun_irradiance = sky.sun_irradiance;
+        lighting.sun_angular_diameter_degrees = path_trace_nishita_sky.sun_angular_diameter_degrees;
+        lighting.sun_visible_to_camera = true;
+        lighting.fade_below_horizon_for_camera = path_trace_nishita_sky.fade_ground_in_view;
+    } else {
+        lighting.sky_radiance = path_trace_sky_radiance;
+        lighting.sun_enabled = path_trace_sun_enabled;
+        lighting.sun_irradiance = path_trace_sun_irradiance;
+        lighting.sun_angular_diameter_degrees = path_trace_sun_angular_diameter;
+    }
     PathTracerRenderSettings render_settings;
     render_settings.samples_per_pixel = settings.samples_per_pixel;
     render_settings.max_bounces = settings.max_bounces;

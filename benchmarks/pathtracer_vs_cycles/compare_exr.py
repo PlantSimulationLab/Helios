@@ -1,12 +1,14 @@
 # Compare two linear EXR renders of the same view region by region. Run with Blender's Python, which can read EXR files:
 #
 #   blender -b --factory-startup --python compare_exr.py -- <helios.exr> <cycles.exr> [--grid N] [--expected R G B]
+#                                                            [--region X0 Y0 X1 Y1]
 #
 # Prints, for the whole image and for each cell of an N x N grid (default 4), the mean linear radiance of both images and their
 # relative difference, and the per-cell difference in units of a "standard error" estimated from the pixel-to-pixel scatter of
 # both images. That scatter includes the structure of the image, not only Monte Carlo noise, so it is a rough scale and not a
 # test of significance; estimate the noise by rendering with two seeds. With --expected, also compares the whole-image means with a
-# known radiance (for a scene of uniform radiance).
+# known radiance (for a scene of uniform radiance). With --region, only the pixel rectangle from column X0 and row Y0 up to (not
+# including) X1 and Y1 is compared, rows counted from the top of the image; cells are numbered [row, column] from the top left.
 # Writes the same as JSON on a line starting "COMPARE_EXR ".
 
 import argparse
@@ -25,7 +27,8 @@ def load(path):
     image = bpy.data.images.load(os.path.abspath(path))
     image.colorspace_settings.name = "Non-Color"
     width, height = image.size
-    pixels = numpy.array(image.pixels[:], dtype=numpy.float64).reshape(height, width, 4)[:, :, :3]
+    # Blender stores rows from the bottom of the image up; flip them so that row 0 is the top
+    pixels = numpy.array(image.pixels[:], dtype=numpy.float64).reshape(height, width, 4)[::-1, :, :3]
     return pixels
 
 
@@ -44,12 +47,19 @@ def main():
     parser.add_argument("cycles_exr")
     parser.add_argument("--grid", type=int, default=4)
     parser.add_argument("--expected", type=float, nargs=3, default=None)
+    parser.add_argument("--region", type=int, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     arguments = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
     helios = load(arguments.helios_exr)
     cycles = load(arguments.cycles_exr)
     if helios.shape != cycles.shape:
         raise SystemExit(f"ERROR (compare_exr.py): the images are {helios.shape[1]}x{helios.shape[0]} and {cycles.shape[1]}x{cycles.shape[0]}; render both at the same resolution.")
+    if arguments.region is not None:
+        x0, y0, x1, y1 = arguments.region
+        if not (0 <= x0 < x1 <= helios.shape[1] and 0 <= y0 < y1 <= helios.shape[0]):
+            raise SystemExit(f"ERROR (compare_exr.py): the region {arguments.region} does not lie within the {helios.shape[1]}x{helios.shape[0]} image.")
+        helios = helios[y0:y1, x0:x1]
+        cycles = cycles[y0:y1, x0:x1]
 
     result = {"resolution": [helios.shape[1], helios.shape[0]]}
     helios_mean, helios_error = statistics(helios)

@@ -12,6 +12,7 @@ set( VISUALIZER_SOURCES
 	"src/VisualizerContext.cpp"
 	"src/GeometryHandler.cpp"
 	"src/PathTracer.cpp"
+	"src/NishitaSky.cpp"
 	"tests/selfTest.cpp"
 )
 

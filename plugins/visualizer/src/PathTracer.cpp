@@ -24,6 +24,7 @@ using namespace helios;
 
 namespace {
     constexpr uint MISS_UUID = 0xFFFFFFFFu;
+    constexpr double PI_D = 3.14159265358979323846;
 
     //! Lower-case file extension including the dot, e.g. ".png"
     std::string lowerCaseExtension(const std::string &file) {
@@ -172,27 +173,205 @@ PathTracerEnvironment::PathTracerEnvironment(const vec3 &radiance) : uniform_rad
     if (!isFiniteNonNegative(radiance)) {
         helios_runtime_error("ERROR (PathTracerEnvironment): The environment radiance must be finite and not negative.");
     }
+    horizontal_irradiance_luminance = PI_F * luminance(uniform_radiance);
 }
 
-vec3 PathTracerEnvironment::radiance(const vec3 &) const {
-    return uniform_radiance;
+PathTracerEnvironment::PathTracerEnvironment(uint map_width, uint map_height, std::vector<vec3> radiance) : is_map(true), width(map_width), height(map_height), texels(std::move(radiance)) {
+    if (width < 2 || height < 2) {
+        helios_runtime_error("ERROR (PathTracerEnvironment): An environment map must be at least 2 x 2 texels; it is " + std::to_string(width) + " x " + std::to_string(height) + ".");
+    }
+    if (texels.size() != size_t(width) * height) {
+        helios_runtime_error("ERROR (PathTracerEnvironment): An environment map of " + std::to_string(width) + " x " + std::to_string(height) + " texels needs " + std::to_string(size_t(width) * height) + " values; " + std::to_string(texels.size()) +
+                             " were given.");
+    }
+    for (const vec3 &texel: texels) {
+        if (!isFiniteNonNegative(texel)) {
+            helios_runtime_error("ERROR (PathTracerEnvironment): Every texel of an environment map must be finite and not negative.");
+        }
+    }
+
+    // Sampling weight of a texel: the largest luminance among it and its neighbours (interpolation brings a neighbour's radiance into
+    // it) times its solid angle, plus a floor proportional to solid angle so that every direction can be sampled.
+    const size_t texel_count = size_t(width) * height;
+    std::vector<double> weight(texel_count);
+    double total = 0.0;
+    for (uint row = 0; row < height; row++) {
+        const double solid_angle = texelSolidAngle(row);
+        for (uint column = 0; column < width; column++) {
+            float largest = 0.f;
+            for (int dr = -1; dr <= 1; dr++) {
+                const int neighbour_row = std::min(std::max(int(row) + dr, 0), int(height) - 1);
+                for (int dc = -1; dc <= 1; dc++) {
+                    const uint neighbour_column = uint((int(column) + dc + int(width)) % int(width));
+                    largest = std::max(largest, luminance(texels[size_t(neighbour_row) * width + neighbour_column]));
+                }
+            }
+            weight[size_t(row) * width + column] = double(largest) * solid_angle;
+            total += weight[size_t(row) * width + column];
+        }
+    }
+    const double floor_per_steradian = (total > 0.0) ? 1e-3 * total / (4.0 * PI_D) : 1.0;
+    double weight_sum = 0.0;
+    for (uint row = 0; row < height; row++) {
+        for (uint column = 0; column < width; column++) {
+            weight[size_t(row) * width + column] += floor_per_steradian * texelSolidAngle(row);
+            weight_sum += weight[size_t(row) * width + column];
+        }
+    }
+
+    texel_probability.resize(texel_count);
+    row_cdf.assign(height + 1, 0.f);
+    column_cdf.assign(size_t(height) * (width + 1), 0.f);
+    double row_running = 0.0;
+    for (uint row = 0; row < height; row++) {
+        double row_total = 0.0;
+        for (uint column = 0; column < width; column++) {
+            row_total += weight[size_t(row) * width + column];
+        }
+        double column_running = 0.0;
+        for (uint column = 0; column < width; column++) {
+            const double value = weight[size_t(row) * width + column];
+            texel_probability[size_t(row) * width + column] = float(value / weight_sum);
+            column_running += value;
+            column_cdf[size_t(row) * (width + 1) + column + 1] = float(column_running / row_total);
+        }
+        column_cdf[size_t(row) * (width + 1) + width] = 1.f;
+        row_running += row_total;
+        row_cdf[row + 1] = float(row_running / weight_sum);
+    }
+    row_cdf[height] = 1.f;
+
+    // Irradiance on a horizontal surface facing up, for deciding whether the sky gives any light
+    double irradiance = 0.0;
+    for (uint row = 0; row < height; row++) {
+        const double theta_top = PI_D * double(row) / double(height);
+        const double theta_bottom = PI_D * double(row + 1) / double(height);
+        if (theta_top >= 0.5 * PI_D) {
+            break;
+        }
+        // Integral of cos(theta) d(omega) over the part of the row above the horizon
+        const double theta_end = std::min(theta_bottom, 0.5 * PI_D);
+        const double projected = (2.0 * PI_D / double(width)) * 0.5 * (std::sin(theta_end) * std::sin(theta_end) - std::sin(theta_top) * std::sin(theta_top));
+        for (uint column = 0; column < width; column++) {
+            irradiance += double(luminance(texels[size_t(row) * width + column])) * projected;
+        }
+    }
+    horizontal_irradiance_luminance = float(irradiance);
+}
+
+float PathTracerEnvironment::texelSolidAngle(uint row) const {
+    const float cos_top = std::cos(PI_F * float(row) / float(height));
+    const float cos_bottom = std::cos(PI_F * float(row + 1) / float(height));
+    return (2.f * PI_F / float(width)) * (cos_top - cos_bottom);
+}
+
+void PathTracerEnvironment::texelOf(const vec3 &direction, uint &row, uint &column) const {
+    const float theta = std::acos(std::min(std::max(direction.z, -1.f), 1.f));
+    float phi = std::atan2(direction.y, direction.x);
+    if (phi < 0.f) {
+        phi += 2.f * PI_F;
+    }
+    row = std::min(uint(theta / PI_F * float(height)), height - 1);
+    column = std::min(uint(phi / (2.f * PI_F) * float(width)), width - 1);
+}
+
+vec3 PathTracerEnvironment::radiance(const vec3 &direction) const {
+    if (!is_map) {
+        return uniform_radiance;
+    }
+    // Bilinear interpolation between texel centres, repeating in azimuth and clamped at the poles
+    const float theta = std::acos(std::min(std::max(direction.z, -1.f), 1.f));
+    float phi = std::atan2(direction.y, direction.x);
+    if (phi < 0.f) {
+        phi += 2.f * PI_F;
+    }
+    const float u = phi / (2.f * PI_F) * float(width) - 0.5f;
+    const float v = theta / PI_F * float(height) - 0.5f;
+    const float u_floor = std::floor(u);
+    const float v_floor = std::floor(v);
+    const float fu = u - u_floor;
+    const float fv = v - v_floor;
+    const uint column0 = uint((int(u_floor) % int(width) + int(width)) % int(width));
+    const uint column1 = (column0 + 1) % width;
+    // With an even number of rows the horizon lies between two rows; interpolation stays on the side of the direction, since a sky map
+    // changes abruptly there from sky to ground
+    int first_row = 0;
+    int last_row = int(height) - 1;
+    if (height % 2 == 0) {
+        if (direction.z >= 0.f) {
+            last_row = int(height / 2) - 1;
+        } else {
+            first_row = int(height / 2);
+        }
+    }
+    const uint row0 = uint(std::min(std::max(int(v_floor), first_row), last_row));
+    const uint row1 = uint(std::min(std::max(int(v_floor) + 1, first_row), last_row));
+    const vec3 &t00 = texels[size_t(row0) * width + column0];
+    const vec3 &t01 = texels[size_t(row0) * width + column1];
+    const vec3 &t10 = texels[size_t(row1) * width + column0];
+    const vec3 &t11 = texels[size_t(row1) * width + column1];
+    return (1.f - fv) * ((1.f - fu) * t00 + fu * t01) + fv * ((1.f - fu) * t10 + fu * t11);
 }
 
 vec3 PathTracerEnvironment::sample(float u1, float u2, float &pdf) const {
-    // Uniform over the sphere, which is exact importance sampling for a uniform environment
-    const float z = 1.f - 2.f * u1;
-    const float radius = std::sqrt(std::max(0.f, 1.f - z * z));
-    const float phi = 2.f * PI_F * u2;
-    pdf = 1.f / (4.f * PI_F);
-    return make_vec3(radius * std::cos(phi), radius * std::sin(phi), z);
+    if (!is_map) {
+        // Uniform over the sphere, which is exact importance sampling for a uniform environment
+        const float z = 1.f - 2.f * u1;
+        const float radius = std::sqrt(std::max(0.f, 1.f - z * z));
+        const float phi = 2.f * PI_F * u2;
+        pdf = 1.f / (4.f * PI_F);
+        return make_vec3(radius * std::cos(phi), radius * std::sin(phi), z);
+    }
+    // Row from the marginal distribution, then column within the row; what is left of each random number places the direction in the texel
+    const uint row = uint(std::min(size_t(std::upper_bound(row_cdf.begin(), row_cdf.end(), u1) - row_cdf.begin()), size_t(height)) - 1);
+    const float row_low = row_cdf[row];
+    const float row_high = row_cdf[row + 1];
+    const float within_row = (row_high > row_low) ? std::min(std::max((u1 - row_low) / (row_high - row_low), 0.f), 1.f) : 0.5f;
+    const auto columns_begin = column_cdf.begin() + std::ptrdiff_t(size_t(row) * (width + 1));
+    const uint column = uint(std::min(size_t(std::upper_bound(columns_begin, columns_begin + std::ptrdiff_t(width + 1), u2) - columns_begin), size_t(width)) - 1);
+    const float column_low = column_cdf[size_t(row) * (width + 1) + column];
+    const float column_high = column_cdf[size_t(row) * (width + 1) + column + 1];
+    const float within_column = (column_high > column_low) ? std::min(std::max((u2 - column_low) / (column_high - column_low), 0.f), 1.f) : 0.5f;
+
+    // Uniform in solid angle within the texel: uniform in azimuth and in cos(theta)
+    const float cos_top = std::cos(PI_F * float(row) / float(height));
+    const float cos_bottom = std::cos(PI_F * float(row + 1) / float(height));
+    const float cos_theta = cos_top - within_row * (cos_top - cos_bottom);
+    const float sin_theta = std::sqrt(std::max(0.f, 1.f - cos_theta * cos_theta));
+    const float phi = 2.f * PI_F * (float(column) + within_column) / float(width);
+    pdf = texel_probability[size_t(row) * width + column] / texelSolidAngle(row);
+    return make_vec3(sin_theta * std::cos(phi), sin_theta * std::sin(phi), cos_theta);
 }
 
-float PathTracerEnvironment::pdf(const vec3 &) const {
-    return 1.f / (4.f * PI_F);
+float PathTracerEnvironment::pdf(const vec3 &direction) const {
+    if (!is_map) {
+        return 1.f / (4.f * PI_F);
+    }
+    uint row, column;
+    texelOf(direction, row, column);
+    return texel_probability[size_t(row) * width + column] / texelSolidAngle(row);
 }
 
 float PathTracerEnvironment::samplingWeight() const {
-    return PI_F * luminance(uniform_radiance);
+    return horizontal_irradiance_luminance;
+}
+
+vec3 PathTracerEnvironment::horizonRadiance(const vec3 &direction) const {
+    if (!is_map) {
+        return uniform_radiance;
+    }
+    // The last row whose texels lie wholly above the horizon (rows are evenly spaced in polar angle from the zenith), linear in azimuth
+    const uint row = height / 2 - 1;
+    float phi = std::atan2(direction.y, direction.x);
+    if (phi < 0.f) {
+        phi += 2.f * PI_F;
+    }
+    const float u = phi / (2.f * PI_F) * float(width) - 0.5f;
+    const float u_floor = std::floor(u);
+    const float fu = u - u_floor;
+    const uint column0 = uint((int(u_floor) % int(width) + int(width)) % int(width));
+    const uint column1 = (column0 + 1) % width;
+    return (1.f - fu) * texels[size_t(row) * width + column0] + fu * texels[size_t(row) * width + column1];
 }
 
 PathTracer::PathTracer(Context *context_ptr) : context(context_ptr) {
@@ -467,7 +646,8 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     if (settings.samples_per_pixel == 0) {
         helios_runtime_error("ERROR (PathTracer::renderRadiance): The number of samples per pixel must be at least 1.");
     }
-    const PathTracerEnvironment environment(lighting.sky_radiance);
+    const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
+    const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
     const SunDisc sun(lighting);
 
     const uint width = camera.resolution.x;
@@ -566,6 +746,14 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                     vec3 arriving;
                     if (vertex == 1) {
                         arriving = environment.radiance(direction);
+                        if (lighting.sun_visible_to_camera && sun.contains(direction)) {
+                            arriving = arriving + sun.radiance;
+                        }
+                        if (lighting.fade_below_horizon_for_camera && direction.z < 0.f) {
+                            const float fade = std::max(0.f, 1.f + 2.5f * direction.z);
+                            const vec3 blended = fade * environment.horizonRadiance(direction) + (1.f - fade) * arriving;
+                            arriving = (fade * fade * fade) * blended;
+                        }
                     } else if (count_escapes) {
                         arriving = misWeight(path.reflection_pdf, direction, path.reflection_pdf) * lightRadiance(direction);
                     } else {

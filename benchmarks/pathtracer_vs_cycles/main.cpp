@@ -24,12 +24,20 @@
 //
 // Usage: pathtracer_vs_cycles <scene> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N]
 //                                     [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]
-//   scene: bean_canopy | almond_tree | leaf_field | leaf_field_nomask | flat_ground
+//   scene: bean_canopy | almond_tree | leaf_field | leaf_field_nomask | flat_ground | sky_view
 //
 // --render <file> renders the view with Visualizer::renderPathTraced() (".exr" for linear radiance), lit by a uniform white sky of
 // radiance --sky-strength and, when --sun-irradiance is positive, the sun in the scene's sun direction; --samples and --bounces set
 // the samples per pixel and the bounce limit. The flat_ground scene is a single 4 x 4 m patch of albedo 0.5 with no plants and no extra
 // ground, whose radiance under that lighting is known exactly: 0.5 (E cos(theta) / pi + L_sky).
+//
+// --nishita lights the render with the Visualizer's physical sky (setPathTraceSkyNishita() with default settings: a clear day at sea
+// level), the counterpart of blender_render.py without --world-strength, instead of the uniform sky and sun. The sky_view scene looks
+// at the sky with nothing in view (one patch far below the camera, out of sight), toward the horizon below a sun at 20 degrees, so a
+// render compares the sky itself. --no-sun-disc leaves the sun disc out of the physical sky (dome light only), and --sun-elevation D
+// moves the sun to D degrees above the horizon at the same azimuth (default 50, and 20 for sky_view); blender_render.py reads both from
+// the exported scene.json. --ground-color R G B (sRGB) sets the physical sky's ground below the horizon, and --no-ground-fade shows
+// that ground to the camera instead of fading it toward black.
 
 #include "CollisionDetection.h"
 #include "PlantArchitecture.h"
@@ -68,12 +76,18 @@ namespace {
         float sun_irradiance = 0.f; //!< Irradiance of the sun on a surface facing it; 0 for no sun
         float sun_diameter = 0.545f; //!< Angular diameter of the sun in degrees
         float exposure = 0.f; //!< Exposure in stops for a PNG or JPEG render
+        bool nishita = false; //!< Light the render with the physical sky instead of the uniform sky and sun
+        bool nishita_sun_disc = true; //!< false (--no-sun-disc) leaves the sun disc out of the physical sky
+        float sun_elevation_degrees = -1000.f; //!< Sun elevation override (--sun-elevation); the view's default when below -90
+        bool ground_color_set = false; //!< Whether --ground-color was given
+        RGBcolor ground_color; //!< Color of the physical sky's ground (--ground-color)
+        bool ground_fade = true; //!< false (--no-ground-fade) shows the physical sky's ground to the camera
     };
 
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--no-sun-disc] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -118,6 +132,23 @@ namespace {
                 options.exposure = std::stof(nextValue());
             } else if (argument == "--sun-diameter") {
                 options.sun_diameter = std::stof(nextValue());
+            } else if (argument == "--nishita") {
+                options.nishita = true;
+            } else if (argument == "--ground-color") {
+                const float red = std::stof(nextValue());
+                const float green = std::stof(nextValue());
+                const float blue = std::stof(nextValue());
+                options.ground_color = make_RGBcolor(red, green, blue);
+                options.ground_color_set = true;
+            } else if (argument == "--no-ground-fade") {
+                options.ground_fade = false;
+            } else if (argument == "--no-sun-disc") {
+                options.nishita_sun_disc = false;
+            } else if (argument == "--sun-elevation") {
+                options.sun_elevation_degrees = std::stof(nextValue());
+                if (!(options.sun_elevation_degrees >= -90.f && options.sun_elevation_degrees <= 90.f)) {
+                    usageError("--sun-elevation must lie between -90 and 90 degrees.");
+                }
             } else if (argument == "--no-ground") {
                 options.add_ground = false;
             } else if (argument == "--coverage-samples") {
@@ -128,6 +159,9 @@ namespace {
         }
         if (!options.throughput && options.export_directory.empty() && options.coverage_file.empty() && options.render_file.empty()) {
             usageError("Nothing to do: give --throughput, --export <directory>, --coverage <png> and/or --render <file>.");
+        }
+        if (options.nishita && (options.sky_strength > 0.f || options.sun_irradiance > 0.f)) {
+            usageError("--nishita replaces the uniform sky and sun; do not combine it with --sky-strength or --sun-irradiance.");
         }
         if (options.width == 0 || options.height == 0 || options.repeats == 0 || options.coverage_samples == 0) {
             usageError("--width, --height, --repeats and --coverage-samples must be positive.");
@@ -200,6 +234,8 @@ namespace {
         } else if (scene == "flat_ground") {
             const float encoded = 0.735356983f; // sRGB encoding of albedo 0.5
             static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
+        } else if (scene == "sky_view") {
+            static_cast<void>(context.addPatch(make_vec3(0, 0, -1000), make_vec2(1, 1))); // straight below the camera, out of view
         } else {
             usageError("Unknown scene '" + scene + "'.");
         }
@@ -227,6 +263,19 @@ namespace {
         const float sun_elevation = deg2rad(50.f);
         const float sun_azimuth = deg2rad(140.f); // clockwise from +y (north)
         view.sun_direction = make_vec3(std::cos(sun_elevation) * std::sin(sun_azimuth), std::cos(sun_elevation) * std::cos(sun_azimuth), std::sin(sun_elevation));
+        return view;
+    }
+
+    //! View of the sky for the sky_view scene: a camera 1.5 m up, pitched 15 degrees above the horizon toward a sun at 20 degrees elevation
+    SceneView skyView() {
+        SceneView view;
+        const float sun_elevation = deg2rad(20.f);
+        const float sun_azimuth = deg2rad(140.f); // clockwise from +y (north)
+        view.sun_direction = make_vec3(std::cos(sun_elevation) * std::sin(sun_azimuth), std::cos(sun_elevation) * std::cos(sun_azimuth), std::sin(sun_elevation));
+        const float pitch = deg2rad(15.f);
+        view.camera_position = make_vec3(0, 0, 1.5f);
+        view.camera_lookat = view.camera_position + make_vec3(std::cos(pitch) * std::sin(sun_azimuth), std::cos(pitch) * std::cos(sun_azimuth), std::sin(pitch));
+        view.vertical_fov_degrees = 90.f;
         return view;
     }
 
@@ -431,9 +480,19 @@ namespace {
         visualizer.setCameraPosition(view.camera_position, view.camera_lookat);
         visualizer.setCameraFieldOfView(view.vertical_fov_degrees);
         visualizer.setLightDirection(view.sun_direction);
-        visualizer.setPathTraceSkyUniform(RGB::white, options.sky_strength);
-        if (options.sun_irradiance > 0.f) {
-            visualizer.setPathTraceSun(RGB::white, options.sun_irradiance, options.sun_diameter);
+        if (options.nishita) {
+            Visualizer::PathTraceNishitaSky sky;
+            sky.sun_disc = options.nishita_sun_disc;
+            sky.fade_ground_in_view = options.ground_fade;
+            if (options.ground_color_set) {
+                sky.ground_color = options.ground_color;
+            }
+            visualizer.setPathTraceSkyNishita(sky);
+        } else {
+            visualizer.setPathTraceSkyUniform(RGB::white, options.sky_strength);
+            if (options.sun_irradiance > 0.f) {
+                visualizer.setPathTraceSun(RGB::white, options.sun_irradiance, options.sun_diameter);
+            }
         }
         Visualizer::PathTraceSettings settings;
         settings.max_bounces = options.bounces;
@@ -452,15 +511,16 @@ namespace {
                   << ", \"threads\": " << omp_get_max_threads() << "}" << std::endl;
     }
 
-    void writeSceneJSON(const std::string &path, const std::string &scene, const SceneView &view, uint width, uint height, size_t primitive_count) {
+    void writeSceneJSON(const std::string &path, const std::string &scene, const SceneView &view, uint width, uint height, size_t primitive_count, bool sun_disc) {
         std::ofstream file(path);
         if (!file.is_open()) {
             helios_runtime_error("ERROR (pathtracer_vs_cycles): Could not open " + path + " for writing.");
         }
-        // Blender's Nishita sky places the sun at (-cos(e) sin(r), cos(e) cos(r), sin(e)) for elevation e and rotation r
-        // (Cycles kernel/svm/sky.h: geographical_to_direction(e, r + pi/2)), so invert that for the given direction.
+        // Blender's Nishita sky places the sun at (cos(e) sin(r), cos(e) cos(r), sin(e)) for elevation e and rotation r: the rotation is
+        // a compass azimuth, clockwise from +y. (The Cycles kernel computes geographical_to_direction(e, r' + pi/2) with r' = 2 pi - r, as
+        // the node stores it; using r directly in that formula puts the sun at the mirror azimuth.) Invert that for the given direction.
         const float sun_elevation = std::asin(view.sun_direction.z);
-        const float sun_rotation = std::atan2(-view.sun_direction.x, view.sun_direction.y);
+        const float sun_rotation = std::atan2(view.sun_direction.x, view.sun_direction.y);
         file << std::setprecision(9);
         file << "{\n";
         file << "  \"scene\": \"" << scene << "\",\n";
@@ -476,7 +536,8 @@ namespace {
         file << "  \"sun\": {\n";
         file << "    \"direction\": [" << view.sun_direction.x << ", " << view.sun_direction.y << ", " << view.sun_direction.z << "],\n";
         file << "    \"blender_sun_elevation_radians\": " << sun_elevation << ",\n";
-        file << "    \"blender_sun_rotation_radians\": " << sun_rotation << "\n";
+        file << "    \"blender_sun_rotation_radians\": " << sun_rotation << ",\n";
+        file << "    \"sun_disc\": " << (sun_disc ? "true" : "false") << "\n";
         file << "  }\n";
         file << "}\n";
     }
@@ -598,8 +659,14 @@ int main(int argc, char **argv) {
     buildScene(context, options.scene);
     std::cout << "Built scene " << options.scene << " (" << context.getPrimitiveCount() << " primitives) in " << timer.toc("mute") << " s" << std::endl;
 
-    const SceneView view = frameScene(context, float(options.width) / float(options.height));
-    if (options.add_ground && options.scene != "flat_ground") {
+    SceneView view = (options.scene == "sky_view") ? skyView() : frameScene(context, float(options.width) / float(options.height));
+    if (options.sun_elevation_degrees >= -90.f) {
+        // Same azimuth, new elevation
+        const float horizontal = std::sqrt(view.sun_direction.x * view.sun_direction.x + view.sun_direction.y * view.sun_direction.y);
+        const float elevation = deg2rad(options.sun_elevation_degrees);
+        view.sun_direction = make_vec3(std::cos(elevation) * view.sun_direction.x / horizontal, std::cos(elevation) * view.sun_direction.y / horizontal, std::sin(elevation));
+    }
+    if (options.add_ground && options.scene != "flat_ground" && options.scene != "sky_view") {
         addGround(context);
     }
 
@@ -617,7 +684,7 @@ int main(int argc, char **argv) {
         std::filesystem::create_directories(options.export_directory);
         const std::string obj_path = (std::filesystem::path(options.export_directory) / "scene.obj").string();
         context.writeOBJ(obj_path, false, true);
-        writeSceneJSON((std::filesystem::path(options.export_directory) / "scene.json").string(), options.scene, view, options.width, options.height, context.getPrimitiveCount());
+        writeSceneJSON((std::filesystem::path(options.export_directory) / "scene.json").string(), options.scene, view, options.width, options.height, context.getPrimitiveCount(), options.nishita_sun_disc);
         std::cout << "Exported " << options.scene << " to " << options.export_directory << std::endl;
     }
 

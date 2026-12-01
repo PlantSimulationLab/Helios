@@ -19,6 +19,8 @@ things with identical scenes, camera and sun:
 | `almond_tree` | One PlantArchitecture almond, 913 days (~89k primitives) | Open tree crown, mostly sky and ground rays |
 | `leaf_field` | Randomly oriented alpha-masked leaf patches, LAI 3, 6 x 6 x 1 m (~70k primitives) | Dense canopy, many alpha rejections |
 | `leaf_field_nomask` | Same patches without a texture (throughput only) | Separates the alpha-test cost from traversal |
+| `flat_ground` | One 4 x 4 m patch of albedo 0.5, no extra ground (renders only) | Lighting conventions, against an exact value |
+| `sky_view` | Nothing in view; camera 1.5 m up, pitched 15 degrees toward a sun at 20 degrees (renders only) | The sky itself |
 
 Each scene gets a ground tile three times the plants' horizontal extent and an oblique camera (25 degrees elevation,
 35 degree vertical field of view) framing the plants. The sun is at 50 degrees elevation.
@@ -97,6 +99,57 @@ Measured on 2026-12-01 (sky 30, sun 800 W/m^2 at 50 degrees elevation, 4 bounces
 | `leaf_field_nomask` (untextured dense canopy) | 0.002% | 0.08% |
 | `bean_canopy` (textured leaves) | +0.07..0.10% | +1.0% blue, from the texture filtering order above |
 
+`compare_exr.py` numbers cells [row, column] from the top left, and `--region X0 Y0 X1 Y1` restricts the comparison to a
+pixel rectangle (rows from the top), for example the part of an image covered by the `flat_ground` patch.
+
+### Physical sky
+
+`--nishita` lights the Helios render with `Visualizer::setPathTraceSkyNishita()` (default settings), the counterpart of
+`blender_render.py` without `--world-strength`. `--no-sun-disc` leaves the sun disc out of both skies (it is written to
+`scene.json`), `--sun-elevation D` moves the sun to D degrees at the same azimuth, and `--ground-color R G B` (sRGB) and
+`--no-ground-fade` set the Helios sky's ground and show it to the camera instead of the fade below the horizon:
+
+```bash
+./pathtracer_vs_cycles sky_view --export export_sky --render helios_sky.exr --nishita --width 960 --height 540 --samples 64 --bounces 4
+blender -b --factory-startup --python blender_render.py -- export_sky out --bounces 4 --match-helios-pathtracer --samples 64 --label nishita
+blender -b --factory-startup --python compare_exr.py -- helios_sky.exr out/sky_view_nishita.exr --grid 4 --region 0 0 960 320
+```
+
+The two skies are not expected to agree to Monte Carlo noise:
+
+- Spectral data. Helios uses the Wehrli (1985) solar spectrum, Rayleigh coefficients computed for sea-level air (Bucholtz
+  1995) and IUP Bremen ozone cross-sections; Blender's tables have no stated source.
+- View-ray integration. Blender integrates each view ray in 32 segments and attenuates the light scattered in a segment by
+  the optical depth of the whole segment, not of the half in front of its midpoint. On the long, dense paths just above
+  the horizon a segment is tens of kilometres of near-ground air, so Blender's horizon comes out too dark, most in blue.
+  The Helios integration (64 midpoint steps) moves by less than 1% at 512 steps.
+- The sun. Blender darkens the limb of the sun disc without keeping its irradiance (a factor 0.8 overall) and leaves
+  ozone out of the sun's path.
+- Below the horizon Blender fades the horizon color to black, while Helios blends it into the color of its ground (which
+  Blender lacks) before fading it the same way, so only pixels above the
+  horizon or on the patch compare.
+
+Measured on 2026-12-01 (960 x 540, 4 bounces; Helios relative to Cycles, R / G / B). The `sky_view` bands are of the
+elevation of each pixel's ray, leaving out pixels within 20 degrees of the sun; the aureole is 2-10 degrees from the sun.
+
+| Comparison | Sun at 50 degrees | Sun at 20 degrees | Sun at 8 degrees |
+|---|---|---|---|
+| Sky 30-60 degrees above the horizon | | +5% / +4% / +10% | +4% / +4% / +10% |
+| Sky 15-30 degrees | | +6% / +6% / +13% | +6% / +6% / +13% |
+| Sky 5-15 degrees | | +9% / +11% / +24% | +9% / +12% / +24% |
+| Sky 1-5 degrees | | +20% / +30% / +60% | +21% / +31% / +62% |
+| Aureole | | +16% / +18% / +26% | +24% / +32% / +50% |
+| `flat_ground`, dome light only (`--no-sun-disc`) | +7% / +7% / +12% | | +7% / +7% / +13% |
+| `flat_ground`, sun light only (full minus dome) | +26% / +30% / +40% | | +8% / +20% / +56% |
+
+The sky differences depend on the elevation of the view, not of the sun. To attribute them, Helios was rebuilt
+temporarily with Blender's Rayleigh and solar tables (the upper sky then agreed to +1..5% but the 1-5 degree band was still
++15% / +21% / +40%), and then also with Blender's 32-segment integration that attenuates by the whole segment: every band
+then agreed to within +1..3.5% at both sun elevations. The sun-only red ratio at 50 degrees, 1.26, is the factor 1/0.8 of
+Blender's limb darkening; at 8 degrees ozone absorption along the sun's long path (which Blender omits) takes about 14%
+from the Helios red and green, and the remaining blue excess comes from the spectral tables.
+`Visualizer::PathTraceNishitaSky::sun_intensity` = 0.8 brings the sunlight close to Blender's.
+
 ## Matching the two renderers
 
 `blender_render.py` reproduces the Helios conventions that affect the image:
@@ -110,8 +163,10 @@ Measured on 2026-12-01 (sky 30, sun 800 W/m^2 at 50 degrees elevation, 4 bounces
   translucency (`--leaf-translucency`) mixes in a Translucent BSDF, because Principled "Transmission" is refraction,
   not thin diffuse transmission.
 - Sky: Nishita, sun disc 0.545 degrees, sun intensity 1, air, dust and ozone density 1, altitude 0. The sun
-  elevation and rotation in `scene.json` are converted from the Helios direction using the Cycles convention
-  (sun at (-cos e sin r, cos e cos r, sin e)).
+  elevation and rotation in `scene.json` are converted from the Helios direction with Blender's convention: the
+  rotation is a compass azimuth, the sun at (cos e sin r, cos e cos r, sin e). (The Cycles kernel computes
+  `geographical_to_direction(e, r' + pi/2)` with r' = 2 pi - r as the node stores it; exports made before 2026-12-01 used
+  r in place of r' and put the sun at the mirror azimuth, which changed none of the uniform-sky comparisons above.)
 - Film: Blackman-Harris filter 1.5 px, AgX view transform, exposure -4 EV by default (the Nishita sky is in
   physical-scale units).
 - Bounces: total 8, diffuse 4, glossy 4, transmission 8 and transparent 64. Cycles counts every alpha pass-through

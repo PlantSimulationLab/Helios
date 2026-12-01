@@ -7,6 +7,7 @@
 #include "doctest_utils.h"
 #include "../src/VisualizerMacOS.h"
 #include "../src/PathTracer.h"
+#include "../src/NishitaSky.h"
 
 using namespace helios;
 
@@ -9145,6 +9146,55 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced and its lighting reject invalid a
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.setPathTraceSun(RGB::white, -1.f), doctest::Contains("irradiance"), std::runtime_error);
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.setPathTraceSun(RGB::white, 1.f, 0.f), doctest::Contains("angular diameter"), std::runtime_error);
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.setPathTraceSun(RGB::white, 1.f, 180.f), doctest::Contains("angular diameter"), std::runtime_error);
+
+    // The physical sky: invalid settings, and a separate sun as well as the sky's own
+    Visualizer::PathTraceNishitaSky sky;
+    sky.dust_density = -1.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.setPathTraceSkyNishita(sky), doctest::Contains("dust density"), std::runtime_error);
+    settings.exposure_stops = 0.f;
+    visualizer.setPathTraceSkyNishita();
+    visualizer.setPathTraceSun(RGB::white, 1.f);
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced("render.png", settings), doctest::Contains("two suns"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("Visualizer renderPathTraced with the physical sky lights a plane with its sun and dome") {
+    Context context;
+    const float albedo = 0.5f;
+    const float encoded = linearToSrgb(albedo);
+    static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
+
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(0, -0.01f, 8.f), make_vec3(0, 0, 0));
+    const vec3 sun_direction = make_vec3(1, 0, 1);
+    visualizer.setLightDirection(sun_direction);
+    visualizer.setPathTraceSkyNishita();
+
+    Visualizer::PathTraceSettings settings;
+    settings.samples_per_pixel = 64;
+    settings.max_bounces = 0;
+    settings.exposure_stops = -5.f;
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_nishita");
+    const std::string png_file = (directory / "render.png").string();
+    visualizer.renderPathTraced(png_file, settings);
+
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped = 0;
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    uint width = 0, height = 0;
+    std::vector<RGBAcolor> image;
+    readPNG(png_file, width, height, image);
+    DOCTEST_REQUIRE(width == camera.resolution.x);
+
+    // The plane sees the whole dome, so its radiance is albedo (E_sun sin(45 degrees) + E_dome) / pi, from the sky the Visualizer computes
+    NishitaSkyParameters parameters;
+    parameters.sun_direction = sun_direction;
+    const NishitaSky sky = computeNishitaSky(parameters);
+    const float expected_red = albedo / PI_F * (sky.sun_irradiance.x * std::sin(deg2rad(45.f)) + sky.sky_horizontal_irradiance.x);
+    DOCTEST_CHECK(PathTracerTests::pixelRedAt(image, camera, make_vec3(1.f, 1.f, 0.f)) == doctest::Approx(linearToSrgb(expected_red / 32.f)).epsilon(0.02));
+    std::filesystem::remove_all(directory);
 }
 
 DOCTEST_TEST_CASE("PathTracer sun and sky together light a plane exactly and without speckles" * doctest::test_suite("no_opengl")) {
@@ -9182,4 +9232,430 @@ DOCTEST_TEST_CASE("PathTracer sun and sky together light a plane exactly and wit
         }
         DOCTEST_CHECK_MESSAGE(darkest > 0.995 * expected_value, PathTracerTests::samplingName(sampling) << ": darkest pixel " << darkest << " vs " << expected_value);
     }
+}
+
+namespace PathTracerTests {
+
+    //! Equirectangular map whose rows above the horizon have one radiance and the rest another (the height must be even)
+    std::shared_ptr<const PathTracerEnvironment> hemisphereMap(uint width, uint height, const vec3 &upper, const vec3 &lower) {
+        std::vector<vec3> texels(size_t(width) * height);
+        for (uint row = 0; row < height; row++) {
+            for (uint column = 0; column < width; column++) {
+                texels[size_t(row) * width + column] = (row < height / 2) ? upper : lower;
+            }
+        }
+        return std::make_shared<const PathTracerEnvironment>(width, height, std::move(texels));
+    }
+
+    //! Mean and standard error of the red channel over a rectangle of pixels
+    void redMeanAndError(const std::vector<vec3> &image, uint width, uint first_row, uint last_row, uint first_column, uint last_column, double &mean, double &standard_error) {
+        const RegionStatistics statistics = regionStatistics(image, width, first_row, last_row, first_column, last_column);
+        mean = statistics.mean[0];
+        standard_error = statistics.standard_error[0];
+    }
+
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer environment map samples directions with the density it reports" * doctest::test_suite("no_opengl")) {
+    // A map with a bright patch, so that sampling is far from uniform
+    const uint width = 64, height = 32;
+    std::vector<vec3> texels(size_t(width) * height, make_vec3(1, 1, 1));
+    for (uint row = 6; row < 9; row++) {
+        for (uint column = 10; column < 14; column++) {
+            texels[size_t(row) * width + column] = make_vec3(500, 400, 300);
+        }
+    }
+    const PathTracerEnvironment environment(width, height, texels);
+
+    // Monte Carlo estimates of the integrals of 1 (4 pi) and of max(cos theta, 0) (pi) over the sphere with the sampled directions
+    const uint count = 400000;
+    double sum_one = 0, sum_cosine = 0;
+    size_t pdf_mismatches = 0;
+    for (uint i = 0; i < count; i++) {
+        float pdf = 0.f;
+        const vec3 direction = environment.sample(pathTracerRandom(7, i, 0, 0), pathTracerRandom(7, i, 0, 1), pdf);
+        DOCTEST_REQUIRE(pdf > 0.f);
+        DOCTEST_REQUIRE(std::fabs(direction.magnitude() - 1.f) < 1e-4f);
+        if (std::fabs(environment.pdf(direction) - pdf) > 1e-3f * pdf) {
+            pdf_mismatches++;
+        }
+        sum_one += 1.0 / pdf;
+        sum_cosine += std::max(0.f, direction.z) / pdf;
+    }
+    DOCTEST_CHECK(pdf_mismatches < count / 1000); // only directions on a texel boundary may be assigned to the neighbouring texel
+    DOCTEST_CHECK(sum_one / count == doctest::Approx(4.0 * 3.14159265358979323846).epsilon(0.01));
+    DOCTEST_CHECK(sum_cosine / count == doctest::Approx(3.14159265358979323846).epsilon(0.01));
+
+    // Radiance at a texel centre is that texel's value
+    const float theta = 3.14159265f * 7.5f / float(height);
+    const float phi = 2.f * 3.14159265f * 11.5f / float(width);
+    const vec3 centre = make_vec3(std::sin(theta) * std::cos(phi), std::sin(theta) * std::sin(phi), std::cos(theta));
+    DOCTEST_CHECK(environment.radiance(centre).x == doctest::Approx(500.f).epsilon(1e-4));
+}
+
+DOCTEST_TEST_CASE("PathTracer environment map lights a plane as the sky above it does" * doctest::test_suite("no_opengl")) {
+    // A map that is L above the horizon and black below lights an upward-facing plane exactly as a uniform sky of radiance L does,
+    // and samplingWeight() is its horizontal irradiance pi L (luminance)
+    Context context;
+    const float albedo = 0.5f;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+    PathTracer tracer(&context);
+    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(albedo), false}});
+    const vec3 sky = make_vec3(2.f, 1.f, 0.5f);
+    PathTracerLighting lighting;
+    // A coarse map: interpolation must not blend the last sky row with the first black row across the horizon, which took 0.15% of the
+    // irradiance at 16 rows and darkened a thin band just above the horizon in view
+    lighting.sky_map = PathTracerTests::hemisphereMap(32, 16, sky, make_vec3(0, 0, 0));
+    DOCTEST_CHECK(lighting.sky_map->radiance(make_vec3(1, 0, 0.01f)).x == doctest::Approx(sky.x));
+    DOCTEST_CHECK(lighting.sky_map->samplingWeight() == doctest::Approx(3.14159265f * (0.2126f * 2.f + 0.7152f * 1.f + 0.0722f * 0.5f)).epsilon(1e-3));
+    const std::array<double, 3> expected = {albedo * 2.0, albedo * 1.0, albedo * 0.5};
+    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 64;
+        settings.sampling = sampling;
+        std::vector<vec3> image;
+        tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+        std::string report;
+        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), PathTracerTests::samplingName(sampling) << ": " << report);
+    }
+
+    // A map of constant radiance behaves like the uniform sky
+    lighting.sky_map = PathTracerTests::hemisphereMap(16, 8, sky, sky);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 64;
+    std::vector<vec3> image;
+    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+    const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+    std::string report;
+    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), "constant map: " << report);
+}
+
+DOCTEST_TEST_CASE("PathTracer environment map with a bright spot gives the same light in every sampling mode" * doctest::test_suite("no_opengl")) {
+    // A small bright region dominates the light; sampling the map, sampling reflection and combining them must agree. Multiple importance
+    // sampling with a wrong map density would not.
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+    PathTracer tracer(&context);
+    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+    const uint width = 64, height = 32;
+    std::vector<vec3> texels(size_t(width) * height, make_vec3(0.2f, 0.3f, 0.5f));
+    for (uint row = 5; row < 8; row++) {
+        for (uint column = 20; column < 24; column++) {
+            texels[size_t(row) * width + column] = make_vec3(60, 50, 40);
+        }
+    }
+    PathTracerLighting lighting;
+    lighting.sky_map = std::make_shared<const PathTracerEnvironment>(width, height, texels);
+
+    std::vector<double> means, errors;
+    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = (sampling == PathTracerSampling::REFLECTION_ONLY) ? 256 : 64;
+        settings.sampling = sampling;
+        std::vector<vec3> image;
+        tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        double mean = 0, standard_error = 0;
+        PathTracerTests::redMeanAndError(image, 64, 8, 39, 8, 55, mean, standard_error);
+        means.push_back(mean);
+        errors.push_back(standard_error);
+    }
+    for (size_t a = 0; a < means.size(); a++) {
+        for (size_t b = a + 1; b < means.size(); b++) {
+            const double combined = std::sqrt(errors[a] * errors[a] + errors[b] * errors[b]);
+            DOCTEST_CHECK_MESSAGE(std::fabs(means[a] - means[b]) < 5.0 * combined + 2e-4 * means[a], PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[a])
+                                                                                                             << " " << means[a] << " vs " << PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[b]) << " " << means[b]);
+        }
+    }
+    // Sampling the map is what makes the bright spot cheap to estimate: with a quarter of the samples, multiple importance sampling is
+    // still less noisy than reflection sampling alone
+    DOCTEST_CHECK(errors[0] < errors[2]);
+}
+
+DOCTEST_TEST_CASE("PathTracer environment map rejects invalid maps" * doctest::test_suite("no_opengl")) {
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracerEnvironment(1, 4, std::vector<vec3>(4, make_vec3(1, 1, 1))), doctest::Contains("at least 2 x 2"), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracerEnvironment(4, 4, std::vector<vec3>(15, make_vec3(1, 1, 1))), doctest::Contains("needs 16 values"), std::runtime_error);
+    std::vector<vec3> negative(16, make_vec3(1, 1, 1));
+    negative[3] = make_vec3(-1, 0, 0);
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracerEnvironment(4, 4, negative), doctest::Contains("finite and not negative"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer draws the sun disc for camera rays only when asked" * doctest::test_suite("no_opengl")) {
+    Context context;
+    PathTracer tracer(&context);
+    tracer.setScene({}); // nothing in view: the camera looks straight up at the sun
+    PathTracerCamera camera;
+    camera.position = make_vec3(0, 0, 0);
+    camera.lookat = make_vec3(0, 0, 1);
+    camera.up = make_vec3(0, 1, 0);
+    camera.vertical_fov_degrees = 10.f;
+    camera.resolution = make_uint2(33, 33);
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(1, 1, 1);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0, 0, 1);
+    lighting.sun_angular_diameter_degrees = 2.f;
+    lighting.sun_irradiance = make_vec3(1000, 1000, 1000);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 4;
+    std::vector<vec3> image;
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f)); // the sky only
+    lighting.sun_visible_to_camera = true;
+    tracer.renderRadiance(camera, lighting, settings, image);
+    const float disc_radiance = 1000.f / (3.14159265f * std::pow(std::sin(deg2rad(1.f)), 2.f));
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f + disc_radiance).epsilon(1e-3));
+}
+
+DOCTEST_TEST_CASE("PathTracer fades the environment below the horizon for camera rays only" * doctest::test_suite("no_opengl")) {
+    Context context;
+    PathTracer tracer(&context);
+    tracer.setScene({});
+    PathTracerCamera camera;
+    camera.position = make_vec3(0, 0, 0);
+    camera.up = make_vec3(0, 0, 1);
+    camera.vertical_fov_degrees = 10.f;
+    camera.resolution = make_uint2(33, 33);
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(1, 1, 1);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 16;
+    std::vector<vec3> image;
+
+    // Looking 11 degrees below the horizon: the environment itself, then faded by (1 + 2.5 z)^3
+    camera.lookat = make_vec3(1, 0, -0.2f);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
+    lighting.fade_below_horizon_for_camera = true;
+    tracer.renderRadiance(camera, lighting, settings, image);
+    const float z = -0.2f / std::sqrt(1.04f);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(std::pow(1.f + 2.5f * z, 3.f)).epsilon(0.02));
+    // Black more than about 24 degrees below the horizon, and unchanged above it
+    camera.lookat = make_vec3(1, 0, -0.6f);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == 0.f);
+    camera.lookat = make_vec3(1, 0, 0.3f);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
+
+    // With a map whose ground differs from the sky, the view below the horizon starts at the horizon's radiance (no seam) and blends into
+    // the ground's: 2 above the horizon and 0.5 below give f^3 (2 f + 0.5 (1 - f))
+    lighting.sky_map = PathTracerTests::hemisphereMap(512, 256, make_vec3(2, 2, 2), make_vec3(0.5f, 0.5f, 0.5f));
+    DOCTEST_CHECK(lighting.sky_map->horizonRadiance(make_vec3(1, 0, -0.5f)).x == doctest::Approx(2.f));
+    camera.lookat = make_vec3(1, 0, -0.2f);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    const float f = 1.f + 2.5f * z;
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(f * f * f * (2.f * f + 0.5f * (1.f - f))).epsilon(0.02));
+    camera.lookat = make_vec3(1, 0, -0.01f); // half a degree below the horizon: close to the horizon's radiance
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(2.f).epsilon(0.1));
+    lighting.sky_map = nullptr;
+
+    // The underside of a patch above the camera is lit by the environment below the horizon, which the fade must not change
+    const uint ceiling = context.addPatch(make_vec3(0, 0, 1), make_vec2(50, 50));
+    tracer.setScene({{ceiling, PathTracerTests::encodedAlbedo(0.5f), false}});
+    camera.lookat = make_vec3(0.01f, 0, 1);
+    lighting.fade_below_horizon_for_camera = false;
+    std::vector<vec3> without_fade, with_fade;
+    tracer.renderRadiance(camera, lighting, settings, without_fade);
+    lighting.fade_below_horizon_for_camera = true;
+    tracer.renderRadiance(camera, lighting, settings, with_fade);
+    DOCTEST_CHECK(without_fade[16 * 33 + 16].x == doctest::Approx(0.5f).epsilon(0.02));
+    bool identical = true;
+    for (size_t pixel = 0; pixel < with_fade.size(); pixel++) {
+        identical = identical && with_fade[pixel].x == without_fade[pixel].x && with_fade[pixel].y == without_fade[pixel].y && with_fade[pixel].z == without_fade[pixel].z;
+    }
+    DOCTEST_CHECK(identical);
+}
+
+namespace NishitaTests {
+
+    //! Sun direction at an elevation angle (degrees) and an azimuth from +x toward +y (degrees)
+    vec3 sunAt(float elevation_degrees, float azimuth_degrees = 0.f) {
+        const float elevation = deg2rad(elevation_degrees);
+        const float azimuth = deg2rad(azimuth_degrees);
+        return make_vec3(std::cos(elevation) * std::cos(azimuth), std::cos(elevation) * std::sin(azimuth), std::sin(elevation));
+    }
+
+    NishitaSkyParameters smallSky(float elevation_degrees) {
+        NishitaSkyParameters parameters;
+        parameters.sun_direction = sunAt(elevation_degrees);
+        parameters.map_width = 128;
+        return parameters;
+    }
+
+    //! Direction at an elevation angle and an azimuth (degrees)
+    vec3 viewAt(float elevation_degrees, float azimuth_degrees) {
+        return sunAt(elevation_degrees, azimuth_degrees);
+    }
+
+} // namespace NishitaTests
+
+DOCTEST_TEST_CASE("Nishita sky spectral data and color conversion" * doctest::test_suite("no_opengl")) {
+    // D65 white is Rec. 709 white
+    const vec3 white = nishita::xyzToLinearRec709(make_vec3(0.95047f, 1.f, 1.08883f));
+    DOCTEST_CHECK(white.x == doctest::Approx(1.f).epsilon(1e-3));
+    DOCTEST_CHECK(white.y == doctest::Approx(1.f).epsilon(1e-3));
+    DOCTEST_CHECK(white.z == doctest::Approx(1.f).epsilon(1e-3));
+
+    // The color matching fit: y peaks at about 1 near 555 nm, and the integrals of x, y and z over the visible are about 106.9 nm
+    // (the CIE 1931 tables give 106.87, 106.86 and 106.92 at 1 nm)
+    DOCTEST_CHECK(nishita::colorMatching(555.f).y == doctest::Approx(1.f).epsilon(0.01));
+    vec3 integral = make_vec3(0, 0, 0);
+    for (int i = 0; i < nishita::wavelength_count; i++) {
+        integral = integral + 20.f * nishita::colorMatching(nishita::wavelength(i));
+    }
+    DOCTEST_CHECK(integral.x == doctest::Approx(106.87f).epsilon(0.02));
+    DOCTEST_CHECK(integral.y == doctest::Approx(106.86f).epsilon(0.02));
+    DOCTEST_CHECK(integral.z == doctest::Approx(106.92f).epsilon(0.02));
+
+    // Rayleigh scattering of sea-level air: about lambda^-4.1, and a vertical optical depth at 550 nm close to Bodhaine et al. (1999),
+    // 0.0973 for a 101325 Pa column (the 8 km exponential atmosphere holds about 5% less air)
+    const float ratio = nishita::rayleighCoefficient(400.f) / nishita::rayleighCoefficient(700.f);
+    DOCTEST_CHECK(std::log(ratio) / std::log(700.f / 400.f) == doctest::Approx(4.08f).epsilon(0.01));
+    const float vertical_depth_550 = nishita::rayleighCoefficient(550.f) * nishita::opticalDepthToSpace(0.f, 1.f).x;
+    DOCTEST_CHECK(vertical_depth_550 == doctest::Approx(0.0973f).epsilon(0.07));
+
+    // Vertical optical depths of unit density: the scale heights, and the area of the 30 km-wide ozone triangle
+    const vec3 vertical = nishita::opticalDepthToSpace(0.f, 1.f);
+    DOCTEST_CHECK(vertical.x == doctest::Approx(8000.f * (1.f - std::exp(-60.f / 8.f))).epsilon(1e-3));
+    DOCTEST_CHECK(vertical.y == doctest::Approx(1200.f).epsilon(1e-3));
+    DOCTEST_CHECK(vertical.z == doctest::Approx(15000.f).epsilon(2e-3));
+    // From 2 km up, the air below is skipped
+    DOCTEST_CHECK(nishita::opticalDepthToSpace(2000.f, 1.f).x == doctest::Approx(8000.f * (std::exp(-2.f / 8.f) - std::exp(-60.f / 8.f))).epsilon(1e-3));
+    // A slant path near the zenith is longer by about 1 / cos(zenith), and a path into the ground is flagged
+    DOCTEST_CHECK(nishita::opticalDepthToSpace(0.f, 0.5f).x == doctest::Approx(2.f * vertical.x).epsilon(0.01));
+    DOCTEST_CHECK(nishita::opticalDepthToSpace(0.f, -0.1f).x < 0.f);
+    DOCTEST_CHECK(nishita::opticalDepthToSpace(10000.f, -0.01f).x > 0.f); // from 10 km the horizon is 3.2 degrees below level
+
+    // The table used for sunlight agrees with direct integration, also for sun rays that graze the horizon of the point they light (the
+    // table cells beside it lie below the horizon and must not darken it)
+    for (const float height: {0.f, 700.f, 5000.f, 23000.f}) {
+        const float horizon = -std::sqrt(std::max(0.f, 1.f - std::pow(6360e3f / (6360e3f + height), 2.f)));
+        for (const float above_horizon: {0.0005f, 0.003f, 0.02f, 0.2f, 0.7f}) {
+            const float cosine = horizon + above_horizon;
+            const vec3 direct = nishita::opticalDepthToSpace(height, cosine);
+            const vec3 tabulated = nishita::tabulatedOpticalDepthToSpace(height, cosine);
+            const float tolerance = (above_horizon < 0.01f) ? 0.1f : 0.01f; // the depth changes steeply right at the horizon
+            DOCTEST_CHECK_MESSAGE(tabulated.x == doctest::Approx(direct.x).epsilon(tolerance), "height " << height << " m, cosine " << cosine);
+            DOCTEST_CHECK_MESSAGE(tabulated.y == doctest::Approx(direct.y).epsilon(tolerance), "height " << height << " m, cosine " << cosine);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("Nishita sky looks like a clear sky" * doctest::test_suite("no_opengl")) {
+    using namespace NishitaTests;
+    const NishitaSky noon = computeNishitaSky(smallSky(60.f));
+    const PathTracerEnvironment &map = *noon.map;
+
+    // Blue overhead; a whiter and brighter sky near the horizon; brightest around the sun
+    const vec3 zenith = map.radiance(make_vec3(0, 0, 1));
+    DOCTEST_CHECK(zenith.z > 1.5f * zenith.x);
+    const vec3 horizon_away = map.radiance(viewAt(3.f, 180.f));
+    DOCTEST_CHECK(horizon_away.z / horizon_away.x < zenith.z / zenith.x);
+    DOCTEST_CHECK(horizon_away.y > zenith.y);
+    DOCTEST_CHECK(map.radiance(viewAt(55.f, 0.f)).y > 3.f * zenith.y);
+
+    // Symmetric about the vertical plane through the sun
+    const vec3 left = map.radiance(viewAt(30.f, 70.f));
+    const vec3 right = map.radiance(viewAt(30.f, -70.f));
+    DOCTEST_CHECK(left.y == doctest::Approx(right.y).epsilon(0.01));
+
+    // The sun is of the right brightness: about 1000-1100 W m^-2 at 60 degrees elevation, which is luminance near 100 klx, or 150 in
+    // the sky's photometric scale (Y / 683); the sky dome gives a horizontal irradiance of order 10-20% of the sun's
+    const float sun_y = 0.2126f * noon.sun_irradiance.x + 0.7152f * noon.sun_irradiance.y + 0.0722f * noon.sun_irradiance.z;
+    DOCTEST_CHECK(sun_y > 120.f);
+    DOCTEST_CHECK(sun_y < 180.f);
+    const float dome_y = 0.2126f * noon.sky_horizontal_irradiance.x + 0.7152f * noon.sky_horizontal_irradiance.y + 0.0722f * noon.sky_horizontal_irradiance.z;
+    DOCTEST_CHECK(dome_y > 0.05f * sun_y * std::sin(deg2rad(60.f)));
+    DOCTEST_CHECK(dome_y < 0.25f * sun_y * std::sin(deg2rad(60.f)));
+
+    // The low sun is dimmer and redder
+    const NishitaSky evening = computeNishitaSky(smallSky(3.f));
+    DOCTEST_CHECK(evening.sun_irradiance.y < 0.5f * noon.sun_irradiance.y);
+    DOCTEST_CHECK(evening.sun_irradiance.x / evening.sun_irradiance.z > 2.f * noon.sun_irradiance.x / noon.sun_irradiance.z);
+
+    // Below the horizon the map is the ground, lit by the sun and the dome
+    const vec3 ground = map.radiance(make_vec3(0, 0, -1));
+    const vec3 albedo = NishitaSkyParameters().ground_albedo;
+    const vec3 ground_irradiance = noon.sky_horizontal_irradiance + std::sin(deg2rad(60.f)) * noon.sun_irradiance;
+    DOCTEST_CHECK(ground.x == doctest::Approx(albedo.x * ground_irradiance.x / PI_F).epsilon(1e-4));
+    DOCTEST_CHECK(ground.y == doctest::Approx(albedo.y * ground_irradiance.y / PI_F).epsilon(1e-4));
+    DOCTEST_CHECK(ground.z == doctest::Approx(albedo.z * ground_irradiance.z / PI_F).epsilon(1e-4));
+
+    // A sun below the horizon gives no disc
+    const NishitaSky night = computeNishitaSky(smallSky(-5.f));
+    DOCTEST_CHECK(night.sun_irradiance.y == 0.f);
+}
+
+DOCTEST_TEST_CASE("Nishita sky parameters do what their names say" * doctest::test_suite("no_opengl")) {
+    using namespace NishitaTests;
+    const NishitaSky reference = computeNishitaSky(smallSky(30.f));
+    const vec3 zenith = reference.map->radiance(make_vec3(0, 0, 1));
+
+    // No atmosphere: no sky, and the sun at its extraterrestrial irradiance (luminance about 133 klx, 195 in Y / 683)
+    NishitaSkyParameters vacuum = smallSky(30.f);
+    vacuum.air_density = vacuum.dust_density = vacuum.ozone_density = 0.f;
+    const NishitaSky space = computeNishitaSky(vacuum);
+    DOCTEST_CHECK(space.map->radiance(make_vec3(0, 0, 1)).y == doctest::Approx(0.f));
+    DOCTEST_CHECK(space.sun_irradiance.y > reference.sun_irradiance.y);
+    const float space_sun_luminance = 0.2126f * space.sun_irradiance.x + 0.7152f * space.sun_irradiance.y + 0.0722f * space.sun_irradiance.z;
+    DOCTEST_CHECK(space_sun_luminance == doctest::Approx(195.f).epsilon(0.08));
+
+    // Strength scales sky and sun; sun intensity only the sun; no disc means no sun
+    NishitaSkyParameters parameters = smallSky(30.f);
+    parameters.strength = 2.f;
+    parameters.sun_intensity = 3.f;
+    const NishitaSky scaled = computeNishitaSky(parameters);
+    DOCTEST_CHECK(scaled.map->radiance(make_vec3(0, 0, 1)).z == doctest::Approx(2.f * zenith.z).epsilon(1e-5));
+    DOCTEST_CHECK(scaled.sun_irradiance.y == doctest::Approx(6.f * reference.sun_irradiance.y).epsilon(1e-5));
+    parameters = smallSky(30.f);
+    parameters.sun_disc = false;
+    DOCTEST_CHECK(computeNishitaSky(parameters).sun_irradiance.y == 0.f);
+
+    // Dust makes the sky whiter
+    parameters = smallSky(30.f);
+    parameters.dust_density = 8.f;
+    const vec3 hazy_zenith = computeNishitaSky(parameters).map->radiance(make_vec3(0, 0, 1));
+    DOCTEST_CHECK(hazy_zenith.z / hazy_zenith.x < zenith.z / zenith.x);
+
+    // Ozone keeps the twilight zenith blue: without it, the zenith with a low sun is less blue
+    parameters = smallSky(1.f);
+    const vec3 twilight_zenith = computeNishitaSky(parameters).map->radiance(make_vec3(0, 0, 1));
+    parameters.ozone_density = 0.f;
+    const vec3 twilight_zenith_no_ozone = computeNishitaSky(parameters).map->radiance(make_vec3(0, 0, 1));
+    DOCTEST_CHECK(twilight_zenith.z / twilight_zenith.x > 1.2f * twilight_zenith_no_ozone.z / twilight_zenith_no_ozone.x);
+
+    // From high altitude the sky is darker overhead
+    parameters = smallSky(30.f);
+    parameters.altitude = 20000.f;
+    DOCTEST_CHECK(computeNishitaSky(parameters).map->radiance(make_vec3(0, 0, 1)).y < 0.3f * zenith.y);
+
+    // The sky is computed for the sun where it is, not only at azimuth zero
+    parameters = smallSky(30.f);
+    parameters.sun_direction = sunAt(30.f, 120.f);
+    const NishitaSky turned = computeNishitaSky(parameters);
+    DOCTEST_CHECK(turned.map->radiance(viewAt(20.f, 120.f)).y == doctest::Approx(reference.map->radiance(viewAt(20.f, 0.f)).y).epsilon(0.02));
+}
+
+DOCTEST_TEST_CASE("Nishita sky rejects invalid parameters" * doctest::test_suite("no_opengl")) {
+    using namespace NishitaTests;
+    NishitaSkyParameters parameters = smallSky(30.f);
+    parameters.sun_direction = make_vec3(0, 0, 0);
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("sun direction"), std::runtime_error);
+    parameters = smallSky(30.f);
+    parameters.dust_density = -1.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("dust density"), std::runtime_error);
+    parameters = smallSky(30.f);
+    parameters.altitude = 60000.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("altitude"), std::runtime_error);
+    parameters = smallSky(30.f);
+    parameters.ground_albedo = make_vec3(0.2f, 1.5f, 0.2f);
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("ground albedo"), std::runtime_error);
+    parameters = smallSky(30.f);
+    parameters.sun_angular_diameter_degrees = 0.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("angular diameter"), std::runtime_error);
+    parameters = smallSky(30.f);
+    parameters.map_width = 7;
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("map width"), std::runtime_error);
 }

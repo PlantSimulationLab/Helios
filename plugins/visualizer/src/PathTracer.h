@@ -71,10 +71,70 @@ namespace helios {
         std::vector<float> depth;
     };
 
+    //! Environment light of the path tracer: radiance, sampling and sampling density by direction
+    /**
+     * The integrator uses only this interface, so that a uniform environment and a sky map are interchangeable.
+     *
+     * A map is equirectangular: row 0 is the zenith (+z) and the last row the nadir, rows evenly spaced in polar angle, and column c
+     * covers azimuths from 2 pi c / width to 2 pi (c+1) / width, the azimuth being measured from +x toward +y. Radiance is
+     * interpolated bilinearly between texel centres, except across the horizon when the number of rows is even: a direction above it
+     * uses only the rows above, and one below only the rows below, since a sky map changes abruptly there. Directions are sampled texel by texel in proportion to each texel's luminance
+     * times its solid angle (with a small floor so that no direction is impossible), and uniformly in solid angle within a texel.
+     */
+    class PathTracerEnvironment {
+    public:
+        //! An environment of the same radiance in every direction
+        explicit PathTracerEnvironment(const vec3 &uniform_radiance = make_vec3(0, 0, 0));
+
+        //! An environment given by an equirectangular map
+        /**
+         * \param[in] width Number of columns (azimuth), at least 2.
+         * \param[in] height Number of rows (polar angle), at least 2.
+         * \param[in] radiance Linear radiance of each texel as (r, g, b) in (x, y, z), row-major with row 0 at the zenith; width * height values, finite and not negative.
+         */
+        PathTracerEnvironment(uint width, uint height, std::vector<vec3> radiance);
+
+        //! Radiance arriving from a direction (unit vector pointing away from the scene)
+        [[nodiscard]] vec3 radiance(const vec3 &direction) const;
+
+        //! Sample a direction from two uniform random numbers in [0,1), returning it with its density per steradian
+        [[nodiscard]] vec3 sample(float u1, float u2, float &pdf) const;
+
+        //! Density per steradian with which \ref sample() produces a direction
+        [[nodiscard]] float pdf(const vec3 &direction) const;
+
+        //! Luminance of the irradiance the environment would give an unobstructed horizontal surface facing up, zero when it gives no light and is then not sampled
+        [[nodiscard]] float samplingWeight() const;
+
+        //! Radiance just above the horizon at the azimuth of a direction: for a map, its last row of texels wholly above the horizon, interpolated in azimuth
+        [[nodiscard]] vec3 horizonRadiance(const vec3 &direction) const;
+
+    private:
+        bool is_map = false;
+        vec3 uniform_radiance;
+        uint width = 0;
+        uint height = 0;
+        std::vector<vec3> texels;
+        //! Cumulative sampling probability of the rows (height + 1 values, from 0 to 1)
+        std::vector<float> row_cdf;
+        //! Cumulative sampling probability of the columns within each row (height * (width + 1) values, each row from 0 to 1)
+        std::vector<float> column_cdf;
+        //! Probability of sampling each texel, row-major
+        std::vector<float> texel_probability;
+        float horizontal_irradiance_luminance = 0.f;
+
+        //! Row and column of the texel containing a direction
+        void texelOf(const vec3 &direction, uint &row, uint &column) const;
+        //! Solid angle of a texel of a row
+        [[nodiscard]] float texelSolidAngle(uint row) const;
+    };
+
     //! Light reaching the scene: an environment (sky) surrounding it, and optionally the sun as a small disc
     struct PathTracerLighting {
-        //! Radiance of the environment, the same from every direction, as linear (r, g, b) in (x, y, z); not limited to [0,1]. Camera rays that leave the scene see it.
+        //! Radiance of the environment, the same from every direction, as linear (r, g, b) in (x, y, z); not limited to [0,1]. Camera rays that leave the scene see it. Not used when \ref sky_map is set.
         vec3 sky_radiance = make_vec3(0, 0, 0);
+        //! Environment map to use instead of \ref sky_radiance, or null
+        std::shared_ptr<const PathTracerEnvironment> sky_map;
         //! Whether the sun lights the scene
         bool sun_enabled = false;
         //! Direction toward the sun (need not be unit length)
@@ -83,6 +143,11 @@ namespace helios {
         float sun_angular_diameter_degrees = 0.545f;
         //! Irradiance from the sun on a surface facing it, as linear (r, g, b) in (x, y, z); the disc's radiance is this divided by pi sin^2 of its half-angle
         vec3 sun_irradiance = make_vec3(0, 0, 0);
+        //! Whether camera rays that leave the scene see the sun disc (as in a sky texture) or only the environment (as for a sun lamp)
+        bool sun_visible_to_camera = false;
+        //! Whether camera rays that leave the scene below the horizon see, instead of the environment itself, the radiance just above the horizon at their azimuth blended into the environment with weight f, all faded by f^3, where f = 1 + 2.5 z for
+        //! a direction of vertical component z (black below z = -0.4). The view then continues the horizon without a seam and darkens downward. Light reaching surfaces is not affected.
+        bool fade_below_horizon_for_camera = false;
     };
 
     //! How light paths are estimated at each surface they meet
@@ -105,32 +170,6 @@ namespace helios {
         uint seed = 0;
         //! How light is estimated at each surface
         PathTracerSampling sampling = PathTracerSampling::MULTIPLE_IMPORTANCE;
-    };
-
-    //! Environment light of the path tracer: radiance, sampling and sampling density by direction
-    /**
-     * The integrator uses only this interface, so that the uniform environment can be replaced by an importance-sampled sky map
-     * without changing it.
-     */
-    class PathTracerEnvironment {
-    public:
-        //! An environment of the same radiance in every direction
-        explicit PathTracerEnvironment(const vec3 &uniform_radiance = make_vec3(0, 0, 0));
-
-        //! Radiance arriving from a direction (unit vector pointing away from the scene)
-        [[nodiscard]] vec3 radiance(const vec3 &direction) const;
-
-        //! Sample a direction from two uniform random numbers in [0,1), returning it with its density per steradian
-        [[nodiscard]] vec3 sample(float u1, float u2, float &pdf) const;
-
-        //! Density per steradian with which \ref sample() produces a direction
-        [[nodiscard]] float pdf(const vec3 &direction) const;
-
-        //! Luminance of the irradiance the environment would give an unobstructed horizontal surface; zero when the environment gives no light, which is then not sampled
-        [[nodiscard]] float samplingWeight() const;
-
-    private:
-        vec3 uniform_radiance;
     };
 
     //! Ray tracer of the Context primitives the Visualizer draws, using the BVH of the collision detection plug-in on the CPU
@@ -181,7 +220,7 @@ namespace helios {
          * \param[in] lighting Environment and sun.
          * \param[in] settings Sample count, bounce limit, seed and sampling mode.
          * \param[out] radiance Linear radiance of each pixel as (r, g, b) in (x, y, z), not limited to [0,1], row-major with row 0 at the top.
-         * \note The sun disc is not drawn where the camera sees the sky directly; it lights the scene only.
+         * \note The sun disc is drawn where the camera sees the sky only if \ref PathTracerLighting::sun_visible_to_camera is set; otherwise it lights the scene only.
          */
         void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance);
 

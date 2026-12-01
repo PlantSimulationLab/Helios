@@ -34,7 +34,8 @@
 #   - Materials are Principled BSDF with roughness 0.5, IOR 1.5 and specular IOR level 0.5 (F0 = 0.04), the planned
 #     path-tracer defaults. Optional leaf translucency mixes in a Translucent BSDF (Principled "Transmission" is
 #     refraction, not thin diffuse transmission).
-#   - Sun direction comes from scene.json, already converted to the Nishita elevation/rotation convention.
+#   - Sun direction comes from scene.json, already converted to the Nishita elevation/rotation convention (the rotation is a
+#     compass azimuth, clockwise from +y), and so does whether the Nishita sky draws its sun disc.
 
 import argparse
 import json
@@ -259,7 +260,7 @@ def setup_world(scene, scene_description):
     nodes.clear()
     sky = nodes.new("ShaderNodeTexSky")
     sky.sky_type = "NISHITA"
-    sky.sun_disc = True
+    sky.sun_disc = scene_description["sun"].get("sun_disc", True)
     sky.sun_size = math.radians(SUN_ANGULAR_DIAMETER_DEGREES)
     sky.sun_intensity = 1.0
     sky.sun_elevation = scene_description["sun"]["blender_sun_elevation_radians"]
