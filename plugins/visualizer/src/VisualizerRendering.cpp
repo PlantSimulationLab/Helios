@@ -130,57 +130,7 @@ void Visualizer::printWindow(const char *outfile, const std::string &image_forma
         geometry_handler.deleteGeometry(background_rectangle_ID);
         background_rectangle_ID = 0;
 
-        // Update buffers to reflect the defragmentation
-        transferBufferData();
-
-        // Ensure GPU has finished processing before rendering
-        glFinish();
-
-        // Bind the appropriate framebuffer
-        if (headless && offscreenFramebufferID != 0) {
-            // Render into the multisampled framebuffer when one exists; it is blit-resolved into the
-            // single-sampled color texture before any readback.
-            glBindFramebuffer(GL_FRAMEBUFFER, offscreenMultisampleFramebufferID != 0 ? offscreenMultisampleFramebufferID : offscreenFramebufferID);
-            glViewport(0, 0, Wframebuffer, Hframebuffer);
-        } else {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(0, 0, Wframebuffer, Hframebuffer);
-            // In windowed mode, explicitly set draw buffer to back buffer
-            glDrawBuffer(GL_BACK);
-        }
-
-        // Clear with transparent background
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        // Set up shader and render
-        primaryShader.useShader();
-        updatePerspectiveTransformation();
-        primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
-        primaryShader.setViewMatrix(cameraViewMatrix);
-        primaryShader.setProjectionMatrix(cameraProjectionMatrix);
-        primaryShader.enableTextureMaps();
-        primaryShader.enableTextureMasks();
-        primaryShader.setLightingModel(primaryLightingModel);
-        primaryShader.setLightIntensity(lightintensity);
-        primaryShader.setColorBoost(colorboost);
-        primaryShader.setLinearPipeline(linear_pipeline_enabled);
-        primaryShader.setExposure(exposure);
-        primaryShader.setCameraPositionUniform(camera_eye_location);
-        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
-        primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-        primaryShader.setSmoothShading(smooth_shading_enabled);
-        primaryShader.setPhongMaterialTable(phong_material_table_size);
-        primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
-
-        render(false);
-
-        // After re-rendering, the content is in the BACK buffer (not swapped yet)
-        // Force read buffer to BACK for the screenshot
-        if (!headless) {
-            glReadBuffer(GL_BACK);
-        }
-        buffers_swapped_since_render = false;
+        renderOnTransparentBackground();
     }
 
     // Additional safety: ensure all OpenGL commands have completed
@@ -260,6 +210,60 @@ void Visualizer::printWindow(const char *outfile, const std::string &image_forma
     if (gizmo_was_visible) {
         navigation_gizmo_enabled = true;
     }
+}
+
+void Visualizer::renderOnTransparentBackground() {
+    // Update buffers to reflect any geometry deleted or hidden
+    transferBufferData();
+
+    // Ensure GPU has finished processing before rendering
+    glFinish();
+
+    // Bind the appropriate framebuffer
+    if (headless && offscreenFramebufferID != 0) {
+        // Render into the multisampled framebuffer when one exists; it is blit-resolved into the
+        // single-sampled color texture before any readback.
+        glBindFramebuffer(GL_FRAMEBUFFER, offscreenMultisampleFramebufferID != 0 ? offscreenMultisampleFramebufferID : offscreenFramebufferID);
+        glViewport(0, 0, Wframebuffer, Hframebuffer);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, Wframebuffer, Hframebuffer);
+        // In windowed mode, explicitly set draw buffer to back buffer
+        glDrawBuffer(GL_BACK);
+    }
+
+    // Clear with transparent background
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // Set up shader and render
+    primaryShader.useShader();
+    updatePerspectiveTransformation();
+    primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
+    primaryShader.setViewMatrix(cameraViewMatrix);
+    primaryShader.setProjectionMatrix(cameraProjectionMatrix);
+    primaryShader.enableTextureMaps();
+    primaryShader.enableTextureMasks();
+    primaryShader.setLightingModel(primaryLightingModel);
+    primaryShader.setLightIntensity(lightintensity);
+    primaryShader.setColorBoost(colorboost);
+    primaryShader.setLinearPipeline(linear_pipeline_enabled);
+    primaryShader.setExposure(exposure);
+    primaryShader.setCameraPositionUniform(camera_eye_location);
+    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+    primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
+    primaryShader.setSmoothShading(smooth_shading_enabled);
+    primaryShader.setPhongMaterialTable(phong_material_table_size);
+    primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+
+    render(false);
+
+    // After re-rendering, the content is in the BACK buffer (not swapped yet)
+    // Force read buffer to BACK for the screenshot
+    if (!headless) {
+        glReadBuffer(GL_BACK);
+    }
+    buffers_swapped_since_render = false;
 }
 
 helios::vec4 Visualizer::buildImageDisplayGeometry(const std::vector<unsigned char> &pixel_data, uint width_pixels, uint height_pixels) {
@@ -2405,6 +2409,61 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
     }
 }
 
+std::vector<RGBAcolor> Visualizer::renderOverlayLayer() {
+    makeContextCurrent("Visualizer::renderOverlayLayer");
+
+    // Hide everything but the overlays: the 3D scene, the sky, the background rectangle and the navigation gizmo (which printWindow() leaves out too)
+    const std::set<size_t> gizmo(navigation_gizmo_IDs.begin(), navigation_gizmo_IDs.end());
+    std::vector<size_t> hidden;
+    size_t overlay_count = 0;
+    for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
+        if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID)) {
+            continue;
+        }
+        const auto &index_map = geometry_handler.getIndexMap(geometry_ID);
+        const bool window_normalized = geometry_handler.getCoordinateFlagData_ptr(index_map.geometry_type)->at(index_map.coordinate_flag_index) == COORDINATES_WINDOW_NORMALIZED;
+        const bool background = geometry_ID == background_rectangle_ID || geometry_handler.isSkyGeometry(geometry_ID) || gizmo.count(geometry_ID) > 0;
+        if (window_normalized && !background) {
+            overlay_count++;
+            continue;
+        }
+        geometry_handler.setVisibility(geometry_ID, false);
+        hidden.push_back(geometry_ID);
+    }
+
+    std::vector<RGBAcolor> pixels;
+    if (overlay_count > 0) {
+        // Over a transparent background, color blends as usual but alpha accumulates as "over" does (1 - (1 - a1)(1 - a2)...), so the
+        // layer comes out with its color premultiplied by a correct alpha
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        renderOnTransparentBackground();
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glFinish();
+        if (headless && offscreenFramebufferID != 0) {
+            pixels = readOffscreenPixelsRGBA(true);
+        } else {
+            std::vector<unsigned char> data(size_t(Wframebuffer) * Hframebuffer * 4);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadBuffer(GL_BACK);
+            glReadPixels(0, 0, GLsizei(Wframebuffer), GLsizei(Hframebuffer), GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+            pixels.reserve(size_t(Wframebuffer) * Hframebuffer);
+            for (int row = int(Hframebuffer) - 1; row >= 0; row--) { // OpenGL rows run from the bottom
+                for (size_t column = 0; column < Wframebuffer; column++) {
+                    const size_t byte = (size_t(row) * Wframebuffer + column) * 4;
+                    pixels.push_back(make_RGBAcolor(data[byte] / 255.f, data[byte + 1] / 255.f, data[byte + 2] / 255.f, data[byte + 3] / 255.f));
+                }
+            }
+        }
+    }
+
+    for (const size_t geometry_ID: hidden) {
+        geometry_handler.setVisibility(geometry_ID, true);
+    }
+    transferBufferData();
+    rendered_frame_is_current = false; // the frame buffer now holds the overlays alone
+    return pixels;
+}
+
 void Visualizer::setPathTraceSkyUniform(const RGBcolor &color, float strength) {
     if (!(strength >= 0.f) || !std::isfinite(strength)) {
         helios_runtime_error("ERROR (Visualizer::setPathTraceSkyUniform): The sky strength is " + std::to_string(strength) + "; it must be finite and not negative.");
@@ -2470,6 +2529,18 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     if (!std::isfinite(settings.exposure_stops)) {
         helios_runtime_error("ERROR (Visualizer::renderPathTraced): The exposure must be finite.");
     }
+    if (settings.pixel_filter == PathTracePixelFilter::BLACKMAN_HARRIS && (!(settings.filter_width > 0.f) || !std::isfinite(settings.filter_width))) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The filter width is " + std::to_string(settings.filter_width) + " pixels; it must be positive and finite.");
+    }
+    if (!(settings.aperture_diameter >= 0.f) || !std::isfinite(settings.aperture_diameter)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The aperture diameter is " + std::to_string(settings.aperture_diameter) + "; it must be finite and not negative.");
+    }
+    if (!(settings.focus_distance >= 0.f) || !std::isfinite(settings.focus_distance)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The focus distance is " + std::to_string(settings.focus_distance) + "; it must be finite and not negative (0 focuses on the look-at point).");
+    }
+    if (settings.write_aovs && extension != ".exr") {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): write_aovs adds channels to an EXR image, but the output file '" + output_file + "' is not an .exr file.");
+    }
     if (context == nullptr) {
         helios_runtime_error("ERROR (Visualizer::renderPathTraced): No Context geometry has been given to the Visualizer. Call buildContextGeometry() first.");
     }
@@ -2483,6 +2554,13 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     std::vector<PathTracerPrimitive> primitives;
     size_t skipped_geometry_count = 0;
     preparePathTracerView(camera, primitives, skipped_geometry_count);
+    camera.aperture_diameter = settings.aperture_diameter;
+    if (settings.focus_distance > 0.f) {
+        camera.focus_distance = settings.focus_distance;
+    } else {
+        // The look-at point lies on the optical axis, so its distance is its depth along the view
+        camera.focus_distance = (camera.lookat - camera.position).magnitude();
+    }
 
     PathTracerLighting lighting;
     lighting.sun_direction = light_direction;
@@ -2504,6 +2582,8 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     render_settings.samples_per_pixel = settings.samples_per_pixel;
     render_settings.max_bounces = settings.max_bounces;
     render_settings.seed = settings.seed;
+    render_settings.pixel_filter = (settings.pixel_filter == PathTracePixelFilter::BOX) ? PathTracerPixelFilterType::BOX : PathTracerPixelFilterType::BLACKMAN_HARRIS;
+    render_settings.filter_width = settings.filter_width;
 
     if (message_flag) {
         std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel..." << std::flush;
@@ -2519,17 +2599,55 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     const uint height = camera.resolution.y;
     if (extension == ".exr") {
         std::vector<std::vector<float>> channels(3, std::vector<float>(radiance.size()));
+        std::vector<std::string> names = {"R", "G", "B"};
         for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
             channels[0][pixel] = radiance[pixel].x;
             channels[1][pixel] = radiance[pixel].y;
             channels[2][pixel] = radiance[pixel].z;
         }
-        writeEXR(output_file, width, height, channels, {"R", "G", "B"});
+        if (settings.write_aovs) {
+            // Of the surface seen through each pixel's centre (with a pinhole, so that they are sharp whatever the aperture)
+            PathTracerCamera pinhole = camera;
+            pinhole.aperture_diameter = 0.f;
+            PathTracerFirstHit first_hit;
+            tracer.renderFirstHit(pinhole, first_hit);
+            const size_t count = radiance.size();
+            std::vector<float> albedo_r(count), albedo_g(count), albedo_b(count), normal_x(count), normal_y(count), normal_z(count), primitive(count);
+            for (size_t pixel = 0; pixel < count; pixel++) {
+                albedo_r[pixel] = first_hit.albedo[pixel].r;
+                albedo_g[pixel] = first_hit.albedo[pixel].g;
+                albedo_b[pixel] = first_hit.albedo[pixel].b;
+                normal_x[pixel] = first_hit.normal[pixel].x;
+                normal_y[pixel] = first_hit.normal[pixel].y;
+                normal_z[pixel] = first_hit.normal[pixel].z;
+                primitive[pixel] = float(first_hit.pixel_UUIDs[pixel]); // exact for UUIDs below 2^24 - 1
+            }
+            for (auto &[name, values]: std::vector<std::pair<std::string, std::vector<float> *>>{
+                         {"albedo.R", &albedo_r}, {"albedo.G", &albedo_g}, {"albedo.B", &albedo_b}, {"N.X", &normal_x}, {"N.Y", &normal_y}, {"N.Z", &normal_z}, {"Z", &first_hit.depth}, {"primitive", &primitive}}) {
+                names.push_back(name);
+                channels.push_back(std::move(*values));
+            }
+        }
+        writeEXR(output_file, width, height, channels, names);
     } else {
-        const float scale = std::pow(2.f, settings.exposure_stops);
+        const PathTracerViewTransform transform = (settings.view_transform == PathTraceViewTransform::AGX) ? PathTracerViewTransform::AGX : PathTracerViewTransform::STANDARD;
         std::vector<RGBcolor> pixels(radiance.size());
         for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
-            pixels[pixel] = make_RGBcolor(linearToSrgb(scale * radiance[pixel].x), linearToSrgb(scale * radiance[pixel].y), linearToSrgb(scale * radiance[pixel].z));
+            const vec3 display = pathTracerDisplayColor(radiance[pixel], transform, settings.exposure_stops);
+            pixels[pixel] = make_RGBcolor(display.x, display.y, display.z);
+        }
+        if (settings.draw_overlays) {
+            // The overlays come premultiplied by their alpha, and are laid over the displayed image as the window lays them over the scene
+            const std::vector<RGBAcolor> overlay = renderOverlayLayer();
+            if (!overlay.empty()) {
+                if (overlay.size() != pixels.size()) {
+                    helios_runtime_error("ERROR (Visualizer::renderPathTraced): The overlay layer has " + std::to_string(overlay.size()) + " pixels but the image has " + std::to_string(pixels.size()) + ". This is a bug in the Visualizer.");
+                }
+                for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+                    const float transparency = 1.f - overlay[pixel].a;
+                    pixels[pixel] = make_RGBcolor(overlay[pixel].r + transparency * pixels[pixel].r, overlay[pixel].g + transparency * pixels[pixel].g, overlay[pixel].b + transparency * pixels[pixel].b);
+                }
+            }
         }
         if (extension == ".png") {
             std::vector<RGBAcolor> rgba(pixels.size());

@@ -108,7 +108,9 @@ whole image and within 0.07% in every cell.
 Without `--matte`, Helios renders use the path tracer's material defaults (a coat of roughness 0.5 and specular 0.5, the
 Principled BSDF's defaults); `blender_render.py --match-helios-pathtracer --principled` keeps the like-for-like settings
 with the Principled BSDF (single-scattering GGX). `--leaf-transmission T` sets `render_transmission` on the textured (leaf)
-materials, the counterpart of `blender_render.py --leaf-translucency T`, `--leaf-specular S` sets their `render_specular`,
+materials, the counterpart of `blender_render.py --leaf-translucency T` (plant leaves carry 0.4 by default, which
+`--leaf-transmission 0` removes), `--leaf-roughness R` sets their `render_roughness` (0.4 by default for plant leaves; 0.5
+matches the Principled BSDF of `blender_render.py`), `--leaf-specular S` sets their `render_specular`,
 and `--flat-albedo A` sets the albedo of the `flat_ground` patch (0 isolates the coat). Without `--match-helios-pathtracer`,
 or with `--principled` or `--leaf-translucency`, `blender_render.py --bounces N` gives the glossy and transmission bounces the
 same limit N, as the Helios path tracer counts every scattering event against one limit.
@@ -187,6 +189,30 @@ then agreed to within +1..3.5% at both sun elevations. The sun-only red ratio at
 Blender's limb darkening; at 8 degrees ozone absorption along the sun's long path (which Blender omits) takes about 14%
 from the Helios red and green, and the remaining blue excess comes from the spectral tables.
 `Visualizer::PathTraceNishitaSky::sun_intensity` = 0.8 brings the sunlight close to Blender's.
+
+## The AgX view transform
+
+The Visualizer's AgX view transform is our own approximation of Blender's, fitted to Blender's output rather than taken
+from Blender's lookup table, whose licence is unclear. `agx_fit/measure_agx.py` passes 42,401 linear Rec. 709 colors (a grey
+ramp over 24 stops and colored samples over the formation range) through Blender's color management with view AgX, look
+None and display sRGB, and records the 16-bit display values; it also measures the Standard view, which reproduces the
+clipped sRGB encoding to within 1.7e-5 and so confirms the method. `agx_fit/fit_agx.py` (numpy) tabulates the tone curve
+from the grey ramp, where both matrices of the model are the identity, fits the input and output 3 x 3 matrices (rows
+summing to 1, so grey stays grey) by Levenberg-Marquardt on the displayed values, and writes the constants pasted into
+`plugins/visualizer/src/PathTracerFilm.cpp`:
+
+```bash
+blender -b --factory-startup --python agx_fit/measure_agx.py -- agx_data
+python3 agx_fit/fit_agx.py agx_data
+```
+
+Fitted to Blender 4.0.2 on 2026-12-01: grey within 0.0006, colors with an RMS of 0.005 and a 99th percentile of 0.024
+(display values on a 0 to 1 scale), worst 0.088 for the most saturated. For comparison, three.js' AgX tone mapping (MIT)
+measured the same way gives 0.020 RMS on grey and 0.030 on colors.
+
+Helios renders use the 1-pixel box filter of `--match-helios-pathtracer` unless `--blackman-harris` asks for the
+Visualizer's (and Cycles') default filter, and PNG renders use the AgX view unless `--standard-view` is given; EXR renders,
+which the comparisons use, hold the radiance itself.
 
 ## Matching the two renderers
 

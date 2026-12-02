@@ -9093,6 +9093,7 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced lights the scene with the sun in 
     visualizer.setPathTraceSun(RGB::white, PI_F);
 
     Visualizer::PathTraceSettings settings;
+    settings.view_transform = Visualizer::PathTraceViewTransform::STANDARD; // the checks below are of the sRGB encoding of the radiance
     settings.samples_per_pixel = 16;
     settings.max_bounces = 0;
     const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_api");
@@ -9132,6 +9133,7 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced and its lighting reject invalid a
     Visualizer visualizer(64, 48, 0, false, true);
     visualizer.disableMessages();
     Visualizer::PathTraceSettings settings;
+    settings.view_transform = Visualizer::PathTraceViewTransform::STANDARD; // the checks below are of the sRGB encoding of the radiance
     settings.samples_per_pixel = 1;
     // No Context geometry yet
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced("render.png", settings), doctest::Contains("buildContextGeometry"), std::runtime_error);
@@ -9158,6 +9160,107 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced and its lighting reject invalid a
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced("render.png", settings), doctest::Contains("two suns"), std::runtime_error);
 }
 
+DOCTEST_TEST_CASE("Visualizer renderPathTraced film: AgX by default, AOV channels in EXR, and overlays composited") {
+    Context context;
+    const float albedo = 0.5f;
+    const float encoded = linearToSrgb(albedo);
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded));
+    context.setMaterialData(context.getPrimitiveMaterialLabel(ground), "render_specular", 0.f);
+
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(0, -0.01f, 8.f), make_vec3(0, 0, 0));
+    visualizer.setLightDirection(make_vec3(0, 0, 1));
+    visualizer.setPathTraceSkyUniform(RGB::black, 0.f);
+    visualizer.setPathTraceSun(RGB::white, 4.f * PI_F); // radiance 2 on the patch: a highlight that AgX rolls off and Standard clips
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_film");
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped = 0;
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    uint width = 0, height = 0;
+
+    Visualizer::PathTraceSettings settings;
+    settings.samples_per_pixel = 8;
+    settings.max_bounces = 0;
+    settings.draw_overlays = false;
+    // AgX by default
+    const std::string agx_file = (directory / "agx.png").string();
+    visualizer.renderPathTraced(agx_file, settings);
+    std::vector<RGBAcolor> agx_image;
+    readPNG(agx_file, width, height, agx_image);
+    const float expected_agx = pathTracerDisplayColor(make_vec3(2.f, 2.f, 2.f), PathTracerViewTransform::AGX, 0.f).x;
+    DOCTEST_CHECK(PathTracerTests::pixelRedAt(agx_image, camera, make_vec3(1.f, 1.f, 0.f)) == doctest::Approx(expected_agx).epsilon(0.01));
+    DOCTEST_CHECK(expected_agx < 0.95f);
+    settings.view_transform = Visualizer::PathTraceViewTransform::STANDARD;
+    const std::string standard_file = (directory / "standard.png").string();
+    visualizer.renderPathTraced(standard_file, settings);
+    std::vector<RGBAcolor> standard_image;
+    readPNG(standard_file, width, height, standard_image);
+    DOCTEST_CHECK(PathTracerTests::pixelRedAt(standard_image, camera, make_vec3(1.f, 1.f, 0.f)) == doctest::Approx(1.f)); // clipped
+
+    // AOVs in an EXR image
+    settings.write_aovs = true;
+    const std::string exr_file = (directory / "aovs.exr").string();
+    visualizer.renderPathTraced(exr_file, settings);
+    std::vector<std::vector<float>> channels;
+    std::vector<std::string> names;
+    readEXR(exr_file, width, height, channels, names);
+    DOCTEST_REQUIRE(width == camera.resolution.x);
+    auto channel = [&](const std::string &name) -> const std::vector<float> & {
+        const auto found = std::find(names.begin(), names.end(), name);
+        DOCTEST_REQUIRE_MESSAGE(found != names.end(), "missing channel " << name);
+        return channels[size_t(found - names.begin())];
+    };
+    const size_t centre = size_t(height / 2) * width + width / 2;
+    DOCTEST_CHECK(channel("R")[centre] == doctest::Approx(2.f).epsilon(0.01));
+    DOCTEST_CHECK(channel("albedo.G")[centre] == doctest::Approx(albedo).epsilon(0.01));
+    DOCTEST_CHECK(channel("N.Z")[centre] == doctest::Approx(1.f).epsilon(1e-4));
+    DOCTEST_CHECK(channel("Z")[centre] == doctest::Approx(8.f).epsilon(0.01));
+    DOCTEST_CHECK(channel("primitive")[centre] == doctest::Approx(float(ground + 1)));
+    // AOVs need an EXR image; invalid film settings
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced((directory / "aovs.png").string(), settings), doctest::Contains("write_aovs"), std::runtime_error);
+    settings.write_aovs = false;
+    settings.filter_width = 0.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced(agx_file, settings), doctest::Contains("filter width"), std::runtime_error);
+    settings.filter_width = 1.5f;
+    settings.aperture_diameter = -1.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced(agx_file, settings), doctest::Contains("aperture"), std::runtime_error);
+    settings.aperture_diameter = 0.f;
+
+    // Overlays: the watermark (shown by default) is laid over the top of the image, and nothing else changes
+    settings.view_transform = Visualizer::PathTraceViewTransform::AGX;
+    settings.draw_overlays = true;
+    const std::string overlay_file = (directory / "overlay.png").string();
+    visualizer.renderPathTraced(overlay_file, settings);
+    std::vector<RGBAcolor> overlay_image;
+    readPNG(overlay_file, width, height, overlay_image);
+    DOCTEST_REQUIRE(overlay_image.size() == agx_image.size());
+    size_t changed = 0, changed_outside_top = 0;
+    for (size_t pixel = 0; pixel < overlay_image.size(); pixel++) {
+        const bool differs = std::fabs(overlay_image[pixel].r - agx_image[pixel].r) > 1e-3f || std::fabs(overlay_image[pixel].b - agx_image[pixel].b) > 1e-3f;
+        if (differs) {
+            changed++;
+            if (pixel / width > height / 5) {
+                changed_outside_top++;
+            }
+        }
+    }
+    DOCTEST_CHECK(changed > 50);
+    DOCTEST_CHECK(changed_outside_top == 0);
+    // Without the watermark there is nothing to lay over, and the scene is drawn as before the overlay pass
+    visualizer.hideWatermark();
+    visualizer.renderPathTraced(overlay_file, settings);
+    readPNG(overlay_file, width, height, overlay_image);
+    size_t different = 0;
+    for (size_t pixel = 0; pixel < overlay_image.size(); pixel++) {
+        different += (std::fabs(overlay_image[pixel].r - agx_image[pixel].r) > 1e-3f) ? 1 : 0;
+    }
+    DOCTEST_CHECK(different == 0);
+    std::filesystem::remove_all(directory);
+}
+
 DOCTEST_TEST_CASE("Visualizer renderPathTraced takes surface materials from Context material data") {
     // A sheet lit only from below is seen from above only through the light it transmits, which its material data sets
     Context context;
@@ -9175,6 +9278,7 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced takes surface materials from Cont
     visualizer.setPathTraceSkyUniform(RGB::black, 0.f);
     visualizer.setPathTraceSun(RGB::white, PI_F);
     Visualizer::PathTraceSettings settings;
+    settings.view_transform = Visualizer::PathTraceViewTransform::STANDARD; // the checks below are of the sRGB encoding of the radiance
     settings.samples_per_pixel = 16;
     settings.max_bounces = 0;
     const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_material");
@@ -9220,6 +9324,7 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced with the physical sky lights a pl
     visualizer.setPathTraceSkyNishita();
 
     Visualizer::PathTraceSettings settings;
+    settings.view_transform = Visualizer::PathTraceViewTransform::STANDARD; // the checks below are of the sRGB encoding of the radiance
     settings.samples_per_pixel = 64;
     settings.max_bounces = 0;
     settings.exposure_stops = -5.f;
@@ -10060,4 +10165,154 @@ DOCTEST_TEST_CASE("PathTracer normal map tilts the shading normal as the Visuali
     DOCTEST_CHECK(render(false, false, 1.f, true) == doctest::Approx(expectedRadiance(up, tilted_toward_plus_y, sun_plus_y)).epsilon(0.01));
     DOCTEST_CHECK(render(true, false, 1.f, true) == doctest::Approx(expectedRadiance(up, tilted_toward_plus_y, sun_plus_y)).epsilon(0.01));
     std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer view transforms: Standard encodes and clips, AgX follows Blender's AgX view" * doctest::test_suite("no_opengl")) {
+    // Standard: exposure, clip, sRGB encoding
+    DOCTEST_CHECK(pathTracerDisplayColor(make_vec3(0.18f, 0.18f, 0.18f), PathTracerViewTransform::STANDARD, 0.f).y == doctest::Approx(linearToSrgb(0.18f)).epsilon(1e-5));
+    DOCTEST_CHECK(pathTracerDisplayColor(make_vec3(0.09f, 0.09f, 0.09f), PathTracerViewTransform::STANDARD, 1.f).y == doctest::Approx(linearToSrgb(0.18f)).epsilon(1e-5));
+    DOCTEST_CHECK(pathTracerDisplayColor(make_vec3(5.f, 0.f, 0.f), PathTracerViewTransform::STANDARD, 0.f).x == 1.f);
+    DOCTEST_CHECK(pathTracerDisplayColor(make_vec3(0.f, 0.f, 0.f), PathTracerViewTransform::STANDARD, 0.f).x == 0.f);
+
+    // AgX on grey, against Blender 4.0.2's AgX view (look None, display sRGB): middle grey stays at its sRGB value, highlights roll off
+    const std::vector<std::pair<float, float>> grey = {{0.18f * std::pow(2.f, -6.f), 0.01628f}, {0.18f * std::pow(2.f, -2.f), 0.21262f}, {0.18f, 0.46133f}, {0.18f * 4.f, 0.72424f}, {0.18f * 16.f, 0.88631f}, {0.18f * 64.f, 0.98244f}};
+    for (const std::pair<float, float> &sample: grey) {
+        const float value = sample.first;
+        const vec3 display = pathTracerDisplayColor(make_vec3(value, value, value), PathTracerViewTransform::AGX, 0.f);
+        DOCTEST_CHECK_MESSAGE(display.y == doctest::Approx(sample.second).epsilon(0.002), "grey " << value);
+        DOCTEST_CHECK(std::fabs(display.x - display.y) < 1e-5f); // grey stays grey
+        DOCTEST_CHECK(std::fabs(display.z - display.y) < 1e-5f);
+    }
+    // Monotone over grey, and within [0,1] for any input
+    float previous = -1.f;
+    for (int i = 0; i <= 200; i++) {
+        const float value = 0.18f * std::pow(2.f, -12.f + 20.f * float(i) / 200.f);
+        const float display = pathTracerDisplayColor(make_vec3(value, value, value), PathTracerViewTransform::AGX, 0.f).y;
+        DOCTEST_CHECK(display >= previous);
+        previous = display;
+    }
+    const vec3 extreme = pathTracerDisplayColor(make_vec3(1e6f, 0.f, 0.f), PathTracerViewTransform::AGX, 0.f);
+    DOCTEST_CHECK(extreme.x <= 1.f);
+    DOCTEST_CHECK(extreme.y >= 0.f);
+    DOCTEST_CHECK(extreme.z >= 0.f);
+    // Colors measured through Blender's AgX view (random samples of the fit's data; the most saturated are matched least well)
+    const std::vector<std::pair<vec3, vec3>> colors = {{make_vec3(0.00306133f, 0.00127845f, 3.46739e-05f), make_vec3(0.01556f, 0.00578f, 0.00000f)},
+                                                       {make_vec3(0.000553741f, 0.000217644f, 0.00185598f), make_vec3(0.00076f, 0.00018f, 0.00833f)},
+                                                       {make_vec3(0.0031215f, 0.289356f, 0.450326f), make_vec3(0.19933f, 0.56434f, 0.65809f)},
+                                                       {make_vec3(0.0152429f, 0.302017f, 0.495425f), make_vec3(0.25206f, 0.57340f, 0.67633f)},
+                                                       {make_vec3(2.62489f, 4.37378f, 144.239f), make_vec3(0.98120f, 0.99966f, 1.00000f)},
+                                                       {make_vec3(0.908248f, 10.1678f, 6.68845f), make_vec3(0.89226f, 0.97649f, 0.94948f)},
+                                                       {make_vec3(0.000533462f, 0.000322455f, 0.000285129f), make_vec3(0.00073f, 0.00017f, 0.00008f)}};
+    for (const std::pair<vec3, vec3> &sample: colors) {
+        const vec3 &linear = sample.first;
+        const vec3 &blender = sample.second;
+        const vec3 display = pathTracerDisplayColor(linear, PathTracerViewTransform::AGX, 0.f);
+        DOCTEST_CHECK_MESSAGE(std::fabs(display.x - blender.x) < 0.04f, linear.x << " " << linear.y << " " << linear.z);
+        DOCTEST_CHECK(std::fabs(display.y - blender.y) < 0.04f);
+        DOCTEST_CHECK(std::fabs(display.z - blender.z) < 0.04f);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer pixel filter samples offsets with the filter's distribution" * doctest::test_suite("no_opengl")) {
+    // Box: uniform over the pixel
+    const PathTracerPixelFilter box(PathTracerPixelFilterType::BOX, 1.5f);
+    DOCTEST_CHECK(box.sampleOffset(0.f) == doctest::Approx(-0.5f));
+    DOCTEST_CHECK(box.sampleOffset(0.75f) == doctest::Approx(0.25f));
+
+    // Blackman-Harris of half-width 1.5: offsets within the support, symmetric, and with the window's cumulative distribution
+    const float width = 1.5f;
+    const PathTracerPixelFilter filter(PathTracerPixelFilterType::BLACKMAN_HARRIS, width);
+    auto window = [width](double x) {
+        const double phase = 2.0 * 3.14159265358979323846 * (x / (2.0 * width) + 0.5);
+        return 0.35875 - 0.48829 * std::cos(phase) + 0.14128 * std::cos(2.0 * phase) - 0.01168 * std::cos(3.0 * phase);
+    };
+    auto windowCdf = [&](double x) {
+        double total = 0.0, below = 0.0;
+        const int steps = 20000;
+        for (int i = 0; i < steps; i++) {
+            const double t = -width + (i + 0.5) * 2.0 * width / steps;
+            total += window(t);
+            if (t < x) {
+                below += window(t);
+            }
+        }
+        return below / total;
+    };
+    const int count = 200000;
+    std::vector<float> offsets(count);
+    double mean = 0.0;
+    for (int i = 0; i < count; i++) {
+        offsets[i] = filter.sampleOffset((float(i) + 0.5f) / float(count));
+        DOCTEST_REQUIRE(std::fabs(offsets[i]) <= width + 1e-5f);
+        mean += offsets[i];
+    }
+    DOCTEST_CHECK(std::fabs(mean / count) < 1e-3);
+    for (const double x: {-1.0, -0.5, -0.2, 0.0, 0.3, 0.8}) {
+        const double fraction = double(std::count_if(offsets.begin(), offsets.end(), [x](float offset) { return offset < x; })) / count;
+        DOCTEST_CHECK_MESSAGE(fraction == doctest::Approx(windowCdf(x)).epsilon(0.002), "x " << x);
+    }
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracerPixelFilter(PathTracerPixelFilterType::BLACKMAN_HARRIS, 0.f), doctest::Contains("filter width"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer depth of field keeps the plane in focus sharp and blurs what lies off it" * doctest::test_suite("no_opengl")) {
+    // A sunlit patch covering x > 0 below the camera (the sky is black), seen from 5 m. The edge's width across the image is measured with
+    // a box filter: at most about one pixel when the patch is in focus, and the expected blur disc out of focus.
+    Context context;
+    const uint patch = context.addPatch(make_vec3(50, 0, 0), make_vec2(100, 100));
+    PathTracer tracer(&context);
+    tracer.setScene({{patch, PathTracerTests::encodedAlbedo(1.f), false}});
+    PathTracerLighting lighting;
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0, 0, 1);
+    lighting.sun_irradiance = make_vec3(PI_F, PI_F, PI_F); // radiance 1 on the patch
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 256;
+    settings.max_bounces = 0;
+    PathTracerCamera camera = PathTracerTests::overheadCamera(); // 64 x 48 pixels, 90 degrees, 5 m up
+    auto edgeWidth = [&](const PathTracerCamera &render_camera) {
+        std::vector<vec3> image;
+        tracer.renderRadiance(render_camera, lighting, settings, image);
+        // Mean profile over the middle rows; width between 5% and 95% of the step
+        std::vector<double> profile(64, 0.0);
+        for (uint row = 16; row < 32; row++) {
+            for (uint column = 0; column < 64; column++) {
+                profile[column] += image[row * 64 + column].x / 16.0;
+            }
+        }
+        auto crossing = [&](double level) {
+            for (uint column = 0; column + 1 < 64; column++) {
+                if (profile[column] < level && profile[column + 1] >= level) {
+                    return column + 0.5 + (level - profile[column]) / (profile[column + 1] - profile[column]);
+                }
+            }
+            return -1.0;
+        };
+        return crossing(0.95) - crossing(0.05);
+    };
+    const double pinhole_width = edgeWidth(camera);
+    camera.aperture_diameter = 2.f;
+    camera.focus_distance = 5.f;
+    const double focused_width = edgeWidth(camera);
+    camera.focus_distance = 2.5f;
+    const double blurred_width = edgeWidth(camera);
+    // Blur disc on the image: a point at depth 5 seen through an aperture A focused at 2.5 spreads over an angle A |1/2.5 - 1/5|, and a
+    // pixel spans 2 tan(45 degrees) / 48 radians at the image centre
+    const double disc_pixels = 2.0 * (1.0 / 2.5 - 1.0 / 5.0) / (2.0 / 48.0);
+    DOCTEST_CHECK(pinhole_width < 1.2);
+    DOCTEST_CHECK(focused_width < 1.2);
+    // A disc blur moves an edge from 5% to 95% of its height over 0.805 of the disc's diameter
+    DOCTEST_CHECK_MESSAGE(blurred_width == doctest::Approx(0.805 * disc_pixels).epsilon(0.15), "blurred " << blurred_width << " px, disc " << disc_pixels << " px");
+
+    // Invalid lens settings
+    camera.focus_distance = 0.f;
+    std::vector<vec3> image;
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderRadiance(camera, lighting, settings, image), doctest::Contains("focus distance"), std::runtime_error);
+    camera.aperture_diameter = -1.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderRadiance(camera, lighting, settings, image), doctest::Contains("aperture"), std::runtime_error);
+
+    // The first-hit normal faces the camera
+    PathTracerFirstHit first_hit;
+    tracer.renderFirstHit(PathTracerTests::overheadCamera(), first_hit);
+    DOCTEST_CHECK(first_hit.normal[24 * 64 + 48].z == doctest::Approx(1.f));
+    DOCTEST_CHECK(first_hit.normal[24 * 64 + 10].z == 0.f); // the black sky beyond the patch's edge
 }

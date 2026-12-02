@@ -2913,6 +2913,71 @@ void helios::writeEXR(const std::string &filename, uint width, uint height, cons
     }
 }
 
+void helios::readEXR(const std::string &filename, uint &width, uint &height, std::vector<std::vector<float>> &channel_data, std::vector<std::string> &channel_names) {
+    if (filename.empty()) {
+        helios_runtime_error("ERROR (readEXR): The file name is empty.");
+    }
+    const std::string path = resolveFilePath(filename).string();
+
+    auto fail = [&](const std::string &what, const char *err) {
+        std::string message = "ERROR (readEXR): " + what + " '" + path + "'";
+        if (err != nullptr) {
+            message += ": " + std::string(err);
+            FreeEXRErrorMessage(err);
+        }
+        helios_runtime_error(message);
+    };
+
+    EXRVersion version;
+    if (ParseEXRVersionFromFile(&version, path.c_str()) != TINYEXR_SUCCESS) {
+        fail("Could not read the EXR version of", nullptr);
+    }
+    if (version.multipart || version.non_image) {
+        fail("Multipart and deep EXR files are not supported:", nullptr);
+    }
+    EXRHeader header;
+    InitEXRHeader(&header);
+    const char *err = nullptr;
+    if (ParseEXRHeaderFromFile(&header, &version, path.c_str(), &err) != TINYEXR_SUCCESS) {
+        fail("Could not read the EXR header of", err);
+    }
+    for (int c = 0; c < header.num_channels; c++) {
+        header.requested_pixel_types[c] = TINYEXR_PIXELTYPE_FLOAT; // half and float channels are converted to float
+    }
+    EXRImage image;
+    InitEXRImage(&image);
+    if (LoadEXRImageFromFile(&image, &header, path.c_str(), &err) != TINYEXR_SUCCESS) {
+        FreeEXRHeader(&header);
+        fail("Could not read the pixels of", err);
+    }
+    if (image.tiles != nullptr || image.images == nullptr) {
+        FreeEXRImage(&image);
+        FreeEXRHeader(&header);
+        fail("Tiled EXR files are not supported:", nullptr);
+    }
+
+    width = scast<uint>(image.width);
+    height = scast<uint>(image.height);
+    const size_t pixel_count = size_t(width) * size_t(height);
+    channel_names.resize(header.num_channels);
+    channel_data.assign(header.num_channels, std::vector<float>());
+    for (int c = 0; c < header.num_channels; c++) {
+        channel_names[c] = header.channels[c].name;
+        if (header.pixel_types[c] == TINYEXR_PIXELTYPE_UINT) {
+            const unsigned int *values = reinterpret_cast<const unsigned int *>(image.images[c]);
+            channel_data[c].resize(pixel_count);
+            for (size_t i = 0; i < pixel_count; i++) {
+                channel_data[c][i] = float(values[i]);
+            }
+        } else {
+            const float *values = reinterpret_cast<const float *>(image.images[c]);
+            channel_data[c].assign(values, values + pixel_count);
+        }
+    }
+    FreeEXRImage(&image);
+    FreeEXRHeader(&header);
+}
+
 helios::vec3 helios::spline_interp3(float u, const vec3 &x_start, const vec3 &tan_start, const vec3 &x_end, const vec3 &tan_end) {
     // Perform interpolation between two 3D points using Cubic Hermite Spline
 

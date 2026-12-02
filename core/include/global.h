@@ -1156,6 +1156,17 @@ namespace helios {
      */
     void writeEXR(const std::string &filename, uint width, uint height, const std::vector<std::vector<float>> &channel_data, const std::vector<std::string> &channel_names);
 
+    //! Read the channels of a single-part, scanline EXR image
+    /**
+     * \param[in] filename Name of the EXR image file, resolved as other input files are
+     * \param[out] width Image width in pixels
+     * \param[out] height Image height in pixels
+     * \param[out] channel_data Float values of each channel at each pixel (index at channel_data[c][row*width+column], row 0 at the top), half and unsigned integer channels converted to float
+     * \param[out] channel_names Name of each channel, in the order stored in the file (alphabetical for a file written by writeEXR())
+     * \note Raises an error if the file cannot be read, or is multipart, deep or tiled.
+     */
+    void readEXR(const std::string &filename, uint &width, uint &height, std::vector<std::vector<float>> &channel_data, std::vector<std::string> &channel_names);
+
     //! Template function to flatten a 2D vector into a 1D vector
     /**
      * \ingroup functions

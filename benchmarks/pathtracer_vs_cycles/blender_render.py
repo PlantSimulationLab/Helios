@@ -14,6 +14,7 @@
 #                           1 px, transparent film) and compare it with a coverage image written by
 #                           pathtracer_vs_cycles --coverage. Confirms that camera, export and alpha threshold agree.
 #   --world-strength L      Light the scene with a uniform white world of radiance L instead of the Nishita sky.
+#   --nishita-strength S    Strength of the Nishita sky (default 1), which scales the sky and its sun together.
 #   --sun-irradiance E      Add a sun lamp of strength (irradiance) E W/m^2 in the scene's sun direction (with --world-strength).
 #   --sun-diameter D        Angular diameter of that sun lamp in degrees (default 0.545).
 #   --bounces N             Bounce limits N (total, diffuse, and glossy and transmission unless all materials are Diffuse BSDFs) instead of the defaults below.
@@ -81,6 +82,7 @@ def parse_arguments():
     parser.add_argument("--exposure", type=float, default=-4.0)
     parser.add_argument("--coverage-check", default="")
     parser.add_argument("--world-strength", type=float, default=None)
+    parser.add_argument("--nishita-strength", type=float, default=1.0)
     parser.add_argument("--sun-irradiance", type=float, default=0.0)
     parser.add_argument("--sun-diameter", type=float, default=SUN_ANGULAR_DIAMETER_DEGREES)
     parser.add_argument("--bounces", type=int, default=None)
@@ -259,7 +261,7 @@ def setup_uniform_lighting(scene, scene_description, world_strength, sun_irradia
         sun.rotation_euler = (-toward_sun).to_track_quat("-Z", "Y").to_euler()
 
 
-def setup_world(scene, scene_description):
+def setup_world(scene, scene_description, strength):
     world = bpy.data.worlds.new("HeliosNishita")
     world.use_nodes = True
     nodes = world.node_tree.nodes
@@ -277,7 +279,7 @@ def setup_world(scene, scene_description):
     sky.dust_density = 1.0
     sky.ozone_density = 1.0
     background = nodes.new("ShaderNodeBackground")
-    background.inputs["Strength"].default_value = 1.0
+    background.inputs["Strength"].default_value = strength
     output = nodes.new("ShaderNodeOutputWorld")
     links.new(sky.outputs["Color"], background.inputs["Color"])
     links.new(background.outputs["Background"], output.inputs["Surface"])
@@ -417,7 +419,7 @@ def main():
     if arguments.world_strength is not None:
         setup_uniform_lighting(scene, scene_description, arguments.world_strength, arguments.sun_irradiance, arguments.sun_diameter)
     else:
-        setup_world(scene, scene_description)
+        setup_world(scene, scene_description, arguments.nishita_strength)
     setup_cycles(scene, arguments)
 
     if arguments.coverage_check:

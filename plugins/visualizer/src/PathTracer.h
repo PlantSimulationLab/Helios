@@ -20,6 +20,7 @@
 #define HELIOS_VISUALIZER_PATHTRACER_H
 
 #include "Context.h"
+#include "PathTracerFilm.h"
 #include "PathTracerMaterial.h"
 
 class CollisionDetection;
@@ -47,6 +48,10 @@ namespace helios {
         bool principal_point_set = false;
         //! Where the optical axis meets the image, in pixels: x is the column measured from the left edge and y the row measured from the top edge (so (width/2, height/2) is the centre)
         vec2 principal_point = make_vec2(0, 0);
+        //! Diameter of the lens aperture, in the units of the scene; 0 (the default) is a pinhole, with everything in focus
+        float aperture_diameter = 0.f;
+        //! Distance along the viewing direction to the plane in focus, in the units of the scene (used when \ref aperture_diameter is positive)
+        float focus_distance = 1.f;
     };
 
     //! How one Context primitive appears, as the Visualizer draws it
@@ -74,6 +79,8 @@ namespace helios {
         std::vector<uint> pixel_UUIDs;
         //! Distance from the camera to the surface seen in each pixel, measured along the viewing direction (the convention of Visualizer::getDepthImage()), or -1 where none is seen
         std::vector<float> depth;
+        //! Unit shading normal (with the normal map, if any) of the surface seen in each pixel, on the side facing the camera; zero where none is seen
+        std::vector<vec3> normal;
     };
 
     //! Environment light of the path tracer: radiance, sampling and sampling density by direction
@@ -175,6 +182,10 @@ namespace helios {
         uint seed = 0;
         //! How light is estimated at each surface
         PathTracerSampling sampling = PathTracerSampling::MULTIPLE_IMPORTANCE;
+        //! Distribution of the samples over and around each pixel (uniform over the pixel by default)
+        PathTracerPixelFilterType pixel_filter = PathTracerPixelFilterType::BOX;
+        //! Half-width in pixels of the Blackman-Harris filter's support
+        float filter_width = 1.5f;
     };
 
     //! Ray tracer of the Context primitives the Visualizer draws, using the BVH of the collision detection plug-in on the CPU

@@ -2,6 +2,9 @@
 
 # [1.3.100] YYYY-XX-XX
 
+## Core
+- Added `helios::readEXR()`, which reads the channels of a single-part scanline EXR image, as `writeEXR()` writes them.
+
 ## Collision Detection
 - Fixed ray casting (`CollisionDetection::castRay()`, `castRays()`, `castRaysSoA()` and the other ray queries, on the CPU and the GPU) treating a voxel rotated about z as its axis-aligned bounding box. Rays through the empty corners of that box hit the voxel, and hits on its slanted faces were reported at the wrong distance with an axis-aligned normal. Unrotated voxels are not affected.
 
@@ -39,6 +42,7 @@
 - Added path-traced rendering of the current view, `Visualizer::renderPathTraced()`, which writes a PNG, JPEG or linear EXR image of the same camera, Context primitives, colors and textures as the OpenGL view, lit by a uniform sky (`setPathTraceSkyUniform()`) and optionally a sun disc in the light direction (`setPathTraceSun()`, `disablePathTraceSun()`), with light reflected and transmitted between surfaces. It runs on the CPU, is deterministic for a given seed, and skips geometry added directly to the Visualizer with a warning.
 - Added a physical sky for path-traced rendering, `Visualizer::setPathTraceSkyNishita()`: single scattering by air molecules and aerosols with ozone absorption (after Nishita et al., 1993), computed for the sun in the light direction, with its own sun disc and a ground of adjustable color below the horizon that lights surfaces from below. Its settings (`Visualizer::PathTraceNishitaSky`) have the meanings of those of Blender's Nishita sky texture and its radiance the same scale; the documentation lists how the two differ.
 - Path-traced surfaces have materials: a glossy dielectric coat (GGX) over a diffuse layer that can also transmit light through the sheet, set per material with the Context material data `render_roughness`, `render_specular`, `render_transmission` and `render_transmission_color`, and shaded with the materials' normal and bump maps. The defaults (roughness 0.5, specular 0.5, no transmission) are those of Blender's Principled BSDF; `render_specular` 0 gives a matte surface.
+- Path-traced PNG and JPEG images pass through a view transform, `Visualizer::PathTraceSettings::view_transform`: by default AgX, an approximation of Blender's default AgX view fitted to it (highlights roll off instead of clipping), or Standard (clip and sRGB-encode, best for colormaps). They also show the Visualizer's overlays (colorbar, text, watermark), drawn by OpenGL and composited in (`draw_overlays`). Pixels are filtered with a Blackman-Harris filter of half-width 1.5 by default (`pixel_filter`, `filter_width`), a lens aperture gives depth of field (`aperture_diameter`, `focus_distance`), and EXR images can carry albedo, normal, depth and primitive channels (`write_aovs`).
 - The Visualizer plug-in now depends on the collision detection plug-in, which traces the rays of path-traced rendering. A project that uses the Visualizer builds collision detection automatically when it does not list it, and with the CUDA toolkit installed that build includes collision detection's CUDA code.
 
 ## Utilities

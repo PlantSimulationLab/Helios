@@ -32,19 +32,24 @@
 // ground, whose radiance under that lighting is known exactly: 0.5 (E cos(theta) / pi + L_sky). --flat-albedo A sets its albedo (0 leaves
 // only the specular coat of the default material).
 //
+// Renders use the 1-pixel box filter of blender_render.py --match-helios-pathtracer unless --blackman-harris asks for the Visualizer's
+// default (Cycles' default) filter, and PNG/JPEG renders use the AgX view transform unless --standard-view is given.
+//
 // --nishita lights the render with the Visualizer's physical sky (setPathTraceSkyNishita() with default settings: a clear day at sea
 // level), the counterpart of blender_render.py without --world-strength, instead of the uniform sky and sun. The sky_view scene looks
 // at the sky with nothing in view (one patch far below the camera, out of sight), toward the horizon below a sun at 20 degrees, so a
 // render compares the sky itself. --no-sun-disc leaves the sun disc out of the physical sky (dome light only), and --sun-elevation D
 // moves the sun to D degrees above the horizon at the same azimuth (default 50, and 20 for sky_view); blender_render.py reads both from
 // the exported scene.json. --sun-intensity I multiplies the Helios sun disc only (0.8 brings its light close to Blender's, which darkens
-// the limb of the disc). --ground-color R G B (sRGB) sets the physical sky's ground below the horizon, and --no-ground-fade shows
+// the limb of the disc), and --nishita-strength S the whole sky, sun included (blender_render.py --nishita-strength S sets the
+// same on Blender's sky). --ground-color R G B (sRGB) sets the physical sky's ground below the horizon, and --no-ground-fade shows
 // that ground to the camera instead of fading it toward black.
 //
 // Materials: Helios renders use the path tracer's material data defaults (a Principled-like coat, roughness 0.5, specular 0.5).
 // --matte sets render_specular to 0 on every material (Lambertian surfaces, for comparison with blender_render.py
 // --match-helios-pathtracer), and --leaf-transmission T sets render_transmission to T on every textured material (the leaves; compare
-// with blender_render.py --leaf-translucency T). --leaf-specular S sets render_specular to S on the textured materials (Blender's
+// with blender_render.py --leaf-translucency T; plant leaves carry 0.4 by default, which --leaf-transmission 0 removes), and
+// --leaf-roughness R sets their render_roughness (0.4 by default for plant leaves; 0.5 matches blender_render.py's Principled BSDF). --leaf-specular S sets render_specular to S on the textured materials (Blender's
 // translucency mix weakens the leaves' coat to (1 - T) of its strength, so S = 0.5 (1 - T) approximates it).
 
 #include "CollisionDetection.h"
@@ -86,11 +91,15 @@ namespace {
         float exposure = 0.f; //!< Exposure in stops for a PNG or JPEG render
         bool nishita = false; //!< Light the render with the physical sky instead of the uniform sky and sun
         bool matte = false; //!< Lambertian surfaces (render_specular 0) instead of the material data defaults
-        float leaf_transmission = 0.f; //!< render_transmission of textured materials
+        bool blackman_harris = false; //!< Blackman-Harris pixel filter of width 1.5 (Cycles' default) instead of the 1-pixel box filter of blender_render.py --match-helios-pathtracer
+        bool standard_view = false; //!< Standard view transform for PNG/JPEG renders instead of AgX
+        float leaf_transmission = -1.f; //!< render_transmission of textured materials (--leaf-transmission); not set when negative
+        float leaf_roughness = -1.f; //!< render_roughness of textured materials (--leaf-roughness); not set when negative
         float leaf_specular = -1.f; //!< render_specular of textured materials (--leaf-specular); not set when negative
         float flat_albedo = 0.5f; //!< Linear albedo of the flat_ground patch (--flat-albedo)
         bool nishita_sun_disc = true; //!< false (--no-sun-disc) leaves the sun disc out of the physical sky
         float nishita_sun_intensity = 1.f; //!< Multiplier of the physical sky's sun disc (--sun-intensity)
+        float nishita_strength = 1.f; //!< Multiplier of the whole physical sky, sun included (--nishita-strength)
         float sun_elevation_degrees = -1000.f; //!< Sun elevation override (--sun-elevation); the view's default when below -90
         bool ground_color_set = false; //!< Whether --ground-color was given
         RGBcolor ground_color; //!< Color of the physical sky's ground (--ground-color)
@@ -100,7 +109,7 @@ namespace {
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--matte] [--leaf-transmission T] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -152,8 +161,17 @@ namespace {
                 if (!(options.flat_albedo >= 0.f && options.flat_albedo <= 1.f)) {
                     usageError("--flat-albedo must lie between 0 and 1.");
                 }
+            } else if (argument == "--blackman-harris") {
+                options.blackman_harris = true;
+            } else if (argument == "--standard-view") {
+                options.standard_view = true;
             } else if (argument == "--matte") {
                 options.matte = true;
+            } else if (argument == "--leaf-roughness") {
+                options.leaf_roughness = std::stof(nextValue());
+                if (!(options.leaf_roughness >= 0.f && options.leaf_roughness <= 1.f)) {
+                    usageError("--leaf-roughness must lie between 0 and 1.");
+                }
             } else if (argument == "--leaf-specular") {
                 options.leaf_specular = std::stof(nextValue());
                 if (!(options.leaf_specular >= 0.f && options.leaf_specular <= 1.f)) {
@@ -172,6 +190,11 @@ namespace {
                 options.ground_color_set = true;
             } else if (argument == "--no-ground-fade") {
                 options.ground_fade = false;
+            } else if (argument == "--nishita-strength") {
+                options.nishita_strength = std::stof(nextValue());
+                if (!(options.nishita_strength >= 0.f)) {
+                    usageError("--nishita-strength must not be negative.");
+                }
             } else if (argument == "--sun-intensity") {
                 options.nishita_sun_intensity = std::stof(nextValue());
                 if (!(options.nishita_sun_intensity >= 0.f)) {
@@ -522,8 +545,11 @@ namespace {
             if (options.matte) {
                 context.setMaterialData(label, "render_specular", 0.f);
             }
-            if (options.leaf_transmission > 0.f && textured_materials.count(label) > 0) {
+            if (options.leaf_transmission >= 0.f && textured_materials.count(label) > 0) {
                 context.setMaterialData(label, "render_transmission", options.leaf_transmission);
+            }
+            if (options.leaf_roughness >= 0.f && textured_materials.count(label) > 0) {
+                context.setMaterialData(label, "render_roughness", options.leaf_roughness);
             }
             if (options.leaf_specular >= 0.f && textured_materials.count(label) > 0) {
                 context.setMaterialData(label, "render_specular", options.leaf_specular);
@@ -544,6 +570,7 @@ namespace {
             Visualizer::PathTraceNishitaSky sky;
             sky.sun_disc = options.nishita_sun_disc;
             sky.sun_intensity = options.nishita_sun_intensity;
+            sky.strength = options.nishita_strength;
             sky.fade_ground_in_view = options.ground_fade;
             if (options.ground_color_set) {
                 sky.ground_color = options.ground_color;
@@ -556,6 +583,8 @@ namespace {
             }
         }
         Visualizer::PathTraceSettings settings;
+        settings.pixel_filter = options.blackman_harris ? Visualizer::PathTracePixelFilter::BLACKMAN_HARRIS : Visualizer::PathTracePixelFilter::BOX;
+        settings.view_transform = options.standard_view ? Visualizer::PathTraceViewTransform::STANDARD : Visualizer::PathTraceViewTransform::AGX;
         settings.max_bounces = options.bounces;
         settings.exposure_stops = options.exposure;
         settings.samples_per_pixel = 1;

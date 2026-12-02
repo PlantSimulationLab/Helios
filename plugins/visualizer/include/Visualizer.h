@@ -1458,16 +1458,49 @@ public:
      */
     void printWindow(const char *outfile, const std::string &image_format = "jpeg");
 
+    //! How a path-traced PNG or JPEG image turns radiance into displayed colors
+    enum class PathTraceViewTransform {
+        //! Exposure, then clip to 1 and sRGB-encode. Colors below 1 are reproduced exactly, which suits colormaps; brighter ones clip.
+        STANDARD,
+        //! A close approximation of Blender's default "AgX" view: highlights roll off toward white over about 6.5 stops above middle grey, and very bright saturated colors desaturate, so skies and sunlit surfaces do not clip
+        AGX
+    };
+
+    //! How the samples of a path-traced pixel are spread over the image
+    enum class PathTracePixelFilter {
+        //! Uniformly over the pixel
+        BOX,
+        //! Over the pixel and its neighbours with Blackman-Harris weights, as Cycles' default filter: a little softer and free of the jagged edges a box filter can leave
+        BLACKMAN_HARRIS
+    };
+
     //! Settings of a path-traced render, for renderPathTraced
     struct PathTraceSettings {
         //! Number of light paths traced through each pixel. More samples give less noise; the noise falls as one over the square root of the number.
         uint samples_per_pixel = 64;
-        //! Number of times a light path may reflect after the first surface it meets. 0 gives direct lighting only.
+        //! Number of times a light path may be reflected or transmitted after the first surface it meets. 0 gives direct lighting only.
         uint max_bounces = 8;
-        //! Exposure in stops applied to the radiance before it is encoded in a PNG or JPEG image, each stop doubling the brightness. It is not applied to an EXR image. The OpenGL exposure set by setExposure, a linear multiplier, does not affect path-traced images.
+        //! Exposure in stops applied to the radiance before the view transform of a PNG or JPEG image, each stop doubling the brightness. It is not applied to an EXR image. The OpenGL exposure set by setExposure, a linear multiplier, does not affect
+        //! path-traced images.
         float exposure_stops = 0.f;
         //! Seed of the random numbers. The same scene, view, lighting and settings give the same image.
         uint seed = 0;
+        //! View transform of a PNG or JPEG image (an EXR image holds the radiance itself)
+        PathTraceViewTransform view_transform = PathTraceViewTransform::AGX;
+        //! Distribution of the samples of each pixel
+        PathTracePixelFilter pixel_filter = PathTracePixelFilter::BLACKMAN_HARRIS;
+        //! Half-width in pixels of the support of the Blackman-Harris filter (Cycles' "filter width"); must be positive
+        float filter_width = 1.5f;
+        //! Diameter of the camera's lens aperture, in the units of the scene. 0 (the default) is a pinhole, with everything in focus; a larger aperture blurs what lies off the plane in focus.
+        float aperture_diameter = 0.f;
+        //! Distance along the viewing direction to the plane in focus, in the units of the scene; 0 (the default) focuses on the camera's look-at point
+        float focus_distance = 0.f;
+        //! Whether an EXR image also holds the albedo ("albedo.R", "albedo.G", "albedo.B"), shading normal ("N.X", "N.Y", "N.Z"), depth ("Z") and Context UUID plus one ("primitive") of the surface seen through the centre of each pixel, for
+        //! compositing and denoising. Only for EXR images.
+        bool write_aovs = false;
+        //! Whether a PNG or JPEG image shows the Visualizer's overlays (colorbar, text, watermark and other geometry in window-normalized coordinates) over the rendered scene, as the window does. They are drawn by OpenGL and composited in; an EXR
+        //! image never has them.
+        bool draw_overlays = true;
     };
 
     //! Light the path-traced render with a sky of the same radiance in every direction
@@ -1564,13 +1597,16 @@ public:
      * \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected and
      * transmitted between surfaces.
      *
-     * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops, clipped to 1 and
-     * sRGB-encoded; ".exr" holds the radiance itself as linear floating-point R, G and B channels.
+     * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops and passed
+     * through the view transform (AgX by default, or Standard: clipped to 1 and sRGB-encoded), with the Visualizer's overlays laid over it;
+     * ".exr" holds the radiance itself as linear floating-point R, G and B channels, optionally with albedo, normal, depth and primitive
+     * channels (see \ref PathTraceSettings).
      *
      * \param[in] output_file Path of the image file to write, relative to the working directory.
-     * \param[in] settings Number of samples, bounce limit, exposure and seed.
+     * \param[in] settings Number of samples, bounce limit, exposure, seed, view transform, pixel filter, lens and output options.
      * \note Only Context primitives are traced. Geometry added directly to the Visualizer in 3D (rectangles, triangles, points, lines) does not
-     * appear, and a warning gives its count; overlays such as the colorbar, text and watermark are not drawn.
+     * appear, and a warning gives its count. Overlays (the colorbar, text, watermark and other window-normalized geometry) are drawn by OpenGL
+     * and composited into PNG and JPEG images; the navigation gizmo is left out, as in \ref printWindow().
      * \note Colors are used as reflectances. The OpenGL view brightens untextured colors and applies a tone curve, so a path-traced image
      * does not match it pixel for pixel even where lighting is flat.
      * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). Rendering is done on the CPU.
@@ -2492,6 +2528,16 @@ private:
      * \param[out] skipped_geometry_count Number of visible 3D geometry elements that were added directly to the Visualizer and are not traced.
      */
     void preparePathTracerView(helios::PathTracerCamera &camera, std::vector<helios::PathTracerPrimitive> &primitives, size_t &skipped_geometry_count);
+
+    //! Render the current geometry with the primary shader into the frame buffer (offscreen when headless, else the back buffer) over a transparent background, after uploading pending buffer changes
+    void renderOnTransparentBackground();
+
+    //! Draw the overlays (window-normalized geometry such as the colorbar, text and watermark, without the background and the navigation gizmo) alone over a transparent background and read them back
+    /**
+     * \return Each pixel's color, premultiplied by its alpha, and alpha, row 0 at the top; empty if there are no overlays to draw. The 3D scene and the
+     * background are hidden for the pass and shown again afterward.
+     */
+    std::vector<helios::RGBAcolor> renderOverlayLayer();
 
     //! Check that a Context has been given to the Visualizer and return it, for the methods that annotate Context primitives
     [[nodiscard]] helios::Context *getContextForAnnotation(const std::string &caller) const;

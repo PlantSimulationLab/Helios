@@ -149,14 +149,16 @@ namespace {
         }
     };
 
-    //! Random-number dimensions of a path: two for the position in the pixel, then this many for each surface the path meets
+    //! Random-number dimensions of a path: CAMERA_DIMENSIONS for the camera ray (the position in the pixel, then on the lens), then
+    //! DIMENSIONS_PER_VERTEX for each surface the path meets
+    constexpr uint CAMERA_DIMENSIONS = 4;
     constexpr uint DIMENSIONS_PER_VERTEX = 8;
     enum VertexDimension : uint { SUN_U1 = 0, SUN_U2, SKY_U1, SKY_U2, REFLECTION_U1, REFLECTION_U2, ROULETTE, LOBE };
 
     //! Light sampled by a shadow ray: each surface point samples the sun and the sky separately
     enum LightSlot : size_t { SUN_SLOT = 0, SKY_SLOT = 1, LIGHT_SLOT_COUNT = 2 };
     uint vertexDimension(uint vertex, VertexDimension which) {
-        return 2 + (vertex - 1) * DIMENSIONS_PER_VERTEX + uint(which);
+        return CAMERA_DIMENSIONS + (vertex - 1) * DIMENSIONS_PER_VERTEX + uint(which);
     }
 } // namespace
 
@@ -625,6 +627,7 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     result.albedo.assign(pixel_count, make_RGBcolor(0, 0, 0));
     result.pixel_UUIDs.assign(pixel_count, 0);
     result.depth.assign(pixel_count, -1.f);
+    result.normal.assign(pixel_count, make_vec3(0, 0, 0));
     if (collision == nullptr) {
         return; // empty scene
     }
@@ -663,6 +666,12 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
         result.pixel_UUIDs[pixel] = UUID + 1;
         result.depth[pixel] = hit_distance[pixel] / direction_length;
         result.albedo[pixel] = surfaceAlbedo(record, hit_point);
+        vec3 normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[pixel] : surfaceShadingNormal(record, hit_point);
+        const float facet_side = ((record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[pixel] : record.facet_normal) * directions[pixel];
+        if (facet_side > 0.f) {
+            normal = -1.f * normal; // the face seen is the facet's back, whose shading normal is the negation
+        }
+        result.normal[pixel] = normal;
     }
     if (UUID_outside_scene != MISS_UUID) {
         helios_runtime_error("ERROR (PathTracer::renderFirstHit): A ray hit primitive " + std::to_string(UUID_outside_scene) + ", which is not in the scene given to setScene(). This is a bug in the path tracer.");
@@ -675,6 +684,13 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     if (settings.samples_per_pixel == 0) {
         helios_runtime_error("ERROR (PathTracer::renderRadiance): The number of samples per pixel must be at least 1.");
     }
+    if (!(camera.aperture_diameter >= 0.f) || !std::isfinite(camera.aperture_diameter)) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The aperture diameter is " + std::to_string(camera.aperture_diameter) + "; it must be finite and not negative.");
+    }
+    if (camera.aperture_diameter > 0.f && (!(camera.focus_distance > 0.f) || !std::isfinite(camera.focus_distance))) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The focus distance is " + std::to_string(camera.focus_distance) + "; with an aperture it must be positive and finite.");
+    }
+    const PathTracerPixelFilter pixel_filter(settings.pixel_filter, settings.filter_width);
     const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
     const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
     const SunDisc sun(lighting);
@@ -727,7 +743,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     std::vector<uint> hit_UUID, shadow_UUID;
 
     for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
-        // Camera rays through a point spread uniformly over each pixel
+        // Camera rays through points distributed over and around each pixel as the pixel filter, from points on the lens aperture
         paths.resize(pixel_count);
         origins.assign(pixel_count, camera.position);
         directions.resize(pixel_count);
@@ -735,10 +751,23 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
         for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
             const uint row = static_cast<uint>(pixel / width);
             const uint column = static_cast<uint>(pixel % width);
-            const float jitter_x = pathTracerRandom(settings.seed, uint(pixel), sample, 0);
-            const float jitter_y = pathTracerRandom(settings.seed, uint(pixel), sample, 1);
-            const vec3 direction = cameraRayDirection(camera, forward, right, up, float(column) + jitter_x, float(row) + jitter_y);
-            directions[pixel] = direction / direction.magnitude();
+            const float offset_x = pixel_filter.sampleOffset(pathTracerRandom(settings.seed, uint(pixel), sample, 0));
+            const float offset_y = pixel_filter.sampleOffset(pathTracerRandom(settings.seed, uint(pixel), sample, 1));
+            const vec3 direction = cameraRayDirection(camera, forward, right, up, float(column) + 0.5f + offset_x, float(row) + 0.5f + offset_y);
+            if (camera.aperture_diameter > 0.f) {
+                // Thin lens: the ray passes through a point uniform on the aperture disc and through the point of the pinhole ray on the plane in focus
+                const float u1 = pathTracerRandom(settings.seed, uint(pixel), sample, 2);
+                const float u2 = pathTracerRandom(settings.seed, uint(pixel), sample, 3);
+                const float radius = 0.5f * camera.aperture_diameter * std::sqrt(u1);
+                const float angle = 2.f * PI_F * u2;
+                const vec3 lens_point = camera.position + radius * std::cos(angle) * right + radius * std::sin(angle) * up;
+                const vec3 focus_point = camera.position + camera.focus_distance * direction; // direction has a component of 1 along the view
+                const vec3 through_lens = focus_point - lens_point;
+                origins[pixel] = lens_point;
+                directions[pixel] = through_lens / through_lens.magnitude();
+            } else {
+                directions[pixel] = direction / direction.magnitude();
+            }
             paths[pixel] = {uint(pixel), make_vec3(1, 1, 1), 0.f};
         }
 
