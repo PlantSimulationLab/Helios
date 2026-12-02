@@ -188,6 +188,38 @@ namespace helios {
         float filter_width = 1.5f;
     };
 
+    //! Per-pixel sums of a radiance render, kept apart for denoising
+    /**
+     * The samples of a pixel whose camera ray met a surface and those whose ray left the scene are accumulated separately: the second see
+     * the sky (and the sun disc) without noise, so only the first need denoising, and the two are recombined by coverage. Guides (albedo,
+     * shading normal, depth) are averaged over the surface samples, so that they follow the pixel filter and the lens as the radiance does.
+     * Each vector has one entry per pixel, row-major with row 0 at the top.
+     */
+    struct PathTracerFeatures {
+        //! Number of samples of each pixel
+        uint samples_per_pixel = 0;
+        //! Number of samples whose camera ray met a surface
+        std::vector<uint> surface_samples;
+        //! Mean radiance of those samples, (r, g, b) in (x, y, z)
+        std::vector<vec3> surface;
+        //! The part of \ref surface that is sunlight reflected or transmitted straight to the camera by the surface the camera ray met, as estimated by sampling the sun disc (its share of the multiple-importance-sampled estimate; the share found by
+        //! sampling the surface's scattering is in the rest of \ref surface)
+        std::vector<vec3> direct_sun;
+        //! Mean radiance of the samples whose camera ray left the scene
+        std::vector<vec3> sky;
+        //! Mean linear albedo, unit-normalized shading normal facing the camera (or zero) and depth along the view of the surface samples
+        std::vector<vec3> albedo, normal;
+        std::vector<float> depth;
+        //! Sum and sum of squares over the surface samples of the luminance of each sample's radiance less its direct sunlight, divided by its albedo (floored at \ref PATH_TRACER_ALBEDO_FLOOR per channel)
+        std::vector<double> demodulated_luminance_sum, demodulated_luminance_square_sum;
+
+        //! Radiance of each pixel: the coverage-weighted mean of surface and sky radiance
+        [[nodiscard]] std::vector<vec3> radiance() const;
+    };
+
+    //! Lowest albedo per channel by which surface radiance is divided before denoising and multiplied afterward, so that black texels do not divide by zero
+    constexpr float PATH_TRACER_ALBEDO_FLOOR = 0.01f;
+
     //! Ray tracer of the Context primitives the Visualizer draws, using the BVH of the collision detection plug-in on the CPU
     /**
      * The tracer knows nothing about the Visualizer: it is given the primitives to trace with their appearance (\ref setScene())
@@ -237,9 +269,10 @@ namespace helios {
          * \param[in] lighting Environment and sun.
          * \param[in] settings Sample count, bounce limit, seed and sampling mode.
          * \param[out] radiance Linear radiance of each pixel as (r, g, b) in (x, y, z), not limited to [0,1], row-major with row 0 at the top.
+         * \param[out] features If not null, the surface and sky parts of each pixel's radiance with the guides for denoising (see \ref PathTracerFeatures); radiance equals features->radiance().
          * \note The sun disc is drawn where the camera sees the sky only if \ref PathTracerLighting::sun_visible_to_camera is set; otherwise it lights the scene only.
          */
-        void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance);
+        void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features = nullptr);
 
     private:
         //! Image held in linear color, row 0 at the top
@@ -309,7 +342,10 @@ namespace helios {
     //! Uniform random number in [0,1) for one dimension of one sample of one pixel, the same on every platform and thread
     /**
      * The path tracer draws every random number from this function, keyed by what the number is for rather than by the order in which
-     * numbers are drawn, so a render does not depend on how the work is divided among threads.
+     * numbers are drawn, so a render does not depend on how the work is divided among threads. The numbers are scrambled Sobol points
+     * rather than independent: dimensions 2k and 2k + 1 of a pixel's samples form a stratified pair (the first 2^m samples fall one in each
+     * of 2^m equal cells of the unit square, in every elementary subdivision), which spreads the samples of a pixel evenly over its area,
+     * the sun disc and the other random choices of a path, while different pairs and different pixels are independent.
      * \param[in] seed Seed of the render.
      * \param[in] pixel Index of the pixel (row * width + column).
      * \param[in] sample Index of the sample within the pixel.

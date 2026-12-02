@@ -44,15 +44,73 @@ float helios::linearToSrgb(float linear) {
     return (linear <= 0.0031308f) ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
 }
 
+namespace {
+    //! SplitMix64 finalizer, keeping the high 32 bits; integer arithmetic only, so the same on every platform
+    uint32_t hashKey(uint64_t key) {
+        key += 0x9E3779B97F4A7C15ull;
+        key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull;
+        key = (key ^ (key >> 27)) * 0x94D049BB133111EBull;
+        key ^= key >> 31;
+        return uint32_t(key >> 32);
+    }
+
+    uint32_t reverseBits(uint32_t x) {
+        x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
+        x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);
+        x = ((x >> 4) & 0x0F0F0F0Fu) | ((x & 0x0F0F0F0Fu) << 4);
+        x = ((x >> 8) & 0x00FF00FFu) | ((x & 0x00FF00FFu) << 8);
+        return (x >> 16) | (x << 16);
+    }
+
+    //! Owen scrambling of a 32-bit fixed-point number by a seed: each bit is flipped or not as a function of the bits above it (Burley 2020)
+    uint32_t owenScramble(uint32_t x, uint32_t seed) {
+        // A Laine-Karras-style permutation lets each bit depend only on the bits below it, so it is applied to the reversed bits. This is the
+        // variant of N. Vegdahl (2021, "Building a better LK hash"), which randomizes better than the original constants with an added seed.
+        x = reverseBits(x);
+        x ^= x * 0x3d20adeau;
+        x += seed;
+        x *= (seed >> 16) | 1u;
+        x ^= x * 0x05526c56u;
+        x ^= x * 0x53a22864u;
+        return reverseBits(x);
+    }
+
+    //! SplitMix64 finalizer, all 64 bits
+    uint64_t hashKey64(uint64_t key) {
+        key += 0x9E3779B97F4A7C15ull;
+        key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull;
+        key = (key ^ (key >> 27)) * 0x94D049BB133111EBull;
+        return key ^ (key >> 31);
+    }
+
+    //! First (which = 0) or second (which = 1) dimension of point "index" of the Sobol sequence, as a 32-bit fixed-point number in [0,1)
+    uint32_t sobolPoint(uint32_t index, uint which) {
+        if (which == 0) {
+            return reverseBits(index); // van der Corput
+        }
+        // Direction numbers of the second dimension (primitive polynomial x + 1): v_1 = 1/2, v_k = v_(k-1) xor v_(k-1)/2
+        uint32_t direction = 1u << 31, result = 0;
+        for (; index != 0; index >>= 1, direction ^= direction >> 1) {
+            if (index & 1u) {
+                result ^= direction;
+            }
+        }
+        return result;
+    }
+} // namespace
+
 float helios::pathTracerRandom(uint seed, uint pixel, uint sample, uint dimension) {
-    // SplitMix64 finalizer of a key that combines the four indices; integer arithmetic only, so the same on every platform
-    uint64_t key = (uint64_t(seed) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pixel) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(sample) * 0x165667B19E3779F9ull) ^ (uint64_t(dimension) * 0x27D4EB2F165667C5ull);
-    key += 0x9E3779B97F4A7C15ull;
-    key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull;
-    key = (key ^ (key >> 27)) * 0x94D049BB133111EBull;
-    key ^= key >> 31;
+    // Shuffled, Owen-scrambled two-dimensional Sobol points (Burley 2020, "Practical hash-based Owen scrambling", JCGT 9(4)): dimensions
+    // 2k and 2k + 1 form one stratified pair, whose first 2^m samples in a pixel fall one in each of 2^m equal cells of every elementary
+    // subdivision of the unit square. Each pair of each pixel has its own scrambling and its own shuffle of the sample order, so pairs are
+    // independent of each other and pixels independent of each other.
+    const uint pair = dimension / 2;
+    // The three scrambling seeds of a pair are drawn from a 64-bit key, so that two pixels (or pairs) share their seeds only by a 64-bit collision
+    const uint64_t pair_key = hashKey64((uint64_t(seed) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pixel) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(pair) * 0x27D4EB2F165667C5ull));
+    const uint32_t shuffled_index = owenScramble(sample, hashKey(pair_key));
+    const uint32_t value = owenScramble(sobolPoint(shuffled_index, dimension % 2), hashKey(pair_key + 1ull + dimension % 2));
     // The top 24 bits give a float in [0,1) that can never round up to 1
-    return float(key >> 40) * (1.f / 16777216.f);
+    return float(value >> 8) * (1.f / 16777216.f);
 }
 
 namespace {
@@ -678,7 +736,24 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     }
 }
 
-void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance) {
+std::vector<vec3> PathTracerFeatures::radiance() const {
+    if (samples_per_pixel == 0) {
+        helios_runtime_error("ERROR (PathTracerFeatures::radiance): The features hold no render (0 samples per pixel); fill them with PathTracer::renderRadiance() first.");
+    }
+    if (surface_samples.size() != surface.size() || sky.size() != surface.size()) {
+        helios_runtime_error("ERROR (PathTracerFeatures::radiance): The surface sample counts (" + std::to_string(surface_samples.size()) + "), surface radiance (" + std::to_string(surface.size()) + ") and sky radiance (" +
+                             std::to_string(sky.size()) + ") must have one entry per pixel each.");
+    }
+    std::vector<vec3> result(surface.size());
+    const float inverse_samples = 1.f / float(samples_per_pixel);
+    for (size_t pixel = 0; pixel < result.size(); pixel++) {
+        const float coverage = float(surface_samples[pixel]) * inverse_samples;
+        result[pixel] = coverage * surface[pixel] + (1.f - coverage) * sky[pixel];
+    }
+    return result;
+}
+
+void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features) {
     vec3 forward, right, up;
     cameraBasis(camera, forward, right, up);
     if (settings.samples_per_pixel == 0) {
@@ -700,7 +775,20 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     const uint width = camera.resolution.x;
     const uint height = camera.resolution.y;
     const size_t pixel_count = size_t(width) * height;
-    std::vector<double> sum_r(pixel_count, 0.0), sum_g(pixel_count, 0.0), sum_b(pixel_count, 0.0);
+    // Each sample's radiance is gathered per pixel (the surface part, from paths whose camera ray met a surface, and the sky part, from those
+    // that left the scene), then added to the sums, so that the variance of each pixel's samples can be estimated
+    std::vector<vec3> sample_surface(pixel_count), sample_sky(pixel_count);
+    std::vector<char> sample_hit(pixel_count);
+    std::vector<double> surface_r(pixel_count, 0.0), surface_g(pixel_count, 0.0), surface_b(pixel_count, 0.0), sky_r(pixel_count, 0.0), sky_g(pixel_count, 0.0), sky_b(pixel_count, 0.0);
+    std::vector<uint> hit_samples(pixel_count, 0);
+    // The guides, the direct sunlight and the noise sums are kept only when the features are asked for (they take about 150 bytes per pixel)
+    const bool keep_features = features != nullptr;
+    const size_t feature_count = keep_features ? pixel_count : 0;
+    std::vector<vec3> sample_sun(feature_count), sample_albedo(feature_count), sample_normal(feature_count);
+    std::vector<float> sample_depth(feature_count);
+    std::vector<double> albedo_r(feature_count, 0.0), albedo_g(feature_count, 0.0), albedo_b(feature_count, 0.0), normal_x(feature_count, 0.0), normal_y(feature_count, 0.0), normal_z(feature_count, 0.0), depth_sum(feature_count, 0.0);
+    std::vector<double> sun_r(feature_count, 0.0), sun_g(feature_count, 0.0), sun_b(feature_count, 0.0);
+    std::vector<double> luminance_sum(feature_count, 0.0), luminance_square_sum(feature_count, 0.0);
 
     // Every surface point samples each light that shines -- one direction in the sun disc and one in the sky -- and continues the path by
     // sampling its scattering (reflection or transmission). The three estimates of the direct light are combined by multiple importance sampling (power heuristic, one
@@ -743,6 +831,10 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     std::vector<uint> hit_UUID, shadow_UUID;
 
     for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
+        std::fill(sample_surface.begin(), sample_surface.end(), make_vec3(0, 0, 0));
+        std::fill(sample_sun.begin(), sample_sun.end(), make_vec3(0, 0, 0)); // empty unless the features are kept
+        std::fill(sample_sky.begin(), sample_sky.end(), make_vec3(0, 0, 0));
+        std::fill(sample_hit.begin(), sample_hit.end(), 0);
         // Camera rays through points distributed over and around each pixel as the pixel filter, from points on the lens aperture
         paths.resize(pixel_count);
         origins.assign(pixel_count, camera.position);
@@ -820,9 +912,11 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                         continue;
                     }
                     const vec3 contribution = times(path.throughput, arriving);
-                    sum_r[path.pixel] += double(contribution.x);
-                    sum_g[path.pixel] += double(contribution.y);
-                    sum_b[path.pixel] += double(contribution.z);
+                    if (vertex == 1) {
+                        sample_sky[path.pixel] = contribution;
+                    } else {
+                        sample_surface[path.pixel] = sample_surface[path.pixel] + contribution;
+                    }
                     continue;
                 }
 
@@ -842,6 +936,15 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 const vec3 albedo = make_vec3(albedo_color.r, albedo_color.g, albedo_color.b);
                 const vec3 shading_normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? facet_normal : surfaceShadingNormal(record, point);
                 const PathTracerBSDF bsdf(record.material, albedo, facet_normal, shading_normal, -1.f * direction);
+                if (vertex == 1) {
+                    sample_hit[path.pixel] = 1;
+                }
+                if (vertex == 1 && keep_features) {
+                    // Guides of the surface the camera ray met: its albedo, its shading normal on the side seen, and its depth along the view
+                    sample_albedo[path.pixel] = albedo;
+                    sample_normal[path.pixel] = (facet_normal * direction > 0.f) ? -1.f * shading_normal : shading_normal;
+                    sample_depth[path.pixel] = hit_distance[i] * (direction * forward);
+                }
                 const vec3 front = bsdf.frontNormal();
                 // Lift new rays off the surface, on the side they leave from, by an amount that grows with the coordinates so that rounding
                 // does not make them hit it again
@@ -947,9 +1050,10 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                             continue;
                         }
                         const uint pixel = paths[i].pixel;
-                        sum_r[pixel] += double(shadow_contribution[slot].x);
-                        sum_g[pixel] += double(shadow_contribution[slot].y);
-                        sum_b[pixel] += double(shadow_contribution[slot].z);
+                        sample_surface[pixel] = sample_surface[pixel] + shadow_contribution[slot];
+                        if (keep_features && vertex == 1 && slot == LIGHT_SLOT_COUNT * size_t(i) + SUN_SLOT) {
+                            sample_sun[pixel] = shadow_contribution[slot];
+                        }
                     }
                 }
             }
@@ -968,11 +1072,89 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             origins.resize(continuing);
             directions.resize(continuing);
         }
+
+        // Add this sample to the sums. A radiance that is not finite would spoil its pixel (and, through the denoiser, its neighbourhood),
+        // so it stops the render.
+        long long non_finite = 0;
+#pragma omp parallel for reduction(+ : non_finite)
+        for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
+            if (!sample_hit[pixel]) {
+                if (!std::isfinite(sample_sky[pixel].x) || !std::isfinite(sample_sky[pixel].y) || !std::isfinite(sample_sky[pixel].z)) {
+                    non_finite++;
+                }
+                sky_r[pixel] += double(sample_sky[pixel].x);
+                sky_g[pixel] += double(sample_sky[pixel].y);
+                sky_b[pixel] += double(sample_sky[pixel].z);
+                continue;
+            }
+            const vec3 &value = sample_surface[pixel];
+            if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+                non_finite++;
+            }
+            surface_r[pixel] += double(value.x);
+            surface_g[pixel] += double(value.y);
+            surface_b[pixel] += double(value.z);
+            hit_samples[pixel]++;
+            if (!keep_features) {
+                continue;
+            }
+            const vec3 &albedo = sample_albedo[pixel];
+            sun_r[pixel] += double(sample_sun[pixel].x);
+            sun_g[pixel] += double(sample_sun[pixel].y);
+            sun_b[pixel] += double(sample_sun[pixel].z);
+            albedo_r[pixel] += double(albedo.x);
+            albedo_g[pixel] += double(albedo.y);
+            albedo_b[pixel] += double(albedo.z);
+            normal_x[pixel] += double(sample_normal[pixel].x);
+            normal_y[pixel] += double(sample_normal[pixel].y);
+            normal_z[pixel] += double(sample_normal[pixel].z);
+            depth_sum[pixel] += double(sample_depth[pixel]);
+            // Each sample is divided by its own albedo, whereas the denoiser divides the pixel's mean radiance by its mean albedo; the two differ
+            // only where a pixel spans surfaces of different color, which makes the noise estimate there approximate
+            const vec3 indirect = value - sample_sun[pixel];
+            const double demodulated = 0.2126 * indirect.x / std::max(albedo.x, PATH_TRACER_ALBEDO_FLOOR) + 0.7152 * indirect.y / std::max(albedo.y, PATH_TRACER_ALBEDO_FLOOR) + 0.0722 * indirect.z / std::max(albedo.z, PATH_TRACER_ALBEDO_FLOOR);
+            luminance_sum[pixel] += demodulated;
+            luminance_square_sum[pixel] += demodulated * demodulated;
+        }
+        if (non_finite > 0) {
+            helios_runtime_error("ERROR (PathTracer::renderRadiance): Sample " + std::to_string(sample) + " gave a radiance that is not finite in " + std::to_string(non_finite) +
+                                 " pixels. Check that the sky, sun and primitive colors are finite; otherwise this is a bug in the path tracer.");
+        }
     }
 
     radiance.resize(pixel_count);
     const double inverse_samples = 1.0 / double(settings.samples_per_pixel);
     for (size_t pixel = 0; pixel < pixel_count; pixel++) {
-        radiance[pixel] = make_vec3(float(sum_r[pixel] * inverse_samples), float(sum_g[pixel] * inverse_samples), float(sum_b[pixel] * inverse_samples));
+        radiance[pixel] = make_vec3(float((surface_r[pixel] + sky_r[pixel]) * inverse_samples), float((surface_g[pixel] + sky_g[pixel]) * inverse_samples), float((surface_b[pixel] + sky_b[pixel]) * inverse_samples));
+    }
+    if (features != nullptr) {
+        PathTracerFeatures &out = *features;
+        out.samples_per_pixel = settings.samples_per_pixel;
+        out.surface_samples = hit_samples;
+        out.surface.assign(pixel_count, make_vec3(0, 0, 0));
+        out.direct_sun.assign(pixel_count, make_vec3(0, 0, 0));
+        out.sky.assign(pixel_count, make_vec3(0, 0, 0));
+        out.albedo.assign(pixel_count, make_vec3(0, 0, 0));
+        out.normal.assign(pixel_count, make_vec3(0, 0, 0));
+        out.depth.assign(pixel_count, 0.f);
+        out.demodulated_luminance_sum = luminance_sum;
+        out.demodulated_luminance_square_sum = luminance_square_sum;
+        for (size_t pixel = 0; pixel < pixel_count; pixel++) {
+            const uint hits = hit_samples[pixel];
+            const uint misses = settings.samples_per_pixel - hits;
+            if (misses > 0) {
+                out.sky[pixel] = make_vec3(float(sky_r[pixel] / misses), float(sky_g[pixel] / misses), float(sky_b[pixel] / misses));
+            }
+            if (hits > 0) {
+                out.surface[pixel] = make_vec3(float(surface_r[pixel] / hits), float(surface_g[pixel] / hits), float(surface_b[pixel] / hits));
+                out.direct_sun[pixel] = make_vec3(float(sun_r[pixel] / hits), float(sun_g[pixel] / hits), float(sun_b[pixel] / hits));
+                out.albedo[pixel] = make_vec3(float(albedo_r[pixel] / hits), float(albedo_g[pixel] / hits), float(albedo_b[pixel] / hits));
+                const vec3 normal = make_vec3(float(normal_x[pixel]), float(normal_y[pixel]), float(normal_z[pixel]));
+                const float length = normal.magnitude();
+                // Zero (which turns the normal stop off for the pixel) when its samples saw opposite faces in equal measure
+                out.normal[pixel] = (length > 0.f) ? normal / length : make_vec3(0, 0, 0);
+                out.depth[pixel] = float(depth_sum[pixel] / hits);
+            }
+        }
     }
 }

@@ -33,7 +33,8 @@
 // only the specular coat of the default material).
 //
 // Renders use the 1-pixel box filter of blender_render.py --match-helios-pathtracer unless --blackman-harris asks for the Visualizer's
-// default (Cycles' default) filter, and PNG/JPEG renders use the AgX view transform unless --standard-view is given.
+// default (Cycles' default) filter, and PNG/JPEG renders use the AgX view transform unless --standard-view is given. The Visualizer's
+// denoiser is off unless --denoise is given.
 //
 // --nishita lights the render with the Visualizer's physical sky (setPathTraceSkyNishita() with default settings: a clear day at sea
 // level), the counterpart of blender_render.py without --world-strength, instead of the uniform sky and sun. The sky_view scene looks
@@ -85,6 +86,8 @@ namespace {
         bool add_ground = true; //!< false (--no-ground) leaves the plants alone, so a coverage check tests leaf alpha against an empty background
         std::string render_file; //!< Path-traced render through the Visualizer
         uint render_samples = 64;
+        uint render_seed = 0; //!< Seed of the path tracer's sampler (--seed)
+        bool write_aovs = false; //!< Write albedo, normal, depth and primitive channels into an EXR render (--aovs)
         float sky_strength = 0.f; //!< Radiance of the uniform white sky
         float sun_irradiance = 0.f; //!< Irradiance of the sun on a surface facing it; 0 for no sun
         float sun_diameter = 0.545f; //!< Angular diameter of the sun in degrees
@@ -93,6 +96,7 @@ namespace {
         bool matte = false; //!< Lambertian surfaces (render_specular 0) instead of the material data defaults
         bool blackman_harris = false; //!< Blackman-Harris pixel filter of width 1.5 (Cycles' default) instead of the 1-pixel box filter of blender_render.py --match-helios-pathtracer
         bool standard_view = false; //!< Standard view transform for PNG/JPEG renders instead of AgX
+        bool denoise = false; //!< Denoise the Helios render (--denoise); off by default, so that comparisons with Cycles see the raw estimate
         float leaf_transmission = -1.f; //!< render_transmission of textured materials (--leaf-transmission); not set when negative
         float leaf_roughness = -1.f; //!< render_roughness of textured materials (--leaf-roughness); not set when negative
         float leaf_specular = -1.f; //!< render_specular of textured materials (--leaf-specular); not set when negative
@@ -109,7 +113,7 @@ namespace {
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--denoise] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--seed S] [--aovs] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -146,6 +150,10 @@ namespace {
                 options.render_file = nextValue();
             } else if (argument == "--samples") {
                 options.render_samples = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--seed") {
+                options.render_seed = static_cast<uint>(std::stoul(nextValue()));
+            } else if (argument == "--aovs") {
+                options.write_aovs = true;
             } else if (argument == "--sky-strength") {
                 options.sky_strength = std::stof(nextValue());
             } else if (argument == "--sun-irradiance") {
@@ -165,6 +173,8 @@ namespace {
                 options.blackman_harris = true;
             } else if (argument == "--standard-view") {
                 options.standard_view = true;
+            } else if (argument == "--denoise") {
+                options.denoise = true;
             } else if (argument == "--matte") {
                 options.matte = true;
             } else if (argument == "--leaf-roughness") {
@@ -585,6 +595,9 @@ namespace {
         Visualizer::PathTraceSettings settings;
         settings.pixel_filter = options.blackman_harris ? Visualizer::PathTracePixelFilter::BLACKMAN_HARRIS : Visualizer::PathTracePixelFilter::BOX;
         settings.view_transform = options.standard_view ? Visualizer::PathTraceViewTransform::STANDARD : Visualizer::PathTraceViewTransform::AGX;
+        settings.denoise = options.denoise;
+        settings.seed = options.render_seed;
+        settings.write_aovs = options.write_aovs;
         settings.max_bounces = options.bounces;
         settings.exposure_stops = options.exposure;
         settings.samples_per_pixel = 1;

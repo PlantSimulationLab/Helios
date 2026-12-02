@@ -15,6 +15,7 @@ set( VISUALIZER_SOURCES
 	"src/NishitaSky.cpp"
 	"src/PathTracerMaterial.cpp"
 	"src/PathTracerFilm.cpp"
+	"src/PathTracerDenoiser.cpp"
 	"tests/selfTest.cpp"
 )
 

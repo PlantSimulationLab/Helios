@@ -26,6 +26,7 @@
 #include "annotation_io.h"
 #include "PathTracer.h"
 #include "NishitaSky.h"
+#include "PathTracerDenoiser.h"
 
 #include <algorithm>
 #include <array>
@@ -2593,7 +2594,14 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     PathTracer tracer(context);
     tracer.setScene(primitives);
     std::vector<vec3> radiance;
-    tracer.renderRadiance(camera, lighting, render_settings, radiance);
+    if (settings.denoise) {
+        PathTracerFeatures features;
+        tracer.renderRadiance(camera, lighting, render_settings, radiance, &features);
+        denoisePathTracerFeatures(camera.resolution.x, camera.resolution.y, features, PathTracerDenoiseSettings());
+        radiance = features.radiance();
+    } else {
+        tracer.renderRadiance(camera, lighting, render_settings, radiance);
+    }
 
     const uint width = camera.resolution.x;
     const uint height = camera.resolution.y;

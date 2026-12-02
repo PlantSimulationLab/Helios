@@ -8,6 +8,7 @@
 #include "../src/VisualizerMacOS.h"
 #include "../src/PathTracer.h"
 #include "../src/NishitaSky.h"
+#include "../src/PathTracerDenoiser.h"
 
 using namespace helios;
 
@@ -10315,4 +10316,488 @@ DOCTEST_TEST_CASE("PathTracer depth of field keeps the plane in focus sharp and 
     tracer.renderFirstHit(PathTracerTests::overheadCamera(), first_hit);
     DOCTEST_CHECK(first_hit.normal[24 * 64 + 48].z == doctest::Approx(1.f));
     DOCTEST_CHECK(first_hit.normal[24 * 64 + 10].z == 0.f); // the black sky beyond the patch's edge
+}
+
+namespace DenoiseTests {
+
+    //! Ground plane under a sky with a small bright spot, with a raised square blocker whose shadow falls on the plane beside it, seen from above
+    /**
+     * The spot (about 2 degrees across, in the direction of a 45-degree sun toward +x) casts a sharp shadow as a sun would, but its light is
+     * sampled as sky light, which the denoiser filters (direct sunlight is kept out of the filter), so the shadow edge tests the filter.
+     */
+    struct ShadowScene {
+        Context context;
+        std::unique_ptr<PathTracer> tracer;
+        PathTracerLighting lighting;
+        PathTracerCamera camera = PathTracerTests::overheadCamera(); // 64 x 48 pixels, 0.21 m per pixel at the ground
+
+        ShadowScene() {
+            const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+            const uint blocker = context.addPatch(make_vec3(1.f, 0, 1.5f), make_vec2(2, 2));
+            tracer = std::make_unique<PathTracer>(&context);
+            tracer->setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(0.8f), false}});
+            // A 1-degree map, radiance 1 except a 2 x 2-texel spot centred 45 degrees from the zenith toward +x (rows 44-45, columns 359 and
+            // 0), giving an irradiance of about 2 on a surface facing it. The shadow of the blocker (x from 0 to 2 m) lies 1.5 m toward -x, so
+            // its left edge is at x = -1.5 m, column 24.8 of the image; the camera sees the shadow up to x = 0 (column 32), where the blocker
+            // hides it.
+            std::vector<vec3> texels(360 * 180, make_vec3(1, 1, 1));
+            const float spot_radiance = 2.f / (4.f * std::pow(PI_F / 180.f, 2.f) * std::sin(0.25f * PI_F));
+            for (const uint row: {44u, 45u}) {
+                for (const uint column: {359u, 0u}) {
+                    texels[row * 360 + column] = make_vec3(spot_radiance, spot_radiance, spot_radiance);
+                }
+            }
+            lighting.sky_map = std::make_shared<PathTracerEnvironment>(360, 180, texels);
+        }
+
+        std::vector<vec3> render(uint samples, uint seed, PathTracerFeatures *features = nullptr) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = samples;
+            settings.seed = seed;
+            std::vector<vec3> image;
+            tracer->renderRadiance(camera, lighting, settings, image, features);
+            return image;
+        }
+    };
+
+    double rmse(const std::vector<vec3> &a, const std::vector<vec3> &b) {
+        double sum = 0.0;
+        for (size_t i = 0; i < a.size(); i++) {
+            const vec3 d = a[i] - b[i];
+            sum += double(d.x) * d.x + double(d.y) * d.y + double(d.z) * d.z;
+        }
+        return std::sqrt(sum / (3.0 * a.size()));
+    }
+
+    //! Column of the shadow's left edge, x = -1.5 m
+    constexpr double EDGE_COLUMN = 24.8;
+
+    //! Width in pixels over which the mean profile of rows 18-29 falls from 10% to 90% of the way from lit to shadow across the shadow's left edge
+    double shadowEdgeWidth(const std::vector<vec3> &image) {
+        std::vector<double> profile(64, 0.0);
+        for (uint row = 18; row < 30; row++) {
+            for (uint column = 0; column < 64; column++) {
+                profile[column] += image[row * 64 + column].y / 12.0;
+            }
+        }
+        // Lit level well left of the edge, shadow level well inside the shadow
+        double lit = 0.0, shadow = 0.0;
+        for (uint column = 15; column < 21; column++) {
+            lit += profile[column] / 6.0;
+        }
+        for (uint column = 27; column < 31; column++) {
+            shadow += profile[column] / 4.0;
+        }
+        // The crossing of a level nearest the edge's position, which noise far from the edge cannot mimic
+        auto crossing = [&](double fraction) {
+            const double level = lit + fraction * (shadow - lit);
+            double nearest = -100.0;
+            for (uint column = 2; column < 31; column++) {
+                if (profile[column] >= level && profile[column + 1] < level) {
+                    const double position = column + 0.5 + (profile[column] - level) / (profile[column] - profile[column + 1]);
+                    if (std::fabs(position - EDGE_COLUMN) < std::fabs(nearest - EDGE_COLUMN)) {
+                        nearest = position;
+                    }
+                }
+            }
+            return nearest;
+        };
+        return crossing(0.9) - crossing(0.1);
+    }
+
+    std::vector<vec3> denoised(PathTracerFeatures features, const PathTracerDenoiseSettings &settings) {
+        denoisePathTracerFeatures(64, 48, features, settings);
+        return features.radiance();
+    }
+
+} // namespace DenoiseTests
+
+DOCTEST_TEST_CASE("PathTracer denoiser removes noise but keeps shadow edges and means" * doctest::test_suite("no_opengl")) {
+    using namespace DenoiseTests;
+    ShadowScene scene;
+    const std::vector<vec3> reference = scene.render(2048, 1);
+    PathTracerFeatures features;
+    const std::vector<vec3> noisy = scene.render(16, 7, &features);
+    // The features recombine to the image
+    const std::vector<vec3> recombined = features.radiance();
+    DOCTEST_CHECK(rmse(recombined, noisy) < 1e-6);
+
+    const std::vector<vec3> clean = denoised(features, PathTracerDenoiseSettings());
+    const double noisy_error = rmse(noisy, reference);
+    const double clean_error = rmse(clean, reference);
+    // Control: no passes is the identity, and does not pass
+    PathTracerDenoiseSettings identity;
+    identity.passes = 0;
+    const double identity_error = rmse(denoised(features, identity), reference);
+    // Control: a blur without edge stops removes noise too, but smears the shadow edge
+    PathTracerDenoiseSettings blur;
+    blur.sigma_luminance = std::numeric_limits<float>::infinity();
+    blur.sigma_depth = std::numeric_limits<float>::infinity();
+    blur.normal_exponent = 0.f;
+    const std::vector<vec3> blurred = denoised(features, blur);
+
+    MESSAGE("RMSE noisy " << noisy_error << ", denoised " << clean_error << ", identity " << identity_error << ", blur " << rmse(blurred, reference));
+    DOCTEST_CHECK(clean_error < 0.5 * noisy_error);
+    DOCTEST_CHECK(identity_error > 0.99 * noisy_error);
+
+    const double reference_width = shadowEdgeWidth(reference);
+    const double clean_width = shadowEdgeWidth(clean);
+    const double blurred_width = shadowEdgeWidth(blurred);
+    MESSAGE("shadow edge width: reference " << reference_width << " px, denoised " << clean_width << " px, blur " << blurred_width << " px");
+    // At 16 samples the shadow is noisy enough that the edge softens by up to about 2 pixels; the blur spreads it over 5 or more
+    DOCTEST_CHECK(reference_width > 0.0);
+    DOCTEST_CHECK(clean_width < reference_width + 2.5);
+    DOCTEST_CHECK(blurred_width > reference_width + 4.0);
+    // Error against the reference within three pixels of the edge, where shadow bleed would show: the denoised image is well below the
+    // noisy one there, and the blur above it
+    auto edgeZoneError = [&](const std::vector<vec3> &image) {
+        double sum = 0.0;
+        int count = 0;
+        for (uint row = 18; row < 30; row++) {
+            for (uint column = 22; column <= 27; column++) {
+                const double difference = image[row * 64 + column].y - reference[row * 64 + column].y;
+                sum += difference * difference;
+                count++;
+            }
+        }
+        return std::sqrt(sum / count);
+    };
+    MESSAGE("edge-zone RMSE: noisy " << edgeZoneError(noisy) << ", denoised " << edgeZoneError(clean) << ", blur " << edgeZoneError(blurred));
+    DOCTEST_CHECK(edgeZoneError(clean) < 0.75 * edgeZoneError(noisy));
+    DOCTEST_CHECK(edgeZoneError(blurred) > edgeZoneError(noisy));
+    // With more samples the noise estimate falls and the edge sharpens to within a pixel of the reference
+    PathTracerFeatures more;
+    static_cast<void>(scene.render(64, 7, &more));
+    const double width_64 = shadowEdgeWidth(denoised(more, PathTracerDenoiseSettings()));
+    MESSAGE("shadow edge width at 64 samples, denoised: " << width_64 << " px");
+    DOCTEST_CHECK(width_64 < reference_width + 1.0);
+
+    // Means of flat regions are kept: the lit ground at the left and the shadow
+    auto regionMean = [](const std::vector<vec3> &image, uint first_column, uint last_column) {
+        double sum = 0.0;
+        for (uint row = 18; row < 30; row++) {
+            for (uint column = first_column; column <= last_column; column++) {
+                sum += image[row * 64 + column].y;
+            }
+        }
+        return sum / (12.0 * (last_column - first_column + 1));
+    };
+    DOCTEST_CHECK(regionMean(clean, 2, 20) == doctest::Approx(regionMean(reference, 2, 20)).epsilon(0.01));
+    DOCTEST_CHECK(regionMean(clean, 27, 30) == doctest::Approx(regionMean(reference, 27, 30)).epsilon(0.03));
+}
+
+DOCTEST_TEST_CASE("PathTracer denoiser leaves the sky alone and works with few samples" * doctest::test_suite("no_opengl")) {
+    using namespace DenoiseTests;
+    // A small sunlit patch against the sky, the sun disc in view: pixels that see only sky keep their value exactly, and the patch's edge
+    // gets no halo of sky
+    Context context;
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
+    PathTracer tracer(&context);
+    tracer.setScene({{patch, PathTracerTests::encodedAlbedo(0.3f), false}});
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(5, 5, 5);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0, 0, 1);
+    lighting.sun_angular_diameter_degrees = 5.f;
+    lighting.sun_irradiance = make_vec3(100, 100, 100);
+    lighting.sun_visible_to_camera = true;
+    PathTracerCamera camera;
+    camera.position = make_vec3(0, 0, -5);
+    camera.lookat = make_vec3(0, 0, 0);
+    camera.up = make_vec3(0, 1, 0);
+    camera.vertical_fov_degrees = 60.f;
+    camera.resolution = make_uint2(64, 48);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 16;
+    std::vector<vec3> noisy;
+    PathTracerFeatures features;
+    tracer.renderRadiance(camera, lighting, settings, noisy, &features);
+    denoisePathTracerFeatures(64, 48, features, PathTracerDenoiseSettings());
+    const std::vector<vec3> clean = features.radiance();
+    size_t sky_pixels = 0, changed_sky_pixels = 0;
+    for (size_t pixel = 0; pixel < noisy.size(); pixel++) {
+        if (features.surface_samples[pixel] == 0) {
+            sky_pixels++;
+            changed_sky_pixels += (clean[pixel].x != noisy[pixel].x) ? 1 : 0;
+        }
+    }
+    DOCTEST_CHECK(sky_pixels > 100);
+    DOCTEST_CHECK(changed_sky_pixels == 0);
+    // Partly covered pixels at the patch's edge (seen from below against the bright sky and sun) stay near the reference
+    settings.samples_per_pixel = 1024;
+    std::vector<vec3> reference;
+    tracer.renderRadiance(camera, lighting, settings, reference);
+    double edge_error_noisy = 0.0, edge_error_clean = 0.0;
+    size_t edge_pixels = 0;
+    for (size_t pixel = 0; pixel < noisy.size(); pixel++) {
+        if (features.surface_samples[pixel] > 0 && features.surface_samples[pixel] < 16) {
+            edge_error_noisy += std::fabs(noisy[pixel].y - reference[pixel].y);
+            edge_error_clean += std::fabs(clean[pixel].y - reference[pixel].y);
+            edge_pixels++;
+        }
+    }
+    DOCTEST_REQUIRE(edge_pixels > 10);
+    MESSAGE("edge pixels " << edge_pixels << ": mean abs error noisy " << edge_error_noisy / edge_pixels << ", denoised " << edge_error_clean / edge_pixels);
+    DOCTEST_CHECK(edge_error_clean <= 1.05 * edge_error_noisy);
+
+    // Fewer than 4 samples: the luminance stop is left out (normal and depth guide the filter), and the result stays finite and keeps the
+    // mean, which a stop scaled by a poor noise estimate would lower by several percent here
+    for (const uint samples: {1u, 2u, 3u}) {
+        ShadowScene scene;
+        PathTracerFeatures few;
+        const std::vector<vec3> raw = scene.render(samples, 3, &few);
+        denoisePathTracerFeatures(64, 48, few, PathTracerDenoiseSettings());
+        const std::vector<vec3> result = few.radiance();
+        double raw_mean = 0.0, result_mean = 0.0;
+        bool finite = true;
+        for (size_t pixel = 0; pixel < raw.size(); pixel++) {
+            finite = finite && std::isfinite(result[pixel].x) && std::isfinite(result[pixel].y) && std::isfinite(result[pixel].z);
+            raw_mean += raw[pixel].y;
+            result_mean += result[pixel].y;
+        }
+        DOCTEST_CHECK(finite);
+        MESSAGE(samples << " samples: mean ratio " << result_mean / raw_mean);
+        DOCTEST_CHECK_MESSAGE(result_mean == doctest::Approx(raw_mean).epsilon(0.01), samples << " samples");
+    }
+
+    // Buffers of the wrong size are refused
+    PathTracerFeatures empty;
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, empty, PathTracerDenoiseSettings()), doctest::Contains("pixels"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer denoiser keeps the mean of a black glossy surface and a transmitting leaf" * doctest::test_suite("no_opengl")) {
+    using namespace DenoiseTests;
+    // Dividing by the albedo before filtering must not bias a surface whose radiance is not proportional to its albedo: a black surface lit
+    // only through its coat (its albedo floored), and a raised translucent leaf that also passes light reflected by the ground below it
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+    const uint black = context.addPatch(make_vec3(-3.f, 0, 0.01f), make_vec2(2.5f, 2.5f));
+    const uint leaf = context.addPatch(make_vec3(3.f, 0, 1.f), make_vec2(2.5f, 2.5f));
+    PathTracer tracer(&context);
+    PathTracerPrimitive black_primitive{black, make_RGBAcolor(0, 0, 0, 1), false};
+    black_primitive.material.specular = 1.f;
+    black_primitive.material.roughness = 0.15f;
+    PathTracerPrimitive leaf_primitive{leaf, make_RGBAcolor(0.3f, 0.55f, 0.2f, 1), false};
+    leaf_primitive.material.specular = 0.5f;
+    leaf_primitive.material.roughness = 0.4f;
+    leaf_primitive.material.transmission = 0.5f;
+    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}, black_primitive, leaf_primitive});
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(1, 1, 1);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0.3f, 0, 1);
+    lighting.sun_irradiance = make_vec3(3, 3, 3);
+    const PathTracerCamera camera = PathTracerTests::overheadCamera();
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 2048;
+    settings.seed = 1;
+    std::vector<vec3> reference, noisy;
+    tracer.renderRadiance(camera, lighting, settings, reference);
+    settings.samples_per_pixel = 16;
+    settings.seed = 5;
+    PathTracerFeatures features;
+    tracer.renderRadiance(camera, lighting, settings, noisy, &features);
+    const std::vector<vec3> clean = denoised(features, PathTracerDenoiseSettings());
+
+    // Interiors of the two patches: the black one is 4.8 pixels per metre about column 17, the leaf 6 pixels per metre about column 49.5
+    struct Region {
+        std::string name;
+        uint first_column, last_column, first_row, last_row;
+    };
+    for (const Region &region: {Region{"black glossy", 13, 21, 20, 27}, Region{"leaf", 45, 54, 19, 28}}) {
+        double reference_mean = 0.0, clean_mean = 0.0, noisy_error = 0.0, clean_error = 0.0;
+        int count = 0;
+        for (uint row = region.first_row; row <= region.last_row; row++) {
+            for (uint column = region.first_column; column <= region.last_column; column++) {
+                const size_t pixel = row * 64 + column;
+                reference_mean += reference[pixel].y;
+                clean_mean += clean[pixel].y;
+                noisy_error += std::pow(noisy[pixel].y - reference[pixel].y, 2);
+                clean_error += std::pow(clean[pixel].y - reference[pixel].y, 2);
+                count++;
+            }
+        }
+        MESSAGE(region.name << ": mean reference " << reference_mean / count << ", denoised " << clean_mean / count << "; RMSE noisy " << std::sqrt(noisy_error / count) << ", denoised " << std::sqrt(clean_error / count));
+        DOCTEST_CHECK_MESSAGE(clean_mean == doctest::Approx(reference_mean).epsilon(0.02), region.name);
+        DOCTEST_CHECK_MESSAGE(clean_error < noisy_error, region.name);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer random numbers are stratified in pairs of dimensions" * doctest::test_suite("no_opengl")) {
+    // The first 16 samples of a pair of dimensions in a pixel fall one in each cell of every elementary subdivision of the unit square
+    // into 16 equal rectangles (16 x 1, 8 x 2, 4 x 4, 2 x 8, 1 x 16), whatever the seed, pixel and pair
+    for (const uint seed: {0u, 7u}) {
+        for (const uint pixel: {0u, 1u, 12345u}) {
+            for (const uint pair: {0u, 1u, 5u}) {
+                for (uint columns_log2 = 0; columns_log2 <= 4; columns_log2++) {
+                    const uint columns = 1u << columns_log2, rows = 16u / columns;
+                    std::vector<int> count(16, 0);
+                    for (uint sample = 0; sample < 16; sample++) {
+                        const float u = pathTracerRandom(seed, pixel, sample, 2 * pair);
+                        const float v = pathTracerRandom(seed, pixel, sample, 2 * pair + 1);
+                        count[uint(v * float(rows)) * columns + uint(u * float(columns))]++;
+                    }
+                    DOCTEST_CHECK_MESSAGE(std::all_of(count.begin(), count.end(), [](int c) { return c == 1; }), "seed " << seed << ", pixel " << pixel << ", pair " << pair << ", " << columns << " x " << rows << " cells");
+                }
+            }
+        }
+    }
+    // Different pairs, and the same pair in different pixels, are not the same sequence
+    DOCTEST_CHECK(pathTracerRandom(1, 2, 3, 0) != pathTracerRandom(1, 2, 3, 2));
+    DOCTEST_CHECK(pathTracerRandom(1, 2, 3, 0) != pathTracerRandom(1, 3, 3, 0));
+}
+
+namespace DenoiseTests {
+
+    //! Field of curved leaves above the ground, each three creased segments about 4 pixels long, as plant leaves are tessellated, seen from above at 128 x 96
+    struct LeafFieldScene {
+        Context context;
+        std::unique_ptr<PathTracer> tracer;
+        PathTracerLighting lighting;
+        PathTracerCamera camera = PathTracerTests::overheadCamera();
+
+        LeafFieldScene() {
+            camera.resolution = make_uint2(128, 96);
+            std::vector<PathTracerPrimitive> primitives;
+            primitives.push_back({context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400)), PathTracerTests::encodedAlbedo(0.3f), false});
+            context.seedRandomGenerator(11);
+            constexpr float segment = 0.3f;
+            for (int leaf = 0; leaf < 200; leaf++) {
+                const vec3 centre = make_vec3(-3.f + 6.f * context.randu(), -2.5f + 5.f * context.randu(), 0.8f + context.randu());
+                const float azimuth = 2.f * PI_F * context.randu();
+                const float elevation = 0.6f * context.randu();
+                const vec3 along = make_vec3(std::cos(azimuth), std::sin(azimuth), 0);
+                for (int k = -1; k <= 1; k++) {
+                    // Each segment is tilted 8 degrees more than the last, so neighbouring segments meet at a crease, as on a tessellated curved leaf
+                    const uint UUID = context.addPatch(centre + float(k) * segment * along, make_vec2(segment, segment), make_SphericalCoord(1.f, elevation + float(k) * 0.14f, azimuth));
+                    primitives.push_back({UUID, make_RGBAcolor(0.25f, 0.5f, 0.15f, 1), false});
+                }
+            }
+            tracer = std::make_unique<PathTracer>(&context);
+            tracer->setScene(primitives);
+            lighting.sky_radiance = make_vec3(1, 1, 1);
+            lighting.sun_enabled = true;
+            lighting.sun_direction = make_vec3(0.5f, 0.3f, 1);
+            lighting.sun_irradiance = make_vec3(4, 4, 4);
+        }
+
+        std::vector<vec3> render(uint samples, uint seed, PathTracerFeatures *features = nullptr) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = samples;
+            settings.seed = seed;
+            settings.max_bounces = 4;
+            std::vector<vec3> image;
+            tracer->renderRadiance(camera, lighting, settings, image, features);
+            return image;
+        }
+    };
+
+} // namespace DenoiseTests
+
+DOCTEST_TEST_CASE("PathTracer denoiser lowers the error of a field of small sunlit leaves" * doctest::test_suite("no_opengl")) {
+    using namespace DenoiseTests;
+    // In a canopy the pattern of sunlit and shaded leaves varies from pixel to pixel, which normals and depths do not show; the denoiser must
+    // lower the error there at a low sample count and must not raise it, by blurring that pattern, at a higher one
+    LeafFieldScene scene;
+    const std::vector<vec3> reference = scene.render(1024, 1);
+    for (const uint samples: {16u, 64u}) {
+        PathTracerFeatures features;
+        const std::vector<vec3> noisy = scene.render(samples, 5, &features);
+        denoisePathTracerFeatures(128, 96, features, PathTracerDenoiseSettings());
+        const std::vector<vec3> clean = features.radiance();
+        const double noisy_error = rmse(noisy, reference);
+        const double clean_error = rmse(clean, reference);
+        double reference_mean = 0.0, clean_mean = 0.0;
+        for (size_t pixel = 0; pixel < reference.size(); pixel++) {
+            reference_mean += reference[pixel].y;
+            clean_mean += clean[pixel].y;
+        }
+        MESSAGE(samples << " samples: RMSE noisy " << noisy_error << ", denoised " << clean_error << "; mean ratio " << clean_mean / reference_mean);
+        DOCTEST_CHECK_MESSAGE(clean_error < (samples == 16 ? 0.85 : 1.0) * noisy_error, samples << " samples");
+        DOCTEST_CHECK_MESSAGE(clean_mean == doctest::Approx(reference_mean).epsilon(0.005), samples << " samples");
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer denoiser and features refuse invalid settings and values" * doctest::test_suite("no_opengl")) {
+    using namespace DenoiseTests;
+    ShadowScene scene;
+    PathTracerFeatures features;
+    static_cast<void>(scene.render(4, 1, &features));
+    PathTracerDenoiseSettings settings;
+    settings.passes = PATH_TRACER_DENOISE_MAX_PASSES + 1;
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, features, settings), doctest::Contains("passes"), std::runtime_error);
+    settings = PathTracerDenoiseSettings();
+    settings.sigma_luminance = 0.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, features, settings), doctest::Contains("edge stops"), std::runtime_error);
+    settings = PathTracerDenoiseSettings();
+    settings.sigma_depth = std::numeric_limits<float>::quiet_NaN();
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, features, settings), doctest::Contains("edge stops"), std::runtime_error);
+    settings = PathTracerDenoiseSettings();
+    settings.normal_exponent = -1.f;
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, features, settings), doctest::Contains("normal exponent"), std::runtime_error);
+    // A value that is not finite is refused rather than spread to the neighbours
+    PathTracerFeatures poisoned = features;
+    poisoned.surface[24 * 64 + 10].y = std::numeric_limits<float>::infinity();
+    DOCTEST_CHECK_THROWS_WITH_AS(denoisePathTracerFeatures(64, 48, poisoned, PathTracerDenoiseSettings()), doctest::Contains("not finite"), std::runtime_error);
+    // Features that hold no render, or buffers of different sizes, give no image
+    PathTracerFeatures empty;
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(empty.radiance()), doctest::Contains("no render"), std::runtime_error);
+    PathTracerFeatures truncated = features;
+    truncated.sky.pop_back();
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(truncated.radiance()), doctest::Contains("one entry per pixel"), std::runtime_error);
+    // A sky that is not finite stops the render
+    scene.lighting.sky_map.reset();
+    scene.lighting.sky_radiance = make_vec3(std::numeric_limits<float>::infinity(), 1, 1);
+    DOCTEST_CHECK_THROWS(static_cast<void>(scene.render(1, 1)));
+}
+
+DOCTEST_TEST_CASE("Visualizer renderPathTraced denoises by default and keeps the mean") {
+    // A sky-lit ground beside a raised blocker: the denoised EXR is smoother in the open than the raw one and has the same mean
+    Context context;
+    context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    context.addPatch(make_vec3(1.f, 0, 1.f), make_vec2(1.5f, 1.5f));
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(0, -0.01f, 8.f), make_vec3(0, 0, 0));
+    visualizer.setPathTraceSkyUniform(RGB::white, 1.f);
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_denoise");
+    Visualizer::PathTraceSettings settings;
+    settings.samples_per_pixel = 16;
+    DOCTEST_CHECK(settings.denoise);
+    auto renderGreen = [&](const std::string &name) {
+        const std::string file = (directory / name).string();
+        visualizer.renderPathTraced(file, settings);
+        uint width = 0, height = 0;
+        std::vector<std::vector<float>> channels;
+        std::vector<std::string> names;
+        readEXR(file, width, height, channels, names);
+        return channels[size_t(std::find(names.begin(), names.end(), "G") - names.begin())];
+    };
+    const std::vector<float> clean = renderGreen("denoised.exr");
+    settings.denoise = false;
+    const std::vector<float> raw = renderGreen("raw.exr");
+    DOCTEST_REQUIRE(clean.size() == raw.size());
+    // Spread of the pixels of an open stretch of ground at the left, and the mean of the whole image
+    auto spread = [](const std::vector<float> &image, uint width) {
+        double sum = 0.0, square_sum = 0.0;
+        int count = 0;
+        for (uint row = 40; row < 60; row++) {
+            for (uint column = 10; column < 40; column++) {
+                sum += image[row * width + column];
+                square_sum += double(image[row * width + column]) * image[row * width + column];
+                count++;
+            }
+        }
+        return std::sqrt(std::max(0.0, square_sum / count - std::pow(sum / count, 2.0)));
+    };
+    const uint width = uint(clean.size() / 100);
+    double raw_mean = 0.0, clean_mean = 0.0;
+    for (size_t pixel = 0; pixel < raw.size(); pixel++) {
+        raw_mean += raw[pixel];
+        clean_mean += clean[pixel];
+    }
+    MESSAGE("spread of the open ground: raw " << spread(raw, width) << ", denoised " << spread(clean, width) << "; mean ratio " << clean_mean / raw_mean);
+    DOCTEST_CHECK(spread(clean, width) < 0.5 * spread(raw, width));
+    DOCTEST_CHECK(clean_mean == doctest::Approx(raw_mean).epsilon(0.01));
 }

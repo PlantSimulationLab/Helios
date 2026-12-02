@@ -1496,8 +1496,11 @@ public:
         //! Distance along the viewing direction to the plane in focus, in the units of the scene; 0 (the default) focuses on the camera's look-at point
         float focus_distance = 0.f;
         //! Whether an EXR image also holds the albedo ("albedo.R", "albedo.G", "albedo.B"), shading normal ("N.X", "N.Y", "N.Z"), depth ("Z") and Context UUID plus one ("primitive") of the surface seen through the centre of each pixel, for
-        //! compositing and denoising. Only for EXR images.
+        //! compositing. Only for EXR images.
         bool write_aovs = false;
+        //! Whether to pass the image through the Visualizer's own denoiser (applied to PNG, JPEG and EXR images alike). It smooths the sky light and light reflected between surfaces while keeping edges and textures; direct sunlight on the
+        //! visible surfaces and the sky are left as rendered. It removes most of the noise of smooth surfaces but only some of that of a dense canopy whose leaves cover a few pixels each (see the Visualizer documentation).
+        bool denoise = true;
         //! Whether a PNG or JPEG image shows the Visualizer's overlays (colorbar, text, watermark and other geometry in window-normalized coordinates) over the rendered scene, as the window does. They are drawn by OpenGL and composited in; an EXR
         //! image never has them.
         bool draw_overlays = true;

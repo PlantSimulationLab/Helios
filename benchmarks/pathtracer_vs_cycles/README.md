@@ -212,7 +212,8 @@ measured the same way gives 0.020 RMS on grey and 0.030 on colors.
 
 Helios renders use the 1-pixel box filter of `--match-helios-pathtracer` unless `--blackman-harris` asks for the
 Visualizer's (and Cycles') default filter, and PNG renders use the AgX view unless `--standard-view` is given; EXR renders,
-which the comparisons use, hold the radiance itself.
+which the comparisons use, hold the radiance itself. The Visualizer's denoiser, on by default in `renderPathTraced()`, is
+off in the harness unless `--denoise` is given, so that comparisons with Cycles see the raw estimate.
 
 ## Matching the two renderers
 
