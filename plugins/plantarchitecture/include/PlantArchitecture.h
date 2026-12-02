@@ -7059,6 +7059,14 @@ protected:
     //! Give the automatic materials of several organs descriptive labels (see nameOrganMaterials(uint, const std::string &))
     void nameOrganMaterials(const std::vector<uint> &objIDs, const std::string &desired_base_name);
 
+    //! Give a leaf's named materials the Visualizer path tracer's leaf defaults, where they are not set already
+    /**
+     * Sets the material data "render_transmission" (0.4: a leaf transmits a little less of the light that enters it than it reflects) and
+     * "render_roughness" (0.4: a slightly waxy surface). Labels already present, set by the user or for an earlier leaf of the same material,
+     * are left as they are, so the user's values are kept and later edits apply to every leaf of the material. Call after nameOrganMaterials().
+     */
+    void setLeafRenderingDefaults(uint objID);
+
     //! Draw one value of each organ build parameter of a plant, for building one flower or fruit prototype
     /**
      * \param[in] organ_build_parameters Organ build parameter distributions of the plant.

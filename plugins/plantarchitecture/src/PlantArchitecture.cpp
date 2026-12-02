@@ -263,6 +263,26 @@ void PlantArchitecture::nameOrganMaterials(const std::vector<uint> &objIDs, cons
     }
 }
 
+void PlantArchitecture::setLeafRenderingDefaults(uint objID) {
+    // Material data read by the Visualizer's path tracer (see the Visualizer documentation). Only named materials are given data: automatic
+    // materials are shared by every primitive of the same appearance, plant or not.
+    std::set<std::string> labels;
+    for (uint UUID : context_ptr->getObjectPrimitiveUUIDs(objID)) {
+        labels.insert(context_ptr->getPrimitiveMaterialLabel(UUID));
+    }
+    for (const std::string &label : labels) {
+        if (label.substr(0, 2) == "__") {
+            continue;
+        }
+        if (!context_ptr->doesMaterialDataExist(label, "render_transmission")) {
+            context_ptr->setMaterialData(label, "render_transmission", 0.4f);
+        }
+        if (!context_ptr->doesMaterialDataExist(label, "render_roughness")) {
+            context_ptr->setMaterialData(label, "render_roughness", 0.4f);
+        }
+    }
+}
+
 static float clampOffset(int count_per_axis, float offset) {
     if (count_per_axis > 2) {
         float denom = 0.5f * float(count_per_axis) - 1.f;
@@ -3510,6 +3530,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
                     plantarchitecture_ptr->recordLeafPrototypeRestGeometry(phytomer_parameters.leaf.prototype, leaves_per_petiole, prototype, objID_leaf, leaf_flexibility);
                     std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot->shoot_type_label + "_leaf";
                     plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+                    plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
                     context_ptr->hideObject(objID_leaf);
                 }
             }
@@ -3535,6 +3556,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
                 recordBuiltLeafShape(objID_leaf);
                 std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot->shoot_type_label + "_leaf";
                 plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+                plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
             }
 
             // -- leaf scaling -- //
@@ -5680,6 +5702,7 @@ void Phytomer::setPetioleLeafGeometry(uint petiole_index, const std::vector<heli
 
         const std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot_ptr->shoot_type_label + "_leaf";
         plantarchitecture_ptr->nameOrganMaterials(objID_leaf_new, material_base_name);
+        plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf_new);
 
         if (context_ptr->doesObjectExist(leaf_objIDs.at(petiole_index).at(leaf))) {
             context_ptr->deleteObject(leaf_objIDs.at(petiole_index).at(leaf));
@@ -6980,6 +7003,7 @@ void Phytomer::rebuildPetioleLeaves(uint petiole_index, uint leaf_count) {
         recordBuiltLeafShape(objID_leaf);
         labelLeafPrototype(objID_leaf);
         plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+        plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
         leaf_size_max.at(petiole_index).at(leaf) = size;
         context_ptr->scaleObject(objID_leaf, size * expansion * make_vec3(1, 1, 1));
 

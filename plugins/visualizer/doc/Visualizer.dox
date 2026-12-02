@@ -1325,7 +1325,7 @@
   <tr><td>render_transmission_color</td><td>vec3, sRGB-encoded, each 0 to 1</td><td>the surface's color</td><td>Color of transmitted light.</td></tr>
   </table>
 
-  A label of the wrong type or out of range stops the render with an error naming the material; so does transmission on a voxel, which is a closed box rather than a sheet. Material data set on one of Helios's automatic materials (the label given by \ref helios::Context::getPrimitiveMaterialLabel()) applies to every primitive of the same appearance.
+  A label of the wrong type or out of range stops the render with an error naming the material; so does transmission on a voxel, which is a closed box rather than a sheet. Material data set on one of Helios's automatic materials (the label given by \ref helios::Context::getPrimitiveMaterialLabel()) applies to every primitive of the same appearance. Leaves built by the plant architecture plug-in come with render_transmission 0.4 and render_roughness 0.4 on their leaf materials; set other values on those materials to change them.
 
   ~~~~~~{.cpp}
    const std::string leaf_material = context.getPrimitiveMaterialLabel(leaf_UUID);

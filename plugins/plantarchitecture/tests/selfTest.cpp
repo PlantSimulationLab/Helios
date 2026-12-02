@@ -20698,6 +20698,77 @@ DOCTEST_TEST_CASE("PlantArchitecture petiolules keep their own object label") {
     DOCTEST_CHECK(overlapping == 0);
 }
 
+DOCTEST_TEST_CASE("PlantArchitecture leaf materials carry the path tracer's leaf defaults") {
+    // Leaves are given "render_transmission" and "render_roughness" for the Visualizer's path tracer, on their named materials only, and a value the user has
+    // set is kept for leaves grown afterward
+    for (const char *species: {"bean", "tomato"}) {
+        for (const bool reload: {false, true}) {
+            Context context;
+            context.seedRandomGenerator(12345);
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.disableMessages();
+            plantarchitecture.loadPlantModelFromLibrary(species);
+            const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+
+            Context restored_context;
+            restored_context.seedRandomGenerator(12345);
+            PlantArchitecture restored_plantarchitecture(&restored_context);
+            restored_plantarchitecture.disableMessages();
+            Context *checked_context = &context;
+            if (reload) {
+                const std::string xml_filename = std::string("test_leaf_render_defaults_") + species + ".xml";
+                plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+                restored_plantarchitecture.loadPlantModelFromLibrary(species);
+                DOCTEST_REQUIRE_NOTHROW(static_cast<void>(restored_plantarchitecture.readPlantStructureXML(xml_filename, true)));
+                std::remove(xml_filename.c_str());
+                checked_context = &restored_context;
+            }
+
+            const std::vector<uint> all_UUIDs = checked_context->getAllUUIDs();
+            std::set<std::string> leaf_materials;
+            for (const uint UUID: checked_context->filterPrimitivesByData(all_UUIDs, "object_label", "leaf")) {
+                leaf_materials.insert(checked_context->getPrimitiveMaterialLabel(UUID));
+            }
+            DOCTEST_REQUIRE(!leaf_materials.empty());
+            for (const std::string &label: leaf_materials) {
+                DOCTEST_CHECK_MESSAGE(label.substr(0, 2) != "__", species << ": leaf material " << label << " is automatic");
+                DOCTEST_REQUIRE_MESSAGE(checked_context->doesMaterialDataExist(label, "render_transmission"), species << ": " << label);
+                float transmission = 0.f, roughness = 0.f;
+                checked_context->getMaterialData(label, "render_transmission", transmission);
+                checked_context->getMaterialData(label, "render_roughness", roughness);
+                DOCTEST_CHECK(transmission == doctest::Approx(0.4f));
+                DOCTEST_CHECK(roughness == doctest::Approx(0.4f));
+            }
+            // Stems are not leaves
+            for (const uint UUID: checked_context->filterPrimitivesByData(all_UUIDs, "object_label", "shoot")) {
+                DOCTEST_CHECK(!checked_context->doesMaterialDataExist(checked_context->getPrimitiveMaterialLabel(UUID), "render_transmission"));
+            }
+
+            if (!reload) {
+                // A value set by the user is kept as the plant grows new leaves of the same material
+                for (const std::string &label: leaf_materials) {
+                    context.setMaterialData(label, "render_transmission", 0.1f);
+                }
+                const size_t leaf_count_before = plantarchitecture.getPlantLeafObjectIDs(plantID).size();
+                plantarchitecture.advanceTime(plantID, 10);
+                DOCTEST_CHECK(plantarchitecture.getPlantLeafObjectIDs(plantID).size() > leaf_count_before);
+                for (const uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+                    for (const uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                        const std::string label = context.getPrimitiveMaterialLabel(UUID);
+                        float transmission = 0.f;
+                        context.getMaterialData(label, "render_transmission", transmission);
+                        if (leaf_materials.count(label) > 0) {
+                            DOCTEST_CHECK(transmission == doctest::Approx(0.1f));
+                        } else {
+                            DOCTEST_CHECK(transmission == doctest::Approx(0.4f)); // a new leaf material gets the default
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 DOCTEST_TEST_CASE("PlantArchitecture petiolules share the petiole's material") {
     // The petiolule continues the petiole, so it is drawn with the petiole's material: the same colour by construction, and an edit to the petiole material
     // carries over. It was coloured primitive by primitive instead, and since colouring a primitive whose material is shared copies that material, every

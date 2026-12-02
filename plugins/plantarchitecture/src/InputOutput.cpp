@@ -3173,6 +3173,7 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                 this->recordLeafPrototypeRestGeometry(phytomer_ptr->phytomer_parameters.leaf.prototype, leaves_per_petiole, prototype, objID_leaf, phytomer_ptr->leaf_flexibility);
                                 std::string leaf_material_name = plant_instances.at(plantID).plant_name + "_" + shoot_type_label + "_leaf";
                                 nameOrganMaterials(objID_leaf, leaf_material_name);
+                                setLeafRenderingDefaults(objID_leaf);
                                 phytomer_ptr->assignPetioluleMaterial(objID_leaf);
                                 context_ptr->hideObject(objID_leaf);
                             }
@@ -3248,6 +3249,7 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             if (phytomer_ptr->phytomer_parameters.leaf.prototype.unique_prototypes > 0) {
                                 phytomer_ptr->labelLeafPrototype(objID_leaf);
                                 nameOrganMaterials(objID_leaf, plant_instances.at(plantID).plant_name + "_" + shoot_type_label + "_leaf");
+                                setLeafRenderingDefaults(objID_leaf);
                             }
                         }
 
