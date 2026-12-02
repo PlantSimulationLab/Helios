@@ -2394,6 +2394,8 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
         // Texture flag 1: the texture gives the color; 2: the color is used and the texture's alpha cuts out the shape; 0: plain color.
         // GeometryHandler::useTextureColor() sets flag 1 without checking for a texture, so a color texture is required as well.
         primitive.use_texture_color = geometry_handler.getTextureFlagData_ptr(index_map.geometry_type)->at(index_map.texture_flag_index) == 1 && !context->getPrimitiveColorTextureFile(primitive.UUID).empty();
+        primitive.material = pathTracerMaterialFromContext(context, primitive.UUID);
+        primitive.use_normal_map = normal_maps_enabled; // as the OpenGL view (enableNormalMaps(), disableNormalMaps())
         primitives.push_back(primitive);
     }
 

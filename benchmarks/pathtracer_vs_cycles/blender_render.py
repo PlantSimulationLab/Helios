@@ -16,10 +16,14 @@
 #   --world-strength L      Light the scene with a uniform white world of radiance L instead of the Nishita sky.
 #   --sun-irradiance E      Add a sun lamp of strength (irradiance) E W/m^2 in the scene's sun direction (with --world-strength).
 #   --sun-diameter D        Angular diameter of that sun lamp in degrees (default 0.545).
-#   --bounces N             Total and diffuse bounce limits N (glossy and transmission 0) instead of the defaults below.
+#   --bounces N             Bounce limits N (total, diffuse, and glossy and transmission unless all materials are Diffuse BSDFs) instead of the defaults below.
 #   --transparent-bounces N Limit on alpha pass-throughs per path instead of the default below.
 #   --match-helios-pathtracer  Settings of a like-for-like comparison with the Visualizer path tracer: Diffuse BSDF
-#                           materials, a 1-pixel box filter, and no sample clamping or light-sampling threshold.
+#                           materials (for a Helios render with --matte), a 1-pixel box filter, and no sample clamping or
+#                           light-sampling threshold.
+#   --principled            With --match-helios-pathtracer, keep the Principled BSDF (roughness 0.5, IOR 1.5, specular IOR
+#                           level 0.5, single-scattering GGX: the defaults of the Helios path tracer's material data)
+#                           instead of the Diffuse BSDF.
 #   --exposure EV           View exposure in stops (default -4: the Nishita sky is in physical-scale units, so a sunlit
 #                           surface is far above 1 and an unadjusted render is blown out).
 #
@@ -82,6 +86,7 @@ def parse_arguments():
     parser.add_argument("--bounces", type=int, default=None)
     parser.add_argument("--transparent-bounces", type=int, default=None)
     parser.add_argument("--match-helios-pathtracer", action="store_true")
+    parser.add_argument("--principled", action="store_true")
     parser.add_argument("--alpha-threshold", type=float, default=ALPHA_OPAQUE_THRESHOLD,
                         help="Texture alpha above which a texel is opaque (default: the Helios CollisionDetection mask threshold)")
     parser.add_argument("--leaf-translucency", type=float, default=0.0,
@@ -149,6 +154,8 @@ def build_material(material, description, scene_dir, leaf_translucency, alpha_th
         principled.inputs["Roughness"].default_value = 0.0
     else:
         principled = nodes.new("ShaderNodeBsdfPrincipled")
+        # Single-scattering GGX, as the Helios path tracer's coat (Blender 4.0 defaults to multiple-scattering GGX)
+        principled.distribution = "GGX"
         principled.inputs["Roughness"].default_value = 0.5
         principled.inputs["IOR"].default_value = 1.5
         principled.inputs["Specular IOR Level"].default_value = 0.5
@@ -302,10 +309,14 @@ def setup_cycles(scene, arguments):
     for name, value in BOUNCES.items():
         setattr(cycles, name, value)
     if arguments.bounces is not None:
+        # The Helios path tracer counts every scattering event against one limit. With only Diffuse BSDFs the glossy and
+        # transmission limits are irrelevant; with the Principled BSDF's coat or leaf translucency they get the same limit,
+        # or Cycles would drop the light after a coat reflection or a transmission.
+        uses_other_lobes = (not arguments.match_helios_pathtracer) or arguments.principled or arguments.leaf_translucency > 0.0
         cycles.max_bounces = arguments.bounces
         cycles.diffuse_bounces = arguments.bounces
-        cycles.glossy_bounces = 0
-        cycles.transmission_bounces = 0
+        cycles.glossy_bounces = arguments.bounces if uses_other_lobes else 0
+        cycles.transmission_bounces = arguments.bounces if uses_other_lobes else 0
     if arguments.transparent_bounces is not None:
         cycles.transparent_max_bounces = arguments.transparent_bounces
     if arguments.match_helios_pathtracer:
@@ -401,7 +412,7 @@ def main():
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    import_scene(arguments.scene_dir, scene_description, arguments.leaf_translucency, arguments.alpha_threshold, arguments.match_helios_pathtracer)
+    import_scene(arguments.scene_dir, scene_description, arguments.leaf_translucency, arguments.alpha_threshold, arguments.match_helios_pathtracer and not arguments.principled)
     setup_camera(scene, scene_description)
     if arguments.world_strength is not None:
         setup_uniform_lighting(scene, scene_description, arguments.world_strength, arguments.sun_irradiance, arguments.sun_diameter)

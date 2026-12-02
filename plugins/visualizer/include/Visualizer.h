@@ -1557,9 +1557,12 @@ public:
     /**
      * The scene is traced as the Visualizer shows it: the same camera (including the default camera fitted to the scene), the same
      * Context primitives with the same colors (colormap colors when primitives are colored by data) and textures, and texture transparency.
-     * Surfaces reflect light diffusely on both faces, with their color as albedo, and are lit by the sky (\ref setPathTraceSkyUniform()
-     * or \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected
-     * between surfaces.
+     * Surfaces are thin sheets, the same on both faces, with their color as albedo: a glossy dielectric coat over a diffuse layer that
+     * reflects and, optionally, transmits light to the other side. The coat and transmission are set per material by Context material
+     * data ("render_roughness", "render_specular", "render_transmission" and "render_transmission_color"; see the plug-in documentation),
+     * and normal and bump maps of the materials tilt the shading. Surfaces are lit by the sky (\ref setPathTraceSkyUniform() or
+     * \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected and
+     * transmitted between surfaces.
      *
      * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops, clipped to 1 and
      * sRGB-encoded; ".exr" holds the radiance itself as linear floating-point R, G and B channels.

@@ -9080,8 +9080,9 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced lights the scene with the sun in 
     Context context;
     const float albedo = 0.5f;
     const float encoded = linearToSrgb(albedo);
-    static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded));
     static_cast<void>(context.addPatch(make_vec3(0, 0, 1), make_vec2(0.6f, 0.6f), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
+    context.setMaterialData(context.getPrimitiveMaterialLabel(ground), "render_specular", 0.f); // matte (both patches share the material), so the radiance is exact
 
     Visualizer visualizer(160, 100, 0, false, true);
     visualizer.disableMessages();
@@ -9157,11 +9158,58 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced and its lighting reject invalid a
     DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced("render.png", settings), doctest::Contains("two suns"), std::runtime_error);
 }
 
+DOCTEST_TEST_CASE("Visualizer renderPathTraced takes surface materials from Context material data") {
+    // A sheet lit only from below is seen from above only through the light it transmits, which its material data sets
+    Context context;
+    const float albedo = 0.6f;
+    const float encoded = linearToSrgb(albedo);
+    const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded));
+    const std::string material = context.getPrimitiveMaterialLabel(sheet);
+    context.setMaterialData(material, "render_specular", 0.f);
+
+    Visualizer visualizer(160, 100, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(0, -0.01f, 8.f), make_vec3(0, 0, 0));
+    visualizer.setLightDirection(make_vec3(1, 0, -1)); // the sun below the sheet, 45 degrees
+    visualizer.setPathTraceSkyUniform(RGB::black, 0.f);
+    visualizer.setPathTraceSun(RGB::white, PI_F);
+    Visualizer::PathTraceSettings settings;
+    settings.samples_per_pixel = 16;
+    settings.max_bounces = 0;
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_material");
+    const std::string png_file = (directory / "render.png").string();
+
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped = 0;
+    VisualizerTestHelper::preparePathTracerView(visualizer, camera, primitives, skipped);
+    uint width = 0, height = 0;
+    std::vector<RGBAcolor> image;
+
+    // No transmission (the default): dark from above
+    visualizer.renderPathTraced(png_file, settings);
+    readPNG(png_file, width, height, image);
+    DOCTEST_CHECK(PathTracerTests::pixelRedAt(image, camera, make_vec3(1.f, 1.f, 0.f)) < 0.01f);
+
+    // Half transmitted: radiance t albedo E cos(45 degrees) / pi
+    context.setMaterialData(material, "render_transmission", 0.5f);
+    visualizer.renderPathTraced(png_file, settings);
+    readPNG(png_file, width, height, image);
+    DOCTEST_CHECK(PathTracerTests::pixelRedAt(image, camera, make_vec3(1.f, 1.f, 0.f)) == doctest::Approx(linearToSrgb(0.5f * albedo * std::cos(deg2rad(45.f)))).epsilon(0.02));
+
+    // Invalid material data stops the render
+    context.setMaterialData(material, "render_transmission", 2.f);
+    DOCTEST_CHECK_THROWS_WITH_AS(visualizer.renderPathTraced(png_file, settings), doctest::Contains("render_transmission"), std::runtime_error);
+    std::filesystem::remove_all(directory);
+}
+
 DOCTEST_TEST_CASE("Visualizer renderPathTraced with the physical sky lights a plane with its sun and dome") {
     Context context;
     const float albedo = 0.5f;
     const float encoded = linearToSrgb(albedo);
-    static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded));
+    context.setMaterialData(context.getPrimitiveMaterialLabel(ground), "render_specular", 0.f); // matte, so the radiance is exact
 
     Visualizer visualizer(160, 100, 0, false, true);
     visualizer.disableMessages();
@@ -9658,4 +9706,358 @@ DOCTEST_TEST_CASE("Nishita sky rejects invalid parameters" * doctest::test_suite
     parameters = smallSky(30.f);
     parameters.map_width = 7;
     DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(computeNishitaSky(parameters)), doctest::Contains("map width"), std::runtime_error);
+}
+
+namespace MaterialTests {
+
+    vec3 directionAt(float mu, float phi) {
+        const float s = std::sqrt(std::max(0.f, 1.f - mu * mu));
+        return make_vec3(s * std::cos(phi), s * std::sin(phi), mu);
+    }
+
+    PathTracerMaterial material(float roughness, float specular, float transmission) {
+        PathTracerMaterial result;
+        result.roughness = roughness;
+        result.specular = specular;
+        result.transmission = transmission;
+        return result;
+    }
+
+    //! Mean of the sampling weight over many samples: the directional albedo, reflected plus transmitted, by importance sampling
+    void sampledAlbedo(const PathTracerBSDF &bsdf, uint count, vec3 &mean, vec3 &standard_error, double &inverse_pdf_mean) {
+        vec3 sum = make_vec3(0, 0, 0), sum_squares = make_vec3(0, 0, 0);
+        double inverse_pdf_sum = 0.0;
+        for (uint i = 0; i < count; i++) {
+            vec3 incoming, weight;
+            float pdf;
+            if (bsdf.sample(pathTracerRandom(3, i, 0, 0), pathTracerRandom(3, i, 0, 1), pathTracerRandom(3, i, 0, 2), incoming, weight, pdf)) {
+                sum = sum + weight;
+                sum_squares = sum_squares + make_vec3(weight.x * weight.x, weight.y * weight.y, weight.z * weight.z);
+                inverse_pdf_sum += 1.0 / pdf;
+            }
+        }
+        mean = sum / float(count);
+        const vec3 mean_square = sum_squares / float(count);
+        standard_error =
+                make_vec3(std::sqrt(std::max(0.f, mean_square.x - mean.x * mean.x) / float(count)), std::sqrt(std::max(0.f, mean_square.y - mean.y * mean.y) / float(count)), std::sqrt(std::max(0.f, mean_square.z - mean.z * mean.z) / float(count)));
+        inverse_pdf_mean = inverse_pdf_sum / double(count);
+    }
+
+} // namespace MaterialTests
+
+DOCTEST_TEST_CASE("PathTracer material coat albedo table agrees with direct estimation between its nodes" * doctest::test_suite("no_opengl")) {
+    // Off-node cosines (down to 0.03 degrees from grazing, where the albedo of a smooth coat changes over cosines of the order of its GGX
+    // width), roughnesses (including below the floor) and specular strengths
+    float worst = 0.f;
+    std::string worst_case;
+    for (const float mu: {0.0005f, 0.002f, 0.006f, 0.013f, 0.07f, 0.21f, 0.48f, 0.77f, 0.995f}) {
+        for (const float roughness: {0.01f, 0.03f, 0.047f, 0.11f, 0.33f, 0.62f, 0.97f}) {
+            for (const float specular: {0.07f, 0.31f, 0.5f, 0.83f, 1.f}) {
+                const float alpha = pathtracer_material::alphaOfRoughness(roughness);
+                const float f0 = 0.08f * specular;
+                const float tabulated = pathtracer_material::coatAlbedo(mu, alpha, f0);
+                const float reference = pathtracer_material::coatAlbedoReference(mu, alpha, f0, 256);
+                const float error = std::fabs(tabulated - reference);
+                if (error > worst) {
+                    worst = error;
+                    worst_case = "mu " + std::to_string(mu) + " roughness " + std::to_string(roughness) + " specular " + std::to_string(specular) + ": table " + std::to_string(tabulated) + " vs " + std::to_string(reference);
+                }
+            }
+        }
+    }
+    DOCTEST_CHECK_MESSAGE(worst < 0.003f, worst_case);
+    // At normal incidence on a smooth coat the albedo is the normal-incidence reflectance
+    DOCTEST_CHECK(pathtracer_material::coatAlbedoReference(1.f, pathtracer_material::alphaOfRoughness(0.03f), 0.04f, 64) == doctest::Approx(0.04f).epsilon(0.02));
+    // No coat at specular 0
+    DOCTEST_CHECK(pathtracer_material::coatAlbedo(0.3f, 0.25f, 0.f) == 0.f);
+}
+
+DOCTEST_TEST_CASE("PathTracer material conserves energy and samples with the density it reports" * doctest::test_suite("no_opengl")) {
+    using namespace MaterialTests;
+    const vec3 normal = make_vec3(0, 0, 1);
+    struct Case {
+        float roughness, specular, transmission;
+    };
+    const std::vector<Case> cases = {{0.5f, 0.5f, 0.f}, {0.1f, 1.f, 0.f}, {1.f, 1.f, 0.5f}, {0.5f, 0.5f, 1.f}, {0.03f, 0.5f, 0.3f}, {0.5f, 0.f, 0.4f}};
+    for (const Case &c: cases) {
+        for (const float mu: {1.f, 0.5f, 0.1f}) {
+            const PathTracerMaterial m = material(c.roughness, c.specular, c.transmission);
+            const PathTracerBSDF white(m, make_vec3(1, 1, 1), normal, normal, directionAt(mu, 0.3f));
+            vec3 mean, error;
+            double inverse_pdf_mean;
+            sampledAlbedo(white, 200000, mean, error, inverse_pdf_mean);
+            const std::string name = "roughness " + std::to_string(c.roughness) + " specular " + std::to_string(c.specular) + " transmission " + std::to_string(c.transmission) + " mu " + std::to_string(mu);
+            // A white surface reflects and transmits everything it receives (the coat's albedo is taken from the table, so up to its error)
+            DOCTEST_CHECK_MESSAGE(std::fabs(mean.y - 1.f) < 5.f * error.y + 0.005f, name << ": white albedo " << mean.y << " +- " << error.y);
+            // The reported density is that of the directions produced: the mean of 1 / pdf over them is the solid angle they cover
+            const double covered = (c.transmission > 0.f) ? 4.0 * 3.14159265358979323846 : 2.0 * 3.14159265358979323846;
+            DOCTEST_CHECK_MESSAGE(inverse_pdf_mean == doctest::Approx(covered).epsilon(0.03), name << ": mean 1/pdf " << inverse_pdf_mean);
+
+            // A colored surface: coat albedo plus what passes the coat times the diffuse albedos
+            const vec3 color = make_vec3(0.6f, 0.3f, 0.1f);
+            const PathTracerBSDF colored(m, color, normal, normal, directionAt(mu, 0.3f));
+            sampledAlbedo(colored, 200000, mean, error, inverse_pdf_mean);
+            const float coat = pathtracer_material::coatAlbedo(mu, pathtracer_material::alphaOfRoughness(c.roughness), 0.08f * c.specular);
+            const float expected_red = coat + (1.f - coat) * color.x;
+            DOCTEST_CHECK_MESSAGE(std::fabs(mean.x - expected_red) < 5.f * error.x + 0.005f, name << ": colored albedo " << mean.x << " vs " << expected_red);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer material is reciprocal and transmits only to the other side" * doctest::test_suite("no_opengl")) {
+    using namespace MaterialTests;
+    const vec3 normal = make_vec3(0, 0, 1);
+    const PathTracerMaterial m = material(0.4f, 0.8f, 0.35f);
+    const vec3 color = make_vec3(0.5f, 0.6f, 0.2f);
+    size_t checked = 0;
+    for (uint i = 0; i < 400; i++) {
+        const vec3 a = directionAt(0.05f + 0.9f * pathTracerRandom(9, i, 0, 0), 6.2831853f * pathTracerRandom(9, i, 0, 1));
+        vec3 b = directionAt(0.05f + 0.9f * pathTracerRandom(9, i, 0, 2), 6.2831853f * pathTracerRandom(9, i, 0, 3));
+        if (i % 2 == 1) {
+            b.z = -b.z; // transmission
+        }
+        float pdf;
+        const vec3 ab = PathTracerBSDF(m, color, normal, normal, a).evaluate(b, pdf) / std::fabs(b.z);
+        const vec3 ba = PathTracerBSDF(m, color, normal, normal, b).evaluate(a, pdf) / std::fabs(a.z);
+        DOCTEST_CHECK(ab.x == doctest::Approx(ba.x).epsilon(1e-4));
+        DOCTEST_CHECK(ab.z == doctest::Approx(ba.z).epsilon(1e-4));
+        DOCTEST_CHECK(ab.x > 0.f);
+        checked++;
+    }
+    DOCTEST_CHECK(checked == 400);
+    // Without transmission nothing reaches the other side
+    float pdf;
+    const vec3 through = PathTracerBSDF(material(0.4f, 0.8f, 0.f), color, normal, normal, directionAt(0.7f, 0.f)).evaluate(directionAt(-0.6f, 1.f), pdf);
+    DOCTEST_CHECK(through.x == 0.f);
+    // A matte material is Lambertian: albedo mu / pi
+    const vec3 matte = PathTracerBSDF(PathTracerMaterial(), color, normal, normal, directionAt(0.7f, 0.f)).evaluate(directionAt(0.4f, 1.f), pdf);
+    DOCTEST_CHECK(matte.y == doctest::Approx(0.6f * 0.4f / 3.14159265f).epsilon(1e-5));
+    DOCTEST_CHECK(pdf == doctest::Approx(0.4f / 3.14159265f).epsilon(1e-5));
+}
+
+DOCTEST_TEST_CASE("PathTracer material is read from Context material data" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint patch = context.addPatch();
+    context.addMaterial("leaf");
+    context.assignMaterialToPrimitive(patch, "leaf");
+
+    // Defaults: the coat of a Principled surface, no transmission
+    PathTracerMaterial m = pathTracerMaterialFromContext(&context, patch);
+    DOCTEST_CHECK(m.roughness == doctest::Approx(0.5f));
+    DOCTEST_CHECK(m.specular == doctest::Approx(0.5f));
+    DOCTEST_CHECK(m.transmission == 0.f);
+    DOCTEST_CHECK(!m.transmission_color_set);
+
+    context.setMaterialData("leaf", "render_roughness", 0.3f);
+    context.setMaterialData("leaf", "render_specular", 0.2f);
+    context.setMaterialData("leaf", "render_transmission", 0.4f);
+    context.setMaterialData("leaf", "render_transmission_color", make_vec3(0.5f, 1.f, 0.f));
+    m = pathTracerMaterialFromContext(&context, patch);
+    DOCTEST_CHECK(m.roughness == doctest::Approx(0.3f));
+    DOCTEST_CHECK(m.specular == doctest::Approx(0.2f));
+    DOCTEST_CHECK(m.transmission == doctest::Approx(0.4f));
+    DOCTEST_REQUIRE(m.transmission_color_set);
+    DOCTEST_CHECK(m.transmission_color.x == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5)); // sRGB-encoded, as other Helios colors
+    DOCTEST_CHECK(m.transmission_color.y == doctest::Approx(1.f));
+
+    // Wrong types and values out of range
+    context.setMaterialData("leaf", "render_roughness", 0.3); // double
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerMaterialFromContext(&context, patch)), doctest::Contains("must be a float"), std::runtime_error);
+    context.setMaterialData("leaf", "render_roughness", 1.5f);
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerMaterialFromContext(&context, patch)), doctest::Contains("between 0 and 1"), std::runtime_error);
+    context.setMaterialData("leaf", "render_roughness", 0.3f);
+    context.setMaterialData("leaf", "render_transmission_color", 0.5f);
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerMaterialFromContext(&context, patch)), doctest::Contains("vec3"), std::runtime_error);
+    context.setMaterialData("leaf", "render_transmission_color", make_vec3(0.5f, 1.2f, 0.f));
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerMaterialFromContext(&context, patch)), doctest::Contains("between 0 and 1"), std::runtime_error);
+
+    // Transmission through a voxel is refused
+    const uint voxel = context.addVoxel(make_vec3(0, 0, 0), make_vec3(1, 1, 1));
+    context.addMaterial("box");
+    context.assignMaterialToPrimitive(voxel, "box");
+    context.setMaterialData("box", "render_transmission", 0.2f);
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerMaterialFromContext(&context, voxel)), doctest::Contains("voxel"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer glossy translucent sheet in a uniform sky has the radiance of its albedo in every sampling mode" * doctest::test_suite("no_opengl")) {
+    // A sheet surrounded by a uniform sky over the whole sphere receives radiance L from every direction on both faces, so it sends L
+    // times its directional albedo (reflected plus transmitted) toward the viewer: L (E(mu) + (1 - E(mu)) (rho_d + rho_t)).
+    Context context;
+    const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+    PathTracer tracer(&context);
+    PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.5f), false};
+    primitive.material = MaterialTests::material(0.25f, 1.f, 0.4f);
+    tracer.setScene({primitive});
+
+    PathTracerCamera camera;
+    const float view_elevation = deg2rad(35.f); // the viewer is 55 degrees from the normal
+    camera.position = make_vec3(0, -10.f * std::cos(view_elevation), 10.f * std::sin(view_elevation));
+    camera.lookat = make_vec3(0, 0, 0);
+    camera.vertical_fov_degrees = 4.f;
+    camera.resolution = make_uint2(24, 24);
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(2.f, 2.f, 2.f);
+
+    const float mu = std::sin(view_elevation);
+    const float coat = pathtracer_material::coatAlbedo(mu, pathtracer_material::alphaOfRoughness(0.25f), 0.08f);
+    const double expected_value = 2.0 * (coat + (1.f - coat) * 0.5f);
+    const std::array<double, 3> expected = {expected_value, expected_value, expected_value};
+    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 256;
+        settings.sampling = sampling;
+        std::vector<vec3> image;
+        tracer.renderRadiance(camera, lighting, settings, image);
+        PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 24, 4, 19, 4, 19);
+        std::string report;
+        // The coat albedo comes from the table, so allow its error (0.3% at most) on top of the noise
+        const bool close = std::fabs(statistics.mean[1] - expected_value) < 5.0 * statistics.standard_error[1] + 0.006 * expected_value;
+        static_cast<void>(PathTracerTests::matchesExpected(statistics, expected, report));
+        DOCTEST_CHECK_MESSAGE(close, PathTracerTests::samplingName(sampling) << ": " << report);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer back-lit leaf transmits sunlight only when its material transmits" * doctest::test_suite("no_opengl")) {
+    // The sun shines on the underside of a horizontal sheet; a camera above sees only light transmitted through it: rho_t E cos / pi
+    Context context;
+    const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+    PathTracer tracer(&context);
+    PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.8f), false};
+    primitive.material = MaterialTests::material(0.5f, 0.f, 0.5f);
+    PathTracerLighting lighting;
+    lighting.sun_enabled = true;
+    const float elevation = deg2rad(-40.f);
+    lighting.sun_direction = make_vec3(std::cos(elevation), 0.f, std::sin(elevation));
+    lighting.sun_irradiance = make_vec3(500.f, 500.f, 500.f);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 16;
+    const double expected_value = 0.5 * 0.8 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
+
+    tracer.setScene({primitive});
+    std::vector<vec3> image;
+    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+    PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+    std::string report;
+    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {expected_value, expected_value, expected_value}, report), report);
+
+    // A transmission color replaces the surface's color for transmitted light
+    primitive.material.transmission_color_set = true;
+    primitive.material.transmission_color = make_vec3(1.f, 0.5f, 0.f);
+    tracer.setScene({primitive});
+    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+    statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+    const double colored = 0.5 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
+    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {colored, 0.5 * colored, 0.0}, report), report);
+
+    // Without transmission the lit underside is not seen from above
+    primitive.material = MaterialTests::material(0.5f, 0.f, 0.f);
+    tracer.setScene({primitive});
+    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+    statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+    DOCTEST_CHECK(statistics.mean[1] == 0.0);
+
+    // Transmission through a voxel is refused
+    const uint voxel = context.addVoxel(make_vec3(0, 0, 5), make_vec3(1, 1, 1));
+    PathTracerPrimitive box{voxel, PathTracerTests::encodedAlbedo(0.5f), false};
+    box.material = MaterialTests::material(0.5f, 0.f, 0.3f);
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setScene({box}), doctest::Contains("voxel"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer material with a tilted shading normal does not gain energy" * doctest::test_suite("no_opengl")) {
+    using namespace MaterialTests;
+    const vec3 facet = make_vec3(0, 0, 1);
+    const vec3 shading = make_vec3(std::sin(deg2rad(30.f)), 0.f, std::cos(deg2rad(30.f)));
+    for (const float transmission: {0.f, 0.3f}) {
+        for (const float view_azimuth: {0.f, 1.6f, 3.1f}) {
+            for (const float mu: {0.95f, 0.5f, 0.15f}) {
+                const PathTracerBSDF bsdf(material(0.5f, 0.5f, transmission), make_vec3(1, 1, 1), facet, shading, directionAt(mu, view_azimuth));
+                vec3 mean, error;
+                double inverse_pdf_mean;
+                sampledAlbedo(bsdf, 100000, mean, error, inverse_pdf_mean);
+                DOCTEST_CHECK_MESSAGE(mean.y < 1.f + 5.f * error.y + 0.003f, "transmission " << transmission << " azimuth " << view_azimuth << " mu " << mu << ": albedo " << mean.y);
+                DOCTEST_CHECK(mean.y > 0.5f);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer normal map tilts the shading normal as the Visualizer and the radiation model do" * doctest::test_suite("no_opengl")) {
+    // A constant normal map tilted 30 degrees toward +u. On a horizontal patch whose u runs along +x, the top face shades as if turned
+    // toward +x; the bottom face sees the mirror of the relief (turned toward -x seen from below), and mirrored (u,v) turn it the other way.
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("normal_map");
+    const std::string map_file = (directory / "tilt.png").string();
+    const float tilt = deg2rad(30.f);
+    const vec3 tangent_normal = make_vec3(std::sin(tilt), 0.f, std::cos(tilt));
+    std::vector<RGBAcolor> texels(16, make_RGBAcolor(0.5f * (tangent_normal.x + 1.f), 0.5f * (tangent_normal.y + 1.f), 0.5f * (tangent_normal.z + 1.f), 1.f));
+    writePNG(map_file, 4, 4, texels);
+    // A second map tilted toward +v, for the side of the bitangent, which mirrored (u,v) must not flip when v is not mirrored
+    const std::string map_v_file = (directory / "tilt_v.png").string();
+    std::vector<RGBAcolor> texels_v(16, make_RGBAcolor(0.5f, 0.5f * (std::sin(tilt) + 1.f), 0.5f * (std::cos(tilt) + 1.f), 1.f));
+    writePNG(map_v_file, 4, 4, texels_v);
+
+    const float albedo = 0.8f;
+    const float irradiance = 300.f;
+    const float elevation = deg2rad(50.f);
+    // Expected radiance of a matte surface under the sun: albedo E (m . L) S / pi, with S the terminator softening for facet n and shading m
+    auto expectedRadiance = [&](const vec3 &facet, const vec3 &shading, const vec3 &light) {
+        const float mu_shading = shading * light;
+        const float mu_facet = facet * light;
+        if (mu_shading <= 0.f || mu_facet <= 0.f) {
+            return 0.0;
+        }
+        const float g = std::min(1.f, mu_facet / (mu_shading * (facet * shading)));
+        return double(albedo * irradiance * mu_shading * g * (1.f + g * (1.f - g)) / PI_F);
+    };
+    auto render = [&](bool mirrored_uv, bool from_below, float sun_x, bool tilt_along_v = false, bool use_normal_map = true) {
+        Context context;
+        // Mirrored (u,v) on a large triangle whose u decreases along +x (its facet normal is +z); otherwise a patch whose u runs along +x
+        const uint patch = mirrored_uv ? context.addTriangle(make_vec3(-200, -200, 0), make_vec3(200, -200, 0), make_vec3(0, 200, 0), map_file.c_str(), make_vec2(1, 0), make_vec2(0, 0), make_vec2(0.5f, 1))
+                                       : context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
+        context.setPrimitiveNormalMap(patch, tilt_along_v ? map_v_file : map_file);
+        PathTracer tracer(&context);
+        PathTracerPrimitive primitive{patch, PathTracerTests::encodedAlbedo(albedo), false};
+        primitive.use_normal_map = use_normal_map;
+        tracer.setScene({primitive});
+        PathTracerLighting lighting;
+        lighting.sun_enabled = true;
+        lighting.sun_direction = tilt_along_v ? make_vec3(0.f, sun_x * std::cos(elevation), std::sin(elevation)) : make_vec3(sun_x * std::cos(elevation), 0.f, (from_below ? -1.f : 1.f) * std::sin(elevation));
+        lighting.sun_irradiance = make_vec3(irradiance, irradiance, irradiance);
+        PathTracerCamera camera = PathTracerTests::overheadCamera();
+        if (from_below) {
+            camera.position = make_vec3(0, 0, -5);
+        }
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 8;
+        std::vector<vec3> image;
+        tracer.renderRadiance(camera, lighting, settings, image);
+        return PathTracerTests::regionStatistics(image, 64, 18, 29, 26, 37).mean[1];
+    };
+    const vec3 up = make_vec3(0, 0, 1);
+    const vec3 tilted_toward_plus_x = make_vec3(std::sin(tilt), 0.f, std::cos(tilt));
+    const vec3 tilted_toward_minus_x = make_vec3(-std::sin(tilt), 0.f, std::cos(tilt));
+    const vec3 sun_plus_x = make_vec3(std::cos(elevation), 0.f, std::sin(elevation));
+    const vec3 sun_minus_x = make_vec3(-std::cos(elevation), 0.f, std::sin(elevation));
+    const vec3 sun_below_plus_x = make_vec3(std::cos(elevation), 0.f, -std::sin(elevation));
+
+    // Top face: brighter with the sun toward +x than toward -x
+    const double top_plus = render(false, false, 1.f);
+    const double top_minus = render(false, false, -1.f);
+    DOCTEST_CHECK(top_plus == doctest::Approx(expectedRadiance(up, tilted_toward_plus_x, sun_plus_x)).epsilon(0.01));
+    DOCTEST_CHECK(top_minus == doctest::Approx(expectedRadiance(up, tilted_toward_plus_x, sun_minus_x)).epsilon(0.01));
+    DOCTEST_CHECK(top_plus > 2.0 * top_minus);
+    // With normal maps turned off the patch shades flat
+    DOCTEST_CHECK(render(false, false, 1.f, false, false) == doctest::Approx(expectedRadiance(up, up, sun_plus_x)).epsilon(0.01));
+    // Bottom face, lit from below toward +x: its shading normal is the negated top one, turned toward -x
+    const double bottom_plus = render(false, true, 1.f);
+    DOCTEST_CHECK(bottom_plus == doctest::Approx(expectedRadiance(-1.f * up, -1.f * tilted_toward_plus_x, sun_below_plus_x)).epsilon(0.01));
+    DOCTEST_CHECK(bottom_plus < 0.5 * top_plus);
+    // Mirrored texture coordinates: u runs along -x, so the top face turns toward -x
+    const double mirrored_plus = render(true, false, 1.f);
+    DOCTEST_CHECK(mirrored_plus == doctest::Approx(expectedRadiance(up, tilted_toward_minus_x, sun_plus_x)).epsilon(0.01));
+    // ... while v still runs along +y, so a tilt toward +v turns the surface toward +y on both
+    const vec3 tilted_toward_plus_y = make_vec3(0.f, std::sin(tilt), std::cos(tilt));
+    const vec3 sun_plus_y = make_vec3(0.f, std::cos(elevation), std::sin(elevation));
+    DOCTEST_CHECK(render(false, false, 1.f, true) == doctest::Approx(expectedRadiance(up, tilted_toward_plus_y, sun_plus_y)).epsilon(0.01));
+    DOCTEST_CHECK(render(true, false, 1.f, true) == doctest::Approx(expectedRadiance(up, tilted_toward_plus_y, sun_plus_y)).epsilon(0.01));
+    std::filesystem::remove_all(directory);
 }

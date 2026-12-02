@@ -29,15 +29,23 @@
 // --render <file> renders the view with Visualizer::renderPathTraced() (".exr" for linear radiance), lit by a uniform white sky of
 // radiance --sky-strength and, when --sun-irradiance is positive, the sun in the scene's sun direction; --samples and --bounces set
 // the samples per pixel and the bounce limit. The flat_ground scene is a single 4 x 4 m patch of albedo 0.5 with no plants and no extra
-// ground, whose radiance under that lighting is known exactly: 0.5 (E cos(theta) / pi + L_sky).
+// ground, whose radiance under that lighting is known exactly: 0.5 (E cos(theta) / pi + L_sky). --flat-albedo A sets its albedo (0 leaves
+// only the specular coat of the default material).
 //
 // --nishita lights the render with the Visualizer's physical sky (setPathTraceSkyNishita() with default settings: a clear day at sea
 // level), the counterpart of blender_render.py without --world-strength, instead of the uniform sky and sun. The sky_view scene looks
 // at the sky with nothing in view (one patch far below the camera, out of sight), toward the horizon below a sun at 20 degrees, so a
 // render compares the sky itself. --no-sun-disc leaves the sun disc out of the physical sky (dome light only), and --sun-elevation D
 // moves the sun to D degrees above the horizon at the same azimuth (default 50, and 20 for sky_view); blender_render.py reads both from
-// the exported scene.json. --ground-color R G B (sRGB) sets the physical sky's ground below the horizon, and --no-ground-fade shows
+// the exported scene.json. --sun-intensity I multiplies the Helios sun disc only (0.8 brings its light close to Blender's, which darkens
+// the limb of the disc). --ground-color R G B (sRGB) sets the physical sky's ground below the horizon, and --no-ground-fade shows
 // that ground to the camera instead of fading it toward black.
+//
+// Materials: Helios renders use the path tracer's material data defaults (a Principled-like coat, roughness 0.5, specular 0.5).
+// --matte sets render_specular to 0 on every material (Lambertian surfaces, for comparison with blender_render.py
+// --match-helios-pathtracer), and --leaf-transmission T sets render_transmission to T on every textured material (the leaves; compare
+// with blender_render.py --leaf-translucency T). --leaf-specular S sets render_specular to S on the textured materials (Blender's
+// translucency mix weakens the leaves' coat to (1 - T) of its strength, so S = 0.5 (1 - T) approximates it).
 
 #include "CollisionDetection.h"
 #include "PlantArchitecture.h"
@@ -77,7 +85,12 @@ namespace {
         float sun_diameter = 0.545f; //!< Angular diameter of the sun in degrees
         float exposure = 0.f; //!< Exposure in stops for a PNG or JPEG render
         bool nishita = false; //!< Light the render with the physical sky instead of the uniform sky and sun
+        bool matte = false; //!< Lambertian surfaces (render_specular 0) instead of the material data defaults
+        float leaf_transmission = 0.f; //!< render_transmission of textured materials
+        float leaf_specular = -1.f; //!< render_specular of textured materials (--leaf-specular); not set when negative
+        float flat_albedo = 0.5f; //!< Linear albedo of the flat_ground patch (--flat-albedo)
         bool nishita_sun_disc = true; //!< false (--no-sun-disc) leaves the sun disc out of the physical sky
+        float nishita_sun_intensity = 1.f; //!< Multiplier of the physical sky's sun disc (--sun-intensity)
         float sun_elevation_degrees = -1000.f; //!< Sun elevation override (--sun-elevation); the view's default when below -90
         bool ground_color_set = false; //!< Whether --ground-color was given
         RGBcolor ground_color; //!< Color of the physical sky's ground (--ground-color)
@@ -87,7 +100,7 @@ namespace {
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--no-sun-disc] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--matte] [--leaf-transmission T] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -134,6 +147,23 @@ namespace {
                 options.sun_diameter = std::stof(nextValue());
             } else if (argument == "--nishita") {
                 options.nishita = true;
+            } else if (argument == "--flat-albedo") {
+                options.flat_albedo = std::stof(nextValue());
+                if (!(options.flat_albedo >= 0.f && options.flat_albedo <= 1.f)) {
+                    usageError("--flat-albedo must lie between 0 and 1.");
+                }
+            } else if (argument == "--matte") {
+                options.matte = true;
+            } else if (argument == "--leaf-specular") {
+                options.leaf_specular = std::stof(nextValue());
+                if (!(options.leaf_specular >= 0.f && options.leaf_specular <= 1.f)) {
+                    usageError("--leaf-specular must lie between 0 and 1.");
+                }
+            } else if (argument == "--leaf-transmission") {
+                options.leaf_transmission = std::stof(nextValue());
+                if (!(options.leaf_transmission >= 0.f && options.leaf_transmission <= 1.f)) {
+                    usageError("--leaf-transmission must lie between 0 and 1.");
+                }
             } else if (argument == "--ground-color") {
                 const float red = std::stof(nextValue());
                 const float green = std::stof(nextValue());
@@ -142,6 +172,11 @@ namespace {
                 options.ground_color_set = true;
             } else if (argument == "--no-ground-fade") {
                 options.ground_fade = false;
+            } else if (argument == "--sun-intensity") {
+                options.nishita_sun_intensity = std::stof(nextValue());
+                if (!(options.nishita_sun_intensity >= 0.f)) {
+                    usageError("--sun-intensity must not be negative.");
+                }
             } else if (argument == "--no-sun-disc") {
                 options.nishita_sun_disc = false;
             } else if (argument == "--sun-elevation") {
@@ -222,7 +257,7 @@ namespace {
         }
     }
 
-    void buildScene(Context &context, const std::string &scene) {
+    void buildScene(Context &context, const std::string &scene, float flat_albedo) {
         if (scene == "bean_canopy") {
             buildBeanCanopy(context);
         } else if (scene == "almond_tree") {
@@ -232,7 +267,8 @@ namespace {
         } else if (scene == "leaf_field_nomask") {
             buildLeafField(context, false);
         } else if (scene == "flat_ground") {
-            const float encoded = 0.735356983f; // sRGB encoding of albedo 0.5
+            // sRGB encoding of the linear albedo (0.5 by default, 0.735356983)
+            const float encoded = (flat_albedo <= 0.0031308f) ? 12.92f * flat_albedo : 1.055f * std::pow(flat_albedo, 1.f / 2.4f) - 0.055f;
             static_cast<void>(context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded)));
         } else if (scene == "sky_view") {
             static_cast<void>(context.addPatch(make_vec3(0, 0, -1000), make_vec2(1, 1))); // straight below the camera, out of view
@@ -472,8 +508,32 @@ namespace {
         std::cout << "Wrote coverage image " << options.coverage_file << " (" << samples << "x" << samples << " rays per pixel)" << std::endl;
     }
 
+    //! Set the path tracer's material data for --matte and --leaf-transmission on every material in use
+    void applyMaterialOptions(Context &context, const BenchmarkOptions &options) {
+        std::set<std::string> materials, textured_materials;
+        for (uint UUID: context.getAllUUIDs()) {
+            const std::string label = context.getPrimitiveMaterialLabel(UUID);
+            materials.insert(label);
+            if (!context.getPrimitiveTextureFile(UUID).empty()) {
+                textured_materials.insert(label);
+            }
+        }
+        for (const std::string &label: materials) {
+            if (options.matte) {
+                context.setMaterialData(label, "render_specular", 0.f);
+            }
+            if (options.leaf_transmission > 0.f && textured_materials.count(label) > 0) {
+                context.setMaterialData(label, "render_transmission", options.leaf_transmission);
+            }
+            if (options.leaf_specular >= 0.f && textured_materials.count(label) > 0) {
+                context.setMaterialData(label, "render_specular", options.leaf_specular);
+            }
+        }
+    }
+
     //! Render the view with Visualizer::renderPathTraced(), timing a 1-sample render (fixed cost) and the full render
     void renderWithVisualizer(Context &context, const SceneView &view, const BenchmarkOptions &options) {
+        applyMaterialOptions(context, options);
         Visualizer visualizer(options.width, options.height, 0, false, true);
         visualizer.disableMessages();
         visualizer.buildContextGeometry(&context);
@@ -483,6 +543,7 @@ namespace {
         if (options.nishita) {
             Visualizer::PathTraceNishitaSky sky;
             sky.sun_disc = options.nishita_sun_disc;
+            sky.sun_intensity = options.nishita_sun_intensity;
             sky.fade_ground_in_view = options.ground_fade;
             if (options.ground_color_set) {
                 sky.ground_color = options.ground_color;
@@ -656,7 +717,7 @@ int main(int argc, char **argv) {
 
     Timer timer;
     timer.tic();
-    buildScene(context, options.scene);
+    buildScene(context, options.scene, options.flat_albedo);
     std::cout << "Built scene " << options.scene << " (" << context.getPrimitiveCount() << " primitives) in " << timer.toc("mute") << " s" << std::endl;
 
     SceneView view = (options.scene == "sky_view") ? skyView() : frameScene(context, float(options.width) / float(options.height));

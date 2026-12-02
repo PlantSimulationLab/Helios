@@ -79,15 +79,6 @@ namespace {
         bitangent = cross(normal, tangent);
     }
 
-    //! Direction distributed as cos(theta)/pi about a unit normal
-    vec3 cosineHemisphereDirection(const vec3 &normal, float u1, float u2) {
-        vec3 tangent, bitangent;
-        orthonormalBasis(normal, tangent, bitangent);
-        const float radius = std::sqrt(u1);
-        const float phi = 2.f * PI_F * u2;
-        return radius * std::cos(phi) * tangent + radius * std::sin(phi) * bitangent + std::sqrt(std::max(0.f, 1.f - u1)) * normal;
-    }
-
     bool isFiniteNonNegative(const vec3 &value) {
         return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && value.x >= 0.f && value.y >= 0.f && value.z >= 0.f;
     }
@@ -159,8 +150,8 @@ namespace {
     };
 
     //! Random-number dimensions of a path: two for the position in the pixel, then this many for each surface the path meets
-    constexpr uint DIMENSIONS_PER_VERTEX = 7;
-    enum VertexDimension : uint { SUN_U1 = 0, SUN_U2, SKY_U1, SKY_U2, REFLECTION_U1, REFLECTION_U2, ROULETTE };
+    constexpr uint DIMENSIONS_PER_VERTEX = 8;
+    enum VertexDimension : uint { SUN_U1 = 0, SUN_U2, SKY_U1, SKY_U2, REFLECTION_U1, REFLECTION_U2, ROULETTE, LOBE };
 
     //! Light sampled by a shadow ray: each surface point samples the sun and the sky separately
     enum LightSlot : size_t { SUN_SLOT = 0, SKY_SLOT = 1, LIGHT_SLOT_COUNT = 2 };
@@ -406,10 +397,26 @@ void PathTracer::setScene(const std::vector<PathTracerPrimitive> &primitives) {
         record.type = context->getPrimitiveType(UUID);
         record.vertices = context->getPrimitiveVertices(UUID);
         record.linear_color = make_RGBcolor(srgbToLinear(primitive.color.r), srgbToLinear(primitive.color.g), srgbToLinear(primitive.color.b));
-
-        if (primitive.use_texture_color) {
-            const std::string color_texture_file = context->getPrimitiveColorTextureFile(UUID);
-            if (color_texture_file.empty()) {
+        record.material = primitive.material;
+        const PathTracerMaterial &material = primitive.material;
+        for (const float value: {material.roughness, material.specular, material.transmission, material.transmission_color.x, material.transmission_color.y, material.transmission_color.z}) {
+            if (!(value >= 0.f && value <= 1.f)) {
+                helios_runtime_error("ERROR (PathTracer::setScene): The material of primitive " + std::to_string(UUID) + " has a roughness, specular, transmission or transmission color component of " + std::to_string(value) +
+                                     "; each must lie between 0 and 1.");
+            }
+        }
+        if (record.type == PRIMITIVE_TYPE_VOXEL && material.transmission > 0.f) {
+            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel with transmission above 0. Transmission is through thin sheets (patches and triangles); a voxel is a closed box.");
+        }
+        if (primitive.use_normal_map) {
+            record.normal_map = context->getMaterialNormalMapTexels(context->getPrimitiveMaterialID(UUID));
+        }
+        if (record.normal_map != nullptr && record.type == PRIMITIVE_TYPE_VOXEL) {
+            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel with a normal map, which the path tracer does not support. Clear the voxel's normal map.");
+        }
+        if (primitive.use_texture_color || record.normal_map != nullptr) {
+            const std::string what = primitive.use_texture_color ? "to be colored by its texture" : "normal mapped";
+            if (primitive.use_texture_color && context->getPrimitiveColorTextureFile(UUID).empty()) {
                 helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is to be colored by its texture, but it has none. Set use_texture_color to false for it.");
             }
             if (record.type == PRIMITIVE_TYPE_VOXEL) {
@@ -422,10 +429,24 @@ void PathTracer::setScene(const std::vector<PathTracerPrimitive> &primitives) {
             }
             const size_t expected_uv_count = (record.type == PRIMITIVE_TYPE_PATCH) ? 4 : 3;
             if (record.uvs.size() != expected_uv_count) {
-                helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is to be colored by its texture but has " + std::to_string(record.uvs.size()) + " texture (u,v) coordinates instead of " +
-                                     std::to_string(expected_uv_count) + ".");
+                helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is " + what + " but has " + std::to_string(record.uvs.size()) + " texture (u,v) coordinates instead of " + std::to_string(expected_uv_count) +
+                                     ".");
             }
-            record.color_texture = loadTexture(color_texture_file);
+            if (primitive.use_texture_color) {
+                record.color_texture = loadTexture(context->getPrimitiveColorTextureFile(UUID));
+            }
+        }
+
+        if (record.type == PRIMITIVE_TYPE_PATCH || record.type == PRIMITIVE_TYPE_TRIANGLE) {
+            // The orientation of the Context and of the radiation model: cross(v1 - v0, v3 - v0) for a patch (BL, BR, TR, TL), cross(v1 - v0, v2 - v0) for a triangle
+            const std::vector<vec3> &v = record.vertices;
+            const vec3 normal = cross(v[1] - v[0], (record.type == PRIMITIVE_TYPE_PATCH ? v[3] : v[2]) - v[0]);
+            const float length = normal.magnitude();
+            record.facet_normal = (length > 0.f) ? normal / length : make_vec3(0, 0, 1);
+            if (record.normal_map != nullptr) {
+                // The tangent frame of the Visualizer's OpenGL view and the radiation model (any three corners of a patch give the same affine frame)
+                record.has_tangent_frame = computeTangentFrame(v[0], v[1], v[2], record.uvs[0], record.uvs[1], record.uvs[2], record.dPdu, record.dPdv);
+            }
         }
 
         records.push_back(std::move(record));
@@ -567,6 +588,14 @@ RGBcolor PathTracer::surfaceAlbedo(const ShadingRecord &record, const vec3 &poin
     return make_RGBcolor(blend(c00.r, c10.r, c01.r, c11.r), blend(c00.g, c10.g, c01.g, c11.g), blend(c00.b, c10.b, c01.b, c11.b));
 }
 
+vec3 PathTracer::surfaceShadingNormal(const ShadingRecord &record, const vec3 &point) {
+    if (record.normal_map == nullptr || !record.has_tangent_frame) {
+        return record.facet_normal;
+    }
+    const vec3 tangent_normal = record.normal_map->sampleBilinear(surfaceUV(record, point));
+    return applyTangentSpaceNormal(tangent_normal, record.dPdu, record.dPdv, record.facet_normal);
+}
+
 vec3 PathTracer::cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row) {
     // The projection of Visualizer::updatePerspectiveTransformation(): normalized device coordinates run from -1 at the left (bottom)
     // to +1 at the right (top), the principal point is where the optical axis lands, and a point at depth d along the viewing direction
@@ -649,6 +678,8 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
     const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
     const SunDisc sun(lighting);
+    // Build the material tables now, outside the parallel shading loops
+    static_cast<void>(pathtracer_material::coatAlbedo(1.f, 0.25f, 0.04f));
 
     const uint width = camera.resolution.x;
     const uint height = camera.resolution.y;
@@ -656,7 +687,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     std::vector<double> sum_r(pixel_count, 0.0), sum_g(pixel_count, 0.0), sum_b(pixel_count, 0.0);
 
     // Every surface point samples each light that shines -- one direction in the sun disc and one in the sky -- and continues the path by
-    // sampling its reflection. The three estimates of the direct light are combined by multiple importance sampling (power heuristic, one
+    // sampling its scattering (reflection or transmission). The three estimates of the direct light are combined by multiple importance sampling (power heuristic, one
     // sample per strategy): a sample is weighted by its strategy's density squared over the sum of the squared densities of all the
     // strategies in use, for its direction. Sampling every light, rather than one chosen at random, keeps a sunlit surface from going dark
     // in the samples that would have chosen the sky. The radiance seen in a direction is that of the sky plus, inside the disc, the sun.
@@ -684,7 +715,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     struct PathState {
         uint pixel = 0;
         vec3 throughput; //!< Product of the path's reflection weights, (r, g, b) in (x, y, z) and not limited to [0,1] (Russian roulette divides it)
-        float reflection_pdf = 0.f; //!< Density of the reflected direction this ray was sampled with, for multiple importance sampling
+        float reflection_pdf = 0.f; //!< Density of the scattered direction this ray was sampled with, for multiple importance sampling
     };
     std::vector<vec3> origins, directions, next_origins, next_directions, shadow_origins, shadow_directions;
     std::vector<PathState> paths, next_paths;
@@ -776,15 +807,17 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 }
                 const ShadingRecord &record = records[record_of_UUID[UUID] - 1];
                 const vec3 point = origins[i] + hit_distance[i] * direction;
-                // Surfaces reflect on both faces: use the face the ray arrived at
-                vec3 normal = hit_normal[i];
-                if (normal * direction > 0.f) {
-                    normal = -1.f * normal;
-                }
-                const RGBcolor albedo = surfaceAlbedo(record, point);
-                // Lift new rays off the surface by an amount that grows with the coordinates, so that rounding does not make them hit it again
+                // The facet normal from the vertices (a voxel's face normal from the hit), which decides reflection from transmission
+                const vec3 facet_normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[i] : record.facet_normal;
+                const RGBcolor albedo_color = surfaceAlbedo(record, point);
+                const vec3 albedo = make_vec3(albedo_color.r, albedo_color.g, albedo_color.b);
+                const vec3 shading_normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? facet_normal : surfaceShadingNormal(record, point);
+                const PathTracerBSDF bsdf(record.material, albedo, facet_normal, shading_normal, -1.f * direction);
+                const vec3 front = bsdf.frontNormal();
+                // Lift new rays off the surface, on the side they leave from, by an amount that grows with the coordinates so that rounding
+                // does not make them hit it again
                 const float offset = 1e-5f * (1.f + std::max(std::fabs(point.x), std::max(std::fabs(point.y), std::fabs(point.z))));
-                const vec3 leaving_point = point + offset * normal;
+                auto leavingPoint = [&](const vec3 &leaving_direction) { return point + ((leaving_direction * front >= 0.f) ? offset : -offset) * front; };
 
                 // Light sampling: one direction in the sun disc and one in the sky, each tested for occlusion by a shadow ray
                 if (sample_lights) {
@@ -802,16 +835,19 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                             light_direction = environment.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U2)), sampled_pdf);
                             own_pdf = skyPdf(light_direction);
                         }
-                        const float cosine = normal * light_direction;
-                        if (!(cosine > 0.f && own_pdf > 0.f)) {
+                        if (!(own_pdf > 0.f)) {
                             continue;
                         }
-                        const float weight = misWeight(own_pdf, light_direction, cosine / PI_F);
-                        const float scale = cosine * weight / (PI_F * own_pdf); // the Lambertian BRDF is albedo / pi
-                        const vec3 contribution = scale * times(times(path.throughput, albedo), lightRadiance(light_direction));
+                        float scattering_pdf;
+                        const vec3 scattering = bsdf.evaluate(light_direction, scattering_pdf);
+                        if (!(scattering.x > 0.f || scattering.y > 0.f || scattering.z > 0.f)) {
+                            continue;
+                        }
+                        const float weight = misWeight(own_pdf, light_direction, scattering_pdf);
+                        const vec3 contribution = (weight / own_pdf) * times(times(path.throughput, scattering), lightRadiance(light_direction));
                         if (contribution.x > 0.f || contribution.y > 0.f || contribution.z > 0.f) {
                             const size_t shadow_slot = LIGHT_SLOT_COUNT * size_t(i) + slot;
-                            shadow_origins[shadow_slot] = leaving_point;
+                            shadow_origins[shadow_slot] = leavingPoint(light_direction);
                             shadow_directions[shadow_slot] = light_direction;
                             shadow_contribution[shadow_slot] = contribution;
                             casts_shadow_ray[shadow_slot] = 1;
@@ -819,14 +855,14 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                     }
                 }
 
-                // Reflection sampling: continue the path in a cosine-distributed direction, for which the Lambertian weight is the albedo
-                const vec3 reflected =
-                        cosineHemisphereDirection(normal, pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U2)));
-                const float reflected_cosine = normal * reflected;
-                if (!(reflected_cosine > 0.f)) {
+                // Scattering sampling: continue the path in a direction drawn from the material, weighted by its value over its density
+                vec3 scattered, scattering_weight;
+                float scattered_pdf;
+                if (!bsdf.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, LOBE)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U1)),
+                                 pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U2)), scattered, scattering_weight, scattered_pdf)) {
                     continue;
                 }
-                vec3 throughput = times(path.throughput, albedo);
+                vec3 throughput = times(path.throughput, scattering_weight);
                 if (vertex >= 3) {
                     // Russian roulette: continue with probability q and divide by it, which leaves the expected value unchanged
                     const float survival = std::min(0.95f, std::max(throughput.x, std::max(throughput.y, throughput.z)));
@@ -838,9 +874,9 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 if (!(throughput.x > 0.f || throughput.y > 0.f || throughput.z > 0.f)) {
                     continue;
                 }
-                next_origins[i] = leaving_point;
-                next_directions[i] = reflected;
-                next_paths[i] = {path.pixel, throughput, reflected_cosine / PI_F};
+                next_origins[i] = leavingPoint(scattered);
+                next_directions[i] = scattered;
+                next_paths[i] = {path.pixel, throughput, scattered_pdf};
                 continues[i] = 1;
             }
             if (UUID_outside_scene != MISS_UUID) {

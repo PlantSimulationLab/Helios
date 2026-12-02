@@ -20,6 +20,7 @@
 #define HELIOS_VISUALIZER_PATHTRACER_H
 
 #include "Context.h"
+#include "PathTracerMaterial.h"
 
 class CollisionDetection;
 
@@ -56,6 +57,10 @@ namespace helios {
         RGBAcolor color = make_RGBAcolor(0, 0, 0, 1);
         //! True if the primitive's color texture gives its color; false if \ref color does (a texture then only cuts out the primitive's shape)
         bool use_texture_color = false;
+        //! How the surface reflects and transmits light (matte by default; see \ref pathTracerMaterialFromContext() for the material of a Context primitive)
+        PathTracerMaterial material;
+        //! Whether the normal or bump map of the primitive's Context material, if it has one, tilts the shading normal
+        bool use_normal_map = true;
     };
 
     //! Per-pixel result of tracing the first surface seen through each pixel
@@ -195,8 +200,9 @@ namespace helios {
         /**
          * Builds the acceleration structure and the shading data. Primitives not listed are invisible to the tracer.
          * \param[in] primitives Each Context primitive to trace, listed once, with its appearance.
-         * \note An error is raised if a UUID does not exist in the Context, is listed twice, or is a voxel colored by a texture
-         * (not supported).
+         * \note An error is raised if a UUID does not exist in the Context, is listed twice, is a voxel colored by a texture or with a
+         * normal map (not supported), or is a triangle with a normal map but no texture (u,v) coordinates. A primitive's normal or bump map
+         * is that of its Context material, used unless \ref PathTracerPrimitive::use_normal_map is false.
          */
         void setScene(const std::vector<PathTracerPrimitive> &primitives);
 
@@ -213,7 +219,7 @@ namespace helios {
 
         //! Render the radiance reaching the camera through each pixel by path tracing
         /**
-         * Surfaces reflect diffusely (Lambertian) on both faces with their albedo. Each pixel averages \ref PathTracerRenderSettings::samples_per_pixel
+         * Surfaces scatter light as their material says (see \ref PathTracerMaterial), the same on both faces. Each pixel averages \ref PathTracerRenderSettings::samples_per_pixel
          * paths through points spread uniformly over the pixel. Paths are cut short at random once they are three bounces deep (Russian roulette),
          * which does not bias the result. The result is deterministic: the same scene, camera, lighting and settings give the same image on any number of threads.
          * \param[in] camera Camera to render from.
@@ -244,6 +250,16 @@ namespace helios {
             RGBcolor linear_color;
             //! Index into textures of the image giving the primitive its color, or -1 if its color is linear_color
             int color_texture = -1;
+            //! How the surface scatters light
+            PathTracerMaterial material;
+            //! Unit normal of the facet of a patch or triangle, from its vertices (a voxel uses the normal of the face hit)
+            vec3 facet_normal = make_vec3(0, 0, 1);
+            //! Decoded normal or bump map of the primitive's material, or null
+            std::shared_ptr<const NormalMapTexels> normal_map;
+            //! Derivatives of position with respect to the texture coordinates, the tangent frame of the normal map (valid only with a normal map)
+            vec3 dPdu, dPdv;
+            //! Whether the normal map has a tangent frame (false for degenerate texture coordinates, which shade with the facet normal)
+            bool has_tangent_frame = false;
         };
 
         //! Validate a camera and compute its basis; raises an error naming what is wrong
@@ -260,6 +276,9 @@ namespace helios {
 
         //! Linear color of a primitive at a point on it
         [[nodiscard]] RGBcolor surfaceAlbedo(const ShadingRecord &record, const vec3 &point) const;
+
+        //! Shading normal of a primitive at a point on it, on the side of its facet normal: the facet normal tilted by the normal map, if any
+        [[nodiscard]] static vec3 surfaceShadingNormal(const ShadingRecord &record, const vec3 &point);
 
         Context *context;
         std::unique_ptr<CollisionDetection> collision;

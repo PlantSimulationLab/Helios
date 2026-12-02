@@ -1315,7 +1315,29 @@
 
   With the same settings, the sky is close to Blender's but not identical. High in the sky the dome is about 5% brighter in red and green and 10% in blue, from differences in the spectral data (the solar spectrum and Rayleigh scattering here come from documented sources). Within a few degrees of the horizon it is 20-60% brighter, because Blender's coarser integration along each view ray darkens the horizon. The sun gives about 25% more light, since Blender darkens the edge of the sun disc without keeping its total irradiance, and a low sun is redder here, because its light passes through the ozone layer, which Blender leaves out of the sun's path. Setting \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" to 0.8 brings the sunlight close to Blender's.
 
-  Surfaces reflect light diffusely (Lambertian) on both faces, with their color as albedo. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The noise of the image falls as one over the square root of \ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel", and \ref Visualizer::PathTraceSettings::max_bounces "max_bounces" limits how many times light may reflect (0 gives direct lighting only). The same scene, view, lighting and settings always give the same image.
+  <b>Materials.</b> Every surface is a thin sheet, the same on both faces, with its color as albedo: a glossy dielectric coat (GGX microfacets, with the Fresnel reflectance of a dielectric) over a diffuse layer that reflects part of the light passing the coat back to the side it came from and, optionally, transmits part to the other side, as a leaf does. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The coat and the transmission are set per material with Context material data (\ref helios::Context::setMaterialData()); every label is optional:
+
+  <table>
+  <tr><th>Label</th><th>Type</th><th>Default</th><th>Meaning</th></tr>
+  <tr><td>render_roughness</td><td>float, 0 to 1</td><td>0.5</td><td>Roughness of the coat, from mirror-like (0) to fully rough (1); the GGX width is its square, as in Blender. Values below 0.03 act as 0.03.</td></tr>
+  <tr><td>render_specular</td><td>float, 0 to 1</td><td>0.5</td><td>Strength of the coat: its reflectance at normal incidence is 0.08 times this (0.5 gives 0.04, that of a refractive index of 1.5, as Blender's Principled BSDF with Specular IOR Level 0.5). 0 leaves a matte (Lambertian) surface.</td></tr>
+  <tr><td>render_transmission</td><td>float, 0 to 1</td><td>0</td><td>Fraction of the light reaching the diffuse layer that is transmitted to the other side rather than reflected.</td></tr>
+  <tr><td>render_transmission_color</td><td>vec3, sRGB-encoded, each 0 to 1</td><td>the surface's color</td><td>Color of transmitted light.</td></tr>
+  </table>
+
+  A label of the wrong type or out of range stops the render with an error naming the material; so does transmission on a voxel, which is a closed box rather than a sheet. Material data set on one of Helios's automatic materials (the label given by \ref helios::Context::getPrimitiveMaterialLabel()) applies to every primitive of the same appearance.
+
+  ~~~~~~{.cpp}
+   const std::string leaf_material = context.getPrimitiveMaterialLabel(leaf_UUID);
+   context.setMaterialData(leaf_material, "render_transmission", 0.4f);  // leaves pass on 40% of what reaches their diffuse layer
+   context.setMaterialData(leaf_material, "render_roughness", 0.35f);    // a slightly glossy, waxy surface
+  ~~~~~~
+
+  The surfaces conserve energy: a white surface with any coat reflects and transmits all the light it receives. The diffuse layer receives what the coat does not reflect, in both the incoming and the outgoing direction, so that scattering is the same with the two directions exchanged. A material's normal or bump map (\ref helios::Context::setMaterialNormalMap(), \ref helios::Context::setMaterialBumpMap()) tilts the shading normal, in the tangent space of the OpenGL view and the radiation model (the opposite face sees the mirror of the relief), with the shadow-terminator softening the OpenGL view also uses. As in the OpenGL view, \ref Visualizer::disableNormalMaps() "disableNormalMaps()" turns the maps off.
+
+  Compared with Blender's Principled BSDF with the same roughness and specular level (single-scattering GGX), the coat reflects exactly the same light, but Blender attenuates the diffuse layer by more than its coat reflects (a white surface returns about 1.3% less than it receives at the view of a typical scene) and does not make the attenuation reciprocal. As measured, a surface lit by a uniform sky is about 1% brighter here, one in sunlight about 3%, and a dense canopy 2-4%. Leaf translucency in Blender is usually a Translucent BSDF mixed with the Principled BSDF by a factor t, which also weakens the leaf's coat to (1 - t) of its strength and lets the transmitted light bypass it: render_transmission t with render_specular 0.5 (1 - t) gives a similar leaf.
+
+  The noise of the image falls as one over the square root of \ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel", and \ref Visualizer::PathTraceSettings::max_bounces "max_bounces" limits how many times light may be reflected or transmitted (0 gives direct lighting only). The same scene, view, lighting and settings always give the same image.
 
   A PNG or JPEG image holds the radiance multiplied by 2 to the power \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops", clipped to 1 and sRGB-encoded. (The exposure of the OpenGL view, \ref Visualizer::setExposure(), does not apply.) An EXR image holds the radiance itself in linear R, G and B channels, for tone mapping elsewhere.
 

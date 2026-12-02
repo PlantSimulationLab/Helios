@@ -78,12 +78,13 @@ Visualizer discards below) instead of the Helios mask threshold raises the `leaf
 ## Comparing path-traced renders with Cycles
 
 `--render <file.exr>` renders the view with `Visualizer::renderPathTraced()` under a uniform white sky (`--sky-strength`)
-and, with `--sun-irradiance`, a sun in the scene's sun direction. `blender_render.py --world-strength ... --sun-irradiance
-... --match-helios-pathtracer` renders the same lighting in Cycles with Diffuse BSDF materials, a 1-pixel box filter and
-no clamping, and `compare_exr.py` reports region means:
+and, with `--sun-irradiance`, a sun in the scene's sun direction. With `--matte` every Helios material is Lambertian
+(`render_specular` 0); `blender_render.py --world-strength ... --sun-irradiance ... --match-helios-pathtracer` renders the
+same lighting in Cycles with Diffuse BSDF materials, a 1-pixel box filter and no clamping, and `compare_exr.py` reports
+region means:
 
 ```bash
-./pathtracer_vs_cycles leaf_field_nomask --export export_lf --render helios.exr --width 960 --height 540 --samples 64 --bounces 4 --sky-strength 30 --sun-irradiance 800
+./pathtracer_vs_cycles leaf_field_nomask --export export_lf --render helios.exr --width 960 --height 540 --samples 64 --bounces 4 --sky-strength 30 --sun-irradiance 800 --matte
 blender -b --factory-startup --python blender_render.py -- export_lf out --world-strength 30 --sun-irradiance 800 --bounces 4 --match-helios-pathtracer --samples 64 --label match
 blender -b --factory-startup --python compare_exr.py -- helios.exr out/leaf_field_nomask_match.exr --grid 4
 ```
@@ -99,6 +100,43 @@ Measured on 2026-12-01 (sky 30, sun 800 W/m^2 at 50 degrees elevation, 4 bounces
 | `leaf_field_nomask` (untextured dense canopy) | 0.002% | 0.08% |
 | `bean_canopy` (textured leaves) | +0.07..0.10% | +1.0% blue, from the texture filtering order above |
 
+Rechecked on 2026-12-01 after the materials were added: `leaf_field_nomask` with `--matte` still agrees to 0.0000 over the
+whole image and within 0.07% in every cell.
+
+### Materials
+
+Without `--matte`, Helios renders use the path tracer's material defaults (a coat of roughness 0.5 and specular 0.5, the
+Principled BSDF's defaults); `blender_render.py --match-helios-pathtracer --principled` keeps the like-for-like settings
+with the Principled BSDF (single-scattering GGX). `--leaf-transmission T` sets `render_transmission` on the textured (leaf)
+materials, the counterpart of `blender_render.py --leaf-translucency T`, `--leaf-specular S` sets their `render_specular`,
+and `--flat-albedo A` sets the albedo of the `flat_ground` patch (0 isolates the coat). Without `--match-helios-pathtracer`,
+or with `--principled` or `--leaf-translucency`, `blender_render.py --bounces N` gives the glossy and transmission bounces the
+same limit N, as the Helios path tracer counts every scattering event against one limit.
+
+Measured on 2026-12-01 (sky 30 and/or sun 800 W/m^2 at 50 degrees, 4 bounces; Helios relative to Cycles):
+
+| Comparison | Result |
+|---|---|
+| `flat_ground`, albedo 0 (coat only), sky only and sun only | 0.0000 in both: the coats reflect the same light |
+| `flat_ground`, albedo 0.5, sky only | +1.25% |
+| `flat_ground`, albedo 0.5, sun only | +3.1% |
+| `leaf_field_nomask`, sky and sun | +2.0% / +2.2% / +1.2% (R / G / B), cells up to +4.2% |
+| `leaf_field` (textured), `--leaf-transmission 0.4` against `--leaf-translucency 0.4` | +4.3% / +4.5% / +4.4%, central cells +10..18% (blue up to +38%) |
+| the same with `--leaf-specular 0.3` | +2.6% / +2.7% / +1.6%, cells up to +8.3% |
+
+The coat agrees exactly, so the differences are in the diffuse layer. Under the uniform sky, Cycles weights the diffuse
+layer by 0.920 at the view of the patch where its coat reflects 0.067 (Helios: 1 - 0.067 = 0.933), so a white Cycles surface
+returns about 1.3% less than it receives. Under the sun, Helios also makes the weighting reciprocal,
+(1 - E(mu_o)) (1 - E(mu_i)) / (1 - E_avg) against Cycles' (1 - E(mu_o)), which adds the remaining factor of about 1.017
+for a sun at 50 degrees ((1 - E(0.766)) / (1 - E_avg) = 1.0173 from the table, against 1.0168 measured). Blender's
+translucency mixes the Principled BSDF with a Translucent BSDF by the factor T, which weakens the leaves' coat to (1 - T) of
+its strength; with the Helios coat weakened the same way (`--leaf-specular` 0.5 (1 - T)) the blue excess of the leaf
+canopy goes away. The +5..8% left in its densest cells has not been attributed further.
+
+An earlier run of these comparisons had the Cycles glossy and transmission bounces at 0 (the Diffuse-BSDF setting), which
+dropped light after a coat reflection or a transmission and doubled the canopy differences; the numbers above are from the
+corrected settings.
+
 `compare_exr.py` numbers cells [row, column] from the top left, and `--region X0 Y0 X1 Y1` restricts the comparison to a
 pixel rectangle (rows from the top), for example the part of an image covered by the `flat_ground` patch.
 
@@ -106,7 +144,7 @@ pixel rectangle (rows from the top), for example the part of an image covered by
 
 `--nishita` lights the Helios render with `Visualizer::setPathTraceSkyNishita()` (default settings), the counterpart of
 `blender_render.py` without `--world-strength`. `--no-sun-disc` leaves the sun disc out of both skies (it is written to
-`scene.json`), `--sun-elevation D` moves the sun to D degrees at the same azimuth, and `--ground-color R G B` (sRGB) and
+`scene.json`), `--sun-elevation D` moves the sun to D degrees at the same azimuth, `--sun-intensity I` scales the Helios sun disc (0.8 brings its light close to Blender's), and `--ground-color R G B` (sRGB) and
 `--no-ground-fade` set the Helios sky's ground and show it to the camera instead of the fade below the horizon:
 
 ```bash
@@ -129,7 +167,7 @@ The two skies are not expected to agree to Monte Carlo noise:
   Blender lacks) before fading it the same way, so only pixels above the
   horizon or on the patch compare.
 
-Measured on 2026-12-01 (960 x 540, 4 bounces; Helios relative to Cycles, R / G / B). The `sky_view` bands are of the
+Measured on 2026-12-01 (960 x 540, 4 bounces; Helios relative to Cycles, R / G / B; the `flat_ground` rows with matte surfaces, which `--matte` and `--match-helios-pathtracer` reproduce). The `sky_view` bands are of the
 elevation of each pixel's ray, leaving out pixels within 20 degrees of the sun; the aureole is 2-10 degrees from the sun.
 
 | Comparison | Sun at 50 degrees | Sun at 20 degrees | Sun at 8 degrees |
@@ -159,7 +197,8 @@ from the Helios red and green, and the remaining blue excess comes from the spec
 - Texture alpha is binary at the threshold the Helios `CollisionDetection` transparency mask uses (8-bit alpha of 250
   or more is opaque), looked up at the nearest texel.
 - Solid colours (`Kd`) are sRGB-encoded in Helios and are converted to linear; textures load as sRGB images.
-- Materials are Principled BSDF with roughness 0.5, IOR 1.5 and specular IOR level 0.5 (F0 = 0.04). Optional leaf
+- Materials are Principled BSDF with roughness 0.5, IOR 1.5 and specular IOR level 0.5 (F0 = 0.04), with the
+  single-scattering GGX distribution set explicitly (Blender 4.0 defaults to multiple scattering). Optional leaf
   translucency (`--leaf-translucency`) mixes in a Translucent BSDF, because Principled "Transmission" is refraction,
   not thin diffuse transmission.
 - Sky: Nishita, sun disc 0.545 degrees, sun intensity 1, air, dust and ozone density 1, altitude 0. The sun
