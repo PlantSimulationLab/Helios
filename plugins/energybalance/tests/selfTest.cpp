@@ -2107,3 +2107,232 @@ DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Eddy Diffusivity Decay") {
     DOCTEST_CHECK(T_layers.back() > Tref);
     DOCTEST_CHECK(T_layers.front() - Tref < 30.f);
 }
+
+// Sets up the leaf inputs shared by the represented-leaf-area tests: a hot, dry "sunlit" class and a cool, transpiring "shaded" class. The boundary-layer
+// conductance is given explicitly so that the wind profile, which depends on primitive height, does not differ between canopies with different geometry.
+static void setRepresentedLeafAreaTestInputs(Context &context, const std::vector<uint> &sunlit_UUIDs, const std::vector<uint> &shaded_UUIDs, float Tref) {
+    context.setPrimitiveData(sunlit_UUIDs, "radiation_flux_SW", 900.f);
+    context.setPrimitiveData(sunlit_UUIDs, "moisture_conductance", 0.02f);
+    context.setPrimitiveData(shaded_UUIDs, "radiation_flux_SW", 40.f);
+    context.setPrimitiveData(shaded_UUIDs, "moisture_conductance", 0.3f);
+    std::vector<uint> all_UUIDs = sunlit_UUIDs;
+    all_UUIDs.insert(all_UUIDs.end(), shaded_UUIDs.begin(), shaded_UUIDs.end());
+    context.setPrimitiveData(all_UUIDs, "radiation_flux_LW", float(2.f * 5.67e-8 * pow(Tref, 4)));
+    context.setPrimitiveData(all_UUIDs, "boundarylayer_conductance", 1.f);
+    context.setGlobalData("air_temperature_reference", Tref);
+    context.setGlobalData("air_humidity_reference", 0.4f);
+    context.setGlobalData("wind_speed_reference", 1.f);
+}
+
+DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Represented Leaf Area Matches Resolved Leaves") {
+    // A canopy represented by one primitive per leaf class, each carrying the leaf area of its class as 'represented_leaf_area', must drive the canopy
+    // airspace exactly as the resolved leaves do. The classes differ strongly in leaf area (2 vs 18 leaves) and in temperature, so weighting the two
+    // representative primitives by their own (equal) surface area would warm the canopy air by several kelvin more than the resolved canopy.
+    float Tref = 300.f;
+    float canopy_height = 2.f;
+    float LAI = 3.f;
+    float leaf_size = 0.1f;
+    uint N_sunlit = 2;
+    uint N_shaded = 18;
+
+    auto runAirspace = [&](Context &context, const std::vector<uint> &sunlit_UUIDs, const std::vector<uint> &shaded_UUIDs, float &T_canopy_air, float &RH_canopy_air, float &T_sunlit, float &T_shaded) {
+        setRepresentedLeafAreaTestInputs(context, sunlit_UUIDs, shaded_UUIDs, Tref);
+        std::vector<uint> all_UUIDs = sunlit_UUIDs;
+        all_UUIDs.insert(all_UUIDs.end(), shaded_UUIDs.begin(), shaded_UUIDs.end());
+        EnergyBalanceModel model(&context);
+        model.disableMessages();
+        model.addRadiationBand("SW");
+        model.addRadiationBand("LW");
+        model.enableCanopyAirspaceModel(all_UUIDs, {}, canopy_height, 4.f, LAI, 1);
+        model.setCanopyAirspaceConvergence(1e-5f, 200);
+        model.run(all_UUIDs);
+        context.getGlobalData("canopy_air_temperature", T_canopy_air);
+        context.getGlobalData("canopy_air_humidity", RH_canopy_air);
+        context.getPrimitiveData(sunlit_UUIDs.front(), "temperature", T_sunlit);
+        context.getPrimitiveData(shaded_UUIDs.front(), "temperature", T_shaded);
+    };
+
+    // Resolved canopy: every leaf is its own primitive, all at the same height.
+    Context context_resolved;
+    std::vector<uint> sunlit_resolved, shaded_resolved;
+    for (uint i = 0; i < N_sunlit; i++) {
+        sunlit_resolved.push_back(context_resolved.addPatch(make_vec3(0.2f * float(i), 0, 1.f), make_vec2(leaf_size, leaf_size)));
+    }
+    for (uint i = 0; i < N_shaded; i++) {
+        shaded_resolved.push_back(context_resolved.addPatch(make_vec3(0.2f * float(i), 1.f, 1.f), make_vec2(leaf_size, leaf_size)));
+    }
+    float T_air_resolved, RH_air_resolved, T_sunlit_resolved, T_shaded_resolved;
+    runAirspace(context_resolved, sunlit_resolved, shaded_resolved, T_air_resolved, RH_air_resolved, T_sunlit_resolved, T_shaded_resolved);
+
+    // Represented canopy: one small primitive per class, carrying the leaf area of the whole class.
+    Context context_represented;
+    uint sunlit_proxy = context_represented.addPatch(make_vec3(0, 0, 1.f), make_vec2(0.01f, 0.01f));
+    uint shaded_proxy = context_represented.addPatch(make_vec3(0, 1.f, 1.f), make_vec2(0.01f, 0.01f));
+    context_represented.setPrimitiveData(sunlit_proxy, "represented_leaf_area", float(N_sunlit) * leaf_size * leaf_size);
+    context_represented.setPrimitiveData(shaded_proxy, "represented_leaf_area", float(N_shaded) * leaf_size * leaf_size);
+    float T_air_represented, RH_air_represented, T_sunlit_represented, T_shaded_represented;
+    runAirspace(context_represented, {sunlit_proxy}, {shaded_proxy}, T_air_represented, RH_air_represented, T_sunlit_represented, T_shaded_represented);
+
+    // The test is only meaningful if the two classes really differ and the canopy really changes its air. Most of the leaf area transpires and sits
+    // below the air temperature, so the canopy humidifies its air strongly while its net sensible heat is small.
+    DOCTEST_CHECK(T_sunlit_resolved - T_shaded_resolved > 5.f);
+    DOCTEST_CHECK(RH_air_resolved - 0.4f > 0.03f);
+
+    DOCTEST_CHECK(T_air_represented == doctest::Approx(T_air_resolved).epsilon(1e-5));
+    DOCTEST_CHECK(RH_air_represented == doctest::Approx(RH_air_resolved).epsilon(1e-4));
+    DOCTEST_CHECK(T_sunlit_represented == doctest::Approx(T_sunlit_resolved).epsilon(1e-5));
+    DOCTEST_CHECK(T_shaded_represented == doctest::Approx(T_shaded_resolved).epsilon(1e-5));
+}
+
+DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Represented Leaf Area Equal To Primitive Area Is Unchanged") {
+    // Setting 'represented_leaf_area' to each primitive's own surface area must reproduce the default weighting exactly.
+    float Tref = 300.f;
+    auto runCanopy = [&](bool set_represented_area, float &T_canopy_air, float &T_leaf) {
+        Context context;
+        std::vector<uint> UUIDs = buildTestCanopy(context, 4, 3, 2.f, 0.1f);
+        std::vector<uint> sunlit_UUIDs(UUIDs.begin(), UUIDs.begin() + 4);
+        std::vector<uint> shaded_UUIDs(UUIDs.begin() + 4, UUIDs.end());
+        setRepresentedLeafAreaTestInputs(context, sunlit_UUIDs, shaded_UUIDs, Tref);
+        if (set_represented_area) {
+            for (uint UUID: UUIDs) {
+                context.setPrimitiveData(UUID, "represented_leaf_area", context.getPrimitiveArea(UUID));
+            }
+        }
+        EnergyBalanceModel model(&context);
+        model.disableMessages();
+        model.addRadiationBand("SW");
+        model.addRadiationBand("LW");
+        model.enableCanopyAirspaceModel(UUIDs, {}, 2.f, 4.f, 3.f, 1);
+        model.run(UUIDs);
+        context.getGlobalData("canopy_air_temperature", T_canopy_air);
+        context.getPrimitiveData(UUIDs.front(), "temperature", T_leaf);
+    };
+
+    float T_air_default, T_leaf_default, T_air_represented, T_leaf_represented;
+    runCanopy(false, T_air_default, T_leaf_default);
+    runCanopy(true, T_air_represented, T_leaf_represented);
+    DOCTEST_CHECK(T_air_represented == T_air_default);
+    DOCTEST_CHECK(T_leaf_represented == T_leaf_default);
+}
+
+DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Represented Leaf Area Validation") {
+    // Mixing primitives with and without 'represented_leaf_area' would weight them on incompatible bases, and a canopy with no represented leaf area
+    // has nothing to exchange with the air, so both must fail rather than produce a canopy air state.
+    float Tref = 300.f;
+    auto makeModelAndRun = [&](const std::vector<float> &represented_areas) {
+        Context context;
+        std::vector<uint> UUIDs = buildTestCanopy(context, 2, 1, 2.f, 0.1f);
+        setRepresentedLeafAreaTestInputs(context, {UUIDs.at(0)}, {UUIDs.at(1)}, Tref);
+        for (size_t i = 0; i < represented_areas.size(); i++) {
+            context.setPrimitiveData(UUIDs.at(i), "represented_leaf_area", represented_areas.at(i));
+        }
+        EnergyBalanceModel model(&context);
+        model.disableMessages();
+        model.addRadiationBand("SW");
+        model.addRadiationBand("LW");
+        model.enableCanopyAirspaceModel(UUIDs, {}, 2.f, 4.f, 3.f, 1);
+        model.run(UUIDs);
+    };
+
+    // Only one of the two primitives carries the label.
+    DOCTEST_CHECK_THROWS(makeModelAndRun({0.01f}));
+    // No represented leaf area at all.
+    DOCTEST_CHECK_THROWS(makeModelAndRun({0.f, 0.f}));
+    // Negative leaf area.
+    DOCTEST_CHECK_THROWS(makeModelAndRun({0.01f, -0.01f}));
+    // A class with zero leaf area, such as a fully sunlit crown's shaded class, is valid.
+    DOCTEST_CHECK_NOTHROW(makeModelAndRun({0.01f, 0.f}));
+}
+
+DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Ground Height") {
+    // Without ground primitives the ground is taken at the lowest canopy primitive. Primitives that stand in for the leaves of a crown sit at the crown
+    // center, so the ground height must be settable: a primitive at the canopy top must then receive the canopy-top wind speed, not the wind speed at the
+    // canopy floor.
+    float canopy_height = 4.f;
+    float LAI = 3.f;
+    auto setInputs = [](Context &context, const std::vector<uint> &UUIDs) {
+        context.setPrimitiveData(UUIDs, "radiation_flux_SW", 100.f);
+        context.setGlobalData("air_temperature_reference", 300.f);
+        context.setGlobalData("air_humidity_reference", 0.5f);
+        context.setGlobalData("wind_speed_reference", 3.f);
+    };
+
+    // Reference: a primitive at the ground puts the ground at z = 0, so the primitive at the canopy top gets the canopy-top wind speed.
+    Context context_reference;
+    uint UUID_top_reference = context_reference.addPatch(make_vec3(0, 0, canopy_height), make_vec2(0.1f, 0.1f));
+    uint UUID_ground_reference = context_reference.addPatch(make_vec3(0, 0, 0.f), make_vec2(0.1f, 0.1f));
+    std::vector<uint> UUIDs_reference = {UUID_top_reference, UUID_ground_reference};
+    setInputs(context_reference, UUIDs_reference);
+    EnergyBalanceModel model_reference(&context_reference);
+    model_reference.disableMessages();
+    model_reference.addRadiationBand("SW");
+    model_reference.enableCanopyAirspaceModel(UUIDs_reference, {}, canopy_height, 6.f, LAI, 1);
+    model_reference.run(UUIDs_reference);
+    float U_canopy_top;
+    context_reference.getPrimitiveData(UUID_top_reference, "wind_speed", U_canopy_top);
+
+    // A single primitive at the canopy top, with the ground height set.
+    Context context;
+    uint UUID_top = context.addPatch(make_vec3(0, 0, canopy_height), make_vec2(0.1f, 0.1f));
+    setInputs(context, {UUID_top});
+    EnergyBalanceModel model(&context);
+    model.disableMessages();
+    model.addRadiationBand("SW");
+    model.enableCanopyAirspaceModel({UUID_top}, {}, canopy_height, 6.f, LAI, 1);
+    model.setCanopyAirspaceGroundHeight(0.f);
+    model.run(std::vector<uint>{UUID_top});
+    float U_top;
+    context.getPrimitiveData(UUID_top, "wind_speed", U_top);
+
+    DOCTEST_CHECK(U_top == doctest::Approx(U_canopy_top).epsilon(1e-5));
+    // Without the ground height, the lone primitive would be taken as the ground.
+    DOCTEST_CHECK(U_top > 1.5f * U_canopy_top * std::exp(-0.5f * LAI));
+}
+
+DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Heights Are Measured From The Ground Primitives") {
+    // The canopy height is measured from the ground, so the within-canopy wind profile must be too. For a tree canopy whose lowest leaves are well above
+    // the ground, a leaf at the canopy top must receive the canopy-top wind speed, and a leaf halfway up the canopy the profile value for that height.
+    float canopy_height = 2.f;
+    float LAI = 3.f;
+    auto setInputs = [](Context &context, const std::vector<uint> &UUIDs) {
+        context.setPrimitiveData(UUIDs, "radiation_flux_SW", 100.f);
+        context.setGlobalData("air_temperature_reference", 300.f);
+        context.setGlobalData("air_humidity_reference", 0.5f);
+        context.setGlobalData("wind_speed_reference", 3.f);
+    };
+
+    // Canopy-top wind speed, from a canopy whose foliage reaches the ground.
+    Context context_reference;
+    uint UUID_top_reference = context_reference.addPatch(make_vec3(0, 0, canopy_height), make_vec2(0.1f, 0.1f));
+    uint UUID_bottom_reference = context_reference.addPatch(make_vec3(0, 0, 0.f), make_vec2(0.1f, 0.1f));
+    std::vector<uint> UUIDs_reference = {UUID_top_reference, UUID_bottom_reference};
+    setInputs(context_reference, UUIDs_reference);
+    EnergyBalanceModel model_reference(&context_reference);
+    model_reference.disableMessages();
+    model_reference.addRadiationBand("SW");
+    model_reference.enableCanopyAirspaceModel(UUIDs_reference, {}, canopy_height, 4.f, LAI, 1);
+    model_reference.run(UUIDs_reference);
+    float U_canopy_top;
+    context_reference.getPrimitiveData(UUID_top_reference, "wind_speed", U_canopy_top);
+
+    // Tree canopy: leaves between 1 m and the canopy top, above a ground tile at z = 0.
+    Context context;
+    uint UUID_top = context.addPatch(make_vec3(0, 0, canopy_height), make_vec2(0.1f, 0.1f));
+    uint UUID_middle = context.addPatch(make_vec3(0, 0, 0.5f * canopy_height), make_vec2(0.1f, 0.1f));
+    std::vector<uint> leaves = {UUID_top, UUID_middle};
+    std::vector<uint> ground = context.addTile(make_vec3(0, 0, 0), make_vec2(2.f, 2.f), nullrotation, make_int2(2, 2));
+    std::vector<uint> all_UUIDs = leaves;
+    all_UUIDs.insert(all_UUIDs.end(), ground.begin(), ground.end());
+    setInputs(context, all_UUIDs);
+    EnergyBalanceModel model(&context);
+    model.disableMessages();
+    model.addRadiationBand("SW");
+    model.enableCanopyAirspaceModel(leaves, ground, canopy_height, 4.f, LAI, 1);
+    model.run(all_UUIDs);
+    float U_top, U_middle;
+    context.getPrimitiveData(UUID_top, "wind_speed", U_top);
+    context.getPrimitiveData(UUID_middle, "wind_speed", U_middle);
+
+    DOCTEST_CHECK(U_top == doctest::Approx(U_canopy_top).epsilon(1e-5));
+    DOCTEST_CHECK(U_middle == doctest::Approx(U_canopy_top * std::exp(-0.5f * LAI * 0.5f)).epsilon(1e-5));
+}

@@ -58,6 +58,10 @@ to be missing something or to misbehave, stop and tell the user.
   through and see nothing) and makes the plant spacing wrong. After building the scene, crop to the
   ground's extent with `Context::cropDomain()` / `cropDomainX()` / `cropDomainY()`, or make the ground
   cover every primitive.
+- **Primitives left out of `EnergyBalanceModel::run()` still emit longwave.** The radiation model
+  emits from every primitive at its `temperature` primitive data, and at 300 K where none is set.
+  Stems or panicles excluded from the energy balance therefore radiate at a fixed 300 K all season.
+  Write `temperature` onto them yourself (e.g. the air temperature) before each longwave run.
 - **Radiation camera images need `SolarPosition` for realistic light:** the sun direction plus
   `calculateDirectSolarSpectrum()` and `calculateDiffuseSolarSpectrum()`, and for the most realistic
   sky `enablePragueSkyModel()` / `updatePragueSkyModel()`. Without a diffuse flux the sky renders
@@ -93,4 +97,6 @@ to be missing something or to misbehave, stop and tell the user.
   (as for every object type). The translation in `getObjectTransformationMatrix()` for a polymesh
   is the first primitive's first vertex at creation, an arbitrary frame anchor. Use
   `getObjectCenter()` for the center; never read the origin out of the matrix.
+- **Helios azimuth is measured from +y toward +x**, and `LiDARcloud::addScan()` clamps a negative
+  minimum azimuth to 0; a scan aimed along +x has azimuths around pi/2.
 - **No display:** construct the `Visualizer` with `headless = true`.

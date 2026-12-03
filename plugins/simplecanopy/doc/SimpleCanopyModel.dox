@@ -1,0 +1,585 @@
+/*! \page "SimpleCanopyDoc" Simple Canopy Plugin Documentation
+
+ \image html SimpleCanopy_cover.png
+
+ \tableofcontents
+
+ <p> <br><br> </p>
+
+ <table>
+ <tr><th>Dependencies</th><td>OpenMP (recommended). The \c plantarchitecture, \c collisiondetection and \c boundarylayerconductance plug-ins are loaded automatically.</td></tr>
+ <tr><th>CMakeLists.txt</th><td>set( PLUGINS "simplecanopy" )</td></tr>
+ <tr><th>Header File</th><td>#include "SimpleCanopyModel.h"</td></tr>
+ <tr><th>Class</th><td>\ref SimpleCanopyModel</td></tr>
+ </table>
+
+ \section SCIssues Known Issues
+
+ - When the proxy leaves are coupled to the energy balance's canopy airspace model (Section \ref SCAirspace), the airspace iteration can fail to converge in calm, dry, sparse canopies (e.g., 0.5 m/s wind and 20% relative humidity in widely spaced orchard and vineyard rows). This is a limitation of the energy balance's airspace solver, not of the proxies: it occurs with leaf-resolved geometry under the same conditions, and raising the iteration limit with \ref EnergyBalanceModel::setCanopyAirspaceConvergence() to 200 iterations, four times the default, did not make those cases converge. The energy balance model warns when the airspace does not converge (unless its messages are disabled), and its results should then not be used.
+
+ \section SCIntro Introduction
+
+ The simple canopy plug-in computes the radiation absorbed by each plant of a canopy, and the fraction and absorbed flux of its sunlit and shaded leaves, without ray-tracing individual leaves. Each plant (or group of plants) is represented by a single envelope, a rectangular prism or an ellipsoid, fit to its leaves and filled with a homogeneous turbid medium of the same leaf area. Radiation is attenuated along ray paths through the envelopes according to Beer's law, using the leaf area density of each envelope and the projection function \f$G\f$ of its leaves. The approach follows the geometric models of Ponce de León et al. (<a href="https://doi.org/10.1016/j.agrformet.2025.110706">2025</a>, rectangular prisms; <a href="https://doi.org/10.1029/2025JG009386">2026</a>, ellipsoids) and the sunlit fraction of <a href="https://doi.org/10.1016/j.agrformet.2025.110680">Bailey (2025)</a>.
+
+ \image html SimpleCanopy_ray_paths.png "Side view of two crown envelopes in SamplingMode::CANOPY_WIDE. A sun ray (orange) crosses the first envelope, which attenuates it by the optical depth &tau;_up, before crossing the second over the path length &Delta;r. Rays that pass above the first crown reach the second unattenuated. Diffuse radiation arrives from the whole sky, and the ground reflects radiation once." width=900px
+
+ The plug-in can be used for isolated plants, for uniform repeating canopies (periodic lateral boundaries), and for canopies of plants of different sizes standing on uneven terrain. Leaf and soil scattering are included. The radiation absorbed by the sunlit and shaded leaves of each plant can be passed to the leaf-level plug-ins (\ref BLConductanceModel, \ref StomatalConductanceModel, \ref EnergyBalanceModel and \ref PhotosynthesisModel) through two proxy leaf primitives per plant, so that plant photosynthesis, transpiration and leaf temperature are computed from two leaves per plant instead of from every leaf. The proxies are ordinary primitives, so the leaf-level calculations are done by the same plug-ins and models as for a canopy of leaf-resolved geometry, and none of them had to be re-implemented for the envelopes. A simple-canopy calculation can therefore be compared directly with the full three-dimensional calculation, and the difference between the two comes from the representation of the canopy (homogeneous envelopes, and two leaf classes per plant), not from the leaf models (Section \ref SCAccuracy).
+
+ No GPU is needed. The accuracy and cost of a calculation are controlled by the number of rays sampled (Section \ref SCAccuracySettings).
+
+ \section SCConstructor SimpleCanopyModel Class Constructor
+
+ <table>
+ <tr><th>Constructors</th></tr>
+ <tr><td>\ref SimpleCanopyModel::SimpleCanopyModel( helios::Context* context_ptr, PlantArchitecture* plantarchitecture_ptr ) "SimpleCanopyModel( helios::Context* context_ptr, PlantArchitecture* plantarchitecture_ptr )"</td></tr>
+ </table>
+
+ The \ref SimpleCanopyModel class is initialized by passing a pointer to the Helios context and a pointer to a \ref PlantArchitecture instance. The PlantArchitecture instance is used to find the leaves of each plant when envelopes are fit with \ref SimpleCanopyModel::fitCrownEnvelopes() or \ref SimpleCanopyModel::fitGroupEnvelopes(). Plants that were not built with the plant architecture plug-in can be fit from their leaf primitive UUIDs (Section \ref SCFitting); a PlantArchitecture instance must still be passed to the constructor.
+
+ \section SCData Input/Output Primitive Data
+
+ \subsection SCInputData Input Primitive Data
+
+ The plug-in reads the geometry of the leaf primitives it is fit to (vertices, normal and area). It also reads the following primitive data of the leaves, if present.
+
+ <table>
+ <tr><th>Primitive Data</th><th>Units</th><th>Data Type</th><th>Description</th><th>Available Plug-ins</th><th>Default Value</th></tr>
+ <tr><td>object\_length</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Characteristic length of the leaf, used to compute the effective leaf length of the proxy leaves (Section \ref SCProxy).</td><td>N/A</td><td>Square root of the area of the primitive's parent object, or of the primitive if it has no parent object</td></tr>
+ <tr><td>leaf\_length</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Length of the leaf's ellipse, as the "Graefe" boundary-layer conductance model takes it, used to compute the effective leaf ellipse of the proxy leaves (Section \ref SCProxy). Used only if \c leaf_width is also set.</td><td>N/A</td><td>Length of the ellipse of the primitive's parent object, or of the primitive if it has no parent object (\ref BLConductanceModel::getLeafEllipse())</td></tr>
+ <tr><td>leaf\_width</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Width of the leaf's ellipse, as for \c leaf_length. Used only if \c leaf_length is also set.</td><td>N/A</td><td>Width of the ellipse of the primitive's parent object, or of the primitive if it has no parent object (\ref BLConductanceModel::getLeafEllipse())</td></tr>
+ </table>
+
+ Primitive data \c leaf_length is the length of the leaf's ellipse for the "Graefe" model. It is not the same quantity as \c CrownEnvelope::leaf_length, which is the effective length scale \c object_length of the "Pohlhausen" model; the ellipse of an envelope without leaves is given with \c CrownEnvelope::leaf_ellipse_length and \c CrownEnvelope::leaf_ellipse_width (Section \ref SCInjected).
+
+ The optical properties of the leaves and the soil are not read from primitive data; they are given for each band with \ref SimpleCanopyModel::setBand() (Section \ref SCBands).
+
+ \subsection SCOutputData Output Primitive Data
+
+ The following primitive data are written to the proxy leaf primitives created by \ref SimpleCanopyModel::createProxyLeaves() (Section \ref SCProxy). No primitive data are written to the leaves themselves.
+
+ <table>
+ <tr><th>Primitive Data</th><th>Units</th><th>Data Type</th><th>Description</th></tr>
+ <tr><td>radiation\_flux\_*</td><td>units of the incident flux (e.g., W/m<sup>2</sup>)</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Absorbed radiation per unit one-sided leaf area of the crown's sunlit (or shaded) leaves for band <code>*</code>, written by \ref SimpleCanopyModel::run() and \ref SimpleCanopyModel::runLongwave().</td></tr>
+ <tr><td>emissivity\_*</td><td>unitless</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Leaf emissivity for longwave band <code>*</code>, written by \ref SimpleCanopyModel::runLongwave() for the energy balance model's emission.</td></tr>
+ <tr><td>object\_length</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Effective leaf length of the crown, the length scale of the "Pohlhausen" boundary-layer conductance model (\c CrownEnvelope::leaf_length if it is greater than 0), written by \ref SimpleCanopyModel::createProxyLeaves().</td></tr>
+ <tr><td>leaf\_length</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Length of the crown's effective leaf ellipse, for the "Graefe" boundary-layer conductance model, written by \ref SimpleCanopyModel::createProxyLeaves() (\c CrownEnvelope::leaf_ellipse_length for an envelope without fitted leaves).</td></tr>
+ <tr><td>leaf\_width</td><td>m</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Width of the crown's effective leaf ellipse, as for \c leaf_length (\c CrownEnvelope::leaf_ellipse_width for an envelope without fitted leaves).</td></tr>
+ <tr><td>twosided\_flag</td><td>N/A</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">uint</span>\endhtmlonly</td><td>Set to 1 (two-sided).</td></tr>
+ <tr><td>represented\_leaf\_area</td><td>m<sup>2</sup></td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Leaf area the proxy stands in for: the crown's sunlit (or shaded) leaf area from the last \ref SimpleCanopyModel::run(). Read by the energy balance's canopy airspace model (Section \ref SCAirspace).</td></tr>
+ </table>
+
+ The proxy primitives of fruit probes (Section \ref SCFruit) receive the same primitive data, per unit fruit surface area: <code>radiation_flux_*</code> for the fruit in the sun (or in the shade), <code>emissivity_*</code> set to the fruit emissivity, \c object_length set to the fruit diameter, and \c twosided_flag set to 0 (one-sided). They do not receive \c leaf_length, \c leaf_width or \c represented_leaf_area. \ref SimpleCanopyModel::getFruitProbeStates() reads their \c temperature.
+
+ \subsection SCProxyInputData Primitive Data Read From the Proxy Leaves
+
+ \ref SimpleCanopyModel::getPlantLeafExchange() scales the following primitive data of the proxy leaves up to the plant. They are written by the leaf-level plug-ins run on the proxy leaves.
+
+ <table>
+ <tr><th>Primitive Data</th><th>Units</th><th>Data Type</th><th>Description</th><th>Available Plug-ins</th></tr>
+ <tr><td>net\_photosynthesis</td><td>\f$\mu\f$mol CO<sub>2</sub>/m<sup>2</sup>-s</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Net photosynthesis per unit leaf area.</td><td>\ref PhotosynthesisModel</td></tr>
+ <tr><td>latent\_flux</td><td>W/m<sup>2</sup></td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Latent heat flux per unit leaf area.</td><td>\ref EnergyBalanceModel</td></tr>
+ <tr><td>sensible\_flux</td><td>W/m<sup>2</sup></td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Sensible heat flux per unit leaf area.</td><td>\ref EnergyBalanceModel</td></tr>
+ <tr><td>temperature</td><td>Kelvin</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Leaf temperature.</td><td>\ref EnergyBalanceModel</td></tr>
+ </table>
+
+ \section SCUse Using the Simple Canopy Plug-in
+
+ \subsection SCQuickStart Example
+
+ The example below builds a periodic almond orchard with the plant architecture plug-in, fits an ellipsoidal envelope to each tree, and computes the PAR absorbed by each tree and by its sunlit and shaded leaves. The steps are described in the sections that follow.
+
+ ~~~~~~{.cpp}
+ #include "SimpleCanopyModel.h"
+
+ using namespace helios;
+
+ int main() {
+     Context context;
+     PlantArchitecture plantarchitecture(&context);
+     plantarchitecture.loadPlantModelFromLibrary("almond");
+     // 3 x 3 trees spaced 5 m x 4 m, centered on the origin, 1200 days old
+     std::vector<uint> plantIDs = plantarchitecture.buildPlantCanopyFromLibrary(make_vec3(0, 0, 0), make_vec2(5, 4), make_int2(3, 3), 1200);
+
+     SimpleCanopyModel simplecanopy(&context, &plantarchitecture);
+     simplecanopy.fitCrownEnvelopes(plantIDs, EnvelopeShape::ELLIPSOID);
+
+     // shading between crowns, with the 15 m x 12 m planting repeated in x and y
+     simplecanopy.setSamplingMode(SamplingMode::CANOPY_WIDE);
+     simplecanopy.setLateralBC(LateralBC::PERIODIC);
+     simplecanopy.setCanopyFootprint(15, 12);
+
+     // leaf reflectivity, leaf transmissivity, soil reflectivity
+     simplecanopy.setBand("PAR", 0.10, 0.05, 0.15);
+
+     vec3 sun_direction = sphere2cart(make_SphericalCoord(deg2rad(60), deg2rad(135))); // elevation 60 deg
+     simplecanopy.run("PAR", sun_direction, 400, 50); // direct flux normal to the beam, diffuse flux on a horizontal surface (W/m^2)
+
+     for (uint plantID : plantIDs) {
+         CrownResult result = simplecanopy.getCrownResult(plantID);
+         std::cout << "plant " << plantID << ": absorbed " << result.Q_abs_crown << " W, sunlit fraction " << result.f_sun
+                   << ", sunlit leaves " << result.Q_abs_sunlit << " W/m^2, shaded leaves " << result.Q_abs_shaded << " W/m^2" << std::endl;
+     }
+ }
+ ~~~~~~
+
+ \subsection SCFitting Fitting Crown Envelopes
+
+ An envelope is fit to the leaves of a plant with one of the following methods.
+
+ <table>
+ <tr><th>Method</th><th>Leaves used</th></tr>
+ <tr><td>\ref SimpleCanopyModel::fitCrownEnvelopes(EnvelopeShape shape, float trim_percentile_pct) "fitCrownEnvelopes( shape )"</td><td>Every plant of the PlantArchitecture instance. All existing envelopes (including group envelopes) are removed first, unless the instance has no plants.</td></tr>
+ <tr><td>\ref SimpleCanopyModel::fitCrownEnvelopes(const std::vector<uint> &plantIDs, EnvelopeShape shape, float trim_percentile_pct) "fitCrownEnvelopes( plantIDs, shape )"</td><td>The listed plants of the PlantArchitecture instance, each of which must exist in it. Envelopes of other plants are kept.</td></tr>
+ <tr><td>\ref SimpleCanopyModel::fitCrownEnvelopeFromUUIDs() "fitCrownEnvelopeFromUUIDs( plantID, leaf_UUIDs, shape )"</td><td>The given primitives, stored under the given identifier. Use this for plants not built with the plant architecture plug-in.</td></tr>
+ <tr><td>\ref SimpleCanopyModel::fitGroupEnvelopes() "fitGroupEnvelopes( plant_groups, shape )"</td><td>One envelope for the combined leaves of each group of plants (Section \ref SCGroups).</td></tr>
+ <tr><td>\ref SimpleCanopyModel::fitGroupEnvelopeFromUUIDs() "fitGroupEnvelopeFromUUIDs( plantIDs, leaf_UUIDs_per_plant, shape )"</td><td>One envelope for the given primitives of several plants.</td></tr>
+ </table>
+
+ The leaves of a PlantArchitecture plant are the primitives of its leaf objects (\ref PlantArchitecture::getPlantLeafObjectIDs()); leaves that have been deleted from the Context are skipped. Each leaf primitive contributes its centroid, its unit normal and its one-sided area. A plant needs at least 4 leaf primitives with positive area. A plant with fewer is skipped with a warning by \ref SimpleCanopyModel::fitCrownEnvelopes() "fitCrownEnvelopes()" (and its previous envelope is removed), while \ref SimpleCanopyModel::fitCrownEnvelopeFromUUIDs() "fitCrownEnvelopeFromUUIDs()" returns an envelope with <code>valid = false</code> that is not stored (any previous envelope under that identifier is kept). The group fitting methods remove the previous envelopes of the group's plants before fitting, so a group that fails to fit is left without an envelope.
+
+ The envelope shape is \c EnvelopeShape::RECT_PRISM or \c EnvelopeShape::ELLIPSOID. The vertical axis of the envelope is always the world \f$z\f$ axis. Its horizontal axes are the principal axes of the leaf-area-weighted horizontal covariance of the leaf centroids, at an angle \c CrownEnvelope::rotation_phi from the world \f$x\f$ axis. The size of the envelope along each axis is set by the sizing rule (Section \ref SCSizing), and the envelope's leaf area density is the plant's total leaf area divided by the envelope volume. The fitted envelope is returned by \ref SimpleCanopyModel::getCrownEnvelope(), and all envelopes by \ref SimpleCanopyModel::getAllCrownEnvelopes(), which lists a group envelope (Section \ref SCGroups) once, with \c CrownEnvelope::plantID the first plant of the group.
+
+ Envelopes are not updated when plants grow or are otherwise changed. After changing a plant, call \ref SimpleCanopyModel::invalidate() for it (or \ref SimpleCanopyModel::invalidateAll()) and fit it again.
+
+ \subsubsection SCSizing Envelope Sizing
+
+ The sizing rule is selected with \ref SimpleCanopyModel::setEnvelopeSizing() and applies to envelopes fit afterwards. \ref SimpleCanopyModel::getEnvelopeSizing() returns the current rule.
+
+ - \c EnvelopeSizing::PERCENTILE_TRIM (default): along each axis, the envelope spans the leaf-area-weighted (trim, 100 − trim) percentiles of the leaf centroid positions and is centered between them. The trim percentile is the argument \c trim_percentile_pct of the fitting methods (default 2.5; 0 gives the full extent of the leaf centroids). For an ellipsoid, these half-extents are its semi-axes, so the ellipsoid is the one inscribed in the trimmed box. The trim excludes stray leaves, but it is a free parameter, and the absorbed radiation depends on it because the same leaf area spread through a larger envelope intercepts more radiation.
+ - \c EnvelopeSizing::MOMENT_MATCHED: the envelope is centered on the leaf-area-weighted mean leaf position, and each half-extent is chosen so that leaf area spread uniformly through the envelope has the same variance along that axis as the leaves: \f$\sqrt{5\sigma^2}\f$ for an ellipsoid and \f$\sqrt{3\sigma^2}\f$ for a rectangular prism, where \f$\sigma^2\f$ is the leaf-area-weighted variance of the leaf centroid positions along the axis. It has no free parameter, but because the variance weights each leaf by its squared distance from the mean, a small leaf area far from the crown can enlarge the envelope considerably. Leaves with stray points (e.g., from a reconstruction) should be cleaned first, or sized with \c PERCENTILE_TRIM. The \c trim_percentile_pct argument is not used.
+
+ \subsubsection SCLeafAngle Leaf Angle Distribution
+
+ The projection function \f$G(\Omega)\f$, the mean projection of unit leaf area onto a plane perpendicular to direction \f$\Omega\f$, is computed for a fitted envelope in every direction from its leaves, as the leaf-area-weighted mean of \f$|\mathbf{n}\cdot\Omega|\f$ over the leaf normals \f$\mathbf{n}\f$. It is returned for any direction by \ref SimpleCanopyModel::getCrownG(), and \c CrownEnvelope::G_zenith holds its value for the vertical direction.
+
+ \subsubsection SCGroups Group Envelopes
+
+ Plants whose foliage intermingles, such as the plants of a hedgerow or of a closely spaced row crop, are poorly represented by one envelope per plant: neighboring envelopes overlap (Section \ref SCLimitations). \ref SimpleCanopyModel::fitGroupEnvelopes() instead fits one envelope to the combined leaves of each group of plants, for example each row.
+
+ ~~~~~~{.cpp}
+ // group the plants into rows running along y, by the x coordinate of their base
+ std::map<int, std::vector<uint>> rows_by_x;
+ for (uint plantID : plantIDs) {
+     float x = plantarchitecture.getPlantBasePosition(plantID).x;
+     rows_by_x[int(std::round(x * 100))].push_back(plantID); // x rounded to 1 cm
+ }
+ std::vector<std::vector<uint>> rows;
+ for (const auto &row : rows_by_x) {
+     rows.push_back(row.second);
+ }
+ simplecanopy.fitGroupEnvelopes(rows, EnvelopeShape::ELLIPSOID);
+ ~~~~~~
+
+ A plant may appear in only one group. \ref SimpleCanopyModel::run() still gives a result for every plant (Section \ref SCResults): the absorbed radiation, silhouette area and ground footprint of the group are divided among its plants in proportion to their leaf area, and the sunlit fraction and the absorbed flux per unit leaf area are those of the group. \ref SimpleCanopyModel::getCrownEnvelope() returns the group's envelope for any of its plants. A plant of a group cannot be refit on its own or injected with \ref SimpleCanopyModel::setCrownEnvelope(); both throw. \ref SimpleCanopyModel::invalidate() on any plant of the group removes the whole group's envelope, after which its plants can be fit again.
+
+ \subsubsection SCInjected Envelopes Without Leaves
+
+ An envelope can also be given directly with \ref SimpleCanopyModel::setCrownEnvelope(), for example for plants whose dimensions and leaf area are known but whose leaves are not in the Context. The envelope is stored under \c CrownEnvelope::plantID, replacing any envelope with that identifier. The following members describe the envelope.
+
+ <table>
+ <tr><th>CrownEnvelope member</th><th>Description</th></tr>
+ <tr><td>plantID</td><td>Identifier under which the envelope is stored and its result is reported.</td></tr>
+ <tr><td>shape</td><td>\c EnvelopeShape::RECT_PRISM or \c EnvelopeShape::ELLIPSOID.</td></tr>
+ <tr><td>center</td><td>Center of the envelope (m).</td></tr>
+ <tr><td>half_extents</td><td>Half-sizes of a rectangular prism, or semi-axes of an ellipsoid, along its two horizontal axes and the vertical axis (m).</td></tr>
+ <tr><td>rotation_phi</td><td>Angle of the envelope's first horizontal axis from the world \f$x\f$ axis, about \f$+z\f$ (radians).</td></tr>
+ <tr><td>leaf_area_total</td><td>One-sided leaf area of the plant (m<sup>2</sup>).</td></tr>
+ <tr><td>leaf_area_density</td><td>Leaf area density (m<sup>2</sup>/m<sup>3</sup>). It is not computed from the other members, so it must be set to <code>leaf_area_total</code> divided by the envelope volume (\f$8 a_x a_y a_z\f$ for a rectangular prism, \f$\frac{4}{3}\pi a_x a_y a_z\f$ for an ellipsoid, with \f$a\f$ the half-extents).</td></tr>
+ <tr><td>leaf_angle_distribution</td><td>Leaf angle distribution that sets \f$G\f$ (see below). Must be set unless leaves were previously fit under the same identifier.</td></tr>
+ <tr><td>leaf_length</td><td>Effective leaf length (m) for the proxy leaves (Section \ref SCProxy), the length scale of the "Pohlhausen" boundary-layer conductance model. Needed only if proxy leaves are created and no leaves were fit under the same identifier.</td></tr>
+ <tr><td>leaf_ellipse_length, leaf_ellipse_width</td><td>Length and width (m) of the effective leaf ellipse for the proxy leaves, for the "Graefe" boundary-layer conductance model (Section \ref SCProxy). The width must not exceed the length. Needed only if proxy leaves are created and no leaves were fit under the same identifier.</td></tr>
+ <tr><td>leaf_inclination</td><td>Inclination of the proxy leaves (radians), the angle of their normal from vertical, in \f$[0, \pi/2]\f$. Needed only if proxy leaves are created and no leaves were fit under the same identifier; negative (the default) takes it from the fitted leaves.</td></tr>
+ </table>
+
+ An envelope without fitted leaves must name its leaf angle distribution in \c CrownEnvelope::leaf_angle_distribution; \ref SimpleCanopyModel::setCrownEnvelope() sets \c CrownEnvelope::G_zenith from it.
+
+ <table>
+ <tr><th>LeafAngleDistribution</th><th>Description</th></tr>
+ <tr><td>FROM_LEAVES (default)</td><td>\f$G\f$ from the leaves of an envelope previously fit under the same identifier, for example to inject a reshaped copy of a fitted envelope. Throws if no leaves were fit under that identifier.</td></tr>
+ <tr><td>BETA</td><td>Leaf inclination \f$\theta_L\f$ (the zenith angle of the leaf normal) distributed as \f$\theta_L/(\pi/2) \sim \mathrm{Beta}(\nu, \mu)\f$, the parameterization used by the plant architecture plug-in, with mean inclination \f$\frac{\pi}{2}\frac{\nu}{\mu+\nu}\f$. \f$\mu\f$ and \f$\nu\f$ are set in \c CrownEnvelope::Beta_mu_inclination and \c CrownEnvelope::Beta_nu_inclination and must be positive.</td></tr>
+ <tr><td>SPHERICAL, PLANOPHILE, ERECTOPHILE, PLAGIOPHILE, EXTREMOPHILE, UNIFORM</td><td>The leaf inclination distributions of de Wit (1965). SPHERICAL gives \f$G = 0.5\f$ in every direction.</td></tr>
+ <tr><td>TABULATED</td><td>\f$G\f$ given as a table over the upper hemisphere of directions in \c CrownEnvelope::tabulated_G, with \c CrownEnvelope::tabulated_G_N_azimuth values per zenith angle: zenith angles evenly spaced from 0 to 90&deg; inclusive, and azimuths evenly spaced over 360&deg; starting at the \f$+x\f$ axis and increasing towards \f$+y\f$. The value for zenith node \f$i\f$ and azimuth node \f$j\f$ is <code>tabulated_G[i * tabulated_G_N_azimuth + j]</code>. \f$G\f$ is interpolated linearly between the nodes, and a downward direction has the \f$G\f$ of the opposite direction. Use <code>tabulated_G_N_azimuth = 1</code> for a \f$G\f$ that does not depend on azimuth. The table must have at least two zenith angles, contain no negative values, and average 0.5 over the hemisphere (within 0.02), as \f$G\f$ of any leaf angle distribution does.</td></tr>
+ </table>
+
+ For the inclination distributions (all but FROM_LEAVES and TABULATED), leaf azimuths are uniformly distributed, and \f$G(\theta)\f$ is computed from the projection kernel of Ross (1981). It is also available from the free functions \ref leafAngleDistributionG() and \ref leafAngleBetaDistributionG().
+
+ ~~~~~~{.cpp}
+ CrownEnvelope envelope;
+ envelope.plantID = 1;
+ envelope.shape = EnvelopeShape::ELLIPSOID;
+ envelope.center = make_vec3(0, 0, 2.5);
+ envelope.half_extents = make_vec3(2, 2, 1.5);
+ envelope.leaf_area_total = 30;
+ envelope.leaf_area_density = envelope.leaf_area_total / (4.f / 3.f * float(M_PI) * 2 * 2 * 1.5f);
+ envelope.leaf_angle_distribution = LeafAngleDistribution::BETA;
+ envelope.Beta_mu_inclination = 2.770; // planophile
+ envelope.Beta_nu_inclination = 1.172;
+ // only needed for proxy leaves
+ envelope.leaf_length = 0.08;
+ envelope.leaf_ellipse_length = 0.11;
+ envelope.leaf_ellipse_width = 0.07;
+ envelope.leaf_inclination = 0.5f;
+ simplecanopy.setCrownEnvelope(envelope);
+ ~~~~~~
+
+ \subsection SCBands Radiation Bands
+
+ Each band is registered with \ref SimpleCanopyModel::setBand() under a label, with its leaf reflectivity \f$\rho\f$, leaf transmissivity \f$\tau\f$ and soil reflectivity \f$\rho_s\f$. Each must be between 0 and 1, with \f$\rho + \tau \le 1\f$. Setting a band again replaces its properties.
+
+ ~~~~~~{.cpp}
+ simplecanopy.setBand("PAR", 0.10, 0.05, 0.15);
+ simplecanopy.setBand("NIR", 0.45, 0.40, 0.30);
+ ~~~~~~
+
+ With all three properties equal to zero, the leaves and the soil are black and nothing is scattered. Scattering (any non-zero property) is only available in \c SamplingMode::CANOPY_WIDE (Section \ref SCScattering).
+
+ \subsection SCSampling Sampling Modes and Lateral Boundaries
+
+ The sampling mode is selected with \ref SimpleCanopyModel::setSamplingMode() and returned by \ref SimpleCanopyModel::getSamplingMode().
+
+ - \c SamplingMode::PER_CROWN_SILHOUETTE (default): each crown is treated as if it were alone; shading by other crowns is ignored. Leaf and soil scattering, terrain and \ref SimpleCanopyModel::runLongwave() are not available. Before running a band with a direct beam, the path-length distributions of the crowns must be computed for the same sun direction (within about 1&deg;) with \ref SimpleCanopyModel::computePathLengthDistributions(). Fitting, refitting or injecting an envelope discards its path-length data, so the distributions must be computed again afterwards; \ref SimpleCanopyModel::run() throws if any envelope has no path-length data, or data for a different sun direction. No path-length data is needed for a band without a direct beam, or when the sun is at or below the horizon. After \ref SimpleCanopyModel::computePathLengthDistributions(), the distribution of a crown can be inspected: \ref SimpleCanopyModel::getPathLengthPDF() returns the probability density of the path length through the envelope along the sun direction in each histogram bin (1/m), \ref SimpleCanopyModel::getPathLengthBinEdges() the bin edges (m), and \ref SimpleCanopyModel::getSilhouetteArea() the area of the envelope projected along the sun direction (m<sup>2</sup>). Each throws for a crown without path-length data.
+ - \c SamplingMode::CANOPY_WIDE: rays are traced through all envelopes together, so crowns shade each other, and the ray paths are computed by \ref SimpleCanopyModel::run() itself. This mode is required for scattering, terrain, and coupling with the leaf-level plug-ins through longwave, and is the recommended mode.
+
+ In \c SamplingMode::CANOPY_WIDE, the lateral boundary condition is selected with \ref SimpleCanopyModel::setLateralBC() and returned by \ref SimpleCanopyModel::getLateralBC(). It is ignored in \c SamplingMode::PER_CROWN_SILHOUETTE.
+
+ - \c LateralBC::DISCARD (default): the canopy is surrounded by open ground; rays that leave the canopy laterally are lost. This is the setting for isolated plants or a finite field.
+ - \c LateralBC::PERIODIC: the canopy repeats infinitely in \f$x\f$ and \f$y\f$, like the periodic boundaries of the radiation plug-in (\ref RadiationModel::enforcePeriodicBoundary()). The repeating tile must be given with \ref SimpleCanopyModel::setCanopyFootprint() as its width along \f$x\f$, its width along \f$y\f$, and optionally its center (default the origin); \ref SimpleCanopyModel::getCanopyFootprint() returns them (widths of 0 if no footprint was set). For a canopy built with \ref PlantArchitecture::buildPlantCanopyFromLibrary(), the tile is the number of plants times the plant spacing in each direction, centered on the canopy center. Plants whose crowns extend past the edges of the tile are handled correctly: radiation absorbed by the repeated copies of a crown is credited to the crown.
+
+ \subsubsection SCGround Ground Area
+
+ The ground is flat and horizontal, below all crowns, unless a terrain is given (Section \ref SCTerrain). With soil reflection (\f$\rho_s > 0\f$) the plug-in needs the area of ground that reflects radiation back into the canopy. Under \c LateralBC::PERIODIC this is the footprint. Under \c LateralBC::DISCARD it is the area given with \ref SimpleCanopyModel::setGroundArea(), or the footprint area if only \ref SimpleCanopyModel::setCanopyFootprint() was called; \ref SimpleCanopyModel::run() throws if neither was given. Under \c LateralBC::DISCARD the ground is assumed to receive the full incident radiation apart from what the crowns intercept, so the ground area should contain the canopy and its shadow.
+
+ The ground area set with \ref SimpleCanopyModel::setGroundArea() is also used by \ref SimpleCanopyModel::getCanopyAbsorbedPerGroundArea() (Section \ref SCResults).
+
+ \subsection SCRun Running the Model
+
+ The model is run for one band at a time with \ref SimpleCanopyModel::run():
+
+ ~~~~~~{.cpp}
+ simplecanopy.run("PAR", sun_direction, Q_direct, Q_diffuse);
+ ~~~~~~
+
+ - \c sun_direction is a vector pointing towards the sun (it need not be normalized).
+ - \c Q_direct is the direct-beam flux on a surface <b>perpendicular to the sun direction</b> above the canopy.
+ - \c Q_diffuse is the diffuse flux on a <b>horizontal</b> surface above the canopy; the sky is isotropic.
+
+ The fluxes can be in any units (e.g., W/m<sup>2</sup> or \f$\mu\f$mol/m<sup>2</sup>-s), and the results are in the same units. For coupling with the leaf-level plug-ins they must be in W/m<sup>2</sup> (Section \ref SCProxy). If the sun is at or below the horizon, no direct beam is absorbed.
+
+ \subsubsection SCResults Model Outputs
+
+ The result for each plant is returned by \ref SimpleCanopyModel::getCrownResult() as a \ref CrownResult. Absorbed radiation is in the units of the incident flux times m<sup>2</sup> (e.g., W for fluxes in W/m<sup>2</sup>).
+
+ <table>
+ <tr><th>CrownResult member</th><th>Description</th></tr>
+ <tr><td>Q_abs_crown</td><td>Total radiation absorbed by the plant's leaves: <code>Q_abs_direct + Q_abs_diffuse + Q_abs_soil</code>.</td></tr>
+ <tr><td>Q_abs_direct</td><td>Absorbed radiation that came from the direct beam, including direct-beam radiation scattered by leaves.</td></tr>
+ <tr><td>Q_abs_diffuse</td><td>Absorbed radiation that came from the diffuse sky, including sky radiation scattered by leaves.</td></tr>
+ <tr><td>Q_abs_soil</td><td>Absorbed radiation that was reflected up by the soil.</td></tr>
+ <tr><td>f_sun, f_shade</td><td>Fraction of the plant's leaf area that is sunlit, and \f$1 - f_{sun}\f$.</td></tr>
+ <tr><td>Q_abs_sunlit</td><td>Absorbed radiation per unit one-sided leaf area of the sunlit leaves.</td></tr>
+ <tr><td>Q_abs_shaded</td><td>Absorbed radiation per unit one-sided leaf area of the shaded leaves.</td></tr>
+ <tr><td>G</td><td>Projection function \f$G\f$ for the sun direction.</td></tr>
+ <tr><td>silhouette_area</td><td>Area of the envelope projected along the sun direction (m<sup>2</sup>). It is 0 if the sun direction was not traced: when the sun is at or below the horizon, and in \c SamplingMode::PER_CROWN_SILHOUETTE also when the band has no direct beam.</td></tr>
+ <tr><td>ground_footprint</td><td>Horizontal area of the envelope (m<sup>2</sup>).</td></tr>
+ <tr><td>LAI</td><td>Leaf area of the envelope divided by its horizontal area.</td></tr>
+ <tr><td>P_l</td><td>Fraction of the direct beam crossing the envelope's silhouette that its leaves intercept (before scattering). In \c SamplingMode::CANOPY_WIDE this includes shading by the crowns the beam passes through first.</td></tr>
+ <tr><td>Q_intercepted</td><td><code>Q_abs_crown</code> divided by <code>silhouette_area</code>.</td></tr>
+ <tr><td>recollision_probability</td><td>Recollision probability \f$p\f$ of the crown (Section \ref SCScattering); 0 if leaves do not scatter in the band.</td></tr>
+ </table>
+
+ The sunlit fraction is the fraction of the plant's leaf area reached by the unattenuated direct beam. In \c SamplingMode::CANOPY_WIDE, with \f$c = G a\f$ the extinction coefficient of an envelope with leaf area density \f$a\f$,
+ \f[ f_{sun} = \frac{\sum_{rays} e^{-\tau_{up}}\left(1 - e^{-c\,\Delta r}\right)}{\sum_{rays} c\,\Delta r}, \f]
+ summed over the sun-direction rays through the envelope, where \f$\Delta r\f$ is the path length of a ray through the envelope and \f$\tau_{up}\f$ the optical depth of the crowns (and terrain) it passed through before reaching the envelope. This is the leaf-area-weighted fraction: a ray contributes in proportion to the leaf area along its path. It is the sunlit fraction defined by Eq. (11) of Bailey (2025), the fraction of the beam absorbed divided by the projected leaf area along the beam. \ref SimpleCanopyModel::getCrownSunlitFraction_alt() evaluates that definition from other sampled quantities (the silhouette area and interception of the crown), so its value differs slightly from \c f_sun; it is 0 when the sun direction was not traced (see \c silhouette_area above), where \c f_sun is 1. (Eqs. (8) and (10) of Bailey (2025) instead weight each ray path equally, which gives a larger sunlit fraction for a crown of varying path lengths, e.g., by 4% for a sphere with \f$cR = 0.5\f$.) When the sun is at or below the horizon, every leaf is counted as sunlit (\f$f_{sun} = 1\f$). In \c SamplingMode::PER_CROWN_SILHOUETTE the sunlit fraction is also 1 for a band without a direct beam.
+
+ The sunlit leaves intercept all of the unscattered direct beam, plus the part of the diffuse sky and soil-reflected radiation that reaches them, and absorb the fraction \f$1 - \omega\f$ of it at that first interception (Section \ref SCScattering). In \c SamplingMode::CANOPY_WIDE this part is computed from the optical depth along the sun direction at points along each ray of diffuse or soil-reflected radiation that the crown intercepts; in \c SamplingMode::PER_CROWN_SILHOUETTE it is computed for a homogeneous medium along the crown's sun-direction path lengths. The shaded leaves absorb the same fraction of the rest of the diffuse and soil-reflected radiation. Radiation absorbed after scattering is divided between sunlit and shaded leaves in proportion to their leaf area. In \c SamplingMode::CANOPY_WIDE, which leaves are sunlit depends only on the sun direction, so a band without a direct beam (or the longwave band) is divided between the same sunlit and shaded leaves.
+
+ Other outputs are:
+
+ - \ref SimpleCanopyModel::getCanopyAbsorbedPerGroundArea(): the radiation absorbed by all plants divided by the ground area set with \ref SimpleCanopyModel::setGroundArea(), or, if none was set, by the sum of the plants' \c ground_footprint (the horizontal areas of the envelopes, not the area of ground they stand on). The footprint of \c LateralBC::PERIODIC is not used; for a periodic canopy, call \ref SimpleCanopyModel::setGroundArea() with the footprint area to get the absorption per unit ground area.
+ - \ref SimpleCanopyModel::getPlantIDsWithResults(): the plants with a result from the last run.
+
+ Each call to \ref SimpleCanopyModel::run() replaces the results of the previous call. Unless \ref SimpleCanopyModel::disableMessages() is called, each run (and each call to \ref SimpleCanopyModel::runLongwave(), which runs an internal band) prints a one-line summary; \ref SimpleCanopyModel::enableMessages() turns the messages back on.
+
+ \subsubsection SCAccuracySettings Ray Sampling and Accuracy Settings
+
+ The ray paths through the envelopes are sampled randomly, so the results carry Monte Carlo noise that decreases with the number of rays. The random numbers use fixed seeds and do not draw from the Context's random number generator, so repeated runs give the same results, apart from differences in the last digits from the order in which parallel threads add up their contributions. Results from the same seeds may differ between platforms, whose standard libraries generate random numbers differently.
+
+ <table>
+ <tr><th>Method</th><th>Sets</th><th>Default</th></tr>
+ <tr><td>\ref SimpleCanopyModel::setCanopyWideRays()</td><td>Rays traced along the sun direction (\c CANOPY_WIDE).</td><td>200000</td></tr>
+ <tr><td>\ref SimpleCanopyModel::setCanopyWideDiffuseRays()</td><td>Rays traced along each direction of the sky, soil-reflected and longwave integrations (\c CANOPY_WIDE).</td><td>50000</td></tr>
+ <tr><td>\ref SimpleCanopyModel::setDiffuseQuadrature()</td><td>Number of zenith and azimuth directions over which the isotropic sky is integrated (midpoint rule); also used for the soil-reflected and longwave radiation.</td><td>7 &times; 8</td></tr>
+ <tr><td>\ref SimpleCanopyModel::setDiffuseRays()</td><td>Rays and path-length histogram bins per crown for each sky direction (\c PER_CROWN_SILHOUETTE).</td><td>2000 rays, 40 bins</td></tr>
+ <tr><td>\ref SimpleCanopyModel::computePathLengthDistributions()</td><td>Rays and histogram bins per crown along the sun direction (\c PER_CROWN_SILHOUETTE).</td><td>10000 rays, 50 bins</td></tr>
+ </table>
+
+ In \c SamplingMode::CANOPY_WIDE the rays of a direction are spread over the whole canopy (under \c LateralBC::PERIODIC, over one footprint), so the number of rays per crown decreases as the number of crowns increases. The recollision probability (Section \ref SCScattering) is computed from a fixed 10000 sample points per crown, which is not adjustable.
+
+ \subsection SCScattering Leaf and Soil Scattering
+
+ Leaf scattering is computed with spectral invariants (Smolander and Stenberg, 2005; Huang et al., 2007). The ray tracing gives the unscattered radiation \f$i_0\f$ that each crown intercepts from the direct beam, the sky and the soil. Of it, the crown absorbs
+ \f[ i_0\,\frac{1-\omega}{1-p\,\omega}, \f]
+ where \f$\omega = \rho + \tau\f$ is the leaf scattering albedo and \f$p\f$ is the crown's recollision probability: the probability that radiation scattered by one of its leaves is intercepted by a leaf again, of any crown, before it leaves the canopy. \f$p\f$ is estimated for each crown by tracing isotropic directions from points spread uniformly through its envelope, through all envelopes (including periodic copies, and stopping at the terrain), and averaging \f$1 - e^{-\tau}\f$ over the optical depths \f$\tau\f$ along them; it is reported in \c CrownResult::recollision_probability. For a horizontally homogeneous layer, \f$p\f$ defined this way is related to the layer's interception of diffuse radiation by Stenberg (2007). Because \f$p\f$ is computed from the envelopes, scattered radiation can leave a crown through the gaps around it.
+
+ Of the scattered radiation that escapes the crowns, half is taken to go down to the ground. Radiation reaching the ground is reflected once with reflectivity \f$\rho_s\f$ as a Lambertian (isotropic) source and traced back up through the crowns (\c CrownResult::Q_abs_soil). On flat ground the reflected radiation is spread uniformly over the ground area (Section \ref SCGround). Radiation that the crowns scatter back down from this reflected radiation, and further reflections by the soil, are neglected.
+
+ \subsection SCTerrain Uneven Terrain
+
+ By default the ground is flat and horizontal. \ref SimpleCanopyModel::setTerrain() gives the canopy a ground surface made of Context primitives, such as a triangulated digital elevation model, on which the plants stand at their own heights. The surface should be a single-valued height field. Terrain requires \c SamplingMode::CANOPY_WIDE and \c LateralBC::DISCARD; \ref SimpleCanopyModel::run() throws with \c LateralBC::PERIODIC. The terrain:
+
+ - stops sun and sky rays where they reach it, so that hills shade crowns, the sky below a crown's local horizon is hidden, and the terrain's shadow reduces the sunlit fraction;
+ - stops the paths of scattered radiation (the recollision probability);
+ - is the surface that reflects radiation (\f$\rho_s > 0\f$): each terrain primitive receives the direct and sky radiation that reach its center past the terrain and the crowns, plus a share of the scattered radiation escaping the crowns, and reflects \f$\rho_s\f$ of it as a Lambertian surface. The reflected radiation reaches a crown from every direction in which it sees the ground, including ground above the crown (an uphill slope).
+
+ The terrain must extend far enough around the canopy to contain the crowns' shadows and the ground they see. No ground area is needed with terrain. Passing an empty vector removes the terrain.
+
+ ~~~~~~{.cpp}
+ // a 40 m x 40 m slope rising 10 degrees towards +x, subdivided into 20 x 20 patches
+ std::vector<uint> terrain_UUIDs = context.addTile(make_vec3(0, 0, 0), make_vec2(40, 40), make_SphericalCoord(deg2rad(10), deg2rad(-90)), make_int2(20, 20));
+ simplecanopy.setSamplingMode(SamplingMode::CANOPY_WIDE);
+ simplecanopy.setLateralBC(LateralBC::DISCARD);
+ simplecanopy.setTerrain(terrain_UUIDs);
+ ~~~~~~
+
+ \subsection SCProxy Photosynthesis, Transpiration and Leaf Temperature
+
+ The leaf-level plug-ins (\ref BLConductanceModel, \ref StomatalConductanceModel, \ref EnergyBalanceModel and \ref PhotosynthesisModel) compute fluxes for primitives. \ref SimpleCanopyModel::createProxyLeaves() gives each envelope two small proxy leaf primitives, one for its sunlit and one for its shaded leaves, so that these plug-ins can be run on two primitives per plant instead of on every leaf.
+
+ \image html SimpleCanopy_proxy_coupling.png "The leaf-level plug-ins run on every leaf for leaf-resolved geometry (left), and on two proxy leaves per plant with the simple canopy plug-in (right). The plug-ins and their models are the same in both cases; only the canopy representation and the radiation calculation differ." width=900px
+
+ - Each proxy is a patch of 1 cm<sup>2</sup> at the envelope center with primitive data \c twosided_flag set to 1. For an envelope fit to leaves, it is assigned the material of one of the crown's leaf primitives, so properties of a user-defined material (such as photosynthesis model coefficients set by material, see \ref PhotoMaterialBasedCoeffs, or the material's two-sided flag, which takes precedence over the primitive data) apply to the proxies. Proxies of an envelope without fitted leaves keep the Context's automatically created material, so no user-defined material properties apply to them. Primitive data of the leaves are not copied: inputs and model coefficients set as primitive data must be set on the proxies (\ref SimpleCanopyModel::getAllProxyLeafUUIDs() returns all of them, and \ref SimpleCanopyModel::getProxyLeaves() the sunlit and shaded proxy of one plant as a \ref ProxyLeaves).
+ - The proxies are ordinary Context primitives, so they are included in operations on all primitives of the Context (e.g., a radiation model run or a geometry export). They are not deleted by \ref SimpleCanopyModel::invalidate() or \ref SimpleCanopyModel::invalidateAll().
+ - Primitive data \c object_length of the proxies is set to the crown's effective leaf length \f$L_e\f$, defined by \f$L_e^{-1/2} = \langle L^{-1/2} \rangle\f$, the leaf-area-weighted mean over the leaves, with the length \f$L\f$ of each leaf as in Section \ref SCInputData. With the default (Pohlhausen) model of \ref BLConductanceModel, whose conductance scales as \f$L^{-1/2}\f$, the proxy then has the mean boundary-layer conductance of the leaves (if the leaves have no \c object_length set to 0, for which \ref BLConductanceModel uses the square root of the primitive's area instead of its parent object's). If \c CrownEnvelope::leaf_length is greater than 0 it is used instead; an envelope without fitted leaves must set it, or \ref SimpleCanopyModel::createProxyLeaves() throws.
+ - For the "Graefe" model of \ref BLConductanceModel, which takes the dimensions and inclination of each leaf rather than a length scale, the proxies get primitive data \c leaf_length and \c leaf_width, the crown's effective leaf ellipse, and are tilted to the crown's mean leaf inclination. The ellipse of each leaf is the one the "Graefe" model takes for it (\ref BLConductanceModel::getLeafEllipse(), or the leaf's own \c leaf_length and \c leaf_width primitive data if set); the effective ellipse has the length \f$L_e\f$ of the ellipse lengths, defined as above, and the leaf-area-weighted mean aspect ratio. The proxy has the aspect ratio of the effective ellipse and is tilted about its long axis, which is horizontal and along \f$x\f$, to the leaf-area-weighted mean inclination of the leaf primitives. A crown of identical leaves at one inclination then gives its proxies the conductance of its leaves; for real crowns, the mean conductance of the leaves is approximated. \c CrownEnvelope::leaf_ellipse_length, \c CrownEnvelope::leaf_ellipse_width and \c CrownEnvelope::leaf_inclination override these values, and an envelope without fitted leaves must set them. With a wind direction given to the boundary-layer conductance plug-in, the proxies are seen at the fixed azimuth of their long axis.
+ - Plants fit as a group share the group's proxies. Calling \ref SimpleCanopyModel::createProxyLeaves() again replaces the proxies, which is needed after envelopes are refit or invalidated.
+ - Every \ref SimpleCanopyModel::run() writes the absorbed flux per unit leaf area of the sunlit and shaded leaves to the proxies as primitive data <code>radiation_flux_<band></code>.
+ - \ref SimpleCanopyModel::runLongwave() writes the absorbed longwave radiation (see below).
+ - \ref SimpleCanopyModel::getPlantLeafExchange() scales the proxies' net photosynthesis, latent and sensible heat flux and temperature up to the plant with its sunlit and shaded leaf areas from the last run, and returns them as a \ref PlantLeafExchange. A plant of a group gets its leaf-area share of the group.
+
+ The radiation bands must be run with fluxes in W/m<sup>2</sup>, the units the energy balance and photosynthesis plug-ins expect for <code>radiation_flux_*</code>.
+
+ <table>
+ <tr><th>PlantLeafExchange member</th><th>Units</th><th>Description</th></tr>
+ <tr><td>leaf_area</td><td>m<sup>2</sup></td><td>One-sided leaf area of the plant.</td></tr>
+ <tr><td>sunlit_leaf_area</td><td>m<sup>2</sup></td><td>Sunlit part of the leaf area.</td></tr>
+ <tr><td>net_photosynthesis</td><td>\f$\mu\f$mol CO<sub>2</sub>/s</td><td>Net photosynthesis of the plant.</td></tr>
+ <tr><td>latent_flux</td><td>W</td><td>Latent heat flux from the plant's leaves.</td></tr>
+ <tr><td>sensible_flux</td><td>W</td><td>Sensible heat flux from the plant's leaves.</td></tr>
+ <tr><td>transpiration</td><td>mol H<sub>2</sub>O/s</td><td>Transpiration, <code>latent_flux</code> divided by 44000 J/mol.</td></tr>
+ <tr><td>mean_leaf_temperature</td><td>Kelvin</td><td>Leaf-area-weighted mean leaf temperature.</td></tr>
+ </table>
+
+ \subsubsection SCLongwave Longwave Radiation
+
+ \ref SimpleCanopyModel::runLongwave() computes the longwave radiation absorbed by the sunlit and shaded leaves of each crown. Each leaf class sees part of the sky, part of the ground and, through the rest of its view, other leaves. With \f$q_{sky}\f$ the sky radiation intercepted per unit leaf area of the class under an isotropic sky of unit irradiance, and \f$q_g\f$ the same for the radiation of a ground of unit exitance (both computed as for the diffuse sky and the soil-reflected radiation, with black leaves, and including the terrain if set), the longwave absorbed per unit leaf area is
+ \f[ \epsilon_\ell\left[q_{sky}\,L_{sky} + q_g\,\epsilon_g\,\sigma T_g^4 + \left(2 - q_{sky} - q_g\right)\sigma T_\ell^4\right], \f]
+ where \f$L_{sky}\f$ is the sky's longwave irradiance on a horizontal surface, \f$\epsilon_g\f$ and \f$T_g\f$ the emissivity and temperature of the ground, \f$\epsilon_\ell\f$ the leaf emissivity, and \f$T_\ell\f$ the temperature of the surrounding leaves, which are taken as black bodies. The factor 2 is the view of both faces of a leaf. Longwave radiation reflected by the ground is neglected. The result is written to the proxies as <code>radiation_flux_<band></code>, and <code>emissivity_<band></code> is set to \f$\epsilon_\ell\f$; the emission of the proxies themselves is computed by the energy balance model at their own temperatures. \ref SimpleCanopyModel::runLongwave() requires \c SamplingMode::CANOPY_WIDE and does not change the results returned by \ref SimpleCanopyModel::getCrownResult(). It divides the leaves into sunlit and shaded with the sun direction passed to it, which must be the one passed to \ref SimpleCanopyModel::run() for the shortwave bands: \ref SimpleCanopyModel::getPlantLeafExchange() uses the sunlit leaf area of the last \ref SimpleCanopyModel::run().
+
+ The temperature of the surrounding leaves is not known in advance; a simple choice is the canopy's mean leaf temperature from the previous iteration of the leaf models, as in the example below.
+
+ \subsubsection SCCouplingExample Example
+
+ The example below continues the example of Section \ref SCQuickStart (with the \c "boundarylayerconductance", \c "stomatalconductance", \c "energybalance" and \c "photosynthesis" plug-ins added to the CMakeLists.txt file). Stomatal conductance, energy balance and longwave radiation are iterated, since each depends on leaf temperature.
+
+ ~~~~~~{.cpp}
+ #include "BoundaryLayerConductanceModel.h"
+ #include "EnergyBalanceModel.h"
+ #include "PhotosynthesisModel.h"
+ #include "StomatalConductanceModel.h"
+
+ // ... canopy, envelopes, sampling mode and lateral boundaries as in the first example ...
+
+ simplecanopy.setBand("PAR", 0.10, 0.05, 0.15);
+ simplecanopy.setBand("NIR", 0.45, 0.40, 0.30);
+ simplecanopy.createProxyLeaves();
+
+ std::vector<uint> proxies = simplecanopy.getAllProxyLeafUUIDs();
+ float air_temperature = 303;
+ context.setPrimitiveData(proxies, "air_temperature", air_temperature);
+ context.setPrimitiveData(proxies, "air_humidity", 0.4f);
+ context.setPrimitiveData(proxies, "wind_speed", 2.f);
+ context.setPrimitiveData(proxies, "air_CO2", 400.f);
+ context.setPrimitiveData(proxies, "temperature", air_temperature); // starting leaf temperature
+
+ // sun_direction as in the first example
+ simplecanopy.run("PAR", sun_direction, 0.46f * 850, 0.46f * 100); // W/m^2
+ simplecanopy.run("NIR", sun_direction, 0.54f * 850, 0.54f * 100);
+
+ BLConductanceModel boundarylayer(&context);
+ StomatalConductanceModel stomatal(&context);
+ EnergyBalanceModel energybalance(&context);
+ energybalance.addRadiationBand(std::vector<std::string>{"PAR", "NIR", "LW"});
+ PhotosynthesisModel photosynthesis(&context);
+
+ float sky_longwave = 380;            // W/m^2
+ float ground_temperature = 313;      // K
+ float leaf_temperature = air_temperature;
+ for (int iteration = 0; iteration < 5; iteration++) {
+     simplecanopy.runLongwave("LW", sun_direction, sky_longwave, leaf_temperature, ground_temperature, 0.97, 0.95);
+     boundarylayer.run(proxies);
+     stomatal.run(proxies);
+     energybalance.run(proxies);
+     photosynthesis.run(proxies);
+
+     // the surrounding leaves are taken at the canopy's mean leaf temperature
+     float temperature_sum = 0, leaf_area_sum = 0;
+     for (uint plantID : plantIDs) {
+         PlantLeafExchange exchange = simplecanopy.getPlantLeafExchange(plantID);
+         temperature_sum += exchange.mean_leaf_temperature * exchange.leaf_area;
+         leaf_area_sum += exchange.leaf_area;
+     }
+     leaf_temperature = temperature_sum / leaf_area_sum;
+ }
+
+ for (uint plantID : plantIDs) {
+     PlantLeafExchange exchange = simplecanopy.getPlantLeafExchange(plantID);
+     std::cout << "plant " << plantID << ": net photosynthesis " << exchange.net_photosynthesis << " umol/s, transpiration " << exchange.transpiration
+               << " mol/s, mean leaf temperature " << exchange.mean_leaf_temperature << " K" << std::endl;
+ }
+ ~~~~~~
+
+ The example uses the default stomatal conductance model (Buckley, Mott and Farquhar), which does not use net photosynthesis. The models that do (Ball, Woodrow and Berry; Ball-Berry-Leuning; Medlyn et al.) read it from the proxies, so with them \ref PhotosynthesisModel::run() should also be called before \ref StomatalConductanceModel::run() in each iteration.
+
+ \subsection SCAirspace Coupling to the Canopy Airspace
+
+ Run as above, the proxies sit in air at the temperature and humidity set on them, so the canopy cannot warm or humidify the air that drives its own transpiration. The \ref EBCanopyAirspace "canopy airspace model" of the energy balance plug-in adds this feedback, and can be run on the proxies with a single airspace layer. Every \ref SimpleCanopyModel::run() writes primitive data "represented_leaf_area" to each proxy, the crown's sunlit or shaded leaf area, so that the airspace weights each proxy as the leaves it stands in for rather than as its own 1 cm patch. The proxies sit at the envelope centers, so the airspace model cannot take the ground from the lowest of them, and the ground height must be given (for uneven terrain, its mean height under the canopy):
+
+ ~~~~~~{.cpp}
+ // above-canopy conditions, held fixed at the reference height
+ context.setGlobalData("air_temperature_reference", 303.f);
+ context.setGlobalData("air_humidity_reference", 0.4f);
+ context.setGlobalData("wind_speed_reference", 2.f);
+
+ energybalance.enableCanopyAirspaceModel(proxies, {}, canopy_height, reference_height, LAI, 1);
+ energybalance.setCanopyAirspaceGroundHeight(0.f);  // flat ground at z = 0
+ // ...then run simplecanopy and the leaf-level models on the proxies as above
+ ~~~~~~
+
+ The leaf area index and canopy height (of the canopy top above the ground) are those of the whole canopy, as for leaf-resolved geometry. Each call to \ref EnergyBalanceModel::run() then sets "air_temperature", "air_humidity" and "wind_speed" on the proxies, which the stomatal conductance and boundary-layer conductance models read on the next iteration.
+
+ Two parts of the canopy airspace model are not available with proxies. Several layers need the vertical distribution of the leaves, which the proxies do not carry, and the soil node needs the radiation absorbed by the soil, which simplecanopy does not compute; the ground primitive set must therefore be empty. Fruit probes are not part of the airspace and keep the air state set on them.
+
+ \subsection SCFruit Fruit Radiation and Temperature
+
+ Fruit are not uniformly distributed in a crown (grape clusters hang in the fruiting zone at the base of the canopy, apples are borne on spurs), so the sunlit and shaded classes of the crown's leaves do not describe them. Instead, the radiation absorbed by fruit is computed at fruit probes: points at the positions of the fruit, from which the sun, the sky, the ground and the surrounding leaves are traced through all the envelopes. Each probe stands for one fruit, treated as a sphere, and carries two proxy primitives, one for the fruit if it is in the sun and one if it is in the shade, on which the leaf-level plug-ins compute the fruit temperature.
+
+ Probes are added in one of three ways:
+
+ <table>
+ <tr><th>Method</th><th>Fruit positions</th></tr>
+ <tr><td>\ref SimpleCanopyModel::addFruitProbesFromPlant()</td><td>The fruit of a plant built with the plant architecture plug-in. Each fruit object is split into its connected parts. Each closed part is a fruit, so a grape cluster gives one probe per berry; open parts such as a calyx or a stem belong to the nearest closed part, and an object with no closed part (a pod, a panicle) is one fruit. A fruit is a sphere of the surface area of its closed part, centered on that part's area-weighted centroid. A random subset of the fruit can be used, each probe then standing for an equal share of the plant's fruit. Fruit added this way shade one another (see below). If the fruit geometry changes, as when the plant grows, clear the probes and add them again.</td></tr>
+ <tr><td>\ref SimpleCanopyModel::addFruitProbes()</td><td>Given positions, such as fruit located in images or a point cloud, with an optional fruit transmittance (see below).</td></tr>
+ <tr><td>\ref SimpleCanopyModel::addFruitProbesFromDistribution()</td><td>Random positions in the plant's envelope following a \ref FruitDistribution, the fraction of the fruit in bins of relative height (0 at the bottom of the envelope, 1 at the top) and relative depth (0 at the envelope's side, 1 on its vertical axis, across the horizontal section of the envelope at that height), for example from fruit counts by canopy zone. Fruit is spread uniformly by volume within a bin and over all azimuths, with an optional fruit transmittance (see below). The probes do not move if the envelope is refit later.</td></tr>
+ </table>
+
+ \ref SimpleCanopyModel::getFruitProbes() returns the probes of a plant (\ref FruitProbe), with their positions, diameters, the number of fruit each stands for, and the UUIDs of their two proxies. Fruit probes are independent of the envelopes: refitting or invalidating envelopes does not remove them, and \ref SimpleCanopyModel::clearFruitProbes() removes all probes and their proxies. The plant of every probe must have an envelope when the model is run, since the leaves of that envelope set the scattered radiation the fruit receive.
+
+ Fruit borne in compact clusters shade one another strongly: in a grape bunch, the other berries alone leave about 40% of a berry's projected area in the sun. Each probe therefore has a fruit transmittance \f$T_f(\Omega)\f$, the fraction of the fruit's projected area in direction \f$\Omega\f$ that other fruit do not hide. For probes added with \ref SimpleCanopyModel::addFruitProbesFromPlant() it is computed by tracing rays from 4 points of the fruit's projected disk (16 for the sun) against all the fruit of the plants added that way, the fruit's own primitives excepted, up to the distance set with \ref SimpleCanopyModel::setFruitShadingDistance() (default 1 m; under \c LateralBC::PERIODIC including the fruit of neighboring images). The values for the sky quadrature are kept between runs. For other probes it is a single value for all directions, \c FruitProbe::fruit_transmittance, given when they are added (default 1, no shading by fruit); a value measured for a cluster type, for example the mean \c sun_fruit_transmittance of probes built from plant geometry, can be used for probes placed from data.
+
+ For a probe at \f$\mathbf{x}\f$ with optical depth \f$\tau(\mathbf{x},\Omega)\f$ through all envelopes (and their periodic images, stopping at the terrain) in direction \f$\Omega\f$, the leaves leave the sun visible with probability \f$P_{sun} = e^{-\tau(\mathbf{x},\Omega_s)}\f$ (0 if the terrain hides the sun). The shading by other fruit is not random: the fruit in the sun receives the beam on the fraction \f$T_f(\Omega_s)\f$ of its projected area. A sphere intercepts radiance \f$L\f$ from a solid angle \f$d\Omega\f$ over its projected area, a quarter of its surface, so the radiation absorbed per unit fruit surface area in band \f$b\f$ is
+ \f[ R_{shade} = \alpha_b \frac{1}{4}\oint L(\Omega)\,d\Omega, \qquad R_{sun} = R_{shade} + \alpha_b\,T_f(\Omega_s) \frac{Q_{direct}}{4}, \f]
+ where \f$\alpha_b\f$ is the fruit absorptivity set with \ref SimpleCanopyModel::setFruitAbsorptivity(), and the radiance reaching the fruit from direction \f$\Omega\f$ is
+ - from other fruit, over the fraction \f$1 - T_f\f$ of the view they hide: \f$M_f/\pi\f$, with \f$M_f = (1 - \alpha_b)\,E\f$, the other fruit taken to receive the fruit's own irradiance \f$E\f$ (excluding this term, and with the beam weighted by \f$P_{sun}\f$) and to reflect it as Lambertian surfaces;
+ - from the sky (directions above the horizon that do not meet the terrain): \f$T_f\,(Q_{diffuse}/\pi)\,e^{-\tau}\f$;
+ - from the ground (the lower hemisphere for flat ground, or wherever the direction meets the terrain): the radiance of the soil-reflected radiation of Section \ref SCScattering, times \f$T_f\,e^{-\tau}\f$;
+ - from the leaves, in the rest of the view: \f$T_f\,(1 - e^{-\tau})\,M_\ell/\pi\f$, with the exitance of each leaf face \f$M_\ell = \tfrac{1}{2}\,\omega/(1-\omega)\,Q_\ell\f$ for leaves absorbing \f$Q_\ell\f$ per unit leaf area (of what a leaf intercepts, it absorbs \f$1 - \omega\f$ and scatters \f$\omega\f$). \f$Q_\ell\f$ is that of the plant's sunlit leaves with probability \f$P_{sun}\f$ and of its shaded leaves otherwise.
+
+ The integral is the midpoint rule over the whole sphere of directions, with twice the zenith divisions of \ref SimpleCanopyModel::setDiffuseQuadrature() and the same azimuth divisions; each direction is traced from every probe. Every \ref SimpleCanopyModel::run() writes \f$R_{sun}\f$ and \f$R_{shade}\f$ to the probe's proxies as <code>radiation_flux_<band></code> and stores \f$P_{sun}\f$. \ref SimpleCanopyModel::runLongwave() writes the longwave absorbed by the fruit, the same in the sun and in the shade, from the sky, the ground at its temperature and emissivity, and the leaves and other fruit as black bodies at the leaf temperature passed to it,
+ \f[ R_{LW} = \epsilon_f \frac{1}{4}\oint L_{LW}(\Omega)\,d\Omega, \f]
+ with the fruit emissivity \f$\epsilon_f\f$ set by \ref SimpleCanopyModel::setFruitAbsorptivity() for the longwave band, and sets <code>emissivity_<band></code> to \f$\epsilon_f\f$ on the proxies. Fruit probes require \c SamplingMode::CANOPY_WIDE, and a fruit absorptivity for every band run while probes exist. The fruit do not shade the leaves.
+
+ The proxies are one-sided 1 cm patches at the fruit's center (primitive data \c twosided_flag 0), so radiation and heat exchange are per unit fruit surface area. They are assigned a material named \c "simplecanopy_fruit_proxy", which the plug-in creates with a two-sided flag of 0, since a material's two-sided flag takes precedence over primitive data. Their \c object_length is the fruit diameter, for the \c "Sphere" model of \ref BLConductanceModel, which must be selected for them with \ref BLConductanceModel::setBoundaryLayerModel(). Inputs of the energy balance must be set on them as on leaves; in particular \c moisture_conductance, which for fruit is a small cuticular conductance (0 for no evaporation), since the energy balance otherwise uses its default stomatal value. Like the leaf proxies, they are ordinary Context primitives.
+
+ \ref SimpleCanopyModel::getFruitProbeStates() returns, for each probe of a plant, \f$P_{sun}\f$, \f$T_f(\Omega_s)\f$ and the temperatures of its two proxies (\ref FruitProbeState). \ref SimpleCanopyModel::getPlantFruitTemperature() returns the plant's fruit count, expected sunlit fraction and mean fruit temperature (\ref PlantFruitTemperature), each fruit being at its sunlit temperature with probability \f$P_{sun}\f$ and at its shaded temperature otherwise. Because a fruit is either in the sun or in the shade, the spread of fruit temperatures is this mixture, not the spread of the expected temperatures: \ref SimpleCanopyModel::getFruitFractionAbove() returns the expected fraction of the fruit above a temperature threshold, for use with time-and-temperature thresholds such as those for fruit sunburn.
+
+ ~~~~~~{.cpp}
+ // ... canopy, envelopes (CANOPY_WIDE) and leaf proxies as in the example of Section \ref SCCouplingExample ...
+
+ for (uint plantID : plantIDs) {
+     simplecanopy.addFruitProbesFromPlant(plantID, 200); // at most 200 probes per plant
+ }
+ simplecanopy.setFruitAbsorptivity("PAR", 0.92);
+ simplecanopy.setFruitAbsorptivity("NIR", 0.55);
+ simplecanopy.setFruitAbsorptivity("LW", 0.95);  // longwave: the fruit emissivity
+
+ std::vector<uint> fruit_proxies = simplecanopy.getAllFruitProxyUUIDs();
+ context.setPrimitiveData(fruit_proxies, "air_temperature", air_temperature);
+ context.setPrimitiveData(fruit_proxies, "air_humidity", 0.4f);
+ context.setPrimitiveData(fruit_proxies, "wind_speed", 2.f);
+ context.setPrimitiveData(fruit_proxies, "moisture_conductance", 0.f);
+ context.setPrimitiveData(fruit_proxies, "temperature", air_temperature);
+ boundarylayer.setBoundaryLayerModel(fruit_proxies, "Sphere");
+
+ simplecanopy.run("PAR", sun_direction, 0.46f * 850, 0.46f * 100);
+ simplecanopy.run("NIR", sun_direction, 0.54f * 850, 0.54f * 100);
+ simplecanopy.runLongwave("LW", sun_direction, sky_longwave, leaf_temperature, ground_temperature, 0.97, 0.95);
+ boundarylayer.run(fruit_proxies);
+ energybalance.run(fruit_proxies);
+
+ for (uint plantID : plantIDs) {
+     PlantFruitTemperature fruit = simplecanopy.getPlantFruitTemperature(plantID);
+     std::cout << "plant " << plantID << ": " << fruit.fruit_count << " fruit, " << 100 * fruit.sunlit_fraction << "% in the sun, mean temperature " << fruit.mean_temperature
+               << " K, " << 100 * simplecanopy.getFruitFractionAbove(plantID, air_temperature + 10) << "% more than 10 K above the air" << std::endl;
+ }
+ ~~~~~~
+
+ The leaf temperature passed to \ref SimpleCanopyModel::runLongwave() is, as for the leaf proxies, the canopy's mean leaf temperature (Section \ref SCCouplingExample). Fruit heat storage is not included in this example: the energy balance's dynamic form (\ref EnergyBalanceModel::run(float)) with primitive data \c heat_capacity on the proxies would integrate it in time, but each proxy is a fruit in one state (sunlit or shaded), and a fruit moves between the states as the sun moves, so a time history of a proxy is not that of a fruit.
+
+ \section SCAccuracy Accuracy
+
+ The table below compares the plug-in, coupled to the leaf-level plug-ins as in Section \ref SCCouplingExample, with the same leaf-level plug-ins run on every leaf with radiation from the radiation plug-in (leaves subdivided into 10 &times; 10 elements, following Bailey and Kent (2021)). The canopies are periodic and built with the plant architecture plug-in, with leaves only (stems, trunks and fruit removed); the sun is 30&deg; from the zenith (10:00 solar time at the equinox at the equator), with leaf and soil scattering in PAR and NIR, a ground 10 K warmer than the air, the default sizing (\c PERCENTILE_TRIM, 2.5%), ellipsoidal envelopes, 100000 rays along the sun direction and 10000 along each of 6 &times; 8 sky directions. Errors are for the totals over all plants of each canopy.
+
+ <table>
+ <tr><th>Canopy</th><th>Plants</th><th>Absorbed PAR + NIR</th><th>Net photosynthesis</th><th>Transpiration</th><th>Mean leaf temperature</th></tr>
+ <tr><td>Almond, 1200 days, 3.5 m &times; 3.5 m spacing</td><td>1</td><td>&minus;2.5%</td><td>+1.8%</td><td>&minus;1.0%</td><td>&minus;0.17 K</td></tr>
+ <tr><td>Grapevine (VSP), 365 days, 3 m &times; 2 m spacing, hedged to &plusmn;0.3 m across the row and 1.8 m high</td><td>9</td><td>&minus;3.6%</td><td>+3.5%</td><td>&minus;1.0%</td><td>&minus;0.19 K</td></tr>
+ <tr><td>Bean, 50 days, 0.75 m &times; 0.5 m spacing</td><td>12</td><td>&minus;4.9%</td><td>+1.3%</td><td>&minus;1.0%</td><td>&minus;0.08 K</td></tr>
+ </table>
+
+ These comparisons are part of the plug-in's self-test, which keeps the reference results and the fitted envelopes in <code>plugins/simplecanopy/tests/fixtures/simplecanopy_fixture.txt</code>. The file is written by the project <code>projects/SimpleCanopyFixtureGenerator</code> and records the Helios version, commit and settings it was generated with. It must be regenerated after changes to the leaf-level plug-ins or to envelope fitting. Errors at other sun positions, plant ages and canopy structures can be larger.
+
+ Fruit probes (Section \ref SCFruit) were compared with the radiation plug-in run on every leaf and fruit primitive, each fruit then being one lumped body with the same energy balance (project <code>projects/SimpleCanopyFruitValidation</code>; periodic canopies, equinox at the equator, rows along y, leaves and fruit only, one probe per fruit, shading among fruit traced from the fruit geometry). Mean fruit temperature is given as the excess over the air temperature (303 K).
+
+ <table>
+ <tr><th>Canopy</th><th>Solar time</th><th>Mean fruit temperature above air, reference / probes</th><th>Absorbed shortwave per unit fruit area</th><th>Sun past the leaves, reference / probes</th><th>Sun past other fruit, reference / probes</th><th>Fruit more than 5 K above air, reference / probes</th></tr>
+ <tr><td>Apple, 600 days, 4 m &times; 3 m spacing, 252 fruit</td><td>12:00</td><td>4.06 / 3.66 K</td><td>&minus;14%</td><td>0.33 / 0.17</td><td>0.86 / 0.87</td><td>32% / 17%</td></tr>
+ <tr><td></td><td>9:00</td><td>4.29 / 4.14 K</td><td>&minus;8%</td><td>0.53 / 0.42</td><td>0.86 / 0.87</td><td>43% / 38%</td></tr>
+ <tr><td>Grapevine (VSP), 120 days, 3 m &times; 2 m spacing, about 11000 berries in 206 clusters</td><td>12:00</td><td>0.91 / 1.20 K</td><td>+6%</td><td>0.17 / 0.15</td><td>0.39 / 0.45</td><td>0.9% / 1.6%</td></tr>
+ <tr><td></td><td>9:00</td><td>1.25 / 1.50 K</td><td>+5%</td><td>0.38 / 0.40</td><td>0.40 / 0.46</td><td>0.9% / 0.3%</td></tr>
+ </table>
+
+ The sun past the leaves and past other fruit are the mean lit fractions of the fruit's projected area for the reference (from rays cast toward the sun against the leaves alone and against the other fruit alone; for apples, the second is the ratio of the lit fraction with leaves and fruit to that with leaves only), and \f$P_{sun}\f$ and \f$T_f(\Omega_s)\f$ for the probes. Without the shading among fruit, grape berries absorbed about twice the reference shortwave radiation and were 1.4&ndash;1.6 K too warm. For grape berries the probes reproduce the shading by the leaves, including its decrease with height in the fruiting zone. For apples the homogeneous envelope shades fruit inside the crown more than the clumped foliage does (about half the reference's sun past the leaves at noon), so apples absorb too little and the fraction of hot fruit is underestimated. Probes placed from a height and depth distribution fitted to the fruit positions, with the mean fruit transmittance of the geometry probes, gave canopy means within 0.5 K, but fruit outside the leaf envelope (72% of the berries, 38% of the apples) are counted in its outermost bins, so the distribution loses where they are.
+
+ \section SCLimitations Limitations
+
+ - Leaves are uniformly distributed within each envelope; clumping of leaves within a crown is not represented.
+ - Each plant's leaves are divided into two classes, sunlit and shaded, each with a single absorbed flux. The leaf-level models are nonlinear in absorbed radiation, so the spread of absorbed radiation within each class is not represented.
+ - The diffuse sky is isotropic.
+ - The soil reflects radiation once; radiation that the crowns scatter back down from it, and further reflections, are neglected. Longwave radiation reflected by the ground is neglected.
+ - Where the envelopes of two plants overlap, the total radiation intercepted along a ray is correct, but it is divided between the two plants as if the plant whose envelope the ray enters first were not shaded by the other. Group envelopes (Section \ref SCGroups) avoid this for plants whose foliage intermingles.
+ - In longwave, the leaves surrounding a leaf are taken to be at a single temperature.
+ - Terrain cannot be combined with periodic lateral boundaries.
+ - Fruit do not shade the leaves. Shading among fruit is computed for probes made from plant geometry, out to a set distance; other probes take a single fruit transmittance for all directions (Section \ref SCFruit).
+ - Fruit are lumped bodies at one temperature: the difference between the sunlit and shaded sides of a fruit is not represented. Fruit heat storage is not included.
+
+ \section SCReferences References
+
+ Bailey, B.N., 2025. Calculation of the fraction of sunlit and shaded leaf area in heterogeneous canopies with discontinuous plant crowns. Agricultural and Forest Meteorology 372, 110680. https://doi.org/10.1016/j.agrformet.2025.110680
+
+ Bailey, B.N., Kent, E.R., 2021. On the resolution requirements for accurately representing interactions between plant canopy structure and function in three-dimensional leaf-resolving models. in silico Plants 3, diab023. https://doi.org/10.1093/insilicoplants/diab023
+
+ de Wit, C.T., 1965. Photosynthesis of Leaf Canopies. Agricultural Research Report 663. Pudoc, Wageningen.
+
+ Huang, D., Knyazikhin, Y., Dickinson, R.E., Rautiainen, M., Stenberg, P., Disney, M., Lewis, P., Cescatti, A., Tian, Y., Verhoef, W., Martonchik, J.V., Myneni, R.B., 2007. Canopy spectral invariants for remote sensing and model applications. Remote Sensing of Environment 106, 106–122. https://doi.org/10.1016/j.rse.2006.08.001
+
+ Ponce de León, M.A., Alfieri, J.G., Prueger, J.H., Hipps, L., Kustas, W.P., Agam, N., Bambach, N., McElrone, A.J., Knipper, K., Roby, M.C., Bailey, B.N., 2025. One-dimensional modeling of radiation absorption by vine canopies: evaluation of existing model assumptions, and development of an improved generalized model. Agricultural and Forest Meteorology 373, 110706. https://doi.org/10.1016/j.agrformet.2025.110706
+
+ Ponce de León, M.A., Knipper, K.R., Bambach, N.E., Kustas, W.P., McElrone, A.J., Roby, M.C., Rizzo, K.T., Frehner, E.H., Bailey, B.N., 2026. Development and evaluation of a simple geometric radiation absorption model for discontinuous canopies with ellipsoidal crown shapes. Journal of Geophysical Research: Biogeosciences 131, e2025JG009386. https://doi.org/10.1029/2025JG009386
+
+ Ross, J., 1981. The Radiation Regime and Architecture of Plant Stands. Dr W. Junk Publishers, The Hague.
+
+ Smolander, S., Stenberg, P., 2005. Simple parameterizations of the radiation budget of uniform broadleaved and coniferous canopies. Remote Sensing of Environment 94, 355–363.
+
+ Stenberg, P., 2007. Simple analytical formula for calculating average photon recollision probability in vegetation canopies. Remote Sensing of Environment 109, 221–224. https://doi.org/10.1016/j.rse.2006.12.014
+
+*/

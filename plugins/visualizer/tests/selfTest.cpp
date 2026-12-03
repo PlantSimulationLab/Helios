@@ -4380,35 +4380,52 @@ TEST_CASE("Visualizer Phong material state and validation") {
     const Visualizer::PhongMaterial defaults = visualizer.getPhongMaterial();
     DOCTEST_CHECK(defaults.ambient == doctest::Approx(1.0f));
     DOCTEST_CHECK(defaults.diffuse == doctest::Approx(0.8f));
-    DOCTEST_CHECK(defaults.specular == doctest::Approx(0.2f));
-    DOCTEST_CHECK(defaults.shininess == doctest::Approx(32.f));
+    DOCTEST_CHECK(defaults.specular_roughness == doctest::Approx(0.25f));
+    DOCTEST_CHECK(defaults.specular_n == doctest::Approx(1.5f));
 
     Visualizer::PhongMaterial glossy;
     glossy.ambient = 0.2f;
     glossy.diffuse = 0.6f;
-    glossy.specular = 0.9f;
-    glossy.shininess = 96.f;
+    glossy.specular_roughness = 0.1f;
+    glossy.specular_n = 1.8f;
     visualizer.setPhongMaterial(glossy);
 
     const Visualizer::PhongMaterial read_back = visualizer.getPhongMaterial();
     DOCTEST_CHECK(read_back.ambient == doctest::Approx(0.2f));
     DOCTEST_CHECK(read_back.diffuse == doctest::Approx(0.6f));
-    DOCTEST_CHECK(read_back.specular == doctest::Approx(0.9f));
-    DOCTEST_CHECK(read_back.shininess == doctest::Approx(96.f));
+    DOCTEST_CHECK(read_back.specular_roughness == doctest::Approx(0.1f));
+    DOCTEST_CHECK(read_back.specular_n == doctest::Approx(1.8f));
 
     // A negative reflectance weight would subtract light from the scene.
     Visualizer::PhongMaterial negative_weight = glossy;
     negative_weight.diffuse = -0.1f;
     DOCTEST_CHECK_THROWS_AS(visualizer.setPhongMaterial(negative_weight), std::runtime_error);
 
-    // pow(x, 0) is 1 everywhere, which would paint a uniform highlight across the whole surface.
-    Visualizer::PhongMaterial zero_exponent = glossy;
-    zero_exponent.shininess = 0.f;
-    DOCTEST_CHECK_THROWS_AS(visualizer.setPhongMaterial(zero_exponent), std::runtime_error);
+    // The roughness and refractive index take the ranges of the radiation plug-in's surface layer, which reads the same material data.
+    for (float roughness: {0.f, 0.04f, 1.01f, std::numeric_limits<float>::quiet_NaN()}) {
+        Visualizer::PhongMaterial bad_roughness = glossy;
+        bad_roughness.specular_roughness = roughness;
+        DOCTEST_CHECK_THROWS_AS(visualizer.setPhongMaterial(bad_roughness), std::runtime_error);
+    }
+    for (float refractive_index: {0.9f, 3.1f, std::numeric_limits<float>::quiet_NaN()}) {
+        Visualizer::PhongMaterial bad_index = glossy;
+        bad_index.specular_n = refractive_index;
+        DOCTEST_CHECK_THROWS_AS(visualizer.setPhongMaterial(bad_index), std::runtime_error);
+    }
+
+    // The ends of the ranges are accepted: a refractive index of 1 is how a highlight is removed.
+    Visualizer::PhongMaterial range_ends = glossy;
+    range_ends.specular_roughness = 0.05f;
+    range_ends.specular_n = 1.f;
+    DOCTEST_CHECK_NOTHROW(visualizer.setPhongMaterial(range_ends));
+    range_ends.specular_roughness = 1.f;
+    range_ends.specular_n = 3.f;
+    DOCTEST_CHECK_NOTHROW(visualizer.setPhongMaterial(range_ends));
+    visualizer.setPhongMaterial(glossy);
 
     // The rejected calls must not have partially applied.
     DOCTEST_CHECK(visualizer.getPhongMaterial().diffuse == doctest::Approx(0.6f));
-    DOCTEST_CHECK(visualizer.getPhongMaterial().shininess == doctest::Approx(96.f));
+    DOCTEST_CHECK(visualizer.getPhongMaterial().specular_roughness == doctest::Approx(0.1f));
 }
 
 TEST_CASE("Visualizer ambient color state and validation") {
@@ -4431,10 +4448,9 @@ TEST_CASE("Visualizer ambient color state and validation") {
 }
 
 TEST_CASE("Visualizer specular term brightens a surface at the mirror angle") {
-    // A patch is viewed from the mirror direction of the light, where the Blinn-Phong half-vector
-    // aligns with the surface normal and the specular term is at its maximum. Rendering the same
-    // scene with specular=0 and then with a strong specular weight must brighten that pixel. The
-    // old shader had no specular term at all, so both renders were identical.
+    // A patch is viewed from the mirror direction of the light, where the half-vector aligns with
+    // the surface normal and the specular term is at its maximum. Rendering the same scene with no
+    // highlight (refractive index 1) and then with one must brighten that pixel.
     Context context;
     const uint patch_UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
     context.setPrimitiveColor(patch_UUID, make_RGBcolor(0.25f, 0.25f, 0.25f));
@@ -4464,19 +4480,103 @@ TEST_CASE("Visualizer specular term brightens a surface at the mirror angle") {
     Visualizer::PhongMaterial matte;
     matte.ambient = 0.4f;
     matte.diffuse = 0.8f;
-    matte.specular = 0.f; // no highlight
-    matte.shininess = 32.f;
+    matte.specular_n = 1.f; // no highlight
     visualizer.setPhongMaterial(matte);
     const uint without_specular = centerPixel(visualizer);
 
     Visualizer::PhongMaterial glossy = matte;
-    glossy.specular = 1.f;
-    glossy.shininess = 16.f; // broad lobe, so the highlight comfortably covers the center pixel
+    glossy.specular_n = 1.5f;
+    glossy.specular_roughness = 0.3f; // broad lobe, so the highlight comfortably covers the center pixel
     visualizer.setPhongMaterial(glossy);
     const uint with_specular = centerPixel(visualizer);
 
     REQUIRE(without_specular > 0); // the patch must actually cover the sampled pixel
     DOCTEST_CHECK(with_specular > without_specular);
+}
+
+TEST_CASE("Visualizer GGX highlight is brighter for a smoother surface and a higher refractive index") {
+    // The GGX lobe spreads the same reflected energy over a wider cone as the roughness grows, so at the mirror angle a smooth
+    // surface is brighter than a rough one; the unnormalized Blinn-Phong lobe it replaces had the same peak at every
+    // shininess. The Fresnel reflectance grows with the refractive index. A no-highlight render is the floor both must clear.
+    Context context;
+    const uint patch_UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    context.setPrimitiveColor(patch_UUID, make_RGBcolor(0.1f, 0.1f, 0.1f));
+
+    Visualizer visualizer(64, 64, 0, true, true); // headless, no antialiasing
+    visualizer.disableMessages();
+    visualizer.setLightingModel(Visualizer::LIGHTING_PHONG);
+    // Light and camera at 45 degrees on opposite sides: the half-vector is the patch normal (+z) at the center pixel.
+    visualizer.setLightDirection(make_vec3(1, 0, 1));
+    visualizer.setCameraPosition(make_vec3(-10, 0, 10), make_vec3(0, 0, 0));
+    visualizer.buildContextGeometry(&context);
+
+    auto renderCenter = [&](float roughness, float refractive_index) {
+        Visualizer::PhongMaterial material;
+        material.ambient = 0.2f;
+        material.diffuse = 0.5f;
+        material.specular_roughness = roughness;
+        material.specular_n = refractive_index;
+        visualizer.setPhongMaterial(material);
+        visualizer.plotUpdate();
+        std::vector<uint> pixels;
+        uint w = 0, h = 0;
+        visualizer.getWindowPixelsRGB(pixels, w, h);
+        REQUIRE(w > 0);
+        REQUIRE(h > 0);
+        const size_t idx = 3 * (size_t(h / 2) * size_t(w) + size_t(w / 2));
+        REQUIRE(pixels.size() > idx);
+        return pixels.at(idx);
+    };
+
+    const uint no_highlight = renderCenter(0.5f, 1.f);
+    const uint rough = renderCenter(0.6f, 1.5f);
+    const uint smooth = renderCenter(0.15f, 1.5f);
+    const uint low_index = renderCenter(0.3f, 1.3f);
+    const uint high_index = renderCenter(0.3f, 2.5f);
+
+    REQUIRE(no_highlight > 0); // the patch must actually cover the sampled pixel
+    REQUIRE(smooth < 255);     // a saturated pixel could not show the ordering
+    DOCTEST_CHECK(rough > no_highlight);
+    DOCTEST_CHECK(smooth > rough);
+    DOCTEST_CHECK(high_index > low_index);
+}
+
+TEST_CASE("Visualizer GGX highlight is absent when the viewer is behind the surface") {
+    // A light above a horizontal patch and a camera below it: the camera sees the unlit back of a single-sided surface, which
+    // must take no highlight whatever its parameters, so a glossy and a matte material must render the same. The half-vector of
+    // this light and view still leans toward the patch normal (N.H = 0.67), so a highlight that was not gated on the viewer's
+    // side would show.
+    Context context;
+    const uint patch_UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    context.setPrimitiveColor(patch_UUID, make_RGBcolor(0.3f, 0.3f, 0.3f));
+
+    Visualizer visualizer(64, 64, 0, true, true); // headless, no antialiasing
+    visualizer.disableMessages();
+    visualizer.setLightingModel(Visualizer::LIGHTING_PHONG);
+    visualizer.setLightDirection(make_vec3(0.2f, 0, 1));
+    visualizer.setCameraPosition(make_vec3(-10, 0, -3), make_vec3(0, 0, 0));
+    visualizer.buildContextGeometry(&context);
+
+    auto renderCenter = [&](float refractive_index) {
+        Visualizer::PhongMaterial material;
+        material.specular_roughness = 0.2f;
+        material.specular_n = refractive_index;
+        visualizer.setPhongMaterial(material);
+        visualizer.plotUpdate();
+        std::vector<uint> pixels;
+        uint w = 0, h = 0;
+        visualizer.getWindowPixelsRGB(pixels, w, h);
+        REQUIRE(w > 0);
+        REQUIRE(h > 0);
+        const size_t idx = 3 * (size_t(h / 2) * size_t(w) + size_t(w / 2));
+        REQUIRE(pixels.size() > idx);
+        return pixels.at(idx);
+    };
+
+    const uint matte = renderCenter(1.f);
+    const uint glossy = renderCenter(3.f);
+    REQUIRE(matte > 0); // the patch must actually cover the sampled pixel (its back is lit by the ambient term)
+    DOCTEST_CHECK(glossy == matte);
 }
 
 TEST_CASE("Visualizer hemispheric ambient shades by surface orientation") {
@@ -4501,8 +4601,7 @@ TEST_CASE("Visualizer hemispheric ambient shades by surface orientation") {
         Visualizer::PhongMaterial ambient_only;
         ambient_only.ambient = 1.f;
         ambient_only.diffuse = 0.f; // remove the light-dependent terms so only ambient remains
-        ambient_only.specular = 0.f;
-        ambient_only.shininess = 32.f;
+        ambient_only.specular_n = 1.f;
         visualizer.setPhongMaterial(ambient_only);
 
         visualizer.setCameraPosition(make_vec3(10, 0, 0), make_vec3(0, 0, 0));
@@ -4731,9 +4830,9 @@ TEST_CASE("Visualizer smooth shading is a no-op for compound objects with flat f
 }
 
 TEST_CASE("Visualizer per-material Phong parameters override the global material") {
-    // Two patches with different materials, one of which specifies a strong specular highlight
-    // through generic material data. Rendered at the mirror angle, the patch whose material raises
-    // the specular weight must come out brighter than the one that inherits the global value.
+    // Two patches with different materials, one of which specifies a specular highlight through
+    // generic material data. Rendered at the mirror angle, the patch whose material has a highlight
+    // must come out brighter than the one that inherits the global material, which has none.
     // Before per-material parameters existed, both patches shaded identically.
     Context context;
 
@@ -4750,9 +4849,9 @@ TEST_CASE("Visualizer per-material Phong parameters override the global material
     context.setPrimitiveColor(matte_UUID, make_RGBcolor(0.3f, 0.3f, 0.3f));
     context.setPrimitiveColor(glossy_UUID, make_RGBcolor(0.3f, 0.3f, 0.3f));
 
-    // Only the glossy material specifies Phong data; the matte one inherits the global material.
-    context.setMaterialData("glossy_leaf", "phong_specular", 1.0f);
-    context.setMaterialData("glossy_leaf", "phong_shininess", 8.f);
+    // Only the glossy material specifies a highlight; the matte one inherits the global material.
+    context.setMaterialData("glossy_leaf", "specular_roughness", 0.4f);
+    context.setMaterialData("glossy_leaf", "specular_n", 1.6f);
 
     Visualizer visualizer(128, 64, 0, true, true); // headless, no antialiasing
     visualizer.disableMessages();
@@ -4762,8 +4861,7 @@ TEST_CASE("Visualizer per-material Phong parameters override the global material
     Visualizer::PhongMaterial global_material;
     global_material.ambient = 1.0f;
     global_material.diffuse = 0.8f;
-    global_material.specular = 0.f; // global default has no highlight at all
-    global_material.shininess = 32.f;
+    global_material.specular_n = 1.f; // global default has no highlight at all
     visualizer.setPhongMaterial(global_material);
 
     visualizer.buildContextGeometry(&context);
@@ -4873,7 +4971,7 @@ TEST_CASE("Visualizer per-material Phong parameters partially override the globa
     context.assignMaterialToPrimitive(UUID, "partial");
     // Primitive color lives on the material, so it must be set after the material is assigned.
     context.setPrimitiveColor(UUID, make_RGBcolor(0.5f, 0.5f, 0.5f));
-    context.setMaterialData("partial", "phong_specular", 0.f);
+    context.setMaterialData("partial", "specular_n", 1.f);
 
     Visualizer visualizer(64, 64, 0, true, true); // headless
     visualizer.disableMessages();
@@ -4884,8 +4982,7 @@ TEST_CASE("Visualizer per-material Phong parameters partially override the globa
         Visualizer::PhongMaterial material;
         material.ambient = 0.2f;
         material.diffuse = diffuse;
-        material.specular = 0.5f;
-        material.shininess = 32.f;
+        material.specular_roughness = 0.3f;
         visualizer.setPhongMaterial(material);
         visualizer.buildContextGeometry(&context);
         visualizer.setCameraPosition(make_vec3(0.5f, -2.f, 22), make_vec3(0, 0, 0));
@@ -4901,7 +4998,7 @@ TEST_CASE("Visualizer per-material Phong parameters partially override the globa
         return pixels.at(idx);
     };
 
-    // The material pins specular to zero but says nothing about diffuse, so changing the global
+    // The material removes the highlight but says nothing about diffuse, so changing the global
     // diffuse weight must still change how this primitive is shaded.
     const uint dim = renderWithGlobalDiffuse(0.1f);
     const uint bright = renderWithGlobalDiffuse(0.9f);
@@ -4930,11 +5027,18 @@ TEST_CASE("Visualizer rejects invalid per-material Phong parameters") {
         visualizer.plotUpdate();
     };
 
-    // pow(x, 0) is 1 everywhere, which would paint a uniform highlight across the whole surface.
-    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("phong_shininess", 0.f), std::runtime_error);
+    // Outside the ranges the radiation plug-in's surface layer accepts for the same material data.
+    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("specular_roughness", 0.f), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("specular_roughness", 1.5f), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("specular_n", 0.5f), std::runtime_error);
 
     // A negative reflectance weight would subtract light from the scene.
     DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("phong_diffuse", -0.5f), std::runtime_error);
+
+    // The Blinn-Phong data of earlier versions has no GGX counterpart that keeps the material's appearance, so it is an error
+    // rather than being ignored, whatever its value.
+    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("phong_specular", 0.2f), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(renderWithMaterialData("phong_shininess", 32.f), std::runtime_error);
 }
 
 DOCTEST_TEST_CASE("Visualizer rebuilds only primitives that changed since the last build") {
@@ -5565,8 +5669,7 @@ TEST_CASE("Visualizer does not illuminate surfaces facing away from the light") 
         Visualizer::PhongMaterial material;
         material.ambient = 1.0f;
         material.diffuse = 0.8f;
-        material.specular = 0.f; // isolate the diffuse term
-        material.shininess = 32.f;
+        material.specular_n = 1.f; // isolate the diffuse term
         visualizer.setPhongMaterial(material);
 
         visualizer.buildContextGeometry(&context);
@@ -6381,7 +6484,7 @@ DOCTEST_TEST_CASE("Visualizer pixel read-back refuses a frame that is missing or
             {"disableLinearPipeline", [&] { visualizer.disableLinearPipeline(); }},
             {"enableLinearPipeline", [&] { visualizer.enableLinearPipeline(); }},
             {"setExposure", [&] { visualizer.setExposure(2.f); }},
-            {"setPhongMaterial", [&] { visualizer.setPhongMaterial(Visualizer::PhongMaterial{0.5f, 0.5f, 0.5f, 8.f}); }},
+            {"setPhongMaterial", [&] { visualizer.setPhongMaterial(Visualizer::PhongMaterial{0.5f, 0.5f, 0.5f, 2.f}); }},
             {"setAmbientColors", [&] { visualizer.setAmbientColors(RGB::blue, RGB::green); }},
             {"enableSmoothShading", [&] { visualizer.enableSmoothShading(); }},
             {"disableSmoothShading", [&] { visualizer.disableSmoothShading(); }},
@@ -7410,7 +7513,7 @@ TEST_CASE("Phong material indices are reassigned only when a material, or a prim
     Context context;
     const std::vector<uint> UUIDs = addTriangleGrid(context, 20);
     context.addMaterial("glossy");
-    context.setMaterialData("glossy", "phong_specular", 1.f);
+    context.setMaterialData("glossy", "specular_roughness", 0.2f);
     context.assignMaterialToPrimitive(std::vector<uint>(UUIDs.begin(), UUIDs.begin() + 50), "glossy");
 
     Visualizer visualizer(160, 120, 0, false, true);
@@ -7427,7 +7530,7 @@ TEST_CASE("Phong material indices are reassigned only when a material, or a prim
     DOCTEST_CHECK(VisualizerTestHelper::getPhongMaterialWalkCount(visualizer) == walks);
 
     // Material data changes without marking any primitive dirty
-    context.setMaterialData("glossy", "phong_specular", 0.25f);
+    context.setMaterialData("glossy", "specular_roughness", 0.5f);
     visualizer.getPixelUUIDs(pixels, width, height);
     DOCTEST_CHECK(VisualizerTestHelper::getPhongMaterialWalkCount(visualizer) > walks);
     walks = VisualizerTestHelper::getPhongMaterialWalkCount(visualizer);
@@ -7442,7 +7545,7 @@ TEST_CASE("Phong material indices are reassigned only when a material, or a prim
     // A primitive given a material that looks the same, so nothing it draws changes and it is not rebuilt: its Phong index still must
     context.addMaterial("glossy_twin");
     context.setMaterialColor("glossy_twin", context.getPrimitiveColorRGBA(UUIDs.at(160)));
-    context.setMaterialData("glossy_twin", "phong_specular", 0.5f);
+    context.setMaterialData("glossy_twin", "specular_roughness", 0.35f);
     visualizer.getPixelUUIDs(pixels, width, height); // the material changes are taken here
     walks = VisualizerTestHelper::getPhongMaterialWalkCount(visualizer);
     context.assignMaterialToPrimitive(UUIDs.at(160), "glossy_twin");
@@ -7460,7 +7563,7 @@ TEST_CASE("Changing the global Phong material reshades materials that inherit fr
     context.addMaterial("partial");
     context.assignMaterialToPrimitive(UUID, "partial");
     context.setPrimitiveColor(UUID, make_RGBcolor(0.5f, 0.5f, 0.5f));
-    context.setMaterialData("partial", "phong_specular", 0.f);
+    context.setMaterialData("partial", "specular_n", 1.f);
 
     Visualizer visualizer(64, 64, 0, false, true);
     visualizer.disableMessages();
@@ -7475,8 +7578,7 @@ TEST_CASE("Changing the global Phong material reshades materials that inherit fr
         Visualizer::PhongMaterial material;
         material.ambient = 0.2f;
         material.diffuse = diffuse;
-        material.specular = 0.5f;
-        material.shininess = 32.f;
+        material.specular_roughness = 0.3f;
         visualizer.setPhongMaterial(material);
         visualizer.plotUpdate(true);
         std::vector<uint> pixels;
@@ -7679,6 +7781,11 @@ TEST_CASE("Visualizer bump maps shade as the equivalent normal map") {
     Visualizer visualizer(64, 64, 0, true, true);
     setUpNormalMapView(visualizer, context);
     visualizer.setLightDirection(make_vec3(-1, 0, 1));
+    // The diffuse term alone, below the shoulder of the tone curve: a specular highlight would add to the brightening by an amount that depends on its lobe
+    Visualizer::PhongMaterial diffuse_only;
+    diffuse_only.ambient = 0.1f;
+    diffuse_only.specular_n = 1.f;
+    visualizer.setPhongMaterial(diffuse_only);
 
     const double flat = centreBrightness(visualizer);
     context.setMaterialBumpMap("surface", bump_file, strength);

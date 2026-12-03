@@ -8023,6 +8023,82 @@ DOCTEST_TEST_CASE("Plant Library - Inflorescence And Leaf Arrangement Of Pistach
     }
 }
 
+//! Attachment points of the flowers or fruit on every peduncle of a plant that carries a given number of them
+static std::vector<std::vector<vec3>> inflorescenceBasesOfPeduncles(PlantArchitecture &plantarchitecture, uint plantID, size_t flowers_per_peduncle) {
+    std::vector<std::vector<vec3>> peduncle_bases;
+    for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+        for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+            for (const auto &petiole_buds: phytomer->floral_buds) {
+                for (const FloralBud &fbud: petiole_buds) {
+                    if (fbud.inflorescence_bases.size() == flowers_per_peduncle) {
+                        peduncle_bases.push_back(fbud.inflorescence_bases);
+                    }
+                }
+            }
+        }
+    }
+    return peduncle_bases;
+}
+
+//! Number of pairs of flowers or fruit on one peduncle that share an attachment point
+static uint coincidentInflorescenceBasePairs(const std::vector<vec3> &bases) {
+    uint coincident_pairs = 0;
+    for (size_t i = 0; i < bases.size(); i++) {
+        for (size_t j = i + 1; j < bases.size(); j++) {
+            if ((bases.at(i) - bases.at(j)).magnitude() < 1e-5f) {
+                coincident_pairs++;
+            }
+        }
+    }
+    return coincident_pairs;
+}
+
+DOCTEST_TEST_CASE("Inflorescence - flower_offset is limited so every flower of a single-file raceme stays on its peduncle") {
+    // With one petiole per internode the flowers are strung along the peduncle in single file, so the outermost one sits
+    // (flowers_per_peduncle - 1.5) offsets from the tip, twice as far as the paired arrangement the offset limit was
+    // written for. The library pistachio (16 fruit, flower_offset 0.08) ran past the base of its peduncle: a Debug build
+    // aborted in interpolateTube(), and a Release build piled the overflowing flowers and fruit on the peduncle base.
+    Context context;
+    context.seedRandomGenerator(4411);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+
+    ShootParameters mainstem = plantarchitecture.getCurrentShootParameters("mainstem");
+    DOCTEST_REQUIRE(mainstem.phytomer_parameters.petiole.petioles_per_internode == 1);
+    const int flowers_per_peduncle = 16;
+    mainstem.phytomer_parameters.inflorescence.flowers_per_peduncle = flowers_per_peduncle;
+    mainstem.phytomer_parameters.inflorescence.flower_offset = 0.08;
+    plantarchitecture.updateCurrentShootParameters("mainstem", mainstem);
+
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.advanceTime(plantID, 60);
+
+    // Each flower has its own place on the peduncle; the overflowing ones used to share the peduncle base.
+    const std::vector<std::vector<vec3>> grown_bases = inflorescenceBasesOfPeduncles(plantarchitecture, plantID, flowers_per_peduncle);
+    DOCTEST_REQUIRE(!grown_bases.empty());
+    for (const std::vector<vec3> &bases: grown_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+
+    // Reading the plant back from XML recomputes the flower positions from the saved offset, so it has to apply the same limit.
+    const std::string xml_filename = "test_single_file_raceme.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    Context context_read;
+    PlantArchitecture plantarchitecture_read(&context_read);
+    plantarchitecture_read.disableMessages();
+    plantarchitecture_read.loadPlantModelFromLibrary("tomato");
+    const std::vector<uint> plantIDs_read = plantarchitecture_read.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+
+    const std::vector<std::vector<vec3>> read_bases = inflorescenceBasesOfPeduncles(plantarchitecture_read, plantIDs_read.front(), flowers_per_peduncle);
+    DOCTEST_REQUIRE(read_bases.size() == grown_bases.size());
+    for (const std::vector<vec3> &bases: read_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+}
+
 DOCTEST_TEST_CASE("Grapevine VSP - Default Trunk Reaches Cordon Wire Height") {
     // The VSP trunk must be tall enough to carry the cordons at a realistic wire height. A default of one
     // internode leaves a 10 cm stump with the cordons resting on the ground.
@@ -8854,12 +8930,11 @@ DOCTEST_TEST_CASE("Build Parameters - every trained tree builds its trunk across
             bool built = false;
             DOCTEST_CHECK_NOTHROW((plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}}), built = true));
             if (built) {
-                // The trunk is a whole number of internodes (at most 5 cm), rounded down. It also leans and, on apple, pistachio and walnut,
-                // wanders node by node (tortuosity), which can bring the top of a long trunk well down: across 20 seeds a 3 m apple trunk
-                // tops out at 1.76-3.0 m and a walnut one at 2.27-3.0 m. A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
+                // The trunk is a whole number of internodes (at most 5 cm), rounded down, and leans up to about 15 degrees (see the test
+                // of tall trained-tree trunks below). A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
                 const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
                 DOCTEST_INFO("stem height = " << stem_height);
-                DOCTEST_CHECK(stem_height > 0.5f * trunk_height);
+                DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
                 DOCTEST_CHECK(stem_height < trunk_height + 0.06f);
             }
         }
@@ -8908,6 +8983,30 @@ DOCTEST_TEST_CASE("Build Parameters - a tall olive trunk stays close to upright"
         const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
         DOCTEST_INFO("seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top");
         DOCTEST_CHECK(lean_degrees < 15.f);
+    }
+}
+
+DOCTEST_TEST_CASE("Build Parameters - a tall trained-tree trunk stays close to upright") {
+    // The apple, pistachio and walnut trunks had the olive's problem: tortuosity and no gravitropism, so the random curvature accumulated
+    // up a tall trunk. At trunk_height 3 m the base-to-top lean reached 45 degrees on apple and 47 on walnut, and the top of the trunk
+    // came out more than 15% below the requested height in several builds out of a hundred. Orchard trunks lean about 1-15 degrees.
+    for (const std::string model: {"almond", "almond_independence", "apple", "pistachio", "walnut"}) {
+        for (uint seed = 0; seed < 40; seed++) {
+            Context context;
+            context.seedRandomGenerator(seed);
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.disableMessages();
+            plantarchitecture.loadPlantModelFromLibrary(model);
+            const float trunk_height = 3.f;
+            const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}});
+            const auto &internode_vertices = plantarchitecture.getPlantShoot(plantID, 0)->shoot_internode_vertices;
+            const vec3 chord = internode_vertices.back().back() - internode_vertices.front().front();
+            const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
+            const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
+            DOCTEST_INFO(model << ", seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top, stem height " << stem_height);
+            DOCTEST_CHECK(lean_degrees < 15.f);
+            DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
+        }
     }
 }
 
@@ -15265,6 +15364,119 @@ DOCTEST_TEST_CASE("PlantArchitecture fruit maturity spread varies the time fruit
     DOCTEST_CHECK(*longest - *shortest >= int(0.5f * fruit_maturity_duration));
 }
 
+DOCTEST_TEST_CASE("PlantArchitecture inflorescence maturity period applies to axillary floral buds") {
+    // Bean bears all of its flowers in leaf axils and has no terminal floral buds. The plant-level fruit maturity is set long, so a pod can reach full size within days of setting only on the bud's own
+    // inflorescence maturity period.
+    constexpr float dd_to_fruit_maturity = 60.f;
+    float inflorescence_maturity_period = 0.f;
+    // Days after fruit set by which every pod must be at full size
+    float full_size_after = 0.f;
+    DOCTEST_SUBCASE("positive period") {
+        inflorescence_maturity_period = 3.f;
+        full_size_after = 4.f;
+    }
+    DOCTEST_SUBCASE("zero period is full size when set") {
+        inflorescence_maturity_period = 0.f;
+        full_size_after = 0.f;
+    }
+
+    Context context;
+    context.seedRandomGenerator(4417);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    ShootParameters trifoliate = plantarchitecture.getCurrentShootParameters("trifoliate");
+    trifoliate.phytomer_parameters.inflorescence.inflorescence_maturity_period = inflorescence_maturity_period;
+    plantarchitecture.updateCurrentShootParameters("trifoliate", trifoliate);
+    // A determinate bush bean carries only a few pods, so several plants are grown to have enough to check
+    std::vector<uint> plantIDs;
+    for (int plant = 0; plant < 3; plant++) {
+        plantIDs.push_back(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(float(plant), 0, 0), 0));
+        plantarchitecture.setPlantPhenologicalThresholds(plantIDs.back(), 0, 40, 5, 5, dd_to_fruit_maturity, 1000);
+    }
+    plantarchitecture.advanceTime(85);
+
+    size_t pods_checked = 0;
+    size_t pods_undersized = 0;
+    for (const uint plantID: plantIDs) {
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (fbud.state != BUD_FRUITING || fbud.inflorescence_objIDs.empty() || fbud.time_counter < full_size_after) {
+                            continue;
+                        }
+                        DOCTEST_CHECK_FALSE(fbud.isterminal);
+                        pods_checked++;
+                        if (fbud.current_fruit_scale_factor < 1.f - 1e-5f) {
+                            pods_undersized++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(pods_checked >= 6);
+    DOCTEST_CHECK(pods_undersized == 0);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture inflorescence maturity period of axillary floral buds is kept by XML round trip") {
+    // A plant read back from XML has its fruiting buds set to their saved state directly, without passing through fruit set, where a bud takes its inflorescence maturity period, so the period
+    // must come from the file. Without it a bean pod read back would return to the plant-level fruit maturity clock.
+    constexpr float inflorescence_maturity_period = 3.f;
+    Context context;
+    context.seedRandomGenerator(4417);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    ShootParameters trifoliate = plantarchitecture.getCurrentShootParameters("trifoliate");
+    trifoliate.phytomer_parameters.inflorescence.inflorescence_maturity_period = inflorescence_maturity_period;
+    plantarchitecture.updateCurrentShootParameters("trifoliate", trifoliate);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, 40, 5, 5, 60, 1000);
+    plantarchitecture.advanceTime(plantID, 85);
+
+    auto fruitingBudPeriods = [](PlantArchitecture &pa, uint pID) {
+        std::vector<float> periods;
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(pa, pID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (fbud.state == BUD_FRUITING) {
+                            periods.push_back(fbud.dd_to_inflorescence_maturity);
+                        }
+                    }
+                }
+            }
+        }
+        return periods;
+    };
+
+    const std::vector<float> source_periods = fruitingBudPeriods(plantarchitecture, plantID);
+    DOCTEST_REQUIRE(!source_periods.empty());
+    for (const float period: source_periods) {
+        DOCTEST_CHECK(period == doctest::Approx(inflorescence_maturity_period));
+    }
+
+    const std::string xml_filename = "test_inflorescence_maturity_roundtrip.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+
+    Context restore_context;
+    PlantArchitecture restore_plantarchitecture(&restore_context);
+    restore_plantarchitecture.disableMessages();
+    restore_plantarchitecture.loadPlantModelFromLibrary("bean");
+    std::vector<uint> restored_IDs;
+    DOCTEST_CHECK_NOTHROW(restored_IDs = restore_plantarchitecture.readPlantStructureXML(xml_filename, true));
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(restored_IDs.size() == 1);
+
+    const std::vector<float> restored_periods = fruitingBudPeriods(restore_plantarchitecture, restored_IDs.front());
+    DOCTEST_REQUIRE(restored_periods.size() == source_periods.size());
+    for (const float period: restored_periods) {
+        DOCTEST_CHECK(period == doctest::Approx(inflorescence_maturity_period));
+    }
+}
+
 DOCTEST_TEST_CASE("PlantArchitecture budbreak spread staggers leaf-out while floral buds wake at the dormancy break") {
     constexpr float budbreak_duration = 20.f;
     Context context;
@@ -17099,6 +17311,35 @@ DOCTEST_TEST_CASE("Maize tassel reaches field size by anthesis") {
     DOCTEST_CHECK(defaults.branch_length <= 0.25f);
 }
 
+DOCTEST_TEST_CASE("Maize ear grows on the plant-level fruit maturity clock, not the tassel's") {
+    // The maize phytomer parameters carry the tassel's 6-day inflorescence maturity period, and the ear is an axillary floral bud of a phytomer built from those same parameters. The ear fills over the
+    // plant-level 58-day grain-fill period, so ten days after it sets it must still be far from full size (0.25 + 0.75 * 10 / 58 = 0.38 of it); on the tassel's clock it would already be full size.
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("maize");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+
+    float ear_scale = -1.f;
+    for (int day = 1; day <= 120 && ear_scale < 0.f; day++) {
+        plantarchitecture.advanceTime(plantID, 1.f);
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (!fbud.isterminal && fbud.state == BUD_FRUITING && !fbud.inflorescence_objIDs.empty() && fbud.time_counter >= 10.f) {
+                            ear_scale = fbud.current_fruit_scale_factor;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(ear_scale > 0.f);
+    DOCTEST_CHECK(ear_scale < 0.6f);
+}
+
 DOCTEST_TEST_CASE("Maize vegetative development matches field phenology") {
     // Pins the library maize timing against published field benchmarks for a temperate Corn Belt
     // grain hybrid, so a retune cannot silently drift back to the previous values (17 nodes at a
@@ -17248,6 +17489,176 @@ DOCTEST_TEST_CASE("Sorghum development matches field phenology and bears one ter
     }
     DOCTEST_CHECK(terminal_inflorescences == 1);
     DOCTEST_CHECK(axillary_inflorescences == 0);
+}
+
+DOCTEST_TEST_CASE("Sorghum panicle waits for the phenological thresholds when the shoot type opts in") {
+    // A grass shoot forms its terminal inflorescence in the same time step as its last phytomer, set straight to its reproductive state, so none of the phenological thresholds or the flowering spread
+    // could put time between the last leaf and the emergence of the panicle. ShootParameters::terminal_inflorescence_follows_phenology creates the bud active instead, so it waits like an axillary bud.
+
+    // The main-stem terminal bud, or nullptr before the shoot has reached its last node. Looked up afresh each time, since the bud vectors may be reallocated as the plant grows.
+    auto findTerminalBud = [](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> const FloralBud * {
+        for (const auto &phytomer: plantarchitecture.getPlantShoot(plantID, shootID)->phytomers) {
+            for (const auto &petiole: phytomer->floral_buds) {
+                for (const auto &fbud: petiole) {
+                    if (fbud.isterminal) {
+                        return &fbud;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // Advances a day at a time until the main stem carries its terminal bud. Returns the day, or -1 if it never does.
+    auto growToTerminalBud = [&findTerminalBud](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> int {
+        for (int day = 1; day <= 150; day++) {
+            plantarchitecture.advanceTime(plantID, 1.f);
+            if (findTerminalBud(plantarchitecture, plantID, shootID) != nullptr) {
+                return day;
+            }
+        }
+        return -1;
+    };
+
+    // Advances a day at a time until the terminal bud leaves BUD_ACTIVE. Returns the number of days, or -1 if it never does.
+    auto daysUntilBudLeavesActive = [&findTerminalBud](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> int {
+        for (int day = 1; day <= 100; day++) {
+            plantarchitecture.advanceTime(plantID, 1.f);
+            if (findTerminalBud(plantarchitecture, plantID, shootID)->state != BUD_ACTIVE) {
+                return day;
+            }
+        }
+        return -1;
+    };
+
+    auto optIn = [](PlantArchitecture &plantarchitecture) {
+        for (const std::string shoot_type: {"mainstem", "tiller"}) {
+            ShootParameters params = plantarchitecture.getCurrentShootParameters(shoot_type);
+            params.terminal_inflorescence_follows_phenology = true;
+            plantarchitecture.updateCurrentShootParameters(shoot_type, params);
+        }
+    };
+
+    const float time_to_fruit_set = 12.f;
+    const float flowering_duration = 6.f;
+
+    DOCTEST_SUBCASE("By default the panicle forms with the last phytomer") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const FloralBud *terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_CHECK(terminal_bud->state == BUD_FRUITING);
+        DOCTEST_CHECK(!terminal_bud->inflorescence_objIDs.empty());
+    }
+
+    DOCTEST_SUBCASE("Opted in, the panicle emerges time_to_fruit_set plus the bud's flowering delay after the last phytomer") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, time_to_fruit_set, 35, 1000);
+        plantarchitecture.setPlantPhenologicalSpread(plantID, 0, flowering_duration, 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const FloralBud *terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_REQUIRE(terminal_bud->state == BUD_ACTIVE);
+        DOCTEST_CHECK(terminal_bud->inflorescence_objIDs.empty());
+        // The bud draws its place in the flowering window when it becomes active
+        const float flowering_delay = terminal_bud->flowering_delay;
+        DOCTEST_CHECK(flowering_delay > 0.f);
+        DOCTEST_CHECK(flowering_delay <= flowering_duration);
+
+        const int days_waited = daysUntilBudLeavesActive(plantarchitecture, plantID, shootID);
+        DOCTEST_REQUIRE(days_waited > 0);
+        // Day steps: the bud may already have aged part of a day in the step that created it, and the transition is seen at the end of the step in which the clock passes the threshold
+        const float expected_wait = time_to_fruit_set + flowering_delay;
+        DOCTEST_CHECK_MESSAGE(float(days_waited) >= std::floor(expected_wait) - 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK_MESSAGE(float(days_waited) <= std::ceil(expected_wait) + 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+
+        terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_CHECK(terminal_bud->state == BUD_FRUITING);
+        DOCTEST_CHECK(!terminal_bud->inflorescence_objIDs.empty());
+    }
+
+    DOCTEST_SUBCASE("Opted in, a waiting panicle survives an XML round trip with its clock") {
+        const std::string filename = "test_terminal_inflorescence_follows_phenology.xml";
+
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, time_to_fruit_set, 35, 1000);
+        plantarchitecture.setPlantPhenologicalSpread(plantID, 0, flowering_duration, 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const float flowering_delay = findTerminalBud(plantarchitecture, plantID, shootID)->flowering_delay;
+        const int days_before_save = 5;
+        plantarchitecture.advanceTime(plantID, float(days_before_save));
+        DOCTEST_REQUIRE(findTerminalBud(plantarchitecture, plantID, shootID)->state == BUD_ACTIVE);
+        plantarchitecture.writePlantStructureXML(plantID, filename);
+
+        Context reload_context;
+        reload_context.seedRandomGenerator(5);
+        PlantArchitecture reload_plantarchitecture(&reload_context);
+        reload_plantarchitecture.disableMessages();
+        reload_plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(reload_plantarchitecture);
+        std::vector<uint> reload_plantIDs;
+        DOCTEST_REQUIRE_NOTHROW(reload_plantIDs = reload_plantarchitecture.readPlantStructureXML(filename, true));
+        std::remove(filename.c_str());
+        DOCTEST_REQUIRE(reload_plantIDs.size() == 1);
+        const uint reload_plantID = reload_plantIDs.front();
+        const uint reload_shootID = reload_plantarchitecture.getAllShootIDs(reload_plantID).front();
+
+        const FloralBud *reloaded_bud = findTerminalBud(reload_plantarchitecture, reload_plantID, reload_shootID);
+        DOCTEST_REQUIRE(reloaded_bud != nullptr);
+        DOCTEST_REQUIRE(reloaded_bud->state == BUD_ACTIVE);
+        DOCTEST_CHECK(reloaded_bud->inflorescence_objIDs.empty());
+        DOCTEST_CHECK(reloaded_bud->flowering_delay == doctest::Approx(flowering_delay).epsilon(1e-4));
+
+        const int days_after_load = daysUntilBudLeavesActive(reload_plantarchitecture, reload_plantID, reload_shootID);
+        DOCTEST_REQUIRE(days_after_load > 0);
+        const float expected_wait = time_to_fruit_set + flowering_delay;
+        const int days_waited = days_before_save + days_after_load;
+        DOCTEST_CHECK_MESSAGE(float(days_waited) >= std::floor(expected_wait) - 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK_MESSAGE(float(days_waited) <= std::ceil(expected_wait) + 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK(findTerminalBud(reload_plantarchitecture, reload_plantID, reload_shootID)->state == BUD_FRUITING);
+    }
+
+    DOCTEST_SUBCASE("Opted in with no reproductive stage enabled, reaching the last node throws") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        // Flower initiation, flower opening and fruit set all skipped: the active bud could never leave BUD_ACTIVE, and the panicle would silently never appear
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, -1, 35, 1000);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        std::string error_message;
+        try {
+            static_cast<void>(growToTerminalBud(plantarchitecture, plantID, shootID));
+        } catch (const std::runtime_error &error) {
+            error_message = error.what();
+        }
+        DOCTEST_CHECK(error_message.find("terminal_inflorescence_follows_phenology") != std::string::npos);
+    }
 }
 
 DOCTEST_TEST_CASE("Sorghum mainstem honors the shoot type internode_length_max") {

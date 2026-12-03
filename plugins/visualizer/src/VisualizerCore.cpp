@@ -2320,16 +2320,36 @@ bool Visualizer::isLinearPipelineEnabled() const {
     return linear_pipeline_enabled;
 }
 
+namespace {
+
+    //! Check the parameters of a Phong material, raising an error that names where they came from
+    /**
+     * The ranges of the roughness and refractive index are those of the radiation plug-in's specular surface layer, which reads the
+     * same material data, so a material accepted here is accepted there.
+     * \param[in] material Material parameters to check.
+     * \param[in] caller Name of the calling function, for the error message.
+     * \param[in] source Description of where the parameters were set, for the error message.
+     */
+    void validatePhongMaterial(const Visualizer::PhongMaterial &material, const std::string &caller, const std::string &source) {
+        if (!(material.ambient >= 0.f) || !(material.diffuse >= 0.f)) {
+            helios_runtime_error("ERROR (" + caller + "): " + source + " has a negative reflectance weight (ambient=" + std::to_string(material.ambient) + ", diffuse=" + std::to_string(material.diffuse) +
+                                 "). A negative weight would subtract light from the scene.");
+        }
+        if (!(material.specular_roughness >= 0.05f && material.specular_roughness <= 1.f)) {
+            helios_runtime_error("ERROR (" + caller + "): " + source + " has a specular_roughness of " + std::to_string(material.specular_roughness) +
+                                 ", but it must be between 0.05 (glossy, a small bright highlight) and 1 (a broad, faint sheen). A Blinn-Phong exponent k corresponds roughly to a roughness of sqrt(2/(k+2)).");
+        }
+        if (!(material.specular_n >= 1.f && material.specular_n <= 3.f)) {
+            helios_runtime_error("ERROR (" + caller + "): " + source + " has a specular_n (refractive index) of " + std::to_string(material.specular_n) +
+                                 ", but it must be between 1 and 3. Typical surfaces have 1.3 to 1.6; a value of 1 removes the specular highlight.");
+        }
+    }
+
+} // namespace
+
 void Visualizer::setPhongMaterial(const PhongMaterial &material) {
     rendered_frame_is_current = false; // changes what is drawn
-    if (material.ambient < 0.f || material.diffuse < 0.f || material.specular < 0.f) {
-        helios_runtime_error("ERROR (Visualizer::setPhongMaterial): Reflectance weights must be non-negative, but ambient=" + std::to_string(material.ambient) + ", diffuse=" + std::to_string(material.diffuse) + ", specular=" + std::to_string(material.specular) +
-                             " was given. A negative weight would subtract light from the scene.");
-    }
-    if (material.shininess <= 0.f) {
-        helios_runtime_error("ERROR (Visualizer::setPhongMaterial): Specular exponent (shininess) must be positive, but a value of " + std::to_string(material.shininess) +
-                             " was given. Larger values give a tighter highlight; typical values range from 4 for a matte sheen to 128 for a near-mirror finish. To remove the highlight entirely, set specular to zero instead.");
-    }
+    validatePhongMaterial(material, "Visualizer::setPhongMaterial", "The material given");
 
     phong_material = material;
     phong_global_material_changed = true;
@@ -2407,7 +2427,17 @@ std::unordered_map<uint, int> Visualizer::buildPhongMaterialTable(const helios::
         // so its primitives keep an index of -1 and fall back to the global Phong material. One
         // with a normal map is kept regardless, since the table index is also how its primitives
         // find their map; it then carries the global parameters.
-        const bool has_any = material.doesMaterialDataExist("phong_ambient") || material.doesMaterialDataExist("phong_diffuse") || material.doesMaterialDataExist("phong_specular") || material.doesMaterialDataExist("phong_shininess");
+        // The Blinn-Phong highlight of earlier versions was set by these; they have no counterpart in the GGX highlight that would keep the material's appearance
+        for (const char *legacy_label: {"phong_specular", "phong_shininess"}) {
+            if (material.doesMaterialDataExist(legacy_label)) {
+                helios_runtime_error("ERROR (Visualizer::buildPhongMaterialTable): Material '" + material.label + "' has '" + std::string(legacy_label) +
+                                     "' data, which is no longer supported. The specular highlight is now a GGX microfacet lobe, set with the material data 'specular_roughness' (GGX roughness from 0.05 to 1; a "
+                                     "Blinn-Phong exponent k corresponds roughly to sqrt(2/(k+2))) and 'specular_n' (refractive index from 1 to 3, default 1.5; 1 removes the highlight), the same data the "
+                                     "radiation plug-in's specular surface layer uses. Remove the old data and set those instead.");
+            }
+        }
+
+        const bool has_any = material.doesMaterialDataExist("phong_ambient") || material.doesMaterialDataExist("phong_diffuse") || material.doesMaterialDataExist("specular_roughness") || material.doesMaterialDataExist("specular_n");
         const bool has_normal_map = material.normal_map_kind != helios::NORMAL_MAP_NONE;
         if (!has_any && !has_normal_map) {
             continue;
@@ -2435,27 +2465,20 @@ std::unordered_map<uint, int> Visualizer::buildPhongMaterialTable(const helios::
         if (material.doesMaterialDataExist("phong_diffuse")) {
             material.getMaterialData("phong_diffuse", resolved.diffuse);
         }
-        if (material.doesMaterialDataExist("phong_specular")) {
-            material.getMaterialData("phong_specular", resolved.specular);
+        if (material.doesMaterialDataExist("specular_roughness")) {
+            material.getMaterialData("specular_roughness", resolved.specular_roughness);
         }
-        if (material.doesMaterialDataExist("phong_shininess")) {
-            material.getMaterialData("phong_shininess", resolved.shininess);
+        if (material.doesMaterialDataExist("specular_n")) {
+            material.getMaterialData("specular_n", resolved.specular_n);
         }
 
-        if (resolved.ambient < 0.f || resolved.diffuse < 0.f || resolved.specular < 0.f) {
-            helios_runtime_error("ERROR (Visualizer::buildPhongMaterialTable): Material '" + material.label + "' specifies a negative Phong reflectance weight (ambient=" + std::to_string(resolved.ambient) + ", diffuse=" + std::to_string(resolved.diffuse) +
-                                 ", specular=" + std::to_string(resolved.specular) + "). A negative weight would subtract light from the scene.");
-        }
-        if (resolved.shininess <= 0.f) {
-            helios_runtime_error("ERROR (Visualizer::buildPhongMaterialTable): Material '" + material.label + "' specifies a non-positive Phong shininess of " + std::to_string(resolved.shininess) +
-                                 ". Larger values give a tighter highlight; typical values range from 4 for a matte sheen to 128 for a near-mirror finish. To remove the highlight entirely, set phong_specular to zero instead.");
-        }
+        validatePhongMaterial(resolved, "Visualizer::buildPhongMaterialTable", "Material '" + material.label + "'");
 
         material_ID_to_index[materialID] = static_cast<int>(table.size() / 4);
         table.push_back(resolved.ambient);
         table.push_back(resolved.diffuse);
-        table.push_back(resolved.specular);
-        table.push_back(resolved.shininess);
+        table.push_back(resolved.specular_roughness);
+        table.push_back(resolved.specular_n);
         normal_map_table.push_back(static_cast<GLfloat>(normal_map_layer));
     }
 

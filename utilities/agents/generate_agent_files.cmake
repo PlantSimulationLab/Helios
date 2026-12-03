@@ -31,11 +31,12 @@ function(helios_generate_agent_files project_dir helios_base_dir project_name pr
     list(REMOVE_ITEM project_plugins "")
 
     # Projects inside the Helios source tree (samples, benchmarks, test builds) are part of the
-    # repository and must not gain untracked files. The exception is projects/, which is where
-    # create_project.sh suggests putting user projects and which is git-ignored.
+    # repository and must not gain untracked files. The exceptions are the git-ignored projects/,
+    # which is where create_project.sh suggests putting user projects, and utilities/.scratch/, where
+    # Helios developers put throwaway projects.
     file(RELATIVE_PATH project_rel_to_helios "${helios_base_dir}" "${project_dir}")
     if (NOT project_rel_to_helios MATCHES "^\\.\\./" AND NOT IS_ABSOLUTE "${project_rel_to_helios}")
-        if (NOT project_rel_to_helios MATCHES "^projects/")
+        if (NOT project_rel_to_helios MATCHES "^(projects|utilities/\\.scratch)/")
             return()
         endif ()
     endif ()

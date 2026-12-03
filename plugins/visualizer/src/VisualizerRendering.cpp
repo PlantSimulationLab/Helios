@@ -165,7 +165,7 @@ void Visualizer::printWindow(const char *outfile, const std::string &image_forma
         primaryShader.setLinearPipeline(linear_pipeline_enabled);
         primaryShader.setExposure(exposure);
         primaryShader.setCameraPositionUniform(camera_eye_location);
-        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
         primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
         primaryShader.setSmoothShading(smooth_shading_enabled);
         primaryShader.setPhongMaterialTable(phong_material_table_size);
@@ -738,7 +738,7 @@ std::vector<helios::vec3> Visualizer::plotInteractive() {
         primaryShader.setLinearPipeline(linear_pipeline_enabled);
         primaryShader.setExposure(exposure);
         primaryShader.setCameraPositionUniform(camera_eye_location);
-        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
         primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
         primaryShader.setSmoothShading(smooth_shading_enabled);
         primaryShader.setPhongMaterialTable(phong_material_table_size);
@@ -857,7 +857,7 @@ void Visualizer::plotOnce(bool getKeystrokes) {
     primaryShader.setLinearPipeline(linear_pipeline_enabled);
     primaryShader.setExposure(exposure);
     primaryShader.setCameraPositionUniform(camera_eye_location);
-    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
     primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
     primaryShader.setSmoothShading(smooth_shading_enabled);
     primaryShader.setPhongMaterialTable(phong_material_table_size);
@@ -1623,7 +1623,7 @@ void Visualizer::render(bool shadow) const {
             lineShader.setLinearPipeline(linear_pipeline_enabled);
             lineShader.setExposure(exposure);
             lineShader.setCameraPositionUniform(camera_eye_location);
-            lineShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+            lineShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
             lineShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
             lineShader.setSmoothShading(smooth_shading_enabled);
             lineShader.setPhongMaterialTable(phong_material_table_size);
@@ -1728,7 +1728,7 @@ void Visualizer::render(bool shadow) const {
             primaryShader.setLinearPipeline(linear_pipeline_enabled);
             primaryShader.setExposure(exposure);
             primaryShader.setCameraPositionUniform(camera_eye_location);
-            primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+            primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
             primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
             primaryShader.setSmoothShading(smooth_shading_enabled);
             primaryShader.setPhongMaterialTable(phong_material_table_size);
@@ -1970,7 +1970,7 @@ void Visualizer::plotUpdate_private(bool hide_window, bool context_geometry_is_c
     primaryShader.setLinearPipeline(linear_pipeline_enabled);
     primaryShader.setExposure(exposure);
     primaryShader.setCameraPositionUniform(camera_eye_location);
-    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular, phong_material.shininess);
+    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
     primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
     primaryShader.setSmoothShading(smooth_shading_enabled);
     primaryShader.setPhongMaterialTable(phong_material_table_size);
@@ -2723,8 +2723,8 @@ void Shader::initialize(const char *vertex_shader_file, const char *fragment_sha
     cameraPositionUniform = glGetUniformLocation(shaderID, "cameraPosition");
     materialAmbientUniform = glGetUniformLocation(shaderID, "materialAmbient");
     materialDiffuseUniform = glGetUniformLocation(shaderID, "materialDiffuse");
-    materialSpecularUniform = glGetUniformLocation(shaderID, "materialSpecular");
-    materialShininessUniform = glGetUniformLocation(shaderID, "materialShininess");
+    materialSpecularRoughnessUniform = glGetUniformLocation(shaderID, "materialSpecularRoughness");
+    materialSpecularNUniform = glGetUniformLocation(shaderID, "materialSpecularN");
     ambientSkyColorUniform = glGetUniformLocation(shaderID, "ambientSkyColor");
     ambientGroundColorUniform = glGetUniformLocation(shaderID, "ambientGroundColor");
     smoothShadingUniform = glGetUniformLocation(shaderID, "smoothShading");
@@ -2734,8 +2734,8 @@ void Shader::initialize(const char *vertex_shader_file, const char *fragment_sha
     // used before any per-frame uniform push still shades sensibly.
     glUniform1f(materialAmbientUniform, 1.0f);
     glUniform1f(materialDiffuseUniform, 0.8f);
-    glUniform1f(materialSpecularUniform, 0.2f);
-    glUniform1f(materialShininessUniform, 32.f);
+    glUniform1f(materialSpecularRoughnessUniform, 0.25f);
+    glUniform1f(materialSpecularNUniform, 1.5f);
     glUniform3f(ambientSkyColorUniform, 0.5f, 0.6f, 0.75f);
     glUniform3f(ambientGroundColorUniform, 0.35f, 0.3f, 0.22f);
 
@@ -2880,11 +2880,11 @@ void Shader::setCameraPositionUniform(const helios::vec3 &position) const {
     glUniform3f(cameraPositionUniform, position.x, position.y, position.z);
 }
 
-void Shader::setPhongMaterial(float ambient, float diffuse, float specular, float shininess) const {
+void Shader::setPhongMaterial(float ambient, float diffuse, float specular_roughness, float specular_n) const {
     glUniform1f(materialAmbientUniform, ambient);
     glUniform1f(materialDiffuseUniform, diffuse);
-    glUniform1f(materialSpecularUniform, specular);
-    glUniform1f(materialShininessUniform, shininess);
+    glUniform1f(materialSpecularRoughnessUniform, specular_roughness);
+    glUniform1f(materialSpecularNUniform, specular_n);
 }
 
 void Shader::setAmbientColors(const helios::RGBcolor &sky_color, const helios::RGBcolor &ground_color) const {

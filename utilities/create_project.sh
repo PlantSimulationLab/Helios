@@ -59,6 +59,7 @@ plugin_header() {
         planthydraulics) echo "PlantHydraulicsModel.h" ;;
         projectbuilder) echo "ProjectBuilder.h" ;;
         radiation) echo "RadiationModel.h" ;;
+        simplecanopy) echo "SimpleCanopyModel.h" ;;
         soiltransport) echo "SoilTransportModel.h" ;;
         solarposition) echo "SolarPosition.h" ;;
         stomatalconductance) echo "StomatalConductanceModel.h" ;;

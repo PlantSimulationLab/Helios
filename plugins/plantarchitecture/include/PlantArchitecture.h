@@ -653,7 +653,8 @@ struct FloralBud {
     //! Days for this bud's inflorescence to expand from its initial quarter size to full size, overriding the plant-level dd_to_fruit_maturity when positive.
     /**
      * The plant-level threshold is a fruit-ripening period, which is the right clock for a fruit but not for an inflorescence that finishes elongating before the fruit it subtends even sets. A maize tassel
-     * is fully expanded at VT, some two months ahead of the ear it shares a plant with, so the two cannot be driven from one number. Left at -1, the bud follows the plant-level value.
+     * is fully expanded at VT, some two months ahead of the ear it shares a plant with, so the two cannot be driven from one number. Left at -1, the bud follows the plant-level value. Zero is an
+     * inflorescence already at full size when it forms. Set at fruit set from PhytomerParameters::inflorescence.inflorescence_maturity_period of the phytomer carrying the bud.
      */
     float dd_to_inflorescence_maturity = -1;
     //! Days by which this bud's first reproductive transition after it becomes active comes later than the plant-level threshold
@@ -1270,7 +1271,7 @@ private:
 
         //! Number of flowers generated on each peduncle
         RandomParameter_int flowers_per_peduncle;
-        //! Normalised distance (0‒1) between successive flowers along the peduncle axis
+        //! Normalised distance (0‒1) between successive flowers along the peduncle axis, reduced as needed so that no flower is placed beyond the base of the peduncle
         RandomParameter_float flower_offset;
         //! Angular deviation in degrees of the inflorescence axis relative to its parent peduncle axis
         RandomParameter_float pitch;
@@ -1307,6 +1308,9 @@ private:
          * Set this where the inflorescence finishes elongating on a different schedule from the fruit the plant carries, since \ref PlantArchitecture::setPlantPhenologicalThresholds() supplies only one
          * fruit-ripening period for the whole plant. A maize tassel is fully expanded at VT and never grows afterward, roughly two months ahead of the ear's grain fill, so driving it from the plant-level
          * value leaves it undersized for its entire life.
+         *
+         * It applies to axillary and terminal floral buds alike. A bud takes the value of the phytomer that carries it when it sets fruit, so a phytomer creation function can set it for one phytomer; the
+         * maize library model does this to keep its ear, an axillary bud of a phytomer that otherwise carries the tassel's period, on the plant-level grain-fill period.
          */
         RandomParameter_float inflorescence_maturity_period;
 
@@ -1552,6 +1556,15 @@ struct ShootParameters {
     bool growth_requires_dormancy;
     //! Flag indicating determinate shoot growth: true = stop after flowering, false = continue growth
     bool determinate_shoot_growth;
+    //! Flag indicating whether the terminal inflorescence formed when the shoot reaches its last node waits for the plant's phenological thresholds before it emerges
+    /**
+     * Applies to shoot types with flowers_require_dormancy false and max_terminal_floral_buds above zero, such as the grasses, whose panicle, spike or tassel forms at the shoot apex once the shoot has made
+     * its max_nodes phytomers. When false (the default), the inflorescence appears in the same time step as the last phytomer, as a closed flower if the shoot type has a flower prototype and otherwise as a
+     * fruit. When true, the terminal floral bud is created active and passes through the stages enabled by PlantArchitecture::setPlantPhenologicalThresholds() like an axillary floral bud, so its first
+     * reproductive transition comes that many days after the last phytomer is initiated (for a grass with no flower prototype, time_to_fruit_set days), spread across shoots by the flowering duration of
+     * PlantArchitecture::setPlantPhenologicalSpread(). The bud is then also subject to flower_bud_break_probability and fruit_set_probability, and to determinate_shoot_growth.
+     */
+    bool terminal_inflorescence_follows_phenology;
 
     // ---- Custom Functions ---- //
 
@@ -1656,6 +1669,7 @@ struct ShootParameters {
         this->child_shoot_type_labels = a.child_shoot_type_labels;
         this->child_shoot_type_probabilities = a.child_shoot_type_probabilities;
         this->determinate_shoot_growth = a.determinate_shoot_growth;
+        this->terminal_inflorescence_follows_phenology = a.terminal_inflorescence_follows_phenology;
         this->child_shoot_type_labels = a.child_shoot_type_labels;
         this->child_shoot_type_probabilities = a.child_shoot_type_probabilities;
         return *this;

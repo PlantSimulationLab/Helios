@@ -729,6 +729,47 @@ DOCTEST_TEST_CASE("Graefe model leaf shape from the parent object") {
     DOCTEST_CHECK(overridden.total == doctest::Approx(along_x.total).epsilon(1e-4).scale(0));
 }
 
+DOCTEST_TEST_CASE("Graefe model leaf ellipse is available to other plug-ins") {
+    // getLeafEllipse() must give the ellipse the "Graefe" model uses, so that a primitive given it through "leaf_length" and "leaf_width" gets the
+    // conductance of the leaf it stands for.
+    Context context;
+    BLConductanceModel blc(&context);
+    blc.disableMessages();
+
+    // A 12 x 4 cm leaf tilted 40 degrees about its long axis, with the long axis along x.
+    uint objID = context.addTileObject(make_vec3(0, 0, 0), make_vec2(0.12, 0.04), nullrotation, make_int2(3, 2));
+    context.rotateObject(objID, deg2rad(40.f), "x");
+    const std::vector<uint> leaf_UUIDs = context.getObjectPrimitiveUUIDs(objID);
+
+    const BLConductanceModel::LeafEllipse ellipse = BLConductanceModel::getLeafEllipse(&context, leaf_UUIDs);
+    const float area = 0.12f * 0.04f;
+    DOCTEST_CHECK(ellipse.length / ellipse.width == doctest::Approx(3.f).epsilon(1e-4));
+    DOCTEST_CHECK(float(M_PI) / 4.f * ellipse.length * ellipse.width == doctest::Approx(area).epsilon(1e-4));
+    DOCTEST_CHECK(std::fabs(ellipse.long_axis.x) == doctest::Approx(1.f).epsilon(1e-4));
+
+    // A small patch, at the leaf's orientation, given the leaf's ellipse.
+    uint UUID_stand_in = context.addPatch(make_vec3(1, 0, 0), make_vec2(0.012, 0.004));
+    context.rotatePrimitive(UUID_stand_in, deg2rad(40.f), make_vec3(1, 0, 0), make_vec3(1, 0, 0));
+    context.setPrimitiveData(UUID_stand_in, "leaf_length", ellipse.length);
+    context.setPrimitiveData(UUID_stand_in, "leaf_width", ellipse.width);
+
+    const float Ta = 293.15f;
+    std::vector<uint> UUIDs{leaf_UUIDs.front(), UUID_stand_in};
+    context.setPrimitiveData(UUIDs, "air_temperature", Ta);
+    context.setPrimitiveData(UUIDs, "temperature", Ta + 4.f);
+    context.setPrimitiveData(UUIDs, "wind_speed", 0.3f);
+    blc.setBoundaryLayerModel(UUIDs, "Graefe");
+    blc.run(UUIDs);
+
+    FaceData leaf = getFaceData(context, leaf_UUIDs.front());
+    FaceData stand_in = getFaceData(context, UUID_stand_in);
+    DOCTEST_CHECK(stand_in.heat_front == doctest::Approx(leaf.heat_front).epsilon(1e-4));
+    DOCTEST_CHECK(stand_in.heat_back == doctest::Approx(leaf.heat_back).epsilon(1e-4));
+
+    DOCTEST_CHECK_THROWS(static_cast<void>(BLConductanceModel::getLeafEllipse(&context, {})));
+    DOCTEST_CHECK_THROWS(static_cast<void>(BLConductanceModel::getLeafEllipse(&context, {999999u})));
+}
+
 DOCTEST_TEST_CASE("Graefe model single-sided primitive and other models' face values") {
     Context context;
     BLConductanceModel blc(&context);

@@ -75,7 +75,7 @@ Useful OS-specific information for installing CUDA can be found here: \ref Depen
 
 \section EBissues Known Issues
 
- None.
+ - The iteration of the canopy airspace model (Section \ref EBCanopyAirspace) can fail to converge in calm, dry, sparse canopies (e.g., 0.5 m/s wind and 20% relative humidity in widely spaced orchard and vineyard rows). Raising the iteration limit with \ref EnergyBalanceModel::setCanopyAirspaceConvergence() to 200 iterations, four times the default, did not make those cases converge. The model warns when the airspace does not converge (unless messages are disabled), and its results should then not be used.
 
  \section EBIntro Introduction
 
@@ -435,6 +435,10 @@ Useful OS-specific information for installing CUDA can be found here: \ref Depen
  The leaf area index must be at least 0.5, below which the Perrier roughness relations are not valid, and the reference height must lie far enough above the canopy for the aerodynamic resistance to be defined. The number of layers is limited by the geometry: a layer that ends up containing no leaf area is an error, so a canopy resolved by few primitives cannot support many layers.
 
  The above-canopy boundary condition is read from global data "air_temperature_reference", "air_humidity_reference", and "wind_speed_reference".
+
+ Each canopy primitive exchanges with the airspace in proportion to its one-sided leaf area \f$A_i\f$, which is its surface area unless it carries the primitive data "represented_leaf_area" (m<sup>2</sup>, float). This lets one primitive stand in for many leaves, as the sunlit and shaded proxy leaves of the \ref SimpleCanopyDoc "simple canopy plug-in" do (Section \ref SCAirspace): each proxy then exchanges with the airspace as the leaf area it represents rather than as its own small surface area. Either every canopy primitive or none must carry the label; mixing the two is an error, as is a negative value or a total of zero. The label is read on every call to \ref EnergyBalanceModel::run(), so it may change between calls, for example as the sunlit leaf area follows the sun.
+
+ All heights are measured from the ground: the canopy height \f$h_c\f$ and reference height \f$z_H\f$ given to \ref EnergyBalanceModel::enableCanopyAirspaceModel(), and the primitive heights \f$z\f$ in the wind profile and the layer boundaries. The ground height is the area-weighted mean height of the ground primitives. Without ground primitives it is taken as the height of the lowest canopy primitive, which is the ground only when the foliage reaches it; for a tree canopy, or for primitives that represent leaves rather than resolve them, set it with \ref EnergyBalanceModel::setCanopyAirspaceGroundHeight(). Representative primitives also do not describe the vertical distribution of the leaves, so a single layer should be used.
 
  <table>
  <caption>Global data written by the canopy airspace model.</caption>

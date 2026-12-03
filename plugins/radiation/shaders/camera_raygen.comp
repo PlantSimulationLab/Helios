@@ -20,6 +20,8 @@
 #extension GL_EXT_shader_atomic_float : enable
 #extension GL_GOOGLE_include_directive : enable
 
+#include "common/accumulate.glsl"
+
 // Camera ray generation shader
 // Launches rays from camera for image rendering with antialiasing
 
@@ -138,7 +140,7 @@ layout(set = 1, binding = 14) readonly buffer ReflectivityCamBuffer { float refl
 layout(set = 1, binding = 15) readonly buffer TransmissivityCamBuffer { float transmissivity_cam[]; } transmissivity_cam_buf;
 // normal_map_direct is 1 when the host removed the direct launch's deposit from normal-mapped primitives' outgoing radiation, so that the camera shades it per hit point (RayTracingLaunchParams::normal_map_direct)
 layout(set = 1, binding = 19) readonly buffer CameraInfoBuffer { uint camera_index; uint camera_count; uint normal_map_direct; uint direct_per_pixel; uint direct_all; } camera_info_buf;
-layout(set = 2, binding = 5) buffer CameraRadiationBuffer { float camera_radiation[]; };
+layout(set = 2, binding = 5) buffer CameraRadiationBuffer { ACCUM_FLOAT camera_radiation[]; };
 layout(set = 2, binding = 10) readonly buffer RadiationSpecularBuffer { float radiation_specular[]; } radiation_specular_buf;
 
 // ========== Descriptor Set 3: Sky Parameters ==========
@@ -788,7 +790,7 @@ void shade_camera_hit(uint pixel_index, vec3 ray_origin, vec3 ray_dir, float clo
         // camera renders ~30-40x slower. getCameraResults() transposes back to pixel-major.
         uint camera_idx = b * (pc.resolution_full_x * pc.resolution_full_y) + pixel_index;
         // The source radiance is already a radiance, so unlike the surface's outgoing flux it is not divided by pi.
-        atomicAdd(camera_radiation[camera_idx], camera_throughput(b) * ((surface_strength + strength_spec) / PI + source_radiance * strength));
+        ACCUM_ADD(camera_radiation[camera_idx], camera_throughput(b) * ((surface_strength + strength_spec) / PI + source_radiance * strength));
     }
 }
 
@@ -876,7 +878,7 @@ void shade_camera_miss(uint pixel_index, vec3 ray_origin, vec3 ray_dir, float st
         if (radiance > 0.0) {
             // Band-major layout [band][pixel] for coalesced atomics (see hit path above).
             uint camera_idx = b * (pc.resolution_full_x * pc.resolution_full_y) + pixel_index;
-            atomicAdd(camera_radiation[camera_idx], camera_throughput(b) * radiance * strength);
+            ACCUM_ADD(camera_radiation[camera_idx], camera_throughput(b) * radiance * strength);
         }
     }
 }

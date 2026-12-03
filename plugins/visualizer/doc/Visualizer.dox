@@ -1005,16 +1005,29 @@
   \subsubsection PhongMaterial Material properties and ambient light
 
   The shading model combines three terms: a hemispheric ambient term, a Lambertian diffuse term,
-  and a Blinn-Phong specular highlight. Their relative weights are controlled with
-  \ref Visualizer::setPhongMaterial(), which takes a \ref Visualizer::PhongMaterial struct.
+  and a specular highlight. They are controlled with \ref Visualizer::setPhongMaterial(), which takes
+  a \ref Visualizer::PhongMaterial struct.
 
  <table>
    <tr><th>Parameter</th><th>Meaning</th><th>Default</th></tr>
    <tr><td><code>ambient</code></td><td>Weight of the hemispheric ambient contribution</td><td>1.0</td></tr>
    <tr><td><code>diffuse</code></td><td>Weight of the Lambertian diffuse contribution</td><td>0.8</td></tr>
-   <tr><td><code>specular</code></td><td>Weight of the specular highlight. Zero removes it entirely.</td><td>0.2</td></tr>
-   <tr><td><code>shininess</code></td><td>Specular exponent. Larger values give a tighter highlight.</td><td>32</td></tr>
+   <tr><td><code>specular_roughness</code></td><td>GGX roughness of the highlight, from 0.05 (glossy: a small, bright highlight) to 1 (a broad, faint sheen)</td><td>0.25</td></tr>
+   <tr><td><code>specular_n</code></td><td>Refractive index of the surface, from 1 to 3, which sets how strongly it reflects. 1 removes the highlight.</td><td>1.5</td></tr>
  </table>
+
+  The highlight is a GGX microfacet lobe, the model behind the roughness parameter of most 3D software
+  (Blender's Principled BSDF, glTF, USD): the GGX distribution of the given roughness, the height-correlated
+  Smith masking term, and the exact Fresnel reflectance of a dielectric of the given refractive index. A
+  smoother surface concentrates the same reflected light into a smaller, brighter highlight, and every
+  surface reflects more at grazing angles, which gives leaves seen edge-on toward the sun their sheen. The
+  reflectance at normal incidence is \f$((n-1)/(n+1))^2\f$, 4% for the default of 1.5. The highlight is the
+  color of the light, not of the surface, and is added to the diffuse term.
+
+  The two parameters mean the same as the "specular_roughness" and "specular_n" material data of the radiation
+  plug-in's specular surface layer, and take the same ranges, so a material set up for a radiation camera is
+  shaded alike here (see below). A Blinn-Phong exponent \f$k\f$ corresponds roughly to a roughness of
+  \f$\sqrt{2/(k+2)}\f$.
 
   The specular highlight is what makes foliage read as living tissue rather than matte paper, and
   is most effective in combination with \ref Visualizer::enableLinearPipeline(), which lets bright
@@ -1040,8 +1053,8 @@
       Visualizer::PhongMaterial material;
       material.ambient = 1.0f;
       material.diffuse = 0.8f;
-      material.specular = 0.6f;
-      material.shininess = 64.f;
+      material.specular_roughness = 0.12f;
+      material.specular_n = 1.5f;
       vis.setPhongMaterial( material );
 
       // Cool skylight from above, warm soil bounce from below
@@ -1091,17 +1104,29 @@
    <tr><th>Material data label</th><th>Type</th><th>Meaning</th></tr>
    <tr><td><code>phong_ambient</code></td><td><code>float</code></td><td>Ambient reflectance weight</td></tr>
    <tr><td><code>phong_diffuse</code></td><td><code>float</code></td><td>Diffuse reflectance weight</td></tr>
-   <tr><td><code>phong_specular</code></td><td><code>float</code></td><td>Specular reflectance weight</td></tr>
-   <tr><td><code>phong_shininess</code></td><td><code>float</code></td><td>Specular exponent</td></tr>
+   <tr><td><code>specular_roughness</code></td><td><code>float</code></td><td>GGX roughness of the highlight (0.05 to 1)</td></tr>
+   <tr><td><code>specular_n</code></td><td><code>float</code></td><td>Refractive index (1 to 3); 1 removes the highlight</td></tr>
  </table>
 
   These are ordinary material data, set with \ref helios::Context::setMaterialData(), so no special
-  API is required and any material can carry them.
+  API is required and any material can carry them. The last two are the radiation plug-in's specular
+  surface layer (\ref RadSurfaceLayer), so <b>setting them also makes the material reflect specularly in
+  radiation simulations</b>, and the Visualizer previews what a radiation camera shows. The radiation
+  plug-in also reads them from primitive data and takes a per-band refractive index
+  ("specular_n_&lt;band&gt;"); the Visualizer reads only the material data "specular_n" and "specular_roughness".
+  \ref helios::Context::loadOBJ() sets them from the "Ks", "Ns" and "illum" lines of a model's .mtl file
+  (see \ref OBJspecular).
 
   The override is per parameter, not per material: a material that specifies only
-  <code>phong_specular</code> inherits the other three from the global Phong material, so a glossier
+  <code>specular_roughness</code> inherits the other three from the global material, so a glossier
   surface can be described without restating the whole set. A material that specifies none of them
-  uses the global values entirely.
+  uses the global values entirely. The values are checked when the geometry is built, against the
+  same ranges as \ref Visualizer::setPhongMaterial().
+
+  The "phong_specular" and "phong_shininess" data of earlier versions, which set a Blinn-Phong highlight,
+  are no longer supported: a material carrying either raises an error when its geometry is built. Replace
+  them with "specular_roughness" (about \f$\sqrt{2/(k+2)}\f$ for a shininess \f$k\f$) and, to remove a
+  highlight, "specular_n" = 1.
 
   ~~~~~~{.cpp}
    #include "Visualizer.h"
@@ -1114,8 +1139,7 @@
       context.assignMaterialToPrimitive( leaf, "wet_leaf" );
 
       // Only the specular lobe is overridden; ambient, diffuse and the light response are inherited.
-      context.setMaterialData( "wet_leaf", "phong_specular", 0.8f );
-      context.setMaterialData( "wet_leaf", "phong_shininess", 64.f );
+      context.setMaterialData( "wet_leaf", "specular_roughness", 0.1f );
 
       Visualizer vis( 1200 );
       vis.setLightingModel( Visualizer::LIGHTING_PHONG_SHADOWED );

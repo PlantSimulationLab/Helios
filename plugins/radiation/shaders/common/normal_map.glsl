@@ -24,6 +24,8 @@
  *   - uv_ids_buf.uv_ids[] (int, -1 = default UVs)
  */
 
+#include "accumulate.glsl"
+
 #ifndef NORMAL_MAP_GLSL
 #define NORMAL_MAP_GLSL
 
@@ -39,7 +41,7 @@ layout(set = 0, binding = 21) readonly buffer NormalMapSlotBuffer {
 } normal_map_slot_buf;
 
 layout(set = 2, binding = 23) buffer NormalMapMomentBuffer {
-    float values[];
+    ACCUM_FLOAT values[];
 } normal_map_moment_buf;
 
 // normal_map_moment_buf averaged onto the smoothing vertices of camera flux smoothing, [field][vertex][face][launch band][3]; a one-element placeholder when there is none
@@ -75,8 +77,8 @@ float nm_diffuse_relief(uint prim_idx, bool face_top, uint band, uint band_count
     if (max(same, other) + 3u > uint(normal_map_moment_buf.values.length())) {
         return 0.0;
     }
-    vec3 m_same = vec3(normal_map_moment_buf.values[same], normal_map_moment_buf.values[same + 1u], normal_map_moment_buf.values[same + 2u]);
-    vec3 m_other = vec3(normal_map_moment_buf.values[other], normal_map_moment_buf.values[other + 1u], normal_map_moment_buf.values[other + 2u]);
+    vec3 m_same = vec3(ACCUM_LOAD(normal_map_moment_buf.values[same]), ACCUM_LOAD(normal_map_moment_buf.values[same + 1u]), ACCUM_LOAD(normal_map_moment_buf.values[same + 2u]));
+    vec3 m_other = vec3(ACCUM_LOAD(normal_map_moment_buf.values[other]), ACCUM_LOAD(normal_map_moment_buf.values[other + 1u]), ACCUM_LOAD(normal_map_moment_buf.values[other + 2u]));
     if (vertex_normal_map_moment_buf.values.length() > 1 && corners.x >= 0) {
         m_same = vec3(0.0);
         m_other = vec3(0.0);

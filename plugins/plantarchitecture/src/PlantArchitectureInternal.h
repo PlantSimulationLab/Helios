@@ -167,6 +167,41 @@ struct PoseGroupReference {
     uint bud_index = 0;
 };
 
+// ---- Flower and fruit placement along a peduncle ---- //
+
+//! Position of a flower or fruit along its peduncle, counted in flower offsets back from the peduncle tip
+/**
+ * The flowers follow the leaf arrangement: with one petiole per internode they are strung in single file from the tip, and with two they are set in pairs, so the outermost flower sits about twice as far from
+ * the tip in the first case as in the second.
+ * \param[in] flower_index Index of the flower or fruit on its peduncle.
+ * \param[in] flowers_per_peduncle Number of flowers or fruit on the peduncle.
+ * \param[in] petioles_per_internode Number of petioles per internode of the phytomer carrying the peduncle.
+ */
+inline float inflorescencePositionFromTip(int flower_index, int flowers_per_peduncle, uint petioles_per_internode) {
+    return std::fabs(float(flower_index) - float(flowers_per_peduncle - 1) / float(petioles_per_internode));
+}
+
+//! Limit InflorescenceParameters::flower_offset so that no flower or fruit is placed beyond the base of its peduncle
+/**
+ * A flower at position p from the tip (see inflorescencePositionFromTip()) sits a fraction (p - 0.5) * flower_offset of the peduncle length back from the tip, so the offset may be at most 1 / (p - 0.5) for the
+ * outermost flower.
+ * \param[in] flowers_per_peduncle Number of flowers or fruit on the peduncle.
+ * \param[in] petioles_per_internode Number of petioles per internode of the phytomer carrying the peduncle.
+ * \param[in] flower_offset Requested spacing of the flowers as a fraction of the peduncle length.
+ * \return flower_offset, reduced if needed so that the outermost flower lands no further back than the peduncle base.
+ */
+inline float clampFlowerOffset(int flowers_per_peduncle, uint petioles_per_internode, float flower_offset) {
+    float farthest_position = 0.f;
+    for (int flower = 0; flower < flowers_per_peduncle; flower++) {
+        farthest_position = std::max(farthest_position, inflorescencePositionFromTip(flower, flowers_per_peduncle, petioles_per_internode));
+    }
+    const float offsets_to_farthest = farthest_position - 0.5f;
+    if (offsets_to_farthest > 0.f && flower_offset * offsets_to_farthest > 1.f) {
+        flower_offset = 1.f / offsets_to_farthest;
+    }
+    return flower_offset;
+}
+
 // ---- Polylines (petiole and peduncle centerlines) ---- //
 
 //! Cumulative arclength at each node of a polyline

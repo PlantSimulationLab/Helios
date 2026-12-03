@@ -75,16 +75,17 @@ uniform int smoothShading;
 //Camera position in world space, used to form the view vector for the specular term.
 uniform vec3 cameraPosition;
 
-//Phong material parameters. ambient/diffuse/specular are reflectance weights applied to the
-//corresponding lighting terms; shininess is the specular exponent, where larger values give a
-//tighter, glossier highlight.
+//Global material parameters. ambient/diffuse are reflectance weights applied to the corresponding
+//lighting terms. The specular highlight is a GGX microfacet lobe: specularRoughness is the GGX
+//roughness (alpha), and specularN the refractive index that sets the Fresnel reflectance, as in the
+//radiation plug-in's specular surface layer. A refractive index of 1 gives no highlight.
 uniform float materialAmbient;
 uniform float materialDiffuse;
-uniform float materialSpecular;
-uniform float materialShininess;
+uniform float materialSpecularRoughness;
+uniform float materialSpecularN;
 
-//Packed per-material Phong parameter table, one RGBA texel per material holding
-//(ambient, diffuse, specular, shininess), together with the per-primitive index into it. A
+//Packed per-material parameter table, one RGBA texel per material holding
+//(ambient, diffuse, specular roughness, refractive index), together with the per-primitive index into it. A
 //primitive whose index is negative uses the global uniforms above. The parameters are stored once
 //per material rather than once per primitive, so a scene with millions of primitives and a handful
 //of materials pays for the handful.
@@ -161,6 +162,38 @@ uniform vec3 ambientGroundColor;
 
 //sRGB transfer functions (IEC 61966-2-1). Applied per-component to color only, never to alpha,
 //which is a coverage value and is already linear.
+//Fresnel reflectance of unpolarized light arriving from air at a smooth dielectric of refractive index n, at an angle whose
+//cosine is c to the surface normal. This is the exact expression (Walter et al. 2007, Eq. 22) rather than Schlick's
+//approximation, so the reflectance at normal incidence is ((n-1)/(n+1))^2, it rises to 1 at grazing incidence, and n = 1
+//gives none, as in the radiation plug-in's surface layer.
+float fresnelDielectric(float c, float n){
+    c = clamp(c, 0.0, 1.0);
+    float g = sqrt(max(n*n - 1.0 + c*c, 0.0));
+    float a = (g - c)/(g + c);
+    float b = (c*(g + c) - 1.0)/(c*(g - c) + 1.0);
+    return 0.5*a*a*(1.0 + b*b);
+}
+
+//Specular reflection of a GGX microfacet surface, as pi*f_s*cos(theta_l): the factor of pi puts it on the same footing as the
+//diffuse term, whose weight times N.L is the Lambertian BRDF (albedo/pi) times pi. The BRDF is D*Vis*F, with the GGX
+//distribution D of roughness alpha, the height-correlated Smith visibility Vis = G/(4 N.L N.V), and the Fresnel reflectance F
+//at the angle between the view direction and the half-vector. Zero when the light or the viewer is behind the surface.
+float ggxSpecular(vec3 N, vec3 L, vec3 V, float alpha, float n){
+    float NdotL = dot(N, L);
+    float NdotV = dot(N, V);
+    if( NdotL <= 0.0 || NdotV <= 0.0 ){
+        return 0.0;
+    }
+    vec3 H = normalize(L + V);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    float alpha2 = alpha*alpha;
+    float d = NdotH*NdotH*(alpha2 - 1.0) + 1.0;
+    float piD = alpha2/(d*d); //pi times the GGX distribution
+    float visibility = 0.5/(NdotL*sqrt(NdotV*NdotV*(1.0 - alpha2) + alpha2) + NdotV*sqrt(NdotL*NdotL*(1.0 - alpha2) + alpha2));
+    return piD*visibility*fresnelDielectric(VdotH, n)*NdotL;
+}
+
 vec3 srgbToLinear(vec3 c){
     bvec3 cutoff = lessThanEqual(c, vec3(0.04045));
     vec3 low  = c/12.92;
@@ -375,20 +408,20 @@ void main(){
         vec3 intensity = lightIntensity*vec3(1.0,0.9,0.8);
         vec3 albedo = color.rgb;
 
-        //Per-material Phong parameters, falling back to the global ones when this primitive's
+        //Per-material parameters, falling back to the global ones when this primitive's
         //material specifies none. The bounds check keeps a stale index from a previous build from
         //sampling outside the table.
         float phongAmbient = materialAmbient;
         float phongDiffuse = materialDiffuse;
-        float phongSpecular = materialSpecular;
-        float phongShininess = materialShininess;
+        float specularRoughness = materialSpecularRoughness;
+        float specularN = materialSpecularN;
         int materialIndex = texelFetch(material_index_texture_object, faceID).r;
         if( materialIndex >= 0 && materialIndex < phongMaterialTableSize ){
             vec4 phongParams = texelFetch(phongMaterialTable, materialIndex);
             phongAmbient = phongParams.r;
             phongDiffuse = phongParams.g;
-            phongSpecular = phongParams.b;
-            phongShininess = phongParams.a;
+            specularRoughness = phongParams.b;
+            specularN = phongParams.a;
         }
 
         //A normal map tilts the shading normal from the geometric one. The shadow lookup above keeps
@@ -425,15 +458,14 @@ void main(){
         float NdotL = max(0.0, dot(N, ld))*terminator;
         vec3 diffuse = phongDiffuse*NdotL*albedo;
 
-        //Blinn-Phong specular, using the half-vector between the light and view directions. The
-        //highlight is white rather than albedo-tinted, which is correct for the dielectric surfaces
-        //(leaves, bark, soil) this renders. It is gated on NdotL so that a highlight cannot appear
-        //on a surface turned away from the light, and is attenuated by the same shadow visibility
-        //as the diffuse term.
+        //GGX specular. The highlight is white rather than albedo-tinted, which is correct for the
+        //dielectric surfaces (leaves, bark, soil) this renders. It is gated on NdotL so that a highlight
+        //cannot appear on a surface turned away from the light, is zero for a viewer behind the surface
+        //(the unlit back of a single-sided leaf), and is attenuated by the same shadow visibility and
+        //terminator term as the diffuse term.
         vec3 specular = vec3(0.0);
         if( NdotL > 0.0 ){
-            vec3 halfVector = normalize(ld + viewDirection);
-            specular = vec3(phongSpecular*pow(max(0.0, dot(N, halfVector)), phongShininess)*terminator);
+            specular = vec3(ggxSpecular(N, ld, viewDirection, specularRoughness, specularN)*terminator);
         }
 
         color = vec4( intensity*( ambient + visibility*(diffuse + specular) ), color.a );

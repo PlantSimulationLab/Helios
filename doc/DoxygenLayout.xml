@@ -20,6 +20,8 @@
       <tab type="user" visible="yes" url="@ref PlantHydraulicsDoc" title="Plant Hydraulics Model"/>
       <tab type="user" visible="yes" url="@ref ProjectBuilderDoc" title="Project Builder"/>
       <tab type="user" visible="yes" url="@ref RadiationDoc" title="Radiation Model"/>
+      <tab type="user" visible="yes" url="@ref SimpleCanopyDoc" title="Simple Canopy"/>
+      <tab type="user" visible="yes" url="@ref SoilTransportDoc" title="Soil Transport"/>
       <tab type="user" visible="yes" url="@ref SolarPositionDoc" title="Solar Position and Fluxes Model"/>
       <tab type="user" visible="yes" url="@ref StomatalDoc" title="Stomatal Conductance Models"/>
       <tab type="user" visible="yes" url="@ref LiDARDoc" title="Terrestrial LiDAR"/>

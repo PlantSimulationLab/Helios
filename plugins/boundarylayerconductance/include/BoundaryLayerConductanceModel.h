@@ -74,6 +74,24 @@ public:
     //! Run boundary-layer conductance calculations for a subset of primitives in the Context based on a vector of UUIDs
     void run(const std::vector<uint> &UUIDs);
 
+    //! Equivalent ellipse of a leaf, as the "Graefe" model takes it
+    struct LeafEllipse {
+        float length; //!< Length of the ellipse, its longer dimension (m)
+        float width; //!< Width of the ellipse (m)
+        helios::vec3 long_axis; //!< Unit vector along the long axis of the leaf
+    };
+
+    //! Get the equivalent ellipse that the "Graefe" model takes for a leaf
+    /**
+     * The ellipse has the leaf's area and the aspect ratio of the principal second moments of the leaf area projected onto the leaf's mean plane, as described in the plug-in documentation. The "Graefe" model computes it from the
+     * primitives of a primitive's parent object, which it takes to be the whole leaf. This function gives the same ellipse for any set of primitives, for example to give a primitive that stands in for many leaves the
+     * dimensions of those leaves through primitive data "leaf_length" and "leaf_width".
+     * \param[in] context Pointer to the Helios context.
+     * \param[in] leaf_UUIDs Primitives that make up one leaf, such as the primitives of the leaf's object.
+     * \return Equivalent ellipse of the leaf.
+     */
+    [[nodiscard]] static LeafEllipse getLeafEllipse(helios::Context *context, const std::vector<uint> &leaf_UUIDs);
+
 private:
     //! Copy of a pointer to the context
     helios::Context *context;
@@ -147,11 +165,12 @@ private:
 
     //! Equivalent ellipse of a set of primitives, from the second moments of their area projected onto their mean plane
     /**
+     * \param[in] context Pointer to the Helios context.
      * \param[in] UUIDs Primitives making up the leaf.
      * \param[in] area One-sided leaf area (m^2).
-     * \param[in] UUID_for_messages Primitive being computed, for error messages.
+     * \param[in] error_prefix Start of the error messages, naming the caller and the primitive being computed.
      */
-    LeafShape calculateLeafShape(const std::vector<uint> &UUIDs, float area, uint UUID_for_messages) const;
+    static LeafShape calculateLeafShape(helios::Context *context, const std::vector<uint> &UUIDs, float area, const std::string &error_prefix);
 
     std::map<uint, uint> boundarylayer_model;
 };

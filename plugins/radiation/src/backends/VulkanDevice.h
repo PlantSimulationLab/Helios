@@ -75,18 +75,18 @@ namespace helios {
          */
         void shutdown();
 
-        /**
-         * @brief Check if device supports atomic float operations
-         *
-         * @return True if GL_EXT_shader_atomic_float is supported
-         *
-         * Used to select optimized shader variant (atomic floats vs atomicCompSwap fallback).
-         */
         //! Subgroup width reported by the device, or 0 before the logical device is created.
         uint32_t getSubgroupSize() const {
             return subgroup_size;
         }
 
+        /**
+         * @brief Check if device supports atomic float operations
+         *
+         * @return True if the device supports float atomicAdd on storage buffers (shaderBufferFloat32AtomicAdd of VK_EXT_shader_atomic_float)
+         *
+         * VulkanComputeBackend loads the shader variants that add floats with an atomicCompSwap loop when this is false.
+         */
         bool supportsAtomicFloat() const {
             return has_atomic_float;
         }

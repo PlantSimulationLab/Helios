@@ -2576,6 +2576,8 @@ void MaizePhytomerCreationFunction(std::shared_ptr<Phytomer> phytomer, uint shoo
         phytomer->phytomer_parameters.inflorescence.fruit_prototype_scale = 0.2;
         phytomer->phytomer_parameters.inflorescence.pitch.uniformDistribution(0, 30);
         phytomer->phytomer_parameters.inflorescence.unique_prototypes = 1;
+        // The phytomer parameters carry the tassel's 6-day inflorescence maturity period. The ear fills over the plant-level grain-fill period instead.
+        phytomer->phytomer_parameters.inflorescence.inflorescence_maturity_period = -1;
         phytomer->phytomer_parameters.peduncle.color = phytomer->phytomer_parameters.internode.color;
         phytomer->phytomer_parameters.peduncle.length = 0.05f;
         phytomer->phytomer_parameters.peduncle.radius = 0.01;

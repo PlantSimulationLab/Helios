@@ -1613,6 +1613,83 @@ bool CollisionDetection::rayAABBIntersect(const vec3 &origin, const vec3 &direct
     return t_max >= 0.0f;
 }
 
+bool CollisionDetection::rayPrismIntersect(const vec3 &origin, const vec3 &direction,
+                                           const vec3 &center, const vec3 &half_extents,
+                                           float rotation_phi, float &t_min, float &t_max) const {
+    // Transform ray into the prism's local frame: rotate by -rotation_phi about +z,
+    // then translate so the prism center is at the origin. AABB extents in local frame
+    // are simply +/- half_extents.
+    const float cphi = std::cos(rotation_phi);
+    const float sphi = std::sin(rotation_phi);
+
+    const float ox = origin.x - center.x;
+    const float oy = origin.y - center.y;
+    const float oz = origin.z - center.z;
+    const vec3 origin_local(cphi * ox + sphi * oy, -sphi * ox + cphi * oy, oz);
+
+    const vec3 dir_local(cphi * direction.x + sphi * direction.y,
+                         -sphi * direction.x + cphi * direction.y,
+                         direction.z);
+
+    const vec3 aabb_min(-half_extents.x, -half_extents.y, -half_extents.z);
+    const vec3 aabb_max(half_extents.x, half_extents.y, half_extents.z);
+
+    return rayAABBIntersect(origin_local, dir_local, aabb_min, aabb_max, t_min, t_max);
+}
+
+bool CollisionDetection::rayEllipsoidIntersect(const vec3 &origin, const vec3 &direction,
+                                               const vec3 &center, const vec3 &radii,
+                                               float rotation_phi, float &t_min, float &t_max) const {
+    if (radii.x <= 0.f || radii.y <= 0.f || radii.z <= 0.f) {
+        return false;
+    }
+
+    // Bring the ray into the ellipsoid-local frame (rotate about +z, then translate),
+    // and rescale by 1/radii so the ellipsoid becomes a unit sphere centered at the origin.
+    const float cphi = std::cos(rotation_phi);
+    const float sphi = std::sin(rotation_phi);
+
+    const float ox = origin.x - center.x;
+    const float oy = origin.y - center.y;
+    const float oz = origin.z - center.z;
+    const vec3 origin_local(cphi * ox + sphi * oy, -sphi * ox + cphi * oy, oz);
+
+    const vec3 dir_local(cphi * direction.x + sphi * direction.y,
+                         -sphi * direction.x + cphi * direction.y,
+                         direction.z);
+
+    const vec3 o_s(origin_local.x / radii.x, origin_local.y / radii.y, origin_local.z / radii.z);
+    const vec3 d_s(dir_local.x / radii.x, dir_local.y / radii.y, dir_local.z / radii.z);
+
+    // Quadratic: |o_s + t * d_s|^2 = 1
+    const float A = d_s.x * d_s.x + d_s.y * d_s.y + d_s.z * d_s.z;
+    if (A < 1e-20f) {
+        return false;  // direction is zero
+    }
+    const float B = 2.f * (o_s.x * d_s.x + o_s.y * d_s.y + o_s.z * d_s.z);
+    const float C = o_s.x * o_s.x + o_s.y * o_s.y + o_s.z * o_s.z - 1.f;
+
+    const float disc = B * B - 4.f * A * C;
+    if (disc < 0.f) {
+        return false;
+    }
+    const float sqrt_disc = std::sqrt(disc);
+    const float inv_2A = 0.5f / A;
+    float t0 = (-B - sqrt_disc) * inv_2A;
+    float t1 = (-B + sqrt_disc) * inv_2A;
+    if (t0 > t1) {
+        std::swap(t0, t1);
+    }
+    // Half-line: require t1 >= 0 to count as an intersection in front of the origin.
+    if (t1 < 0.f) {
+        return false;
+    }
+    // Clamp t_min to 0 (consistent with rayAABBIntersect's half-line convention).
+    t_min = std::max(0.f, t0);
+    t_max = t1;
+    return true;
+}
+
 bool CollisionDetection::coneAABBIntersect(const Cone &cone, const vec3 &aabb_min, const vec3 &aabb_max) {
     // Check if apex is inside AABB
     if (cone.apex.x >= aabb_min.x && cone.apex.x <= aabb_max.x && cone.apex.y >= aabb_min.y && cone.apex.y <= aabb_max.y && cone.apex.z >= aabb_min.z && cone.apex.z <= aabb_max.z) {

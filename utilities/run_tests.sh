@@ -182,7 +182,7 @@ run_sharded_test() {
 }
 
 # Test plugins to include in unified build
-TEST_PLUGINS="energybalance lidar photosynthesis radiation leafoptics solarposition stomatalconductance visualizer weberpenntree canopygenerator boundarylayerconductance syntheticannotation plantarchitecture projectbuilder planthydraulics soiltransport parameteroptimization collisiondetection"
+TEST_PLUGINS="energybalance lidar photosynthesis radiation leafoptics solarposition stomatalconductance visualizer weberpenntree canopygenerator boundarylayerconductance syntheticannotation plantarchitecture projectbuilder planthydraulics soiltransport parameteroptimization collisiondetection simplecanopy"
 
 BUILD_TYPE="Release"
 

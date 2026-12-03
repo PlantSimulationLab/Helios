@@ -161,6 +161,7 @@
   - \subpage PlantHydraulicsDoc "Plant Hydraulics: Models the water potentials, water contents, hydraulic conductances, and hydraulic capacitances."
   - \subpage ProjectBuilderDoc "GUI and XML interface for creating and running Helios projects."
   - \subpage RadiationDoc "Radiation Model: GPU-accelerated ray-tracing radiation transport model (all platforms via Vulkan; NVIDIA systems via OptiX)"
+  - \subpage SimpleCanopyDoc "Simple Canopy: Per-plant radiation absorption, sunlit and shaded leaf fractions, and leaf gas exchange from crown envelopes, without ray-tracing individual leaves"
   - \subpage SoilTransportDoc "Soil Transport: Richards-equation soil water flow in 1D columns and 3D grids (CPU, or GPU via CUDA), with root water uptake coupling."
   - \subpage SolarPositionDoc "Solar Position Model: Model for the position of the sun in the sky, as well as models of solar radiation flux and longwave flux from the sky."
   - \subpage StomatalDoc "Stomatal Conductance Model: Model for the conductance of water vapor through stomatal pores"
@@ -579,7 +580,7 @@
  $ cmake -DHELIOS_GENERATE_AGENT_FILES=OFF ..
  ~~~~~~
 
- or add `set( HELIOS_GENERATE_AGENT_FILES OFF )` to its CMakeLists.txt before the line that includes CMake_project.cmake. To turn it off for all projects, set the environment variable `HELIOS_GENERATE_AGENT_FILES=OFF`. Projects located inside the Helios directory are skipped, except those under projects/.
+ or add `set( HELIOS_GENERATE_AGENT_FILES OFF )` to its CMakeLists.txt before the line that includes CMake_project.cmake. To turn it off for all projects, set the environment variable `HELIOS_GENERATE_AGENT_FILES=OFF`. Projects located inside the Helios directory are skipped, except those under projects/ and utilities/.scratch/.
 
  <b>Claude Code skill:</b> the Helios repository is also a Claude Code plugin marketplace. Its `helios` plugin provides a skill that finds a project's Helios install and makes sure the project has its AGENTS.md, which is useful when Claude Code is started outside a Helios project. To install it from a local copy of Helios (which keeps the skill matched to that copy):
 
@@ -2204,7 +2205,20 @@ This will first rotate the patch by 0.25\f$\pi\f$ rad about the x-axis such that
 
   Wavefront files are loaded via the \ref helios::Context::loadOBJ() function, which takes the name of an .obj file.  If the file defines materials and lists an associated material (.mtl) file, the code looks in one of two places for the file.  First, if an absolute or relative path is given for the .mtl file name, the file is simply loaded from that location.  If only a file name is given for the .mtl file, the directory where the original .obj file was found is searched for the .mtl file.
 
-  All aspects of material files are not supported. Helios simply searches for the "Kd" texture map, and uses that to color the primitives.
+  Not all aspects of material files are supported. Helios reads each material's diffuse color ("Kd"), texture ("map_Kd") and transparency mask ("map_d"), its normal or bump map (see \ref NormalMaps), and its specular highlight ("Ks", "Ns" and "illum", below). Other lines are ignored.
+
+  \subsubsection OBJspecular Specular Highlights
+
+  The specular lines of a material are read as a specular surface layer, stored on the Context material as the material data "specular_roughness" (GGX roughness) and "specular_n" (refractive index). The \ref VisualizerDoc "Visualizer" shades the highlight from them, and the radiation plug-in's specular surface layer (\ref RadSurfaceLayer) simulates it, so <b>a material whose .mtl entry has these lines reflects specularly in radiation simulations</b>. The conversions follow Blender's OBJ importer and exporter, which write most .mtl files in use:
+
+  <table>
+   <tr><th>.mtl line</th><th>Material data</th><th>Conversion</th></tr>
+   <tr><td>Ns <i>e</i></td><td>specular_roughness</td><td>\f$\alpha = r^2\f$ with the perceptual roughness \f$r = 1 - \sqrt{e/1000}\f$ (\f$e\f$ limited to 0 to 1000), limited to the range 0.05 to 1 that a surface layer accepts</td></tr>
+   <tr><td>Ks <i>s</i> (or the mean of an RGB color)</td><td>specular_n</td><td>the refractive index whose reflectance at normal incidence is \f$0.08\,s\f$, so that 0.5 (Blender's default) gives 1.5 and 0 gives 1, which is no highlight; limited to at most 3</td></tr>
+   <tr><td>illum 0 or illum 1</td><td>specular_n = 1</td><td>these illumination models have no highlight, whatever the Ks line says</td></tr>
+  </table>
+
+  Data is set only for lines the material has: without an Ns line it gets no roughness, and without a Ks line no refractive index (the Visualizer's global values, or the radiation plug-in's default refractive index of 1.5, apply). A material with no highlight (Ks 0, or illum 0 or 1) gets no roughness, since a refractive index of 1 is no layer at all. To load a model without specular reflection, remove its Ks, Ns and illum lines, or remove the material data after loading with \ref helios::Context::clearMaterialData() "Context::clearMaterialData()".
 
   The \ref helios::Context::loadOBJ() function requires inputs that scale the model to achieve a certain size of the model, and apply a rotation to the model. There are multiple overloaded versions of this function (listed below) that allow specification of these aspects differently.
 
@@ -2279,6 +2293,8 @@ This will first rotate the patch by 0.25\f$\pi\f$ rad about the x-axis such that
   \subsection OBJwrite Writing OBJ (Wavefront) Files
 
   Writing Wavefront OBJ files is similar to writing a PLY file, except that it will produce both a .obj file containing the geometry, and a .mtl file defining materials (colors, texture masks). For this reason, only the base file name with no extension is provided to the function.
+
+  A material with "specular_n" or "specular_roughness" material data is written with "Ks" and "Ns" lines, by the inverse of the conversions in \ref OBJspecular, so that it reads back with the same specular layer; a material without them gets no Ks or Ns line. A refractive index above about 1.8 is written as a "Ks" value above 1.
 
   ~~~~~~{.cpp}
    #include "Context.h"
