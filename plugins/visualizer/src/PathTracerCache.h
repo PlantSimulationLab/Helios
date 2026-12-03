@@ -26,10 +26,16 @@ namespace helios {
 
     //! What the Visualizer keeps from one path-traced render to the next, so that a render of an unchanged scene or sky does not rebuild them
     struct PathTracerCache {
-        //! Tracer of the Visualizer's Context, which keeps its acceleration structure and textures (see PathTracer::setScene()); null before the first render
-        std::unique_ptr<PathTracer> tracer;
-        //! Context the tracer was made for
+        //! Render backend for the Visualizer's Context, which keeps its acceleration structure (see PathTracerBackend::setSceneData()); null before the first render
+        std::unique_ptr<PathTracerBackend> backend;
+        //! Device the backend was made for
+        PathTracerDevice backend_device = PathTracerDevice::AUTO;
+        //! Builder of the scene data, which keeps the decoded textures and the geometry generation between renders
+        std::unique_ptr<PathTracerSceneBuilder> scene_builder;
+        //! Context the backend and builder were made for
         const Context *tracer_context = nullptr;
+        //! Name of the device of the last render, empty before the first
+        std::string last_device;
         //! Whether sky and sky_parameters hold a computed physical sky
         bool sky_valid = false;
         //! Parameters the sky was computed with

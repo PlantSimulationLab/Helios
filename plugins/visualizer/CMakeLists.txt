@@ -17,6 +17,8 @@ set( VISUALIZER_SOURCES
 	"src/PathTracerFilm.cpp"
 	"src/PathTracerDenoiser.cpp"
 	"src/PathTracerRayBackend.cpp"
+	"src/PathTracerScene.cpp"
+	"src/PathTracerBackend.cpp"
 	"tests/selfTest.cpp"
 )
 

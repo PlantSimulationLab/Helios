@@ -2526,6 +2526,10 @@ void Visualizer::disablePathTraceSun() {
     path_trace_sun_enabled = false;
 }
 
+std::string Visualizer::getLastPathTraceDevice() const {
+    return path_tracer_cache == nullptr ? std::string() : path_tracer_cache->last_device;
+}
+
 void Visualizer::renderPathTraced(const std::string &output_file, const PathTraceSettings &settings) {
     if (output_file.empty()) {
         helios_runtime_error("ERROR (Visualizer::renderPathTraced): The output file name is empty.");
@@ -2605,18 +2609,26 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     render_settings.pixel_filter = (settings.pixel_filter == PathTracePixelFilter::BOX) ? PathTracerPixelFilterType::BOX : PathTracerPixelFilterType::BLACKMAN_HARRIS;
     render_settings.filter_width = settings.filter_width;
 
+    // The backend and the scene builder are kept between renders, so that the acceleration structure is rebuilt only when the scene's
+    // geometry changed; a new device or Context gets a new backend
+    const PathTracerDevice device = (settings.device == PathTraceDevice::CPU) ? PathTracerDevice::CPU : PathTracerDevice::AUTO;
+    if (path_tracer_cache->tracer_context != context) {
+        path_tracer_cache->backend.reset();
+        path_tracer_cache->scene_builder = std::make_unique<PathTracerSceneBuilder>(context);
+        path_tracer_cache->tracer_context = context;
+    }
+    if (path_tracer_cache->backend == nullptr || path_tracer_cache->backend_device != device) {
+        path_tracer_cache->backend = PathTracerBackend::create(context, device);
+        path_tracer_cache->backend_device = device;
+    }
     if (message_flag) {
-        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel..." << std::flush;
+        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the " << path_tracer_cache->backend->name() << "..." << std::flush;
     }
     Timer timer;
     timer.tic();
-    // The tracer is kept between renders, so that it rebuilds its acceleration structure only when the scene's geometry changed
-    if (path_tracer_cache->tracer == nullptr || path_tracer_cache->tracer_context != context) {
-        path_tracer_cache->tracer = std::make_unique<PathTracer>(context);
-        path_tracer_cache->tracer_context = context;
-    }
-    PathTracer &tracer = *path_tracer_cache->tracer;
-    tracer.setScene(primitives);
+    PathTracerBackend &tracer = *path_tracer_cache->backend;
+    tracer.setSceneData(std::make_shared<const PathTracerSceneData>(path_tracer_cache->scene_builder->build(primitives)));
+    path_tracer_cache->last_device = tracer.name();
     std::vector<vec3> radiance;
     if (settings.denoise) {
         PathTracerFeatures features;

@@ -23,6 +23,7 @@
 #include "PathTracerFilm.h"
 #include "PathTracerRayBackend.h"
 #include "PathTracerMaterial.h"
+#include "PathTracerScene.h"
 
 
 namespace helios {
@@ -52,20 +53,6 @@ namespace helios {
         float aperture_diameter = 0.f;
         //! Distance along the viewing direction to the plane in focus, in the units of the scene (used when \ref aperture_diameter is positive)
         float focus_distance = 1.f;
-    };
-
-    //! How one Context primitive appears, as the Visualizer draws it
-    struct PathTracerPrimitive {
-        //! UUID of the Context primitive
-        uint UUID = 0;
-        //! Displayed color, sRGB-encoded as for the Visualizer (a colormap color for a primitive colored by data)
-        RGBAcolor color = make_RGBAcolor(0, 0, 0, 1);
-        //! True if the primitive's color texture gives its color; false if \ref color does (a texture then only cuts out the primitive's shape)
-        bool use_texture_color = false;
-        //! How the surface reflects and transmits light (matte by default; see \ref pathTracerMaterialFromContext() for the material of a Context primitive)
-        PathTracerMaterial material;
-        //! Whether the normal or bump map of the primitive's Context material, if it has one, tilts the shading normal
-        bool use_normal_map = true;
     };
 
     //! Per-pixel result of tracing the first surface seen through each pixel
@@ -220,17 +207,74 @@ namespace helios {
     //! Lowest albedo per channel by which surface radiance is divided before denoising and multiplied afterward, so that black texels do not divide by zero
     constexpr float PATH_TRACER_ALBEDO_FLOOR = 0.01f;
 
-    //! Ray tracer of the Context primitives the Visualizer draws
+    //! Device a path-traced render runs on
+    enum class PathTracerDevice {
+        //! The best device available: a GPU backend when one is available, otherwise the CPU
+        AUTO,
+        //! The CPU
+        CPU,
+        //! A GPU through Vulkan compute (not yet implemented)
+        VULKAN
+    };
+
+    //! A device that renders the path tracer's images: every backend renders the same scene data with the same model
     /**
-     * The tracer knows nothing about the Visualizer: it is given the primitives to trace with their appearance (\ref setScene())
-     * and a camera, so it can be used and tested without an OpenGL context. It shades every hit itself and asks a ray-tracing backend
-     * (\ref PathTracerRayBackend) only where rays meet the scene; by default the backend is the BVH of the collision detection plug-in on
-     * the CPU, whose texture transparency is that of the Context (a texel is opaque when its 8-bit alpha is at least 250).
-     *
-     * A tracer kept from one render to the next keeps its acceleration structure and the textures it has read: \ref setScene() rebuilds
-     * the structure only when the primitives listed differ from the last call's or one of them changed in the Context since then.
+     * A backend is given the scene (\ref setSceneData()) and renders from a camera. Backends are made by \ref create(); the CPU backend
+     * (\ref PathTracer) is the reference implementation that the others are tested against.
      */
-    class PathTracer {
+    class PathTracerBackend {
+    public:
+        virtual ~PathTracerBackend() = default;
+
+        //! Name of the backend, as reported to the user (for example "cpu")
+        [[nodiscard]] virtual std::string name() const = 0;
+
+        //! Set the scene to render
+        /**
+         * The backend keeps the data and rebuilds its acceleration structure only when the scene's geometry generation differs from that
+         * of the structure it holds.
+         * \param[in] scene Scene data from a \ref PathTracerSceneBuilder, not null.
+         */
+        virtual void setSceneData(std::shared_ptr<const PathTracerSceneData> scene) = 0;
+
+        //! Trace one ray through the centre of each pixel and report the first surface it meets
+        /**
+         * \param[in] camera Camera to render from.
+         * \param[out] result Albedo, primitive and depth of each pixel.
+         */
+        virtual void renderFirstHit(const PathTracerCamera &camera, PathTracerFirstHit &result) = 0;
+
+        //! Render the radiance reaching the camera through each pixel by path tracing
+        /**
+         * \param[in] camera Camera to render from.
+         * \param[in] lighting Environment and sun.
+         * \param[in] settings Sample count, bounce limit, seed and sampling mode.
+         * \param[out] radiance Linear radiance of each pixel as (r, g, b) in (x, y, z), row-major with row 0 at the top.
+         * \param[out] features If not null, the surface and sky parts of each pixel's radiance with the guides for denoising (see \ref PathTracerFeatures).
+         */
+        virtual void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features = nullptr) = 0;
+
+        //! Make a backend for a device
+        /**
+         * \param[in] context Context holding the scene's primitives, which must outlive the backend.
+         * \param[in] device Device to render on. AUTO gives the best device available (the CPU until a GPU backend exists).
+         * \return The backend.
+         * \note Asking for a device whose backend is not available raises an error.
+         */
+        [[nodiscard]] static std::unique_ptr<PathTracerBackend> create(Context *context, PathTracerDevice device);
+    };
+
+    //! The CPU backend: a ray tracer of the Context primitives the Visualizer draws
+    /**
+     * The tracer knows nothing about the Visualizer: it is given the scene to trace (\ref setScene()) and a camera, so it can be used and
+     * tested without an OpenGL context. It shades every hit itself and asks a ray-tracing backend (\ref PathTracerRayBackend) only where
+     * rays meet the scene; by default that is the BVH of the collision detection plug-in on the CPU, whose texture transparency is that of
+     * the Context (a texel is opaque when its 8-bit alpha is at least 250).
+     *
+     * A tracer kept from one render to the next keeps its acceleration structure, rebuilding it only when the scene's geometry generation
+     * changes (see \ref PathTracerSceneBuilder::build()).
+     */
+    class PathTracer : public PathTracerBackend {
     public:
         //! Create a tracer for primitives of a Context, tracing rays with the collision detection plug-in on the CPU
         /**
@@ -238,23 +282,27 @@ namespace helios {
          */
         explicit PathTracer(Context *context);
 
-        //! Create a tracer for primitives of a Context, tracing rays with the given backend
+        //! Create a tracer for primitives of a Context, tracing rays with the given ray backend
         /**
          * \param[in] context Context holding the geometry, which must outlive the tracer.
-         * \param[in] backend Ray-tracing backend over the same Context, not null.
+         * \param[in] ray_backend Ray-tracing backend over the same Context, not null.
          */
-        PathTracer(Context *context, std::unique_ptr<PathTracerRayBackend> backend);
+        PathTracer(Context *context, std::unique_ptr<PathTracerRayBackend> ray_backend);
 
-        ~PathTracer();
+        ~PathTracer() override;
 
         PathTracer(const PathTracer &) = delete;
         PathTracer &operator=(const PathTracer &) = delete;
 
+        [[nodiscard]] std::string name() const override;
+
+        void setSceneData(std::shared_ptr<const PathTracerSceneData> scene) override;
+
         //! Set the primitives to trace and how each appears
         /**
-         * Builds the shading data, and has the backend build its acceleration structure unless the same primitives were listed in the last
-         * call and none of them has been changed, hidden, shown or deleted in the Context since (\ref Context::getModifiedUUIDs()). Primitives
-         * not listed are invisible to the tracer.
+         * Builds the scene data with a builder the tracer keeps (\ref PathTracerSceneBuilder::build()) and sets it, so the acceleration
+         * structure is rebuilt only when the primitives listed differ from the last call's or one of them changed in the Context since.
+         * Primitives not listed are invisible to the tracer.
          * \param[in] primitives Each Context primitive to trace, listed once, with its appearance.
          * \note An error is raised if a UUID does not exist in the Context, is listed twice, is a voxel colored by a texture or with a
          * normal map (not supported), or is a triangle with a normal map but no texture (u,v) coordinates. A primitive's normal or bump map
@@ -271,7 +319,7 @@ namespace helios {
          * \param[out] result Albedo, primitive and depth of each pixel.
          * \note Unlike the Visualizer, which clips geometry nearer than its near plane, the tracer sees geometry at any distance in front of the camera.
          */
-        void renderFirstHit(const PathTracerCamera &camera, PathTracerFirstHit &result);
+        void renderFirstHit(const PathTracerCamera &camera, PathTracerFirstHit &result) override;
 
         //! Render the radiance reaching the camera through each pixel by path tracing
         /**
@@ -285,71 +333,44 @@ namespace helios {
          * \param[out] features If not null, the surface and sky parts of each pixel's radiance with the guides for denoising (see \ref PathTracerFeatures); radiance equals features->radiance().
          * \note The sun disc is drawn where the camera sees the sky only if \ref PathTracerLighting::sun_visible_to_camera is set; otherwise it lights the scene only.
          */
-        void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features = nullptr);
+        void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features = nullptr) override;
 
     private:
-        //! Image held in linear color, row 0 at the top
-        struct LinearTexture {
-            uint width = 0;
-            uint height = 0;
-            std::vector<RGBcolor> texels;
-        };
-
-        //! What the tracer needs to shade a hit on one primitive
-        struct ShadingRecord {
-            uint UUID = 0;
-            PrimitiveType type = PRIMITIVE_TYPE_PATCH;
-            //! Vertices from the Context: 4 for a patch, 3 for a triangle, 8 for a voxel
-            std::vector<vec3> vertices;
-            //! Texture (u,v) of each vertex of a patch or triangle; a patch without them maps the whole image, as in the Visualizer
-            std::vector<vec2> uvs;
-            //! Linear color used when the primitive is not colored by its texture
-            RGBcolor linear_color;
-            //! Index into textures of the image giving the primitive its color, or -1 if its color is linear_color
-            int color_texture = -1;
-            //! How the surface scatters light
-            PathTracerMaterial material;
-            //! Unit normal of the facet of a patch or triangle, from its vertices (a voxel uses the normal of the face hit)
-            vec3 facet_normal = make_vec3(0, 0, 1);
-            //! Decoded normal or bump map of the primitive's material, or null
-            std::shared_ptr<const NormalMapTexels> normal_map;
-            //! Derivatives of position with respect to the texture coordinates, the tangent frame of the normal map (valid only with a normal map)
-            vec3 dPdu, dPdv;
-            //! Whether the normal map has a tangent frame (false for degenerate texture coordinates, which shade with the facet normal)
-            bool has_tangent_frame = false;
-        };
-
         //! Validate a camera and compute its basis; raises an error naming what is wrong
         static void cameraBasis(const PathTracerCamera &camera, vec3 &forward, vec3 &right, vec3 &up);
 
         //! Direction of the ray through a point of the image plane, in continuous pixel coordinates ((0,0) is the top-left corner), scaled so that its component along the viewing direction is 1
         [[nodiscard]] static vec3 cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row);
 
-        //! Index into textures of an image, loading it on first use
-        int loadTexture(const std::string &texture_file);
+        //! Vertex k of a primitive of the scene
+        [[nodiscard]] vec3 sceneVertex(const PathTracerSceneRecord &record, uint32_t k) const;
+
+        //! Texture (u,v) of vertex k of a primitive of the scene
+        [[nodiscard]] vec2 sceneUV(const PathTracerSceneRecord &record, uint32_t k) const;
 
         //! Texture (u,v) at a point on a patch or triangle, mapped as the collision detection transparency test maps it
-        [[nodiscard]] static vec2 surfaceUV(const ShadingRecord &record, const vec3 &point);
+        [[nodiscard]] vec2 surfaceUV(const PathTracerSceneRecord &record, const vec3 &point) const;
 
         //! Linear color of a primitive at a point on it
-        [[nodiscard]] RGBcolor surfaceAlbedo(const ShadingRecord &record, const vec3 &point) const;
+        [[nodiscard]] RGBcolor surfaceAlbedo(const PathTracerSceneRecord &record, const vec3 &point) const;
 
         //! Shading normal of a primitive at a point on it, on the side of its facet normal: the facet normal tilted by the normal map, if any
-        [[nodiscard]] static vec3 surfaceShadingNormal(const ShadingRecord &record, const vec3 &point);
+        [[nodiscard]] vec3 surfaceShadingNormal(const PathTracerSceneRecord &record, const vec3 &point) const;
 
         Context *context;
-        std::unique_ptr<PathTracerRayBackend> backend;
-        //! Whether the backend holds a structure built over the primitives of the last setScene()
-        bool backend_built = false;
-        //! The primitives the backend's structure was built over, sorted
-        std::vector<uint> built_UUIDs;
-        //! This tracer's mark for Context::getModifiedUUIDs(), set when the backend's structure was last checked or built
-        uint64_t context_modification_mark = 0;
-        std::vector<ShadingRecord> records;
-        //! Index into records of each UUID plus one, or 0 for a primitive not in the scene; indexed by UUID
+        std::unique_ptr<PathTracerRayBackend> ray_backend;
+        //! Builder used by setScene(const std::vector<PathTracerPrimitive> &); made on first use
+        std::unique_ptr<PathTracerSceneBuilder> scene_builder;
+        //! The scene being rendered (null before the first setScene())
+        std::shared_ptr<const PathTracerSceneData> scene;
+        //! The scene's materials, as the shading code takes them
+        std::vector<PathTracerMaterial> scene_materials;
+        //! Index into scene->records of each UUID plus one, or 0 for a primitive not in the scene; indexed by UUID
         std::vector<uint> record_of_UUID;
-        std::vector<LinearTexture> textures;
-        std::map<std::string, int> texture_of_file;
+        //! Whether the ray backend holds a structure built over the scene's primitives
+        bool backend_built = false;
+        //! Geometry generation of the scene the ray backend's structure was built for
+        uint64_t built_generation = 0;
     };
 
     //! sRGB decoding of one color component in [0,1] (IEC 61966-2-1), as the Visualizer's shaders apply it

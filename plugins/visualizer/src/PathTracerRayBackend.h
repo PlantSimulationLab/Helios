@@ -31,8 +31,9 @@ namespace helios {
      * The path tracer does all of its shading itself and asks a backend only where rays meet the scene, in batches (a wave of rays at a
      * time), so that a backend on another device -- a GPU -- can answer the same queries. Every query treats the scene the same way:
      * - Only the primitives given to build() are hit.
-     * - A primitive whose texture is transparent (alpha below 0.5) where a ray meets it is passed through, as by the collision detection
-     *   plug-in, so that leaves are cut out of their rectangles.
+     * - A primitive whose texture is transparent where a ray meets it (the Context's transparency mask: 8-bit alpha below 250) is passed
+     *   through, as by the collision detection plug-in, so that leaves are cut out of their rectangles. The texel is the collision
+     *   detection plug-in's: (u,v) wrapped into [0,1), column int(u * width), row int((1 - v) * height) from the top.
      * - Rays start at their origins and have no length limit.
      * - Directions need not have unit length; distances are measured along the unit direction, in the units of the scene.
      * - Results do not depend on how the batch is divided among threads.

@@ -1415,7 +1415,7 @@
 
   \subsection PathTracePerformance Performance
 
-  The path tracer runs on the CPU, on all cores. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in 20 to 30 seconds on a 10-core Apple M1 Max. Per sample, the path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU (measured in <tt>benchmarks/pathtracer_vs_cycles</tt>), most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
+  The path tracer runs on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses the device a render runs on: AUTO (the default) picks the best one available, and CPU asks for the CPU explicitly; at present both render on the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in 20 to 30 seconds on a 10-core Apple M1 Max. Per sample, the path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU (measured in <tt>benchmarks/pathtracer_vs_cycles</tt>), most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
 
   The first render of a scene also builds its acceleration structure, a few seconds for a million primitives. Later renders from the same %Visualizer reuse it, and the physical sky, until the scene's geometry, the light direction or the sky settings change, so rendering several views or sample counts of one scene pays this once.
 

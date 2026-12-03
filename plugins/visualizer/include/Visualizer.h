@@ -1475,6 +1475,14 @@ public:
         BLACKMAN_HARRIS
     };
 
+    //! Device a path-traced render runs on
+    enum class PathTraceDevice {
+        //! The best device available. Path tracing currently runs on the CPU only, so this is the CPU.
+        AUTO,
+        //! The CPU, on all its cores
+        CPU
+    };
+
     //! Settings of a path-traced render, for renderPathTraced
     struct PathTraceSettings {
         //! Number of light paths traced through each pixel. More samples give less noise; the noise falls as one over the square root of the number.
@@ -1484,8 +1492,10 @@ public:
         //! Exposure in stops applied to the radiance before the view transform of a PNG or JPEG image, each stop doubling the brightness. It is not applied to an EXR image. The OpenGL exposure set by setExposure, a linear multiplier, does not affect
         //! path-traced images.
         float exposure_stops = 0.f;
-        //! Seed of the random numbers. The same scene, view, lighting and settings give the same image.
+        //! Seed of the random numbers. The same scene, view, lighting and settings give the same image on the same device.
         uint seed = 0;
+        //! Device to render on (see getLastPathTraceDevice() for the one a render used)
+        PathTraceDevice device = PathTraceDevice::AUTO;
         //! View transform of a PNG or JPEG image (an EXR image holds the radiance itself)
         PathTraceViewTransform view_transform = PathTraceViewTransform::AGX;
         //! Distribution of the samples of each pixel
@@ -1616,6 +1626,9 @@ public:
      * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). Rendering is done on the CPU.
      */
     void renderPathTraced(const std::string &output_file, const PathTraceSettings &settings);
+
+    //! Name of the device the last path-traced render ran on ("cpu"), or an empty string before the first render
+    [[nodiscard]] std::string getLastPathTraceDevice() const;
 
     /**
      * \brief Displays an image using the provided pixel data and dimensions.

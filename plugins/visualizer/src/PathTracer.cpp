@@ -26,11 +26,6 @@ namespace {
     constexpr double PI_D = 3.14159265358979323846;
 
     //! Lower-case file extension including the dot, e.g. ".png"
-    std::string lowerCaseExtension(const std::string &file) {
-        std::string extension = getFileExtension(file);
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-        return extension;
-    }
 } // namespace
 
 float helios::srgbToLinear(float encoded) {
@@ -494,167 +489,96 @@ PathTracer::PathTracer(Context *context_ptr) : context(context_ptr) {
     if (context == nullptr) {
         helios_runtime_error("ERROR (PathTracer::PathTracer): The Context pointer is null.");
     }
-    backend = createCollisionDetectionRayBackend(context);
+    ray_backend = createCollisionDetectionRayBackend(context);
 }
 
-PathTracer::PathTracer(Context *context_ptr, std::unique_ptr<PathTracerRayBackend> backend_ptr) : context(context_ptr), backend(std::move(backend_ptr)) {
+PathTracer::PathTracer(Context *context_ptr, std::unique_ptr<PathTracerRayBackend> ray_backend_ptr) : context(context_ptr), ray_backend(std::move(ray_backend_ptr)) {
     if (context == nullptr) {
         helios_runtime_error("ERROR (PathTracer::PathTracer): The Context pointer is null.");
     }
-    if (backend == nullptr) {
+    if (ray_backend == nullptr) {
         helios_runtime_error("ERROR (PathTracer::PathTracer): The ray-tracing backend is null.");
     }
 }
 
 PathTracer::~PathTracer() = default;
 
+std::string PathTracer::name() const {
+    return "cpu";
+}
+
 void PathTracer::setScene(const std::vector<PathTracerPrimitive> &primitives) {
-    records.clear();
-    record_of_UUID.clear();
-
-    std::vector<uint> scene_UUIDs;
-    scene_UUIDs.reserve(primitives.size());
-    records.reserve(primitives.size());
-    for (const PathTracerPrimitive &primitive: primitives) {
-        const uint UUID = primitive.UUID;
-        if (!context->doesPrimitiveExist(UUID)) {
-            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " does not exist in the Context.");
-        }
-        if (UUID >= record_of_UUID.size()) {
-            record_of_UUID.resize(size_t(UUID) + 1, 0);
-        }
-        if (record_of_UUID[UUID] != 0) {
-            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is listed more than once. List each primitive once with its appearance.");
-        }
-
-        ShadingRecord record;
-        record.UUID = UUID;
-        record.type = context->getPrimitiveType(UUID);
-        record.vertices = context->getPrimitiveVertices(UUID);
-        record.linear_color = make_RGBcolor(srgbToLinear(primitive.color.r), srgbToLinear(primitive.color.g), srgbToLinear(primitive.color.b));
-        record.material = primitive.material;
-        const PathTracerMaterial &material = primitive.material;
-        for (const float value: {material.roughness, material.specular, material.transmission, material.transmission_color.x, material.transmission_color.y, material.transmission_color.z}) {
-            if (!(value >= 0.f && value <= 1.f)) {
-                helios_runtime_error("ERROR (PathTracer::setScene): The material of primitive " + std::to_string(UUID) + " has a roughness, specular, transmission or transmission color component of " + std::to_string(value) +
-                                     "; each must lie between 0 and 1.");
-            }
-        }
-        if (record.type == PRIMITIVE_TYPE_VOXEL && material.transmission > 0.f) {
-            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel with transmission above 0. Transmission is through thin sheets (patches and triangles); a voxel is a closed box.");
-        }
-        if (primitive.use_normal_map) {
-            record.normal_map = context->getMaterialNormalMapTexels(context->getPrimitiveMaterialID(UUID));
-        }
-        if (record.normal_map != nullptr && record.type == PRIMITIVE_TYPE_VOXEL) {
-            helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel with a normal map, which the path tracer does not support. Clear the voxel's normal map.");
-        }
-        if (primitive.use_texture_color || record.normal_map != nullptr) {
-            const std::string what = primitive.use_texture_color ? "to be colored by its texture" : "normal mapped";
-            if (primitive.use_texture_color && context->getPrimitiveColorTextureFile(UUID).empty()) {
-                helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is to be colored by its texture, but it has none. Set use_texture_color to false for it.");
-            }
-            if (record.type == PRIMITIVE_TYPE_VOXEL) {
-                helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel colored by a texture, which the path tracer does not support yet. Set use_texture_color to false for it.");
-            }
-            record.uvs = context->getPrimitiveTextureUV(UUID);
-            if (record.uvs.empty() && record.type == PRIMITIVE_TYPE_PATCH) {
-                // A patch without (u,v) coordinates maps the whole image, as the Visualizer and the transparency test draw it
-                record.uvs = {make_vec2(0, 0), make_vec2(1, 0), make_vec2(1, 1), make_vec2(0, 1)};
-            }
-            const size_t expected_uv_count = (record.type == PRIMITIVE_TYPE_PATCH) ? 4 : 3;
-            if (record.uvs.size() != expected_uv_count) {
-                helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is " + what + " but has " + std::to_string(record.uvs.size()) + " texture (u,v) coordinates instead of " + std::to_string(expected_uv_count) +
-                                     ".");
-            }
-            if (primitive.use_texture_color) {
-                record.color_texture = loadTexture(context->getPrimitiveColorTextureFile(UUID));
-            }
-        }
-
-        if (record.type == PRIMITIVE_TYPE_PATCH || record.type == PRIMITIVE_TYPE_TRIANGLE) {
-            // The orientation of the Context and of the radiation model: cross(v1 - v0, v3 - v0) for a patch (BL, BR, TR, TL), cross(v1 - v0, v2 - v0) for a triangle
-            const std::vector<vec3> &v = record.vertices;
-            const vec3 normal = cross(v[1] - v[0], (record.type == PRIMITIVE_TYPE_PATCH ? v[3] : v[2]) - v[0]);
-            const float length = normal.magnitude();
-            record.facet_normal = (length > 0.f) ? normal / length : make_vec3(0, 0, 1);
-            if (record.normal_map != nullptr) {
-                // The tangent frame of the Visualizer's OpenGL view and the radiation model (any three corners of a patch give the same affine frame)
-                record.has_tangent_frame = computeTangentFrame(v[0], v[1], v[2], record.uvs[0], record.uvs[1], record.uvs[2], record.dPdu, record.dPdv);
-            }
-        }
-
-        records.push_back(std::move(record));
-        record_of_UUID[UUID] = static_cast<uint>(records.size()); // index plus one
-        scene_UUIDs.push_back(UUID);
+    if (scene_builder == nullptr) {
+        scene_builder = std::make_unique<PathTracerSceneBuilder>(context);
     }
+    setSceneData(std::make_shared<const PathTracerSceneData>(scene_builder->build(primitives)));
+}
 
-    // The backend's structure depends only on the primitives' geometry and texture transparency, so it is kept when the same primitives
-    // are listed and none of them has changed since it was built (appearance alone is in the shading records, rebuilt above)
-    const uint64_t previous_mark = context_modification_mark;
-    const std::vector<uint> modified_UUIDs = context->getModifiedUUIDs(context_modification_mark);
-    std::sort(scene_UUIDs.begin(), scene_UUIDs.end());
-    if (scene_UUIDs.empty()) {
+void PathTracer::setSceneData(std::shared_ptr<const PathTracerSceneData> scene_data) {
+    if (scene_data == nullptr) {
+        helios_runtime_error("ERROR (PathTracer::setSceneData): The scene data is null.");
+    }
+    const PathTracerSceneData &data = *scene_data;
+    // The references in the records must lie inside the arrays they index, since the shading code reads through them unchecked
+    for (const PathTracerSceneRecord &record: data.records) {
+        const bool vertices_ok = size_t(record.vertex_offset) + record.vertex_count <= data.vertices.size() / 3;
+        const bool uvs_ok = size_t(record.uv_offset) + record.uv_count <= data.uvs.size() / 2;
+        const bool material_ok = record.material < data.materials.size();
+        const bool texture_ok = record.color_texture < 0 || size_t(record.color_texture) < data.textures.size();
+        const bool normal_map_ok = record.normal_map < 0 || size_t(record.normal_map) < data.normal_maps.size();
+        if (!vertices_ok || !uvs_ok || !material_ok || !texture_ok || !normal_map_ok) {
+            helios_runtime_error("ERROR (PathTracer::setSceneData): The record of primitive " + std::to_string(record.UUID) + " refers outside the scene data's arrays. Build scene data with PathTracerSceneBuilder.");
+        }
+    }
+    std::vector<uint> record_index(0);
+    for (size_t i = 0; i < data.records.size(); i++) {
+        const uint UUID = data.records[i].UUID;
+        if (UUID >= record_index.size()) {
+            record_index.resize(size_t(UUID) + 1, 0);
+        }
+        record_index[UUID] = static_cast<uint>(i + 1); // index plus one
+    }
+    std::vector<PathTracerMaterial> materials;
+    materials.reserve(data.materials.size());
+    for (const PathTracerSceneMaterial &material: data.materials) {
+        materials.push_back(pathTracerMaterialOf(material));
+    }
+    record_of_UUID = std::move(record_index);
+    scene_materials = std::move(materials);
+    scene = std::move(scene_data);
+
+    if (scene->records.empty()) {
         backend_built = false; // nothing to trace
-        built_UUIDs.clear();
         return;
     }
-    bool rebuild = !backend_built || scene_UUIDs != built_UUIDs;
-    for (size_t i = 0; i < modified_UUIDs.size() && !rebuild; i++) {
-        rebuild = std::binary_search(scene_UUIDs.begin(), scene_UUIDs.end(), modified_UUIDs[i]);
-    }
-    if (!rebuild) {
-        // A deleted scene primitive could not have been listed again, so this only guards a UUID reused after deletion
-        const std::vector<uint> deleted_UUIDs = context->getDeletedUUIDs(previous_mark);
-        for (size_t i = 0; i < deleted_UUIDs.size() && !rebuild; i++) {
-            rebuild = std::binary_search(scene_UUIDs.begin(), scene_UUIDs.end(), deleted_UUIDs[i]);
+    // The ray backend's structure depends only on the primitives' geometry and texture transparency, so it is kept while the geometry
+    // generation is unchanged (appearance alone is in the records)
+    if (!backend_built || scene->geometry_generation != built_generation) {
+        std::vector<uint> scene_UUIDs;
+        scene_UUIDs.reserve(scene->records.size());
+        for (const PathTracerSceneRecord &record: scene->records) {
+            scene_UUIDs.push_back(record.UUID);
         }
-    }
-    if (rebuild) {
+        std::sort(scene_UUIDs.begin(), scene_UUIDs.end());
         backend_built = false;
-        backend->build(scene_UUIDs);
-        built_UUIDs = scene_UUIDs;
+        ray_backend->build(scene_UUIDs);
+        built_generation = scene->geometry_generation;
         backend_built = true;
     }
 }
 
 size_t PathTracer::getScenePrimitiveCount() const {
-    return records.size();
+    return scene == nullptr ? 0 : scene->records.size();
 }
 
-int PathTracer::loadTexture(const std::string &texture_file) {
-    const auto existing = texture_of_file.find(texture_file);
-    if (existing != texture_of_file.end()) {
-        return existing->second;
-    }
+vec3 PathTracer::sceneVertex(const PathTracerSceneRecord &record, uint32_t k) const {
+    const float *p = &scene->vertices[3 * (size_t(record.vertex_offset) + k)];
+    return make_vec3(p[0], p[1], p[2]);
+}
 
-    LinearTexture texture;
-    const std::string extension = lowerCaseExtension(texture_file);
-    if (extension == ".png") {
-        std::vector<RGBAcolor> pixels;
-        readPNG(texture_file, texture.width, texture.height, pixels);
-        texture.texels.resize(pixels.size());
-        for (size_t i = 0; i < pixels.size(); i++) {
-            texture.texels[i] = make_RGBcolor(srgbToLinear(pixels[i].r), srgbToLinear(pixels[i].g), srgbToLinear(pixels[i].b));
-        }
-    } else if (extension == ".jpg" || extension == ".jpeg") {
-        std::vector<RGBcolor> pixels;
-        readJPEG(texture_file, texture.width, texture.height, pixels);
-        texture.texels.resize(pixels.size());
-        for (size_t i = 0; i < pixels.size(); i++) {
-            texture.texels[i] = make_RGBcolor(srgbToLinear(pixels[i].r), srgbToLinear(pixels[i].g), srgbToLinear(pixels[i].b));
-        }
-    } else {
-        helios_runtime_error("ERROR (PathTracer::loadTexture): Texture file '" + texture_file + "' is not a PNG or JPEG image.");
-    }
-    if (texture.width == 0 || texture.height == 0 || texture.texels.size() != size_t(texture.width) * texture.height) {
-        helios_runtime_error("ERROR (PathTracer::loadTexture): Texture file '" + texture_file + "' holds no image data.");
-    }
-
-    textures.push_back(std::move(texture));
-    const int index = static_cast<int>(textures.size()) - 1;
-    texture_of_file[texture_file] = index;
-    return index;
+vec2 PathTracer::sceneUV(const PathTracerSceneRecord &record, uint32_t k) const {
+    const float *p = &scene->uvs[2 * (size_t(record.uv_offset) + k)];
+    return make_vec2(p[0], p[1]);
 }
 
 void PathTracer::cameraBasis(const PathTracerCamera &camera, vec3 &forward, vec3 &right, vec3 &up) {
@@ -681,11 +605,11 @@ void PathTracer::cameraBasis(const PathTracerCamera &camera, vec3 &forward, vec3
     up = cross(right, forward);
 }
 
-vec2 PathTracer::surfaceUV(const ShadingRecord &record, const vec3 &point) {
+vec2 PathTracer::surfaceUV(const PathTracerSceneRecord &record, const vec3 &point) const {
     // The same mapping as CollisionDetection::isHitTexelOpaque(), so that a texel's color and its transparency agree
-    const std::vector<vec3> &v = record.vertices;
-    const std::vector<vec2> &uv = record.uvs;
-    if (record.type == PRIMITIVE_TYPE_PATCH) {
+    const vec3 v[4] = {sceneVertex(record, 0), sceneVertex(record, 1), sceneVertex(record, 2), record.vertex_count > 3 ? sceneVertex(record, 3) : make_vec3(0, 0, 0)};
+    const vec2 uv[4] = {sceneUV(record, 0), sceneUV(record, 1), sceneUV(record, 2), record.uv_count > 3 ? sceneUV(record, 3) : make_vec2(0, 0)};
+    if (record.type == uint32_t(PRIMITIVE_TYPE_PATCH)) {
         // Patch corners are (BL, BR, TR, TL); project the point onto the (BL->BR, BL->TL) basis
         const vec3 e1 = v[1] - v[0];
         const vec3 e2 = v[3] - v[0];
@@ -712,11 +636,11 @@ vec2 PathTracer::surfaceUV(const ShadingRecord &record, const vec3 &point) {
     return uv[0] + beta * (uv[1] - uv[0]) + gamma * (uv[2] - uv[0]);
 }
 
-RGBcolor PathTracer::surfaceAlbedo(const ShadingRecord &record, const vec3 &point) const {
+RGBcolor PathTracer::surfaceAlbedo(const PathTracerSceneRecord &record, const vec3 &point) const {
     if (record.color_texture < 0) {
-        return record.linear_color;
+        return make_RGBcolor(record.color[0], record.color[1], record.color[2]);
     }
-    const LinearTexture &texture = textures[record.color_texture];
+    const PathTracerSceneTexture &texture = *scene->textures[record.color_texture];
     vec2 uv = surfaceUV(record, point);
     // Repeat the image outside [0,1), as the transparency test does
     uv.x -= std::floor(uv.x);
@@ -741,12 +665,13 @@ RGBcolor PathTracer::surfaceAlbedo(const ShadingRecord &record, const vec3 &poin
     return make_RGBcolor(blend(c00.r, c10.r, c01.r, c11.r), blend(c00.g, c10.g, c01.g, c11.g), blend(c00.b, c10.b, c01.b, c11.b));
 }
 
-vec3 PathTracer::surfaceShadingNormal(const ShadingRecord &record, const vec3 &point) {
-    if (record.normal_map == nullptr || !record.has_tangent_frame) {
-        return record.facet_normal;
+vec3 PathTracer::surfaceShadingNormal(const PathTracerSceneRecord &record, const vec3 &point) const {
+    const vec3 facet_normal = make_vec3(record.facet_normal[0], record.facet_normal[1], record.facet_normal[2]);
+    if (record.normal_map < 0 || record.has_tangent_frame == 0) {
+        return facet_normal;
     }
-    const vec3 tangent_normal = record.normal_map->sampleBilinear(surfaceUV(record, point));
-    return applyTangentSpaceNormal(tangent_normal, record.dPdu, record.dPdv, record.facet_normal);
+    const vec3 tangent_normal = scene->normal_maps[record.normal_map]->sampleBilinear(surfaceUV(record, point));
+    return applyTangentSpaceNormal(tangent_normal, make_vec3(record.dPdu[0], record.dPdu[1], record.dPdu[2]), make_vec3(record.dPdv[0], record.dPdv[1], record.dPdv[2]), facet_normal);
 }
 
 vec3 PathTracer::cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row) {
@@ -796,7 +721,7 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     std::vector<float> hit_distance(pixel_count);
     std::vector<vec3> hit_normal(pixel_count);
     std::vector<uint> hit_UUID(pixel_count);
-    backend->traceNearest(origins.data(), directions.data(), pixel_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+    ray_backend->traceNearest(origins.data(), directions.data(), pixel_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
 
     // An exception cannot leave an OpenMP parallel region, so a hit on a primitive outside the scene is recorded and raised afterwards
     uint UUID_outside_scene = MISS_UUID;
@@ -811,14 +736,15 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
             UUID_outside_scene = UUID;
             continue;
         }
-        const ShadingRecord &record = records[record_of_UUID[UUID] - 1];
+        const PathTracerSceneRecord &record = scene->records[record_of_UUID[UUID] - 1];
+        const bool is_voxel = record.type == uint32_t(PRIMITIVE_TYPE_VOXEL);
         const float direction_length = directions[pixel].magnitude();
         const vec3 hit_point = camera.position + (hit_distance[pixel] / direction_length) * directions[pixel];
         result.pixel_UUIDs[pixel] = UUID + 1;
         result.depth[pixel] = hit_distance[pixel] / direction_length;
         result.albedo[pixel] = surfaceAlbedo(record, hit_point);
-        vec3 normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[pixel] : surfaceShadingNormal(record, hit_point);
-        const float facet_side = ((record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[pixel] : record.facet_normal) * directions[pixel];
+        vec3 normal = is_voxel ? hit_normal[pixel] : surfaceShadingNormal(record, hit_point);
+        const float facet_side = (is_voxel ? hit_normal[pixel] : make_vec3(record.facet_normal[0], record.facet_normal[1], record.facet_normal[2])) * directions[pixel];
         if (facet_side > 0.f) {
             normal = -1.f * normal; // the face seen is the facet's back, whose shading normal is the negation
         }
@@ -970,7 +896,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             hit_normal.resize(path_count);
             hit_UUID.resize(path_count);
             if (backend_built) {
-                backend->traceNearest(origins.data(), directions.data(), path_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+                ray_backend->traceNearest(origins.data(), directions.data(), path_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
             } else {
                 std::fill(hit_UUID.begin(), hit_UUID.end(), MISS_UUID); // empty scene
             }
@@ -1029,14 +955,15 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                     UUID_outside_scene = UUID;
                     continue;
                 }
-                const ShadingRecord &record = records[record_of_UUID[UUID] - 1];
+                const PathTracerSceneRecord &record = scene->records[record_of_UUID[UUID] - 1];
+                const bool is_voxel = record.type == uint32_t(PRIMITIVE_TYPE_VOXEL);
                 const vec3 point = origins[i] + hit_distance[i] * direction;
                 // The facet normal from the vertices (a voxel's face normal from the hit), which decides reflection from transmission
-                const vec3 facet_normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? hit_normal[i] : record.facet_normal;
+                const vec3 facet_normal = is_voxel ? hit_normal[i] : make_vec3(record.facet_normal[0], record.facet_normal[1], record.facet_normal[2]);
                 const RGBcolor albedo_color = surfaceAlbedo(record, point);
                 const vec3 albedo = make_vec3(albedo_color.r, albedo_color.g, albedo_color.b);
-                const vec3 shading_normal = (record.type == PRIMITIVE_TYPE_VOXEL) ? facet_normal : surfaceShadingNormal(record, point);
-                const PathTracerBSDF bsdf(record.material, albedo, facet_normal, shading_normal, -1.f * direction);
+                const vec3 shading_normal = is_voxel ? facet_normal : surfaceShadingNormal(record, point);
+                const PathTracerBSDF bsdf(scene_materials[record.material], albedo, facet_normal, shading_normal, -1.f * direction);
                 if (vertex == 1) {
                     sample_hit[path.pixel] = 1;
                 }
@@ -1137,7 +1064,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             if (shadow_count > 0) {
                 shadow_occluded.resize(shadow_count);
                 if (backend_built) {
-                    backend->traceOccluded(packed_shadow_origins.data(), packed_shadow_directions.data(), shadow_count, shadow_occluded.data());
+                    ray_backend->traceOccluded(packed_shadow_origins.data(), packed_shadow_directions.data(), shadow_count, shadow_occluded.data());
                 } else {
                     std::fill(shadow_occluded.begin(), shadow_occluded.end(), uint8_t(0));
                 }
