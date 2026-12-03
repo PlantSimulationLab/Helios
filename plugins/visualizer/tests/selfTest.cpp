@@ -9,6 +9,7 @@
 #include "../src/PathTracer.h"
 #include "../src/NishitaSky.h"
 #include "../src/PathTracerDenoiser.h"
+#include "../src/gpu/PathTracerGPU.h"
 
 using namespace helios;
 
@@ -11090,4 +11091,375 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on
     settings.device = Visualizer::PathTraceDevice::CPU;
     visualizer.renderPathTraced((directory / "cpu.exr").string(), settings);
     DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");
+}
+
+namespace PathTracerTests {
+    //! True (after a skip message) if no Vulkan device can run the path tracer; under HELIOS_REQUIRE_GPU the skip is a failure instead
+    bool skipWithoutVulkan(const std::string &test_name) {
+        const pathtracer_gpu::VulkanAvailability availability = pathtracer_gpu::probeVulkan();
+        if (availability.available) {
+            return false;
+        }
+        helios::requireGPUOrFail("Test case '" + test_name + "' needs a Vulkan device and would have skipped: " + availability.reason);
+        DOCTEST_MESSAGE("SKIPPED: no usable Vulkan device (" << availability.reason << ")");
+        return true;
+    }
+
+    //! A scene of every kind of primitive the tracer can hit: a ground patch, voxels (one rotated about z, one flat), tilted patches and
+    //! triangles, and leaves cut out by a checkerboard texture mask (patches with default and custom texture coordinates, and a triangle)
+    std::vector<uint> buildRayQueryScene(Context &context, const std::filesystem::path &directory) {
+        std::vector<RGBAcolor> checkerboard(16 * 16);
+        for (uint row = 0; row < 16; row++) {
+            for (uint column = 0; column < 16; column++) {
+                checkerboard[row * 16 + column] = ((row / 2 + column / 2) % 2 == 0) ? make_RGBAcolor(0.2f, 0.6f, 0.1f, 1.f) : make_RGBAcolor(0, 0, 0, 0);
+            }
+        }
+        const std::string mask_texture = (directory / "checkerboard.png").string();
+        writePNG(mask_texture, 16, 16, checkerboard);
+
+        std::vector<uint> UUIDs;
+        UUIDs.push_back(context.addPatch(make_vec3(0, 0, 0), make_vec2(10, 10)));
+        // Voxels stand 1 cm above the ground: a face coplanar with it would make the nearest hit a tie, which backends may break either way
+        UUIDs.push_back(context.addVoxel(make_vec3(-2, -2, 0.76f), make_vec3(1.f, 1.5f, 1.5f)));
+        UUIDs.push_back(context.addVoxel(make_vec3(2, -2, 0.6f), make_vec3(1.2f, 0.8f, 1.f), 0.6f));
+        UUIDs.push_back(context.addVoxel(make_vec3(0, 3, 0.06f), make_vec3(2.f, 2.f, 0.1f)));
+        UUIDs.push_back(context.addPatch(make_vec3(-2, 2, 1.f), make_vec2(1.5f, 1.f), make_SphericalCoord(0.4f, 0.9f)));
+        UUIDs.push_back(context.addTriangle(make_vec3(1, 1, 0.5f), make_vec3(3, 1.5f, 1.2f), make_vec3(2, 3, 2.f)));
+        UUIDs.push_back(context.addTriangle(make_vec3(-1, -1, 2.f), make_vec3(1, -1, 2.2f), make_vec3(0, 1, 1.8f), mask_texture.c_str(), make_vec2(0, 0), make_vec2(1, 0), make_vec2(0.5f, 1)));
+        for (int k = 0; k < 6; k++) {
+            const vec3 center = make_vec3(-3.f + 1.2f * float(k), 0.2f * float(k % 3), 2.5f + 0.15f * float(k));
+            const SphericalCoord tilt = make_SphericalCoord(0.3f + 0.2f * float(k % 2), 0.7f * float(k));
+            if (k % 2 == 0) {
+                UUIDs.push_back(context.addPatch(center, make_vec2(1.f, 0.6f), tilt, mask_texture.c_str()));
+            } else {
+                UUIDs.push_back(context.addPatch(center, make_vec2(1.f, 0.6f), tilt, mask_texture.c_str(), make_vec2(0.3f, 0.6f), make_vec2(0.5f, 0.75f)));
+            }
+        }
+        return UUIDs;
+    }
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer Vulkan probe says why no device is usable" * doctest::test_suite("no_opengl")) {
+    DOCTEST_CHECK_FALSE(pathtracer_gpu::defaultVulkanLoaderCandidates().empty());
+    const pathtracer_gpu::VulkanAvailability missing = pathtracer_gpu::probeVulkanWithLoaders({"helios_no_such_vulkan_loader_library"});
+    DOCTEST_CHECK_FALSE(missing.available);
+    const char *no_gpu = std::getenv("HELIOS_NO_GPU");
+    if (no_gpu != nullptr && std::string(no_gpu) != "0") {
+        DOCTEST_CHECK(missing.reason.find("HELIOS_NO_GPU") != std::string::npos);
+        // HELIOS_NO_GPU hides every device, as it does from the radiation plug-in
+        DOCTEST_CHECK_FALSE(pathtracer_gpu::probeVulkan().available);
+    } else {
+        DOCTEST_CHECK(missing.reason.find("loader library was not found") != std::string::npos);
+        DOCTEST_CHECK(missing.reason.find("helios_no_such_vulkan_loader_library") != std::string::npos);
+    }
+    // Asking the shared device for anything without a device raises the probe's reason
+    if (!pathtracer_gpu::probeVulkan().available) {
+        Context context;
+        DOCTEST_CHECK_THROWS_AS(static_cast<void>(pathtracer_gpu::createVulkanRayBackend(&context)), std::runtime_error);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan device draws the CPU's random numbers bit for bit" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan device draws the CPU's random numbers bit for bit")) {
+        return;
+    }
+    // Keys spanning the full 32-bit range, so that every bit of the 64-bit hashing is exercised
+    std::vector<pathtracer_gpu::RandomNumberQuery> queries;
+    for (const uint seed: {0u, 1u, 7u, 0x9E3779B9u, 0xFFFFFFFFu}) {
+        for (const uint pixel: {0u, 1u, 12345u, 2073599u, 0xFFFFFFFEu}) {
+            for (uint sample = 0; sample < 40; sample++) {
+                for (const uint dimension: {0u, 1u, 2u, 3u, 8u, 9u, 63u, 64u, 1001u}) {
+                    queries.push_back({seed, pixel, sample, dimension});
+                }
+            }
+            for (const uint sample: {1000u, 65535u, 1u << 20, 0xFFFFFFFFu}) {
+                queries.push_back({seed, pixel, sample, 5u});
+            }
+        }
+    }
+    // Through the memory the device chooses, and through device memory the host cannot see (staging copies, as on a discrete GPU)
+    for (const bool device_only_memory: {false, true}) {
+        DOCTEST_INFO("device-only memory: " << device_only_memory);
+        const std::vector<float> device_values = pathtracer_gpu::evaluateRandomNumbersOnDevice(queries, device_only_memory);
+        DOCTEST_REQUIRE(device_values.size() == queries.size());
+        size_t mismatches = 0;
+        std::string first_mismatch;
+        for (size_t index = 0; index < queries.size(); index++) {
+            const pathtracer_gpu::RandomNumberQuery &query = queries[index];
+            const float cpu_value = pathTracerRandom(query.seed, query.pixel, query.sample, query.dimension);
+            uint32_t cpu_bits, device_bits;
+            std::memcpy(&cpu_bits, &cpu_value, 4);
+            std::memcpy(&device_bits, &device_values[index], 4);
+            if (cpu_bits != device_bits) {
+                if (mismatches == 0) {
+                    first_mismatch = "seed " + std::to_string(query.seed) + ", pixel " + std::to_string(query.pixel) + ", sample " + std::to_string(query.sample) + ", dimension " + std::to_string(query.dimension) + ": CPU " +
+                                     std::to_string(cpu_value) + ", device " + std::to_string(device_values[index]);
+                }
+                mismatches++;
+            }
+        }
+        DOCTEST_CHECK_MESSAGE(mismatches == 0, mismatches << " of " << queries.size() << " numbers differ; the first: " << first_mismatch);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan ray backend answers ray queries as the collision detection backend does" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan ray backend answers ray queries as the collision detection backend does")) {
+        return;
+    }
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_ray_queries");
+    Context context;
+    const std::vector<uint> UUIDs = PathTracerTests::buildRayQueryScene(context, directory);
+    const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
+    const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
+    cpu->build(UUIDs);
+    gpu->build(UUIDs);
+
+    // Rays from a box around the scene toward random points in it, rays starting inside the large voxel (which meet it where they leave), and
+    // directions of any length
+    std::minstd_rand0 generator(17);
+    helios::uniform_real_distribution<float> unit(0.f, 1.f);
+    const size_t count = 200000;
+    std::vector<vec3> origins(count), directions(count);
+    for (size_t ray = 0; ray < count; ray++) {
+        if (ray % 10 == 0) {
+            origins[ray] = make_vec3(-2.f + 0.8f * (unit(generator) - 0.5f), -2.f + 0.8f * (unit(generator) - 0.5f), 0.75f + 1.2f * (unit(generator) - 0.5f));
+        } else {
+            origins[ray] = make_vec3(12.f * (unit(generator) - 0.5f), 12.f * (unit(generator) - 0.5f), 0.5f + 5.f * unit(generator));
+        }
+        const vec3 target = make_vec3(8.f * (unit(generator) - 0.5f), 8.f * (unit(generator) - 0.5f), 3.f * unit(generator) - 0.2f);
+        directions[ray] = (target - origins[ray]) * (0.5f + 3.f * unit(generator));
+    }
+
+    std::vector<float> cpu_distance(count), gpu_distance(count);
+    std::vector<vec3> cpu_normal(count), gpu_normal(count);
+    std::vector<uint> cpu_UUID(count), gpu_UUID(count);
+    cpu->traceNearest(origins.data(), directions.data(), count, cpu_distance.data(), cpu_normal.data(), cpu_UUID.data());
+    gpu->traceNearest(origins.data(), directions.data(), count, gpu_distance.data(), gpu_normal.data(), gpu_UUID.data());
+    size_t agree = 0, hits = 0, worst_distance_count = 0, worst_normal_count = 0;
+    std::map<uint, size_t> hits_of_UUID;
+    for (size_t ray = 0; ray < count; ray++) {
+        if (cpu_UUID[ray] != gpu_UUID[ray]) {
+            continue;
+        }
+        agree++;
+        if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
+            continue;
+        }
+        hits++;
+        hits_of_UUID[cpu_UUID[ray]]++;
+        if (std::fabs(cpu_distance[ray] - gpu_distance[ray]) > 1e-4f * std::max(1.f, cpu_distance[ray])) {
+            worst_distance_count++;
+        }
+        if (std::fabs(cpu_normal[ray] * gpu_normal[ray]) < 0.9999f) {
+            worst_normal_count++;
+        }
+    }
+    DOCTEST_INFO("agreement " << double(agree) / count << ", hits " << hits);
+    DOCTEST_CHECK(double(agree) / count > 0.9995);
+    DOCTEST_CHECK(worst_distance_count == 0);
+    DOCTEST_CHECK(worst_normal_count == 0);
+    // Every primitive is met by many rays, so the comparison covers each kind of primitive
+    for (const uint UUID: UUIDs) {
+        DOCTEST_CHECK_MESSAGE(hits_of_UUID[UUID] > 100, "primitive " << UUID << " was hit " << hits_of_UUID[UUID] << " times");
+    }
+
+    std::vector<uint8_t> cpu_occluded(count), gpu_occluded(count);
+    cpu->traceOccluded(origins.data(), directions.data(), count, cpu_occluded.data());
+    gpu->traceOccluded(origins.data(), directions.data(), count, gpu_occluded.data());
+    size_t occluded_agree = 0, any_hit_differs_from_nearest = 0;
+    for (size_t ray = 0; ray < count; ray++) {
+        occluded_agree += (cpu_occluded[ray] == gpu_occluded[ray]) ? 1 : 0;
+        // Any hit agrees with the nearest hit of the same backend
+        any_hit_differs_from_nearest += ((gpu_occluded[ray] != 0) != (gpu_UUID[ray] != PATH_TRACER_NO_HIT)) ? 1 : 0;
+    }
+    DOCTEST_CHECK(double(occluded_agree) / count > 0.9995);
+    DOCTEST_CHECK(any_hit_differs_from_nearest == 0);
+
+    // Bounce rays leaving the surfaces hit, in any direction, from where the path tracer starts them (offset along the normal to the side
+    // they leave by 1e-5 x (1 + the largest coordinate)): the backends must treat the near surface alike. The collision detection plug-in
+    // ignores triangle hits nearer than 10 micrometres but patch hits only nearer than 1, so a GPU that used one limit for both re-hits
+    // the triangle a bounce ray leaves.
+    std::vector<vec3> bounce_origins, bounce_directions;
+    for (size_t ray = 0; ray < count; ray++) {
+        if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
+            continue;
+        }
+        vec3 unit_direction = directions[ray];
+        unit_direction.normalize();
+        const vec3 point = origins[ray] + unit_direction * cpu_distance[ray];
+        vec3 bounce = make_vec3(unit(generator) - 0.5f, unit(generator) - 0.5f, unit(generator) - 0.5f);
+        bounce.normalize();
+        const float offset = 1e-5f * (1.f + std::max(std::fabs(point.x), std::max(std::fabs(point.y), std::fabs(point.z))));
+        const vec3 &normal = cpu_normal[ray];
+        bounce_origins.push_back(point + ((bounce * normal >= 0.f) ? offset : -offset) * normal);
+        bounce_directions.push_back(bounce);
+    }
+    const size_t bounce_count = bounce_origins.size();
+    std::vector<float> cpu_bounce_distance(bounce_count), gpu_bounce_distance(bounce_count);
+    std::vector<vec3> cpu_bounce_normal(bounce_count), gpu_bounce_normal(bounce_count);
+    std::vector<uint> cpu_bounce_UUID(bounce_count), gpu_bounce_UUID(bounce_count);
+    cpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, cpu_bounce_distance.data(), cpu_bounce_normal.data(), cpu_bounce_UUID.data());
+    gpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, gpu_bounce_distance.data(), gpu_bounce_normal.data(), gpu_bounce_UUID.data());
+    size_t bounce_agree = 0;
+    for (size_t ray = 0; ray < bounce_count; ray++) {
+        bounce_agree += (cpu_bounce_UUID[ray] == gpu_bounce_UUID[ray]) ? 1 : 0;
+    }
+    DOCTEST_INFO("bounce rays: " << bounce_count << ", agreement " << double(bounce_agree) / double(bounce_count));
+    DOCTEST_CHECK(double(bounce_agree) / double(bounce_count) > 0.9995);
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer renders the same image with Vulkan ray queries as with the CPU's" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer renders the same image with Vulkan ray queries as with the CPU's")) {
+        return;
+    }
+    // The shading is the CPU tracer's in both renders, so the images differ only where a ray meets a primitive edge differently
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_ray_image");
+    Context context;
+    const std::vector<uint> UUIDs = PathTracerTests::buildRayQueryScene(context, directory);
+    std::vector<PathTracerPrimitive> primitives;
+    for (const uint UUID: UUIDs) {
+        primitives.push_back({UUID, PathTracerTests::encodedAlbedo(0.5f), context.primitiveTextureHasTransparencyChannel(UUID)});
+    }
+    PathTracer cpu_tracer(&context);
+    PathTracer gpu_tracer(&context, pathtracer_gpu::createVulkanRayBackend(&context));
+    cpu_tracer.setScene(primitives);
+    gpu_tracer.setScene(primitives);
+    PathTracerCamera camera;
+    camera.position = make_vec3(6, -8, 6);
+    camera.lookat = make_vec3(0, 0, 1);
+    camera.vertical_fov_degrees = 45.f;
+    camera.resolution = make_uint2(96, 72);
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(0.4f, 0.5f, 0.7f);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0.4f, 0.3f, 0.8f);
+    lighting.sun_irradiance = make_vec3(800.f, 800.f, 800.f);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 16;
+    settings.max_bounces = 3;
+    std::vector<vec3> cpu_image, gpu_image;
+    cpu_tracer.renderRadiance(camera, lighting, settings, cpu_image);
+    gpu_tracer.renderRadiance(camera, lighting, settings, gpu_image);
+    DOCTEST_REQUIRE(cpu_image.size() == gpu_image.size());
+    double cpu_sum = 0, gpu_sum = 0;
+    size_t differing = 0;
+    for (size_t pixel = 0; pixel < cpu_image.size(); pixel++) {
+        cpu_sum += cpu_image[pixel].x + cpu_image[pixel].y + cpu_image[pixel].z;
+        gpu_sum += gpu_image[pixel].x + gpu_image[pixel].y + gpu_image[pixel].z;
+        if ((cpu_image[pixel] - gpu_image[pixel]).magnitude() > 1e-3f * std::max(1.f, cpu_image[pixel].magnitude())) {
+            differing++;
+        }
+    }
+    DOCTEST_INFO("pixels differing: " << differing << " of " << cpu_image.size());
+    DOCTEST_CHECK(double(differing) / double(cpu_image.size()) < 0.02);
+    DOCTEST_CHECK(gpu_sum == doctest::Approx(cpu_sum).epsilon(0.005));
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, large scenes and batches larger than one dispatch" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan ray backend handles one-primitive scenes, large scenes and batches larger than one dispatch")) {
+        return;
+    }
+    std::minstd_rand0 generator(29);
+    helios::uniform_real_distribution<float> unit(0.f, 1.f);
+    // Fraction of rays whose nearest primitive the two backends agree on
+    auto agreement = [](PathTracerRayBackend &first, PathTracerRayBackend &second, const std::vector<vec3> &origins, const std::vector<vec3> &directions) {
+        const size_t count = origins.size();
+        std::vector<float> distance_first(count), distance_second(count);
+        std::vector<vec3> normal_first(count), normal_second(count);
+        std::vector<uint> UUID_first(count), UUID_second(count);
+        first.traceNearest(origins.data(), directions.data(), count, distance_first.data(), normal_first.data(), UUID_first.data());
+        second.traceNearest(origins.data(), directions.data(), count, distance_second.data(), normal_second.data(), UUID_second.data());
+        size_t agree = 0;
+        for (size_t ray = 0; ray < count; ray++) {
+            agree += (UUID_first[ray] == UUID_second[ray]) ? 1 : 0;
+        }
+        return double(agree) / double(count);
+    };
+
+    // Scenes of one or two primitives, whose BVH root is a leaf
+    {
+        Context context;
+        const uint voxel = context.addVoxel(make_vec3(0, 0, 0), make_vec3(2, 2, 2));
+        const uint patch = context.addPatch(make_vec3(0, 0, 3), make_vec2(1, 1));
+        std::vector<vec3> origins, directions;
+        for (int ray = 0; ray < 20000; ray++) {
+            origins.push_back(make_vec3(6.f * (unit(generator) - 0.5f), 6.f * (unit(generator) - 0.5f), 6.f));
+            directions.push_back(make_vec3(0.4f * (unit(generator) - 0.5f), 0.4f * (unit(generator) - 0.5f), -1.f));
+        }
+        for (const std::vector<uint> &UUIDs: {std::vector<uint>{voxel}, std::vector<uint>{patch}, std::vector<uint>{voxel, patch}}) {
+            const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
+            const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
+            cpu->build(UUIDs);
+            gpu->build(UUIDs);
+            DOCTEST_INFO("scene of " << UUIDs.size() << " primitives, the first " << UUIDs.front());
+            DOCTEST_CHECK(agreement(*cpu, *gpu, origins, directions) > 0.999);
+        }
+    }
+
+    // Near hits, with the collision detection plug-in's limits, which differ by primitive type: rays starting 5 micrometres above a triangle
+    // ignore it (triangle hits nearer than 10 micrometres are ignored), and above a patch meet it (only hits nearer than 1 micrometre are)
+    {
+        Context near_context;
+        const uint triangle = near_context.addTriangle(make_vec3(-3, -1, 0), make_vec3(-1, -1, 0), make_vec3(-2, 1, 0));
+        const uint patch = near_context.addPatch(make_vec3(2, 0, 0), make_vec2(2, 2));
+        const std::vector<uint> near_UUIDs = {triangle, patch};
+        const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&near_context);
+        const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&near_context);
+        cpu->build(near_UUIDs);
+        gpu->build(near_UUIDs);
+        const std::vector<vec3> near_origins = {make_vec3(-2, -0.5f, 5e-6f), make_vec3(-2.2f, 0, 5e-6f), make_vec3(2, 0, 5e-6f), make_vec3(1.5f, 0.5f, 5e-6f)};
+        const std::vector<vec3> near_directions(near_origins.size(), make_vec3(0, 0, -1));
+        for (PathTracerRayBackend *backend: {cpu.get(), gpu.get()}) {
+            std::vector<float> distance(near_origins.size());
+            std::vector<vec3> normal(near_origins.size());
+            std::vector<uint> UUID(near_origins.size());
+            backend->traceNearest(near_origins.data(), near_directions.data(), near_origins.size(), distance.data(), normal.data(), UUID.data());
+            DOCTEST_INFO(std::string(backend == cpu.get() ? "collision detection" : "Vulkan") << " backend");
+            DOCTEST_CHECK(UUID[0] == PATH_TRACER_NO_HIT);
+            DOCTEST_CHECK(UUID[1] == PATH_TRACER_NO_HIT);
+            DOCTEST_CHECK(UUID[2] == patch);
+            DOCTEST_CHECK(UUID[3] == patch);
+        }
+    }
+
+    // 50,000 small primitives (patches, triangles and voxels, in a canopy-like layer), and more rays in one call than one dispatch takes
+    Context context;
+    std::vector<uint> UUIDs;
+    for (int index = 0; index < 50000; index++) {
+        const vec3 center = make_vec3(10.f * (unit(generator) - 0.5f), 10.f * (unit(generator) - 0.5f), 3.f * unit(generator));
+        if (index % 3 == 0) {
+            UUIDs.push_back(context.addPatch(center, make_vec2(0.08f, 0.05f), make_SphericalCoord(PI_F * unit(generator), 2.f * PI_F * unit(generator))));
+        } else if (index % 3 == 1) {
+            UUIDs.push_back(context.addTriangle(center, center + make_vec3(0.07f * unit(generator), 0.07f, 0.02f), center + make_vec3(-0.03f, 0.05f * unit(generator), 0.06f)));
+        } else {
+            UUIDs.push_back(context.addVoxel(center, make_vec3(0.04f, 0.05f, 0.03f), 2.f * PI_F * unit(generator)));
+        }
+    }
+    const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
+    const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
+    cpu->build(UUIDs);
+    gpu->build(UUIDs);
+    const size_t count = (size_t(1) << 20) + 150000;
+    std::vector<vec3> origins(count), directions(count);
+    for (size_t ray = 0; ray < count; ray++) {
+        origins[ray] = make_vec3(10.f * (unit(generator) - 0.5f), 10.f * (unit(generator) - 0.5f), 3.f * unit(generator));
+        directions[ray] = make_vec3(unit(generator) - 0.5f, unit(generator) - 0.5f, unit(generator) - 0.5f);
+    }
+    DOCTEST_CHECK(agreement(*cpu, *gpu, origins, directions) > 0.999);
+    // The same rays traced in calls of 100,000 give exactly the same answers as in one call
+    std::vector<float> whole_distance(count), part_distance(count);
+    std::vector<vec3> whole_normal(count), part_normal(count);
+    std::vector<uint> whole_UUID(count), part_UUID(count);
+    gpu->traceNearest(origins.data(), directions.data(), count, whole_distance.data(), whole_normal.data(), whole_UUID.data());
+    for (size_t first = 0; first < count; first += 100000) {
+        const size_t part = std::min<size_t>(100000, count - first);
+        gpu->traceNearest(origins.data() + first, directions.data() + first, part, part_distance.data() + first, part_normal.data() + first, part_UUID.data() + first);
+    }
+    size_t differing = 0;
+    for (size_t ray = 0; ray < count; ray++) {
+        differing += (whole_UUID[ray] != part_UUID[ray] || (whole_UUID[ray] != PATH_TRACER_NO_HIT && whole_distance[ray] != part_distance[ray])) ? 1 : 0;
+    }
+    DOCTEST_CHECK(differing == 0);
 }

@@ -1,0 +1,29 @@
+#version 450
+// The path tracer's random numbers for a list of queries, for testing that the device draws exactly the CPU's numbers.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+#include "common/random.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Queries {
+    uvec4 data[];
+} queries_buf; // seed, pixel, sample, dimension
+layout(std430, set = 0, binding = 1) writeonly buffer Values {
+    uint data[];
+} values_buf; // bits of the float value
+
+layout(push_constant) uniform Parameters {
+    uint query_count;
+} parameters;
+
+void main() {
+    uint query = gl_GlobalInvocationID.x;
+    if (query >= parameters.query_count) {
+        return;
+    }
+    uvec4 q = queries_buf.data[query];
+    values_buf.data[query] = floatBitsToUint(pathTracerRandom(q.x, q.y, q.z, q.w));
+}

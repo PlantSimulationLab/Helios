@@ -468,7 +468,7 @@ r. Vulkan Headers
 
 Copyright 2015-2024 The Khronos Group Inc.
 
-The Vulkan headers in plugins/radiation/lib/vulkan are licensed under the Apache License, Version 2.0, or, where marked "SPDX-License-Identifier: Apache-2.0 OR MIT", at your option under the MIT License. See plugins/radiation/lib/vulkan/LICENSE.md and https://www.apache.org/licenses/LICENSE-2.0.
+The Vulkan headers in core/lib/vulkan are licensed under the Apache License, Version 2.0, or, where marked "SPDX-License-Identifier: Apache-2.0 OR MIT", at your option under the MIT License. See core/lib/vulkan/LICENSE.md and https://www.apache.org/licenses/LICENSE-2.0.
 
 s. glslang
 
