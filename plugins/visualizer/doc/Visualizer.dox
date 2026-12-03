@@ -47,6 +47,8 @@
    </tr>
  </table>
  
+ The %Visualizer also uses the collision detection plug-in, for path-traced rendering (\ref PathTraced). A project that uses the %Visualizer builds it automatically, without listing it.
+
  \section VisIssues Known Issues
 
  - **macOS OpenGL Warning**: On macOS you may see a warning like:
@@ -1279,9 +1281,42 @@
   Text and blended image overlays are authored in display space and are deliberately excluded from
   the tone-mapping stage, as is all 2D screen-space geometry.
 
-  \subsection PathTraced Path-Traced Rendering
+  \subsection Options View Options
 
-  The OpenGL view is made for interactive viewing. For a still image with realistic lighting -- soft sun shadows, light from the whole sky, and light reflected between leaves and the ground -- the %Visualizer can also render its current view by path tracing, with \ref Visualizer::renderPathTraced() "renderPathTraced()". The rendering uses the same camera, the same Context primitives and the same colors and textures as the OpenGL view (including colormap colors), and needs no set-up beyond choosing the light. It runs on the CPU, tracing rays with the collision detection plug-in.
+  The default camera position is at an elevation angle of 20 degrees and to the North, with the camera looking toward the origin.  The distance of the camera from the origin is automatically adjusted to fit all primitives in view.
+
+ There are multiple ways of specifying custom camera views.  One method involves specifying the (x,y,z) position of the camera, and the (x,y,z) position that the camera is looking at. This is accomplished using the command \ref Visualizer::setCameraPosition( const helios::vec3 &cameraPosition, const helios::vec3 &lookAt ) "setCameraPosition( vec3 cameraPosition, vec3 lookAt )".
+
+ The other method involves specifying the spherical coordinates of the camera with respect to the (x,y,z) position the camera is looking at.  This is accomplished using the \ref Visualizer::setCameraPosition( const helios::SphericalCoord &cameraAngle, const helios::vec3 &lookAt ) "setCameraPosition( SphericalCoord cameraAngle, vec3 lookAt )".
+
+  \image html CameraSchematic.jpeg
+
+  \section PathTraced Path-Traced Rendering
+
+  The OpenGL view is made for interactive viewing. For a still image with realistic lighting -- soft sun shadows, light from the whole sky, light passing through leaves and light reflected between leaves and the ground -- the %Visualizer can also render its current view by path tracing, with \ref Visualizer::renderPathTraced() "renderPathTraced()". The rendering uses the same camera, the same Context primitives and the same colors and textures as the OpenGL view (including colormap colors), and needs no set-up beyond choosing the light. It runs on the CPU, tracing rays with the collision detection plug-in, which the %Visualizer builds automatically.
+
+  <table>
+  <tr><td>\image html OpenGLBeanCanopy.jpeg "The OpenGL view"</td></tr>
+  <tr><td>\image html PathTracedBeanCanopy.jpeg "The same view path traced under the physical sky (64 samples per pixel, denoised)"</td></tr>
+  </table>
+
+  A complete program that renders both images above is the sample project <tt>samples/visualizer_pathtrace</tt>. Its core is:
+
+  ~~~~~~{.cpp}
+   Visualizer vis(1200, 675);
+   vis.buildContextGeometry(&context);
+   vis.setCameraPosition(make_vec3(2.0, -2.4, 1.3), make_vec3(0, 0, 0.15));
+   vis.setLightDirection(sphere2cart(make_SphericalCoord(1, deg2rad(50), deg2rad(215))));  // toward the sun
+
+   vis.setPathTraceSkyNishita();          // a physical sky, with its sun in the light direction
+
+   Visualizer::PathTraceSettings settings;
+   settings.samples_per_pixel = 64;
+   settings.exposure_stops = -5.f;        // the sky's radiance is physical: a sunlit white surface is near 50
+   vis.renderPathTraced("canopy.png", settings);  // or "canopy.exr" for linear radiance
+  ~~~~~~
+
+  \subsection PathTraceLighting Lighting
 
   The scene is lit by a sky of the same radiance in every direction (\ref Visualizer::setPathTraceSkyUniform() "setPathTraceSkyUniform()"; white with strength 1 by default) and, optionally, by the sun (\ref Visualizer::setPathTraceSun() "setPathTraceSun()"), a disc of a given angular diameter in the direction set by \ref Visualizer::setLightDirection() "setLightDirection()". Sky strength is a radiance and sun strength an irradiance on a surface facing the sun, so for example a sky of strength 30 and a sun of 800 W m<sup>-2</sup> give a sunlit scene whose brightness the exposure then adjusts.
 
@@ -1315,7 +1350,9 @@
 
   With the same settings, the sky is close to Blender's but not identical. High in the sky the dome is about 5% brighter in red and green and 10% in blue, from differences in the spectral data (the solar spectrum and Rayleigh scattering here come from documented sources). Within a few degrees of the horizon it is 20-60% brighter, because Blender's coarser integration along each view ray darkens the horizon. The sun gives about 25% more light, since Blender darkens the edge of the sun disc without keeping its total irradiance, and a low sun is redder here, because its light passes through the ozone layer, which Blender leaves out of the sun's path. Setting \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" to 0.8 brings the sunlight close to Blender's.
 
-  <b>Materials.</b> Every surface is a thin sheet, the same on both faces, with its color as albedo: a glossy dielectric coat (GGX microfacets, with the Fresnel reflectance of a dielectric) over a diffuse layer that reflects part of the light passing the coat back to the side it came from and, optionally, transmits part to the other side, as a leaf does. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The coat and the transmission are set per material with Context material data (\ref helios::Context::setMaterialData()); every label is optional:
+  \subsection PathTraceMaterials Materials
+
+  Every surface is a thin sheet, the same on both faces, with its color as albedo: a glossy dielectric coat (GGX microfacets, with the Fresnel reflectance of a dielectric) over a diffuse layer that reflects part of the light passing the coat back to the side it came from and, optionally, transmits part to the other side, as a leaf does. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The coat and the transmission are set per material with Context material data (\ref helios::Context::setMaterialData()); every label is optional:
 
   <table>
   <tr><th>Label</th><th>Type</th><th>Default</th><th>Meaning</th></tr>
@@ -1337,11 +1374,15 @@
 
   Compared with Blender's Principled BSDF with the same roughness and specular level (single-scattering GGX), the coat reflects exactly the same light, but Blender attenuates the diffuse layer by more than its coat reflects (a white surface returns about 1.3% less than it receives at the view of a typical scene) and does not make the attenuation reciprocal. As measured, a surface lit by a uniform sky is about 1% brighter here, one in sunlight about 3%, and a dense canopy 2-4%. Leaf translucency in Blender is usually a Translucent BSDF mixed with the Principled BSDF by a factor t, which also weakens the leaf's coat to (1 - t) of its strength and lets the transmitted light bypass it: render_transmission t with render_specular 0.5 (1 - t) gives a similar leaf.
 
+  \subsection PathTraceNoise Samples, Noise and Denoising
+
   The noise of the image falls at least as fast as one over the square root of \ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel" (the samples of a pixel are spread evenly over its area, the sun disc and the other random choices of a path, by scrambled Sobol sequences, which lowers the noise of a canopy by about 15-20% at the same number of samples compared with independent random samples), and \ref Visualizer::PathTraceSettings::max_bounces "max_bounces" limits how many times light may be reflected or transmitted (0 gives direct lighting only). The same scene, view, lighting and settings always give the same image. Successive renders from one %Visualizer reuse the scene's acceleration structure, the textures read and the physical sky, which are rebuilt only when the geometry of the scene, the light direction or the sky settings change: rendering several views, sample counts or color schemes of one scene pays the set-up time (a few seconds for a million primitives) once.
 
-  <b>Denoising.</b> By default (\ref Visualizer::PathTraceSettings::denoise "denoise") the image is also passed through the %Visualizer's own denoiser, which needs no other library. It is an edge-avoiding wavelet filter (Dammertz et al., 2010) that averages each pixel with its neighbours on the same surface -- those with a similar shading normal and depth -- and stops at changes in brightness larger than the noise of the two pixels, which it estimates from their samples (as in Schied et al., 2017). It filters the lighting divided by the surface color, so textures stay sharp. Sunlight reaching the visible surface directly is not filtered, so the edges of sun shadows and the pattern of sunlit and shaded leaves stay exactly as rendered; nor is the sky. What it smooths is the light from the sky and the light reflected between surfaces, which carry most of the noise on smooth surfaces such as the ground and large leaves, where it removes most of it. In a dense canopy seen from a distance, where each leaf covers only a few pixels, much of the noise comes from which leaf each sample of a pixel lands on, sunlit or shaded, which no filter can tell from detail: there the denoiser lowers the error by only about 5-25% (less the smaller the leaves are on screen), and more samples remain the way to a cleaner image. The mean brightness of a region is kept to within about 1%. Shadows cast by sky light can soften by a pixel or two at low sample counts, and sharp reflections on glossy (low-roughness) surfaces can blur. With fewer than 4 samples per pixel the noise cannot be estimated, and the filter is guided by normal and depth alone. It applies to PNG, JPEG and EXR images alike; turn it off to keep the raw estimate, for example to measure noise or to use another denoiser on the EXR channels.
+  By default (\ref Visualizer::PathTraceSettings::denoise "denoise") the image is also passed through the %Visualizer's own denoiser, which needs no other library. It is an edge-avoiding wavelet filter (Dammertz et al., 2010) that averages each pixel with its neighbours on the same surface -- those with a similar shading normal and depth -- and stops at changes in brightness larger than the noise of the two pixels, which it estimates from their samples (as in Schied et al., 2017). It filters the lighting divided by the surface color, so textures stay sharp. Sunlight reaching the visible surface directly is not filtered, so the edges of sun shadows and the pattern of sunlit and shaded leaves stay exactly as rendered; nor is the sky. What it smooths is the light from the sky and the light reflected between surfaces, which carry most of the noise on smooth surfaces such as the ground and large leaves, where it removes most of it. In a dense canopy seen from a distance, where each leaf covers only a few pixels, much of the noise comes from which leaf each sample of a pixel lands on, sunlit or shaded, which no filter can tell from detail: there the denoiser lowers the error by only about 5-25% (less the smaller the leaves are on screen), and more samples remain the way to a cleaner image. The mean brightness of a region is kept to within about 1%. Shadows cast by sky light can soften by a pixel or two at low sample counts, and sharp reflections on glossy (low-roughness) surfaces can blur. With fewer than 4 samples per pixel the noise cannot be estimated, and the filter is guided by normal and depth alone. It applies to PNG, JPEG and EXR images alike; turn it off to keep the raw estimate, for example to measure noise or to use another denoiser on the EXR channels.
 
-  <b>Images.</b> A PNG or JPEG image holds the radiance multiplied by 2 to the power \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops" and passed through a view transform (\ref Visualizer::PathTraceSettings::view_transform "view_transform"). (The exposure of the OpenGL view, \ref Visualizer::setExposure(), does not apply.)
+  \subsection PathTraceImages Images
+
+  A PNG or JPEG image holds the radiance multiplied by 2 to the power \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops" and passed through a view transform (\ref Visualizer::PathTraceSettings::view_transform "view_transform"). (The exposure of the OpenGL view, \ref Visualizer::setExposure(), does not apply.)
   - <b>AgX</b> (the default) is a close approximation of Blender's default "AgX" view: highlights roll off toward white over about 6.5 stops above middle grey, and bright saturated colors desaturate, so skies and sunlit leaves do not clip. It was fitted to Blender 4.0's AgX view by passing 42,401 colors through Blender: grey matches to about 0.001 and colors to an RMS difference of 0.005 (on a 0 to 1 display scale), up to 0.09 for the most saturated.
   - <b>Standard</b> clips the radiance to 1 and sRGB-encodes it. Colors below 1 come out exactly, so use it when colors carry meaning, such as primitives colored by data with a colormap, which AgX would desaturate.
 
@@ -1351,19 +1392,41 @@
 
   The overlays of the OpenGL view -- the colorbar, text, the watermark and other geometry in window-normalized coordinates -- are drawn by OpenGL and laid over PNG and JPEG images, as \ref Visualizer::printWindow() "printWindow()" shows them (\ref Visualizer::PathTraceSettings::draw_overlays "draw_overlays" turns this off). The navigation gizmo is left out, and EXR images never have overlays.
 
-  \note Only Context primitives are path traced. Geometry added directly to the %Visualizer in 3D (rectangles, triangles, points and lines) does not appear, and a warning reports how many such elements were skipped.
-  \note A path-traced image does not match the OpenGL view pixel for pixel, even under flat lighting: the OpenGL view brightens untextured colors by a factor of 1.5 and applies a tone curve, whereas the path tracer uses colors as reflectances.
-  \note The sun of \ref Visualizer::setPathTraceSun() "setPathTraceSun()" lights the scene but is not drawn where the camera sees the sky; the sun of the physical sky is drawn.
+  \subsection PathTraceBlender Matching Blender Cycles
 
-  \subsection Options View Options
+  The path tracer follows Cycles' conventions, so a scene can be rendered in both and compared. These settings correspond (the benchmark in <tt>benchmarks/pathtracer_vs_cycles</tt> exports Helios scenes to Blender with them):
 
-  The default camera position is at an elevation angle of 20 degrees and to the North, with the camera looking toward the origin.  The distance of the camera from the origin is automatically adjusted to fit all primitives in view.
+  <table>
+  <tr><th>%Visualizer</th><th>Blender Cycles</th></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel"</td><td>Sampling: Render samples, with adaptive sampling off</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::max_bounces "max_bounces"</td><td>Light Paths: Total, Diffuse, Glossy and Transmission bounces all set to it (the path tracer counts every scattering against one limit); clamping off</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::pixel_filter "pixel_filter" and \ref Visualizer::PathTraceSettings::filter_width "filter_width"</td><td>Film: Pixel Filter (Blackman-Harris, 1.5 px by default in both)</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::view_transform "view_transform" AgX, \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops"</td><td>Color Management: View Transform AgX, Look None, Exposure</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSkyUniform() "setPathTraceSkyUniform(color, strength)"</td><td>World: Background of that color and strength</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSun() "setPathTraceSun(color, irradiance, diameter)"</td><td>A Sun light of strength equal to the irradiance (W m<sup>-2</sup>) and angle equal to the diameter</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSkyNishita() "setPathTraceSkyNishita(sky)"</td><td>World: Sky Texture, Nishita, with the same densities, altitude, sun size and intensity; for a light direction (x, y, z), sun elevation asin(z) and sun rotation atan2(x, y) (a compass azimuth); \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" 0.8 in Helios matches Blender's sun</td></tr>
+  <tr><td>render_roughness, render_specular</td><td>Principled BSDF: Roughness, Specular IOR Level (GGX distribution)</td></tr>
+  <tr><td>render_transmission t</td><td>Approximately: Principled BSDF with Specular IOR Level 0.5 (1 - t) mixed with a Translucent BSDF by t (see \ref PathTraceMaterials "Materials")</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter", \ref Visualizer::PathTraceSettings::focus_distance "focus_distance"</td><td>Camera: Depth of Field, with an aperture radius of half the diameter and the same focus distance</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::denoise "denoise"</td><td>Denoising (Cycles uses a different, learned denoiser)</td></tr>
+  </table>
 
- There are multiple ways of specifying custom camera views.  One method involves specifying the (x,y,z) position of the camera, and the (x,y,z) position that the camera is looking at. This is accomplished using the command \ref Visualizer::setCameraPosition( const helios::vec3 &cameraPosition, const helios::vec3 &lookAt ) "setCameraPosition( vec3 cameraPosition, vec3 lookAt )".
+  With matched settings the two renderers agree to within the differences given under \ref PathTraceLighting "Lighting" (the physical sky) and \ref PathTraceMaterials "Materials" (a few percent in the diffuse layer).
 
- The other method involves specifying the spherical coordinates of the camera with respect to the (x,y,z) position the camera is looking at.  This is accomplished using the \ref Visualizer::setCameraPosition( const helios::SphericalCoord &cameraAngle, const helios::vec3 &lookAt ) "setCameraPosition( SphericalCoord cameraAngle, vec3 lookAt )".
+  \subsection PathTracePerformance Performance
 
-  \image html CameraSchematic.jpeg
+  The path tracer runs on the CPU, on all cores. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in 20 to 30 seconds on a 10-core Apple M1 Max. Per sample, the path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU (measured in <tt>benchmarks/pathtracer_vs_cycles</tt>), most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
+
+  The first render of a scene also builds its acceleration structure, a few seconds for a million primitives. Later renders from the same %Visualizer reuse it, and the physical sky, until the scene's geometry, the light direction or the sky settings change, so rendering several views or sample counts of one scene pays this once.
+
+  For previews, 16 to 32 samples per pixel with the denoiser give a usable image of most scenes. For final images of canopies, whose fine detail the denoiser cannot clean much, use 256 samples or more.
+
+  \subsection PathTraceLimitations Limitations
+
+  - Rendering runs on the CPU only.
+  - Only Context primitives are path traced. Geometry added directly to the %Visualizer in 3D (rectangles, triangles, points and lines) does not appear, and a warning reports how many such elements were skipped.
+  - A path-traced image does not match the OpenGL view pixel for pixel, even under flat lighting: the OpenGL view brightens untextured colors by a factor of 1.5 and applies a tone curve, whereas the path tracer uses colors as reflectances.
+  - The sun of \ref Visualizer::setPathTraceSun() "setPathTraceSun()" lights the scene but is not drawn where the camera sees the sky; the sun of the physical sky is drawn.
 
   \section VisAcklowledgements Acknowledgements
 
