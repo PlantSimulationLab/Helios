@@ -8565,3 +8565,64 @@ DOCTEST_TEST_CASE("CollisionDetection findOptimalConePath sees geometry on the f
     DOCTEST_CHECK(result.confidence == doctest::Approx(expected.confidence));
     DOCTEST_CHECK(result.collisionCount == expected.collisionCount);
 }
+
+DOCTEST_TEST_CASE("CollisionDetection castOcclusionRaysSoA reports exactly the rays castRaysSoA hits") {
+    // Small triangles, patches and a rotated voxel scattered in a box, and rays in every direction from points inside it: a ray is
+    // occluded exactly when the nearest-hit query finds a primitive, with and without a distance limit
+    Context context;
+    context.seedRandomGenerator(5);
+    for (int i = 0; i < 2000; i++) {
+        const vec3 centre = make_vec3(-3.f + 6.f * context.randu(), -3.f + 6.f * context.randu(), -3.f + 6.f * context.randu());
+        const vec3 a = centre + 0.4f * make_vec3(context.randu() - 0.5f, context.randu() - 0.5f, context.randu() - 0.5f);
+        const vec3 b = centre + 0.4f * make_vec3(context.randu() - 0.5f, context.randu() - 0.5f, context.randu() - 0.5f);
+        if (i % 2 == 0) {
+            context.addTriangle(centre, a, b);
+        } else {
+            context.addPatch(centre, make_vec2(0.4f, 0.3f), make_SphericalCoord(context.randu() * 3.f, context.randu() * 6.f));
+        }
+    }
+    context.addVoxel(make_vec3(0.5f, -0.5f, 0.2f), make_vec3(0.8f, 0.5f, 0.6f), 0.6f);
+    CollisionDetection collision(&context);
+    collision.disableMessages();
+    collision.disableGPUAcceleration();
+
+    const size_t count = 5000;
+    std::vector<vec3> origins(count), directions(count);
+    for (size_t i = 0; i < count; i++) {
+        origins[i] = make_vec3(-3.f + 6.f * context.randu(), -3.f + 6.f * context.randu(), -3.f + 6.f * context.randu());
+        const float z = 1.f - 2.f * context.randu();
+        const float phi = 2.f * float(M_PI) * context.randu();
+        const float r = std::sqrt(std::max(0.f, 1.f - z * z));
+        directions[i] = 2.f * make_vec3(r * std::cos(phi), r * std::sin(phi), z); // not of unit length
+    }
+    constexpr uint MISS_UUID = 0xFFFFFFFFu;
+    std::vector<float> distance(count);
+    std::vector<vec3> normal(count);
+    std::vector<uint> UUID(count);
+    std::vector<uint8_t> occluded(count, 7);
+    for (const float max_distance: {-1.f, 1.5f}) {
+        collision.castRaysSoA(origins.data(), directions.data(), count, max_distance, distance.data(), normal.data(), UUID.data());
+        collision.castOcclusionRaysSoA(origins.data(), directions.data(), count, max_distance, occluded.data());
+        size_t hits = 0, mismatches = 0;
+        for (size_t i = 0; i < count; i++) {
+            const bool hit = UUID[i] != MISS_UUID;
+            hits += hit ? 1 : 0;
+            mismatches += (hit != (occluded[i] == 1) || occluded[i] > 1) ? 1 : 0;
+        }
+        DOCTEST_INFO("max_distance " << max_distance);
+        DOCTEST_CHECK(hits > count / 10);
+        DOCTEST_CHECK(hits < count - count / 10);
+        DOCTEST_CHECK(mismatches == 0);
+    }
+
+    // No rays is a no-op; missing arrays are refused
+    DOCTEST_CHECK_NOTHROW(collision.castOcclusionRaysSoA(origins.data(), directions.data(), 0, -1.f, occluded.data()));
+    DOCTEST_CHECK_THROWS_WITH_AS(collision.castOcclusionRaysSoA(origins.data(), directions.data(), count, -1.f, nullptr), doctest::Contains("must not be null"), std::runtime_error);
+
+    // A cancelled run reports every ray unoccluded
+    volatile int cancel = 1;
+    collision.setCancelFlag(&cancel);
+    collision.castOcclusionRaysSoA(origins.data(), directions.data(), count, -1.f, occluded.data());
+    collision.setCancelFlag(nullptr);
+    DOCTEST_CHECK(std::all_of(occluded.begin(), occluded.end(), [](uint8_t value) { return value == 0; }));
+}

@@ -190,6 +190,34 @@ Blender's limb darkening; at 8 degrees ozone absorption along the sun's long pat
 from the Helios red and green, and the remaining blue excess comes from the spectral tables.
 `Visualizer::PathTraceNishitaSky::sun_intensity` = 0.8 brings the sunlight close to Blender's.
 
+## Render time against Cycles (CPU)
+
+Measured 2026-12-03 on an Apple M1 Max (8 performance + 2 efficiency cores), Blender 4.0.2, 960 x 540, Nishita
+sky (`--nishita --sun-intensity 0.8`), Principled materials matched to Helios (`--match-helios-pathtracer --principled
+--leaf-translucency 0.4`), no adaptive sampling or denoising in Cycles, no denoising in Helios. Seconds per sample exclude
+set-up: for Cycles `(T_32 - T_1) / 31`; for Helios `(T_48 - T_16) / 32` from the second (cached) render of each harness run.
+The three renderers were run alternately, twice; the two rounds agree to within 5% (the machine's load average was 20-50,
+about 10 of it the renders themselves).
+
+| Scene, bounces | Helios, stage 6 | Helios, stage 7 | Cycles CPU | Helios (stage 7) / Cycles |
+|---|---|---|---|---|
+| bean_canopy, 1 | 0.43 s | 0.28 s | 0.130 s | 2.1-2.2 |
+| bean_canopy, 4 | 0.53 s | 0.33 s | 0.136 s | 2.4 |
+| almond_tree, 1 | 0.20 s | 0.12 s | 0.062 s | 2.0 |
+| almond_tree, 4 | 0.21 s | 0.13 s | 0.062 s | 2.1-2.2 |
+
+Stage 7 (one box test per BVH node with a cached inverse direction, compact 32-byte nodes and an early-exit shadow query in
+`CollisionDetection`; balanced threading in the path tracer) made Helios 1.6 times faster. Cycles' cost barely grows from 1 to 4
+bounces (2-4%), and Helios' grows 8-14%, so the remaining gap lies at the first vertices of the paths: per-ray traversal
+speed (Embree's wide SIMD BVH against a binary one), probably the second shadow ray Helios casts at every vertex (sun and sky
+are both sampled, where Cycles picks one light), and, for about a quarter of Helios' time, shading and synchronisation.
+`CollisionDetection::castRaysSoA` alone (`--throughput`) gained 1.4-1.7 times on bean_canopy and 1.6-2.4 times on almond_tree.
+Set-up (Context sync, textures, BVH) costs Cycles 0.1-0.25 s per render; Helios pays a few seconds for the first render of a
+large scene and about 0.3 s for later renders of the same scene, whose BVH and sky it keeps.
+
+The stage-6 numbers come from a `git archive` export of that commit with its own build of this harness, run in turn with the
+current build and Blender, using the options above.
+
 ## The AgX view transform
 
 The Visualizer's AgX view transform is our own approximation of Blender's, fitted to Blender's output rather than taken

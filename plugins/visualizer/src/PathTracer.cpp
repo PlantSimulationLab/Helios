@@ -18,12 +18,11 @@
 
 #include "PathTracer.h"
 
-#include "CollisionDetection.h"
 
 using namespace helios;
 
 namespace {
-    constexpr uint MISS_UUID = 0xFFFFFFFFu;
+    constexpr uint MISS_UUID = PATH_TRACER_NO_HIT;
     constexpr double PI_D = 3.14159265358979323846;
 
     //! Lower-case file extension including the dot, e.g. ".png"
@@ -99,21 +98,87 @@ namespace {
     }
 } // namespace
 
+namespace {
+    //! Scrambling state of one pair of dimensions of one sample: the 64-bit key of the pair and the sample's shuffled Sobol index
+    struct SobolPairState {
+        uint64_t pair_key;
+        uint32_t shuffled_index;
+    };
+
+    SobolPairState sobolPairState(uint seed, uint pixel, uint sample, uint pair);
+
+    //! One dimension (which = 0 or 1) of a pair, from its scrambling state, as a float in [0,1)
+    float sobolPairValue(const SobolPairState &state, uint which);
+} // namespace
+
 float helios::pathTracerRandom(uint seed, uint pixel, uint sample, uint dimension) {
-    // Shuffled, Owen-scrambled two-dimensional Sobol points (Burley 2020, "Practical hash-based Owen scrambling", JCGT 9(4)): dimensions
-    // 2k and 2k + 1 form one stratified pair, whose first 2^m samples in a pixel fall one in each of 2^m equal cells of every elementary
-    // subdivision of the unit square. Each pair of each pixel has its own scrambling and its own shuffle of the sample order, so pairs are
-    // independent of each other and pixels independent of each other.
-    const uint pair = dimension / 2;
-    // The three scrambling seeds of a pair are drawn from a 64-bit key, so that two pixels (or pairs) share their seeds only by a 64-bit collision
-    const uint64_t pair_key = hashKey64((uint64_t(seed) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pixel) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(pair) * 0x27D4EB2F165667C5ull));
-    const uint32_t shuffled_index = owenScramble(sample, hashKey(pair_key));
-    const uint32_t value = owenScramble(sobolPoint(shuffled_index, dimension % 2), hashKey(pair_key + 1ull + dimension % 2));
-    // The top 24 bits give a float in [0,1) that can never round up to 1
-    return float(value >> 8) * (1.f / 16777216.f);
+    return sobolPairValue(sobolPairState(seed, pixel, sample, dimension / 2), dimension % 2);
+}
+
+vec2 helios::pathTracerRandomPair(uint seed, uint pixel, uint sample, uint first_dimension) {
+    if (first_dimension % 2 != 0) {
+        helios_runtime_error("ERROR (pathTracerRandomPair): The first dimension of a pair must be even; it is " + std::to_string(first_dimension) + ".");
+    }
+    const SobolPairState state = sobolPairState(seed, pixel, sample, first_dimension / 2);
+    return make_vec2(sobolPairValue(state, 0), sobolPairValue(state, 1));
 }
 
 namespace {
+    SobolPairState sobolPairState(uint seed, uint pixel, uint sample, uint pair) {
+        // Shuffled, Owen-scrambled two-dimensional Sobol points (Burley 2020, "Practical hash-based Owen scrambling", JCGT 9(4)): dimensions
+        // 2k and 2k + 1 form one stratified pair, whose first 2^m samples in a pixel fall one in each of 2^m equal cells of every elementary
+        // subdivision of the unit square. Each pair of each pixel has its own scrambling and its own shuffle of the sample order, so pairs are
+        // independent of each other and pixels independent of each other.
+        // The three scrambling seeds of a pair are drawn from a 64-bit key, so that two pixels (or pairs) share their seeds only by a 64-bit collision
+        SobolPairState state;
+        state.pair_key = hashKey64((uint64_t(seed) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pixel) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(pair) * 0x27D4EB2F165667C5ull));
+        state.shuffled_index = owenScramble(sample, hashKey(state.pair_key));
+        return state;
+    }
+
+    float sobolPairValue(const SobolPairState &state, uint which) {
+        const uint32_t value = owenScramble(sobolPoint(state.shuffled_index, which), hashKey(state.pair_key + 1ull + which));
+        // The top 24 bits give a float in [0,1) that can never round up to 1
+        return float(value >> 8) * (1.f / 16777216.f);
+    }
+} // namespace
+
+namespace {
+    //! For each set flag, the number of set flags before it, computed in parallel; returns the number of set flags
+    /**
+     * A fixed number of blocks each count their set flags, a scan of the counts gives each block's start, and each block then numbers its
+     * own flags, so the numbering (and hence any compaction done with it) is the same whatever the number of threads.
+     */
+    size_t numberSetFlags(const std::vector<char> &flags, std::vector<uint32_t> &position) {
+        constexpr size_t BLOCKS = 256;
+        const size_t count = flags.size();
+        const size_t block_size = (count + BLOCKS - 1) / BLOCKS;
+        std::array<size_t, BLOCKS + 1> block_start{};
+        position.resize(count);
+#pragma omp parallel for
+        for (long long block = 0; block < static_cast<long long>(BLOCKS); block++) {
+            const size_t end = std::min(count, size_t(block + 1) * block_size);
+            size_t set = 0;
+            for (size_t i = size_t(block) * block_size; i < end; i++) {
+                set += (flags[i] != 0) ? 1 : 0;
+            }
+            block_start[block + 1] = set;
+        }
+        for (size_t block = 0; block < BLOCKS; block++) {
+            block_start[block + 1] += block_start[block];
+        }
+#pragma omp parallel for
+        for (long long block = 0; block < static_cast<long long>(BLOCKS); block++) {
+            const size_t end = std::min(count, size_t(block + 1) * block_size);
+            size_t running = block_start[block];
+            for (size_t i = size_t(block) * block_size; i < end; i++) {
+                position[i] = static_cast<uint32_t>(running);
+                running += (flags[i] != 0) ? 1 : 0;
+            }
+        }
+        return block_start[BLOCKS];
+    }
+
     //! Luminance of a linear Rec. 709 color held as (r, g, b) in (x, y, z)
     float luminance(const vec3 &color) {
         return 0.2126f * color.x + 0.7152f * color.y + 0.0722f * color.z;
@@ -429,6 +494,16 @@ PathTracer::PathTracer(Context *context_ptr) : context(context_ptr) {
     if (context == nullptr) {
         helios_runtime_error("ERROR (PathTracer::PathTracer): The Context pointer is null.");
     }
+    backend = createCollisionDetectionRayBackend(context);
+}
+
+PathTracer::PathTracer(Context *context_ptr, std::unique_ptr<PathTracerRayBackend> backend_ptr) : context(context_ptr), backend(std::move(backend_ptr)) {
+    if (context == nullptr) {
+        helios_runtime_error("ERROR (PathTracer::PathTracer): The Context pointer is null.");
+    }
+    if (backend == nullptr) {
+        helios_runtime_error("ERROR (PathTracer::PathTracer): The ray-tracing backend is null.");
+    }
 }
 
 PathTracer::~PathTracer() = default;
@@ -514,15 +589,33 @@ void PathTracer::setScene(const std::vector<PathTracerPrimitive> &primitives) {
         scene_UUIDs.push_back(UUID);
     }
 
+    // The backend's structure depends only on the primitives' geometry and texture transparency, so it is kept when the same primitives
+    // are listed and none of them has changed since it was built (appearance alone is in the shading records, rebuilt above)
+    const uint64_t previous_mark = context_modification_mark;
+    const std::vector<uint> modified_UUIDs = context->getModifiedUUIDs(context_modification_mark);
+    std::sort(scene_UUIDs.begin(), scene_UUIDs.end());
     if (scene_UUIDs.empty()) {
-        collision.reset(); // nothing to trace; an empty UUID list would make buildBVH() take every primitive
+        backend_built = false; // nothing to trace
+        built_UUIDs.clear();
         return;
     }
-    collision = std::make_unique<CollisionDetection>(context);
-    collision->disableMessages();
-    collision->disableGPUAcceleration(); // CPU-only, so that a render is the same with and without a GPU
-    collision->disableAutomaticBVHRebuilds();
-    collision->buildBVH(scene_UUIDs);
+    bool rebuild = !backend_built || scene_UUIDs != built_UUIDs;
+    for (size_t i = 0; i < modified_UUIDs.size() && !rebuild; i++) {
+        rebuild = std::binary_search(scene_UUIDs.begin(), scene_UUIDs.end(), modified_UUIDs[i]);
+    }
+    if (!rebuild) {
+        // A deleted scene primitive could not have been listed again, so this only guards a UUID reused after deletion
+        const std::vector<uint> deleted_UUIDs = context->getDeletedUUIDs(previous_mark);
+        for (size_t i = 0; i < deleted_UUIDs.size() && !rebuild; i++) {
+            rebuild = std::binary_search(scene_UUIDs.begin(), scene_UUIDs.end(), deleted_UUIDs[i]);
+        }
+    }
+    if (rebuild) {
+        backend_built = false;
+        backend->build(scene_UUIDs);
+        built_UUIDs = scene_UUIDs;
+        backend_built = true;
+    }
 }
 
 size_t PathTracer::getScenePrimitiveCount() const {
@@ -686,7 +779,7 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     result.pixel_UUIDs.assign(pixel_count, 0);
     result.depth.assign(pixel_count, -1.f);
     result.normal.assign(pixel_count, make_vec3(0, 0, 0));
-    if (collision == nullptr) {
+    if (!backend_built) {
         return; // empty scene
     }
 
@@ -703,11 +796,11 @@ void PathTracer::renderFirstHit(const PathTracerCamera &camera, PathTracerFirstH
     std::vector<float> hit_distance(pixel_count);
     std::vector<vec3> hit_normal(pixel_count);
     std::vector<uint> hit_UUID(pixel_count);
-    collision->castRaysSoA(origins.data(), directions.data(), pixel_count, -1.f, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+    backend->traceNearest(origins.data(), directions.data(), pixel_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
 
     // An exception cannot leave an OpenMP parallel region, so a hit on a primitive outside the scene is recorded and raised afterwards
     uint UUID_outside_scene = MISS_UUID;
-#pragma omp parallel for
+#pragma omp parallel for schedule(dynamic, 64)
     for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
         const uint UUID = hit_UUID[pixel];
         if (UUID == MISS_UUID) {
@@ -821,35 +914,43 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
         vec3 throughput; //!< Product of the path's reflection weights, (r, g, b) in (x, y, z) and not limited to [0,1] (Russian roulette divides it)
         float reflection_pdf = 0.f; //!< Density of the scattered direction this ray was sampled with, for multiple importance sampling
     };
-    std::vector<vec3> origins, directions, next_origins, next_directions, shadow_origins, shadow_directions;
+    std::vector<vec3> origins, directions, next_origins, next_directions, shadow_origins, shadow_directions, packed_shadow_origins, packed_shadow_directions;
     std::vector<PathState> paths, next_paths;
     std::vector<char> continues, casts_shadow_ray;
+    std::vector<uint32_t> packed_position;
     std::vector<vec3> shadow_contribution;
     std::vector<size_t> shadow_owner;
-    std::vector<float> hit_distance, shadow_distance;
-    std::vector<vec3> hit_normal, shadow_normal;
-    std::vector<uint> hit_UUID, shadow_UUID;
+    std::vector<float> hit_distance;
+    std::vector<vec3> hit_normal;
+    std::vector<uint> hit_UUID;
+    std::vector<uint8_t> shadow_occluded;
 
     for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
-        std::fill(sample_surface.begin(), sample_surface.end(), make_vec3(0, 0, 0));
-        std::fill(sample_sun.begin(), sample_sun.end(), make_vec3(0, 0, 0)); // empty unless the features are kept
-        std::fill(sample_sky.begin(), sample_sky.end(), make_vec3(0, 0, 0));
-        std::fill(sample_hit.begin(), sample_hit.end(), 0);
-        // Camera rays through points distributed over and around each pixel as the pixel filter, from points on the lens aperture
+        // Camera rays through points distributed over and around each pixel as the pixel filter, from points on the lens aperture; the
+        // pixel's sums of this sample start from zero
         paths.resize(pixel_count);
-        origins.assign(pixel_count, camera.position);
+        origins.resize(pixel_count);
         directions.resize(pixel_count);
 #pragma omp parallel for
         for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
+            sample_surface[pixel] = make_vec3(0, 0, 0);
+            sample_sky[pixel] = make_vec3(0, 0, 0);
+            sample_hit[pixel] = 0;
+            if (keep_features) {
+                sample_sun[pixel] = make_vec3(0, 0, 0);
+            }
+            origins[pixel] = camera.position;
             const uint row = static_cast<uint>(pixel / width);
             const uint column = static_cast<uint>(pixel % width);
-            const float offset_x = pixel_filter.sampleOffset(pathTracerRandom(settings.seed, uint(pixel), sample, 0));
-            const float offset_y = pixel_filter.sampleOffset(pathTracerRandom(settings.seed, uint(pixel), sample, 1));
+            const vec2 filter_u = pathTracerRandomPair(settings.seed, uint(pixel), sample, 0);
+            const float offset_x = pixel_filter.sampleOffset(filter_u.x);
+            const float offset_y = pixel_filter.sampleOffset(filter_u.y);
             const vec3 direction = cameraRayDirection(camera, forward, right, up, float(column) + 0.5f + offset_x, float(row) + 0.5f + offset_y);
             if (camera.aperture_diameter > 0.f) {
                 // Thin lens: the ray passes through a point uniform on the aperture disc and through the point of the pinhole ray on the plane in focus
-                const float u1 = pathTracerRandom(settings.seed, uint(pixel), sample, 2);
-                const float u2 = pathTracerRandom(settings.seed, uint(pixel), sample, 3);
+                const vec2 lens_u = pathTracerRandomPair(settings.seed, uint(pixel), sample, 2);
+                const float u1 = lens_u.x;
+                const float u2 = lens_u.y;
                 const float radius = 0.5f * camera.aperture_diameter * std::sqrt(u1);
                 const float angle = 2.f * PI_F * u2;
                 const vec3 lens_point = camera.position + radius * std::cos(angle) * right + radius * std::sin(angle) * up;
@@ -868,8 +969,8 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             hit_distance.resize(path_count);
             hit_normal.resize(path_count);
             hit_UUID.resize(path_count);
-            if (collision != nullptr) {
-                collision->castRaysSoA(origins.data(), directions.data(), path_count, -1.f, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+            if (backend_built) {
+                backend->traceNearest(origins.data(), directions.data(), path_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
             } else {
                 std::fill(hit_UUID.begin(), hit_UUID.end(), MISS_UUID); // empty scene
             }
@@ -887,7 +988,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             // An exception cannot leave an OpenMP parallel region, so a hit on a primitive outside the scene is recorded and raised afterwards
             uint UUID_outside_scene = MISS_UUID;
             // Each path of this sample belongs to a different pixel, so each per-pixel sum is written by one thread
-#pragma omp parallel for
+#pragma omp parallel for schedule(dynamic, 64) // paths differ widely in cost (sky misses, textured leaves), so threads take them in small batches
             for (long long i = 0; i < static_cast<long long>(path_count); i++) {
                 const PathState &path = paths[i];
                 const vec3 &direction = directions[i];
@@ -960,11 +1061,13 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                         vec3 light_direction;
                         float own_pdf;
                         if (slot == SUN_SLOT) {
-                            light_direction = sun.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SUN_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SUN_U2)));
+                            const vec2 sun_u = pathTracerRandomPair(settings.seed, path.pixel, sample, vertexDimension(vertex, SUN_U1));
+                            light_direction = sun.sample(sun_u.x, sun_u.y);
                             own_pdf = sunPdf(light_direction);
                         } else {
                             float sampled_pdf;
-                            light_direction = environment.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U1)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U2)), sampled_pdf);
+                            const vec2 sky_u = pathTracerRandomPair(settings.seed, path.pixel, sample, vertexDimension(vertex, SKY_U1));
+                            light_direction = environment.sample(sky_u.x, sky_u.y, sampled_pdf);
                             own_pdf = skyPdf(light_direction);
                         }
                         if (!(own_pdf > 0.f)) {
@@ -990,8 +1093,8 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 // Scattering sampling: continue the path in a direction drawn from the material, weighted by its value over its density
                 vec3 scattered, scattering_weight;
                 float scattered_pdf;
-                if (!bsdf.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, LOBE)), pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U1)),
-                                 pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U2)), scattered, scattering_weight, scattered_pdf)) {
+                const vec2 reflection_u = pathTracerRandomPair(settings.seed, path.pixel, sample, vertexDimension(vertex, REFLECTION_U1));
+                if (!bsdf.sample(pathTracerRandom(settings.seed, path.pixel, sample, vertexDimension(vertex, LOBE)), reflection_u.x, reflection_u.y, scattered, scattering_weight, scattered_pdf)) {
                     continue;
                 }
                 vec3 throughput = times(path.throughput, scattering_weight);
@@ -1015,31 +1118,34 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 helios_runtime_error("ERROR (PathTracer::renderRadiance): A ray hit primitive " + std::to_string(UUID_outside_scene) + ", which is not in the scene given to setScene(). This is a bug in the path tracer.");
             }
 
-            // Shadow rays: the sampled light reaches the surface unless something lies between them. The rays are packed for tracing,
-            // and each slot records where its ray went (shadow_owner maps packed ray to slot).
-            shadow_owner.clear();
-            size_t shadow_count = 0;
-            for (size_t slot = 0; slot < LIGHT_SLOT_COUNT * path_count; slot++) {
+            // Shadow rays: the sampled light reaches the surface unless something lies between them. The rays cast are packed for tracing,
+            // and shadow_owner maps each packed ray back to its slot.
+            const size_t slot_count = LIGHT_SLOT_COUNT * path_count;
+            const size_t shadow_count = numberSetFlags(casts_shadow_ray, packed_position);
+            packed_shadow_origins.resize(shadow_count);
+            packed_shadow_directions.resize(shadow_count);
+            shadow_owner.resize(shadow_count);
+#pragma omp parallel for
+            for (long long slot = 0; slot < static_cast<long long>(slot_count); slot++) {
                 if (casts_shadow_ray[slot]) {
-                    shadow_origins[shadow_count] = shadow_origins[slot];
-                    shadow_directions[shadow_count] = shadow_directions[slot];
-                    shadow_owner.push_back(slot);
-                    shadow_count++;
+                    const uint32_t packed = packed_position[slot];
+                    packed_shadow_origins[packed] = shadow_origins[slot];
+                    packed_shadow_directions[packed] = shadow_directions[slot];
+                    shadow_owner[packed] = size_t(slot);
                 }
             }
             if (shadow_count > 0) {
-                shadow_distance.resize(shadow_count);
-                shadow_normal.resize(shadow_count);
-                shadow_UUID.resize(shadow_count);
-                if (collision != nullptr) {
-                    collision->castRaysSoA(shadow_origins.data(), shadow_directions.data(), shadow_count, -1.f, shadow_distance.data(), shadow_normal.data(), shadow_UUID.data());
+                shadow_occluded.resize(shadow_count);
+                if (backend_built) {
+                    backend->traceOccluded(packed_shadow_origins.data(), packed_shadow_directions.data(), shadow_count, shadow_occluded.data());
                 } else {
-                    std::fill(shadow_UUID.begin(), shadow_UUID.end(), MISS_UUID);
+                    std::fill(shadow_occluded.begin(), shadow_occluded.end(), uint8_t(0));
                 }
                 // Mark each slot whose ray was blocked; casts_shadow_ray is reused for "lit"
-                for (size_t s = 0; s < shadow_count; s++) {
-                    if (shadow_UUID[s] != MISS_UUID) {
-                        casts_shadow_ray[shadow_owner[s]] = 0;
+#pragma omp parallel for
+                for (long long packed = 0; packed < static_cast<long long>(shadow_count); packed++) {
+                    if (shadow_occluded[packed] != 0) {
+                        casts_shadow_ray[shadow_owner[packed]] = 0;
                     }
                 }
                 // Both slots of a path add to its pixel, so they are added in one iteration, in a fixed order
@@ -1059,13 +1165,14 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             }
 
             // Keep the paths that continue, in order
-            size_t continuing = 0;
-            for (size_t i = 0; i < path_count; i++) {
+            const size_t continuing = numberSetFlags(continues, packed_position);
+#pragma omp parallel for
+            for (long long i = 0; i < static_cast<long long>(path_count); i++) {
                 if (continues[i]) {
-                    origins[continuing] = next_origins[i];
-                    directions[continuing] = next_directions[i];
-                    paths[continuing] = next_paths[i];
-                    continuing++;
+                    const uint32_t kept = packed_position[i];
+                    origins[kept] = next_origins[i];
+                    directions[kept] = next_directions[i];
+                    paths[kept] = next_paths[i];
                 }
             }
             paths.resize(continuing);

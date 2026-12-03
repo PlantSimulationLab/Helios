@@ -21,9 +21,9 @@
 
 #include "Context.h"
 #include "PathTracerFilm.h"
+#include "PathTracerRayBackend.h"
 #include "PathTracerMaterial.h"
 
-class CollisionDetection;
 
 namespace helios {
 
@@ -220,19 +220,30 @@ namespace helios {
     //! Lowest albedo per channel by which surface radiance is divided before denoising and multiplied afterward, so that black texels do not divide by zero
     constexpr float PATH_TRACER_ALBEDO_FLOOR = 0.01f;
 
-    //! Ray tracer of the Context primitives the Visualizer draws, using the BVH of the collision detection plug-in on the CPU
+    //! Ray tracer of the Context primitives the Visualizer draws
     /**
      * The tracer knows nothing about the Visualizer: it is given the primitives to trace with their appearance (\ref setScene())
-     * and a camera, so it can be used and tested without an OpenGL context. Texture transparency is that of the Context
-     * (a texel is opaque when its 8-bit alpha is at least 250), applied while tracing.
+     * and a camera, so it can be used and tested without an OpenGL context. It shades every hit itself and asks a ray-tracing backend
+     * (\ref PathTracerRayBackend) only where rays meet the scene; by default the backend is the BVH of the collision detection plug-in on
+     * the CPU, whose texture transparency is that of the Context (a texel is opaque when its 8-bit alpha is at least 250).
+     *
+     * A tracer kept from one render to the next keeps its acceleration structure and the textures it has read: \ref setScene() rebuilds
+     * the structure only when the primitives listed differ from the last call's or one of them changed in the Context since then.
      */
     class PathTracer {
     public:
-        //! Create a tracer for primitives of a Context
+        //! Create a tracer for primitives of a Context, tracing rays with the collision detection plug-in on the CPU
         /**
          * \param[in] context Context holding the geometry, which must outlive the tracer.
          */
         explicit PathTracer(Context *context);
+
+        //! Create a tracer for primitives of a Context, tracing rays with the given backend
+        /**
+         * \param[in] context Context holding the geometry, which must outlive the tracer.
+         * \param[in] backend Ray-tracing backend over the same Context, not null.
+         */
+        PathTracer(Context *context, std::unique_ptr<PathTracerRayBackend> backend);
 
         ~PathTracer();
 
@@ -241,7 +252,9 @@ namespace helios {
 
         //! Set the primitives to trace and how each appears
         /**
-         * Builds the acceleration structure and the shading data. Primitives not listed are invisible to the tracer.
+         * Builds the shading data, and has the backend build its acceleration structure unless the same primitives were listed in the last
+         * call and none of them has been changed, hidden, shown or deleted in the Context since (\ref Context::getModifiedUUIDs()). Primitives
+         * not listed are invisible to the tracer.
          * \param[in] primitives Each Context primitive to trace, listed once, with its appearance.
          * \note An error is raised if a UUID does not exist in the Context, is listed twice, is a voxel colored by a texture or with a
          * normal map (not supported), or is a triangle with a normal map but no texture (u,v) coordinates. A primitive's normal or bump map
@@ -325,7 +338,13 @@ namespace helios {
         [[nodiscard]] static vec3 surfaceShadingNormal(const ShadingRecord &record, const vec3 &point);
 
         Context *context;
-        std::unique_ptr<CollisionDetection> collision;
+        std::unique_ptr<PathTracerRayBackend> backend;
+        //! Whether the backend holds a structure built over the primitives of the last setScene()
+        bool backend_built = false;
+        //! The primitives the backend's structure was built over, sorted
+        std::vector<uint> built_UUIDs;
+        //! This tracer's mark for Context::getModifiedUUIDs(), set when the backend's structure was last checked or built
+        uint64_t context_modification_mark = 0;
         std::vector<ShadingRecord> records;
         //! Index into records of each UUID plus one, or 0 for a primitive not in the scene; indexed by UUID
         std::vector<uint> record_of_UUID;
@@ -352,6 +371,18 @@ namespace helios {
      * \param[in] dimension Which random number of the sample's path.
      */
     [[nodiscard]] float pathTracerRandom(uint seed, uint pixel, uint sample, uint dimension);
+
+    //! Both random numbers of a pair of dimensions, first_dimension and first_dimension + 1, computed together
+    /**
+     * Gives exactly what two calls of \ref pathTracerRandom() give, for about half the work, since the two dimensions of a pair share their
+     * scrambling key and shuffled sample index.
+     * \param[in] seed Seed of the render.
+     * \param[in] pixel Index of the pixel (row * width + column).
+     * \param[in] sample Index of the sample within the pixel.
+     * \param[in] first_dimension First dimension of the pair; must be even.
+     * \return The two numbers, the first dimension's in x.
+     */
+    [[nodiscard]] vec2 pathTracerRandomPair(uint seed, uint pixel, uint sample, uint first_dimension);
 
 } // namespace helios
 

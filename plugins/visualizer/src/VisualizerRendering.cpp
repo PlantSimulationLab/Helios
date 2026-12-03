@@ -26,6 +26,7 @@
 #include "annotation_io.h"
 #include "PathTracer.h"
 #include "NishitaSky.h"
+#include "PathTracerCache.h"
 #include "PathTracerDenoiser.h"
 
 #include <algorithm>
@@ -2378,6 +2379,7 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
 
     primitives.clear();
     skipped_geometry_count = 0;
+    std::unordered_map<uint, PathTracerMaterial> material_of_ID;
     for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
         if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID) || geometry_handler.isSkyGeometry(geometry_ID)) {
             continue;
@@ -2399,7 +2401,13 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
         // Texture flag 1: the texture gives the color; 2: the color is used and the texture's alpha cuts out the shape; 0: plain color.
         // GeometryHandler::useTextureColor() sets flag 1 without checking for a texture, so a color texture is required as well.
         primitive.use_texture_color = geometry_handler.getTextureFlagData_ptr(index_map.geometry_type)->at(index_map.texture_flag_index) == 1 && !context->getPrimitiveColorTextureFile(primitive.UUID).empty();
-        primitive.material = pathTracerMaterialFromContext(context, primitive.UUID);
+        // Read once per material (its labels are looked up by name); PathTracer::setScene() checks each primitive against its material
+        const uint material_ID = context->getPrimitiveMaterialID(primitive.UUID);
+        auto material = material_of_ID.find(material_ID);
+        if (material == material_of_ID.end()) {
+            material = material_of_ID.emplace(material_ID, pathTracerMaterialFromContext(context, primitive.UUID)).first;
+        }
+        primitive.material = material->second;
         primitive.use_normal_map = normal_maps_enabled; // as the OpenGL view (enableNormalMaps(), disableNormalMaps())
         primitives.push_back(primitive);
     }
@@ -2563,10 +2571,21 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
         camera.focus_distance = (camera.lookat - camera.position).magnitude();
     }
 
+    if (path_tracer_cache == nullptr) {
+        path_tracer_cache = std::make_unique<PathTracerCache>();
+    }
     PathTracerLighting lighting;
     lighting.sun_direction = light_direction;
     if (path_trace_sky_is_nishita) {
-        const NishitaSky sky = computeNishitaSky(nishitaParameters(path_trace_nishita_sky, light_direction));
+        // The sky is computed again only when its settings or the light direction changed
+        const NishitaSkyParameters sky_parameters = nishitaParameters(path_trace_nishita_sky, light_direction);
+        if (!path_tracer_cache->sky_valid || !sameNishitaSkyParameters(sky_parameters, path_tracer_cache->sky_parameters)) {
+            path_tracer_cache->sky_valid = false;
+            path_tracer_cache->sky = computeNishitaSky(sky_parameters);
+            path_tracer_cache->sky_parameters = sky_parameters;
+            path_tracer_cache->sky_valid = true;
+        }
+        const NishitaSky &sky = path_tracer_cache->sky;
         lighting.sky_map = sky.map;
         lighting.sun_enabled = sky.sun_irradiance.x > 0.f || sky.sun_irradiance.y > 0.f || sky.sun_irradiance.z > 0.f;
         lighting.sun_irradiance = sky.sun_irradiance;
@@ -2591,7 +2610,12 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     }
     Timer timer;
     timer.tic();
-    PathTracer tracer(context);
+    // The tracer is kept between renders, so that it rebuilds its acceleration structure only when the scene's geometry changed
+    if (path_tracer_cache->tracer == nullptr || path_tracer_cache->tracer_context != context) {
+        path_tracer_cache->tracer = std::make_unique<PathTracer>(context);
+        path_tracer_cache->tracer_context = context;
+    }
+    PathTracer &tracer = *path_tracer_cache->tracer;
     tracer.setScene(primitives);
     std::vector<vec3> radiance;
     if (settings.denoise) {

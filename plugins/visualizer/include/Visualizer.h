@@ -44,6 +44,7 @@ namespace helios {
     // Path-traced rendering (src/PathTracer.h, internal to the plug-in)
     struct PathTracerCamera;
     struct PathTracerPrimitive;
+    struct PathTracerCache;
 } // namespace helios
 
 
@@ -2742,6 +2743,8 @@ private:
     bool path_trace_sky_is_nishita = false;
     //! Settings of the physical sky of path-traced renders
     PathTraceNishitaSky path_trace_nishita_sky;
+    //! Tracer and physical sky kept from one path-traced render to the next (src/PathTracerCache.h); null before the first
+    std::unique_ptr<helios::PathTracerCache> path_tracer_cache;
 
     //! Vector containing UUIDs of the coordinate axes
     std::vector<size_t> coordinate_axes_IDs;

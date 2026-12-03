@@ -10801,3 +10801,191 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced denoises by default and keeps the
     DOCTEST_CHECK(spread(clean, width) < 0.5 * spread(raw, width));
     DOCTEST_CHECK(clean_mean == doctest::Approx(raw_mean).epsilon(0.01));
 }
+
+DOCTEST_TEST_CASE("PathTracer collision detection backend answers occlusion as its nearest hit does" * doctest::test_suite("no_opengl")) {
+    // A cut-out patch (left half transparent) over a backdrop, and rays in every direction from points around them: a ray is occluded
+    // exactly when its nearest hit is a primitive, and rays through the transparent half pass to the backdrop
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("backend");
+    const RGBAcolor transparent = make_RGBAcolor(0, 0, 0, 0);
+    const RGBAcolor opaque = make_RGBAcolor(0, 1, 0, 1);
+    const std::string texture = PathTracerTests::writeQuadrantTexture(directory, "left_transparent.png", {transparent, opaque, transparent, opaque});
+    Context context;
+    const uint cutout = context.addPatch(make_vec3(0, 0, 1), make_vec2(2, 2), make_SphericalCoord(0, 0), texture.c_str());
+    const uint backdrop = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
+    std::unique_ptr<PathTracerRayBackend> backend = createCollisionDetectionRayBackend(&context);
+    std::vector<vec3> origins, directions;
+    for (uint i = 0; i < 2000; i++) {
+        origins.push_back(make_vec3(-2.f + 4.f * pathTracerRandom(1, i, 0, 0), -2.f + 4.f * pathTracerRandom(1, i, 0, 1), 0.5f + 2.f * pathTracerRandom(1, i, 0, 2)));
+        const float z = 1.f - 2.f * pathTracerRandom(1, i, 0, 3);
+        const float phi = 2.f * PI_F * pathTracerRandom(1, i, 0, 4);
+        const float radius = std::sqrt(std::max(0.f, 1.f - z * z));
+        directions.push_back(3.f * make_vec3(radius * std::cos(phi), radius * std::sin(phi), z)); // not of unit length
+    }
+    // Before build() there is nothing to trace
+    std::vector<float> distance(origins.size());
+    std::vector<vec3> normal(origins.size());
+    std::vector<uint> UUID(origins.size());
+    std::vector<uint8_t> occluded(origins.size());
+    DOCTEST_CHECK_THROWS_WITH_AS(backend->traceNearest(origins.data(), directions.data(), origins.size(), distance.data(), normal.data(), UUID.data()), doctest::Contains("build()"), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(backend->build({}), doctest::Contains("no primitives"), std::runtime_error);
+    backend->build({cutout, backdrop});
+    backend->traceNearest(origins.data(), directions.data(), origins.size(), distance.data(), normal.data(), UUID.data());
+    backend->traceOccluded(origins.data(), directions.data(), origins.size(), occluded.data());
+    size_t hits = 0, mismatches = 0;
+    for (size_t i = 0; i < origins.size(); i++) {
+        hits += (UUID[i] != PATH_TRACER_NO_HIT) ? 1 : 0;
+        mismatches += ((UUID[i] != PATH_TRACER_NO_HIT) != (occluded[i] != 0)) ? 1 : 0;
+    }
+    DOCTEST_CHECK(hits > 300);
+    DOCTEST_CHECK(hits < origins.size() - 300);
+    DOCTEST_CHECK(mismatches == 0);
+    // Straight down through the transparent half the backdrop is hit, at its distance along the unit direction
+    const vec3 down_origins[2] = {make_vec3(-0.5f, 0, 2), make_vec3(0.5f, 0, 2)};
+    const vec3 down_directions[2] = {make_vec3(0, 0, -5), make_vec3(0, 0, -5)};
+    float down_distance[2];
+    vec3 down_normal[2];
+    uint down_UUID[2];
+    backend->traceNearest(down_origins, down_directions, 2, down_distance, down_normal, down_UUID);
+    DOCTEST_CHECK(down_UUID[0] == backdrop);
+    DOCTEST_CHECK(down_distance[0] == doctest::Approx(2.f));
+    DOCTEST_CHECK(down_UUID[1] == cutout);
+    DOCTEST_CHECK(down_distance[1] == doctest::Approx(1.f));
+}
+
+namespace PathTracerTests {
+
+    //! Backend that counts the structures built and passes every query on to the collision detection backend
+    class CountingBackend final : public PathTracerRayBackend {
+    public:
+        CountingBackend(Context *context, int &build_count) : inner(createCollisionDetectionRayBackend(context)), builds(build_count) {
+        }
+        void build(const std::vector<uint> &UUIDs) override {
+            builds++;
+            inner->build(UUIDs);
+        }
+        void traceNearest(const vec3 *origins, const vec3 *directions, size_t count, float *distance, vec3 *normal, uint *UUID) override {
+            inner->traceNearest(origins, directions, count, distance, normal, UUID);
+        }
+        void traceOccluded(const vec3 *origins, const vec3 *directions, size_t count, uint8_t *occluded) override {
+            inner->traceOccluded(origins, directions, count, occluded);
+        }
+
+    private:
+        std::unique_ptr<PathTracerRayBackend> inner;
+        int &builds;
+    };
+
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer keeps its acceleration structure while the scene's geometry is unchanged" * doctest::test_suite("no_opengl")) {
+    // Ground and a raised blocker under sky and sun: setScene() rebuilds the structure only when the primitives listed differ or one of them
+    // moved, and a kept structure renders exactly what a new tracer renders
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const uint blocker = context.addPatch(make_vec3(0.5f, 0, 1.f), make_vec2(1.5f, 1.5f));
+    const uint other = context.addPatch(make_vec3(-2.f, 1.f, 0.5f), make_vec2(0.5f, 0.5f));
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(1, 1, 1);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0.5f, 0, 1);
+    lighting.sun_irradiance = make_vec3(3, 3, 3);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 4;
+    const PathTracerCamera camera = PathTracerTests::overheadCamera();
+    auto scene = [&](float blocker_grey) { return std::vector<PathTracerPrimitive>{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(blocker_grey), false}}; };
+    auto freshRender = [&](const std::vector<PathTracerPrimitive> &primitives) {
+        PathTracer fresh(&context);
+        fresh.setScene(primitives);
+        std::vector<vec3> image;
+        fresh.renderRadiance(camera, lighting, settings, image);
+        return image;
+    };
+
+    int builds = 0;
+    PathTracer tracer(&context, std::make_unique<PathTracerTests::CountingBackend>(&context, builds));
+    std::vector<vec3> image;
+    tracer.setScene(scene(0.8f));
+    DOCTEST_CHECK(builds == 1);
+    tracer.setScene(scene(0.8f));
+    DOCTEST_CHECK(builds == 1);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    const std::vector<vec3> first = image;
+    DOCTEST_CHECK(first == freshRender(scene(0.8f)));
+
+    // A new color changes only the shading records: no rebuild, and the image changes
+    tracer.setScene(scene(0.2f));
+    DOCTEST_CHECK(builds == 1);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image != first);
+    DOCTEST_CHECK(image == freshRender(scene(0.2f)));
+
+    // Moving a scene primitive rebuilds, and the image is a new tracer's; moving a primitive outside the scene does not
+    context.translatePrimitive(other, make_vec3(0.1f, 0, 0));
+    tracer.setScene(scene(0.2f));
+    DOCTEST_CHECK(builds == 1);
+    context.translatePrimitive(blocker, make_vec3(-1.f, 0, 0));
+    tracer.setScene(scene(0.2f));
+    DOCTEST_CHECK(builds == 2);
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image == freshRender(scene(0.2f)));
+
+    // Another list of primitives rebuilds
+    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+    DOCTEST_CHECK(builds == 3);
+    tracer.setScene({});
+    tracer.renderRadiance(camera, lighting, settings, image);
+    DOCTEST_CHECK(image[24 * 64 + 32] == lighting.sky_radiance); // nothing in the scene: the camera sees the sky
+    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+    DOCTEST_CHECK(builds == 4);
+
+    DOCTEST_CHECK_THROWS_WITH_AS(PathTracer(&context, nullptr), doctest::Contains("backend is null"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("Visualizer renderPathTraced keeps the scene and sky between renders and follows changes to them") {
+    // A Visualizer that renders, then sees its Context and light direction change, renders what a new Visualizer renders
+    Context context;
+    context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const uint blocker = context.addPatch(make_vec3(0.5f, 0, 1.f), make_vec2(1.5f, 1.5f));
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("render_cache");
+    Visualizer::PathTraceSettings settings;
+    settings.samples_per_pixel = 4;
+    settings.max_bounces = 2;
+    auto renderExr = [&](Visualizer &visualizer, const std::string &name) {
+        const std::string file = (directory / name).string();
+        visualizer.renderPathTraced(file, settings);
+        uint width = 0, height = 0;
+        std::vector<std::vector<float>> channels;
+        std::vector<std::string> names;
+        readEXR(file, width, height, channels, names);
+        return channels;
+    };
+    auto setUp = [&](Visualizer &visualizer, const vec3 &light) {
+        visualizer.disableMessages();
+        visualizer.buildContextGeometry(&context);
+        visualizer.setCameraPosition(make_vec3(0, -0.01f, 8.f), make_vec3(0, 0, 0));
+        visualizer.setLightDirection(light);
+        visualizer.setPathTraceSkyNishita();
+    };
+    Visualizer kept(96, 64, 0, false, true);
+    setUp(kept, make_vec3(0.3f, 0, 1));
+    const auto first = renderExr(kept, "first.exr");
+    DOCTEST_CHECK(renderExr(kept, "again.exr") == first);
+
+    context.translatePrimitive(blocker, make_vec3(-1.f, 0.5f, 0));
+    kept.setLightDirection(make_vec3(-0.4f, 0.2f, 1));
+    const auto changed = renderExr(kept, "changed.exr");
+    DOCTEST_CHECK(changed != first);
+    Visualizer fresh(96, 64, 0, false, true);
+    setUp(fresh, make_vec3(-0.4f, 0.2f, 1));
+    DOCTEST_CHECK(renderExr(fresh, "fresh.exr") == changed);
+}
+
+DOCTEST_TEST_CASE("PathTracer random pairs are the two single random numbers of the pair" * doctest::test_suite("no_opengl")) {
+    for (uint i = 0; i < 1000; i++) {
+        const uint seed = i % 3, pixel = 17 * i, sample = i / 7, first = 2 * (i % 11);
+        const vec2 pair = pathTracerRandomPair(seed, pixel, sample, first);
+        DOCTEST_REQUIRE(pair.x == pathTracerRandom(seed, pixel, sample, first));
+        DOCTEST_REQUIRE(pair.y == pathTracerRandom(seed, pixel, sample, first + 1));
+    }
+    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(pathTracerRandomPair(0, 0, 0, 3)), doctest::Contains("even"), std::runtime_error);
+}

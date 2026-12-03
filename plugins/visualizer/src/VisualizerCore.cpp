@@ -27,6 +27,7 @@ extern "C" {
 }
 
 #include "Visualizer.h"
+#include "PathTracerCache.h"
 #include "VisualizerMacOS.h"
 
 #include "json.hpp"
