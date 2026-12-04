@@ -4,7 +4,8 @@
 #   blender -b --factory-startup --python blender_render.py -- <scene_dir> <output_dir> [options]
 #
 # Options:
-#   --device CPU|METAL      Cycles device (default CPU). METAL uses every Metal GPU and no CPU.
+#   --device CPU|METAL|OPTIX|CUDA
+#                           Cycles device (default CPU). A GPU backend uses every GPU Blender lists for it and no CPU.
 #   --samples N             Samples per pixel (default 128). Adaptive sampling is off, so every pixel gets N samples.
 #   --denoise               Enable the OpenImageDenoise denoiser (off by default, so timings measure sampling).
 #   --resolution-percent P  Render at P percent of the exported resolution (default 100).
@@ -65,6 +66,7 @@ BOUNCES = {
 
 ALPHA_OPAQUE_THRESHOLD = 249.5 / 255.0  # 8-bit alpha >= 250 is opaque, as in helios::readPNGAlpha()
 SUN_ANGULAR_DIAMETER_DEGREES = 0.545
+GPU_BACKENDS = ("METAL", "OPTIX", "CUDA")  # Cycles compute device types that --device accepts besides CPU
 
 
 def parse_arguments():
@@ -73,7 +75,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser(prog="blender_render.py")
     parser.add_argument("scene_dir")
     parser.add_argument("output_dir")
-    parser.add_argument("--device", choices=["CPU", "METAL"], default="CPU")
+    parser.add_argument("--device", choices=["CPU"] + list(GPU_BACKENDS), default="CPU")
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--denoise", action="store_true")
     parser.add_argument("--resolution-percent", type=int, default=100)
@@ -289,16 +291,16 @@ def setup_world(scene, scene_description, strength):
 def setup_cycles(scene, arguments):
     scene.render.engine = "CYCLES"
     cycles = scene.cycles
-    if arguments.device == "METAL":
+    if arguments.device in GPU_BACKENDS:
         preferences = bpy.context.preferences.addons["cycles"].preferences
-        preferences.compute_device_type = "METAL"
+        preferences.compute_device_type = arguments.device
         preferences.get_devices()
         gpu_count = 0
         for device in preferences.devices:
-            device.use = device.type == "METAL"
+            device.use = device.type == arguments.device
             gpu_count += int(device.use)
         if gpu_count == 0:
-            raise SystemExit("ERROR (blender_render.py): --device METAL requested but Blender found no Metal device.")
+            raise SystemExit(f"ERROR (blender_render.py): --device {arguments.device} requested but Blender found no {arguments.device} device.")
         cycles.device = "GPU"
     else:
         cycles.device = "CPU"
@@ -440,11 +442,11 @@ def main():
         "exposure": arguments.exposure,
     }
 
-    if arguments.device == "METAL":
-        # The first Metal render compiles kernels (minutes, cached afterwards); keep that out of the measurements.
+    if arguments.device in GPU_BACKENDS:
+        # The first GPU render compiles or loads kernels (minutes for Metal, cached afterwards); keep that out of the measurements.
         saved_percent = scene.render.resolution_percentage
         scene.render.resolution_percentage = 5
-        timing["metal_warmup_seconds"] = timed_render(scene, 1)
+        timing["gpu_warmup_seconds"] = timed_render(scene, 1)
         scene.render.resolution_percentage = saved_percent
 
     if not arguments.skip_overhead_run:

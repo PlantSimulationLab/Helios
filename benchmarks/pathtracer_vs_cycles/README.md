@@ -9,7 +9,7 @@ things with identical scenes, camera and sun:
    shadow rays, with no Russian roulette. GPU acceleration is disabled, so this is
    the CPU tracing cost alone, with no shading.
 2. **Cycles reference** (`main.cpp --export` + `blender_render.py`): writes the scene as OBJ/MTL with its textures
-   plus `scene.json` (camera, resolution, sun), and renders it with Blender Cycles on the CPU or the Metal GPU.
+   plus `scene.json` (camera, resolution, sun), and renders it with Blender Cycles on the CPU or a GPU (`blender_render.py --device METAL|OPTIX|CUDA`).
 
 ## Scenes
 
