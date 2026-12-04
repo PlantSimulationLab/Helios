@@ -1054,6 +1054,47 @@ public:
     void getBVHStatistics(size_t &node_count, size_t &leaf_count, size_t &max_depth) const;
 
     /**
+     * \brief Test if a ray intersects an oriented rectangular prism (OBB).
+     *
+     * The prism is described in a local frame whose third axis is locked to world `+z`;
+     * the only orientation degree of freedom is a horizontal rotation `rotation_phi` about
+     * `+z` from world `+x` to the prism's local `+x` axis. This matches the
+     * `CrownEnvelope` representation produced by the simplecanopy plug-in.
+     *
+     * \param[in] origin Ray origin (world coordinates).
+     * \param[in] direction Ray direction (need not be unit; t-values are in `direction`-length units).
+     * \param[in] center World-space center of the prism.
+     * \param[in] half_extents Half-sizes (a_x, a_y, a_z) along the prism's local axes.
+     * \param[in] rotation_phi Rotation about world `+z`, in radians.
+     * \param[out] t_min Entry parameter along the ray (in `direction` units).
+     * \param[out] t_max Exit parameter along the ray.
+     * \return True if the ray intersects the prism.
+     */
+    [[nodiscard]] bool rayPrismIntersect(const helios::vec3 &origin, const helios::vec3 &direction,
+                                         const helios::vec3 &center, const helios::vec3 &half_extents,
+                                         float rotation_phi, float &t_min, float &t_max) const;
+
+    /**
+     * \brief Test if a ray intersects an oriented ellipsoid.
+     *
+     * Same local-frame convention as \ref rayPrismIntersect(), with the third axis world `+z`;
+     * a single horizontal rotation `rotation_phi` about `+z` aligns the local frame with world.
+     * In the local frame the surface is `(x/r_x)^2 + (y/r_y)^2 + (z/r_z)^2 = 1`.
+     *
+     * \param[in] origin Ray origin (world coordinates).
+     * \param[in] direction Ray direction (need not be unit).
+     * \param[in] center World-space center of the ellipsoid.
+     * \param[in] radii Semi-axes (r_x, r_y, r_z) along the local axes.
+     * \param[in] rotation_phi Rotation about world `+z`, in radians.
+     * \param[out] t_min Entry parameter along the ray.
+     * \param[out] t_max Exit parameter along the ray.
+     * \return True if the ray intersects the ellipsoid.
+     */
+    [[nodiscard]] bool rayEllipsoidIntersect(const helios::vec3 &origin, const helios::vec3 &direction,
+                                             const helios::vec3 &center, const helios::vec3 &radii,
+                                             float rotation_phi, float &t_min, float &t_max) const;
+
+    /**
      * \brief Self-test routine to verify plugin functionality
      * \return 0 if all tests pass, non-zero otherwise
      */

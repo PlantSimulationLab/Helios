@@ -1961,3 +1961,220 @@ TEST_CASE("OBJ materials carry normal and bump maps") {
 
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("OBJ loadOBJ records 'o' and 'g' names as object_label per face") {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "helios_test_obj_groups";
+    std::filesystem::create_directories(dir);
+
+    // All vertices are written first and shared between groups, the layout most 'g'-writing exporters produce.
+    auto writeModel = [&](const std::string &name, const std::string &faces) {
+        std::ofstream obj((dir / (name + ".obj")).string());
+        obj << "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n" << faces;
+        return (dir / (name + ".obj")).string();
+    };
+    auto label = [](Context &ctx, uint UUID) {
+        std::string value;
+        if (ctx.doesPrimitiveDataExist(UUID, "object_label")) {
+            ctx.getPrimitiveData(UUID, "object_label", value);
+        }
+        return value;
+    };
+
+    SUBCASE("g names label faces when there is no o") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("g_only", "g left\nf 1 2 3\ng right\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "left");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "right");
+    }
+
+    SUBCASE("o names written after shared vertices label faces") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("o_after_v", "o A\nf 1 2 3\no B\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "A");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "B");
+    }
+
+    SUBCASE("o takes precedence over g") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("o_and_g", "o tree\ng bark\nf 1 2 3\ng leaf\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(label(ctx, UUIDs.at(0)) == "tree");
+        DOCTEST_CHECK(label(ctx, UUIDs.at(1)) == "tree");
+    }
+
+    SUBCASE("no o or g leaves object_label unset") {
+        Context ctx;
+        std::vector<uint> UUIDs = ctx.loadOBJ(writeModel("ungrouped", "f 1 2 3\nf 1 3 4\n").c_str(), true);
+        DOCTEST_REQUIRE(UUIDs.size() == 2);
+        DOCTEST_CHECK(!ctx.doesPrimitiveDataExist(UUIDs.at(0), "object_label"));
+        DOCTEST_CHECK(!ctx.doesPrimitiveDataExist(UUIDs.at(1), "object_label"));
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("OBJ materials carry the specular surface layer of their Ks, Ns and illum lines") {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "helios_test_obj_specular";
+    std::filesystem::create_directories(dir);
+
+    auto writeModel = [&](const std::string &name, const std::string &material_lines) {
+        std::ofstream mtl((dir / (name + ".mtl")).string());
+        mtl << "newmtl surface\nKd 0.4 0.6 0.2\n" << material_lines;
+        mtl.close();
+        std::ofstream obj((dir / (name + ".obj")).string());
+        obj << "mtllib " << name << ".mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl surface\nf 1 2 3\n";
+        return (dir / (name + ".obj")).string();
+    };
+
+    // The specular material data of the one material the model is loaded with, negative where it has none
+    struct SpecularLayer {
+        float roughness = -1.f;
+        float refractive_index = -1.f;
+    };
+    auto loadSpecularLayer = [&](Context &ctx, const std::string &name, const std::string &material_lines) {
+        const std::vector<uint> UUIDs = ctx.loadOBJ(writeModel(name, material_lines).c_str(), true);
+        REQUIRE(UUIDs.size() == 1);
+        const std::string material = ctx.getPrimitiveMaterialLabel(UUIDs.front());
+        SpecularLayer layer;
+        if (ctx.doesMaterialDataExist(material, "specular_roughness")) {
+            ctx.getMaterialData(material, "specular_roughness", layer.roughness);
+        }
+        if (ctx.doesMaterialDataExist(material, "specular_n")) {
+            ctx.getMaterialData(material, "specular_n", layer.refractive_index);
+        }
+        return layer;
+    };
+
+    SUBCASE("Blender's default lines give a GGX roughness of 0.25 and a refractive index of 1.5") {
+        // Blender writes Ns = (1 - r)^2 * 1000 for its perceptual roughness r (GGX roughness r^2) and Ks = 0.5 for a reflectance of 0.04
+        Context ctx;
+        const SpecularLayer layer = loadSpecularLayer(ctx, "blender", "Ns 250.000000\nKs 0.500000 0.500000 0.500000\nNi 1.450000\nillum 2\n");
+        DOCTEST_CHECK(layer.roughness == doctest::Approx(0.25f).epsilon(1e-5));
+        DOCTEST_CHECK(layer.refractive_index == doctest::Approx(1.5f).epsilon(1e-5));
+    }
+
+    SUBCASE("a colored Ks is taken as its mean, and a single value as gray") {
+        Context ctx;
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "color", "Ks 0.2 0.5 0.8\n").refractive_index == doctest::Approx(1.5f).epsilon(1e-5));
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "gray", "Ks 0.5\n").refractive_index == doctest::Approx(1.5f).epsilon(1e-5));
+        // A level of 1 is a reflectance of 0.08
+        const float root = std::sqrt(0.08f);
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "full", "Ks\t1.0\t1.0\t1.0\n").refractive_index == doctest::Approx((1.f + root) / (1.f - root)).epsilon(1e-5));
+    }
+
+    SUBCASE("only the lines a material has are set") {
+        Context ctx;
+        const SpecularLayer exponent_only = loadSpecularLayer(ctx, "ns_only", "Ns 250\n");
+        DOCTEST_CHECK(exponent_only.roughness == doctest::Approx(0.25f).epsilon(1e-5));
+        DOCTEST_CHECK(exponent_only.refractive_index < 0.f);
+
+        const SpecularLayer level_only = loadSpecularLayer(ctx, "ks_only", "Ks 0.5 0.5 0.5\n");
+        DOCTEST_CHECK(level_only.roughness < 0.f);
+        DOCTEST_CHECK(level_only.refractive_index == doctest::Approx(1.5f).epsilon(1e-5));
+
+        const SpecularLayer none = loadSpecularLayer(ctx, "no_specular", "Ka 1 1 1\nNi 1.5\nd 1\n");
+        DOCTEST_CHECK(none.roughness < 0.f);
+        DOCTEST_CHECK(none.refractive_index < 0.f);
+    }
+
+    SUBCASE("a material without a highlight gets a refractive index of 1 and no roughness") {
+        // Illumination models 0 and 1 have no highlight whatever Ks says; Blender writes illum 1 with Ks 0
+        Context ctx;
+        for (const std::string &lines: {std::string("Ns 250\nKs 0.5 0.5 0.5\nillum 1\n"), std::string("Ns 250\nKs 0.5 0.5 0.5\nillum 0\n"), std::string("Ns 250\nKs 0 0 0\nillum 2\n")}) {
+            DOCTEST_INFO(lines);
+            const SpecularLayer layer = loadSpecularLayer(ctx, "no_highlight", lines);
+            DOCTEST_CHECK(layer.refractive_index == doctest::Approx(1.f));
+            DOCTEST_CHECK(layer.roughness < 0.f);
+        }
+    }
+
+    SUBCASE("values beyond what a surface layer accepts are brought to the nearest it accepts") {
+        Context ctx;
+        // Ns 1000 is a perfect mirror (roughness 0), below the smallest roughness of 0.05; Ns 0 is the roughest surface
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "mirror", "Ns 1000\n").roughness == doctest::Approx(0.05f));
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "beyond_mirror", "Ns 5000\n").roughness == doctest::Approx(0.05f));
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "roughest", "Ns 0\n").roughness == doctest::Approx(1.f));
+        // A reflectance above 0.25 needs a refractive index above 3
+        DOCTEST_CHECK(loadSpecularLayer(ctx, "strong", "Ks 10 10 10\n").refractive_index == doctest::Approx(3.f));
+    }
+
+    SUBCASE("malformed specular lines are refused") {
+        for (const std::string &line: {"Ks abc\n", "Ks 0.5 0.5\n", "Ks -0.5\n", "Ks\n", "Ns -1\n", "Ns high\n", "illum two\n"}) {
+            DOCTEST_INFO(line);
+            Context ctx;
+            DOCTEST_CHECK_THROWS(ctx.loadOBJ(writeModel("malformed", line).c_str(), true));
+        }
+    }
+
+    SUBCASE("writeOBJ writes the layer as Ks and Ns lines that read back as the same layer") {
+        Context ctx;
+        const uint glossy_UUID = ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(1, 1, 0));
+        const uint plain_UUID = ctx.addTriangle(make_vec3(3, 0, 0), make_vec3(4, 0, 0), make_vec3(4, 1, 0));
+        const uint matte_UUID = ctx.addTriangle(make_vec3(6, 0, 0), make_vec3(7, 0, 0), make_vec3(7, 1, 0));
+        ctx.addMaterial("glossy");
+        ctx.addMaterial("matte");
+        ctx.assignMaterialToPrimitive(glossy_UUID, "glossy");
+        ctx.assignMaterialToPrimitive(matte_UUID, "matte");
+        // Color lives on the material, so it is set after the material is assigned; the three colors keep the written materials apart
+        ctx.setPrimitiveColor(glossy_UUID, make_RGBcolor(1, 0, 0));
+        ctx.setPrimitiveColor(plain_UUID, make_RGBcolor(0, 1, 0));
+        ctx.setPrimitiveColor(matte_UUID, make_RGBcolor(0, 0, 1));
+        // A refractive index above about 1.8 is written as a Ks above 1, which must not be clamped
+        ctx.setMaterialData("glossy", "specular_roughness", 0.1f);
+        ctx.setMaterialData("glossy", "specular_n", 2.2f);
+        ctx.setMaterialData("matte", "specular_n", 1.f);
+
+        const std::string base = (dir / "written").string();
+        ctx.writeOBJ(base, {glossy_UUID, plain_UUID, matte_UUID}, false, true);
+
+        // The plain material has no layer, so it gets no Ks or Ns line and a reader gives it its own default
+        std::ifstream mtl(base + ".mtl");
+        std::string line;
+        int Ks_lines = 0, Ns_lines = 0;
+        while (std::getline(mtl, line)) {
+            Ks_lines += line.rfind("Ks ", 0) == 0;
+            Ns_lines += line.rfind("Ns ", 0) == 0;
+        }
+        mtl.close();
+        DOCTEST_CHECK(Ks_lines == 2);
+        DOCTEST_CHECK(Ns_lines == 1);
+
+        Context reloaded;
+        const std::vector<uint> UUIDs = reloaded.loadOBJ((base + ".obj").c_str(), true);
+        REQUIRE(UUIDs.size() == 3);
+        int glossy_found = 0, plain_found = 0, matte_found = 0;
+        for (uint UUID: UUIDs) {
+            const std::string material = reloaded.getPrimitiveMaterialLabel(UUID);
+            const RGBcolor color = reloaded.getPrimitiveColor(UUID);
+            const bool has_roughness = reloaded.doesMaterialDataExist(material, "specular_roughness");
+            const bool has_index = reloaded.doesMaterialDataExist(material, "specular_n");
+            float roughness = -1.f, refractive_index = -1.f;
+            if (has_roughness) {
+                reloaded.getMaterialData(material, "specular_roughness", roughness);
+            }
+            if (has_index) {
+                reloaded.getMaterialData(material, "specular_n", refractive_index);
+            }
+            if (color.r > 0.5f) {
+                glossy_found++;
+                DOCTEST_CHECK(roughness == doctest::Approx(0.1f).epsilon(1e-4));
+                DOCTEST_CHECK(refractive_index == doctest::Approx(2.2f).epsilon(1e-4));
+            } else if (color.g > 0.5f) {
+                plain_found++;
+                DOCTEST_CHECK(!has_roughness);
+                DOCTEST_CHECK(!has_index);
+            } else {
+                matte_found++;
+                DOCTEST_CHECK(!has_roughness);
+                DOCTEST_CHECK(refractive_index == doctest::Approx(1.f));
+            }
+        }
+        DOCTEST_CHECK(glossy_found == 1);
+        DOCTEST_CHECK(plain_found == 1);
+        DOCTEST_CHECK(matte_found == 1);
+    }
+
+    std::filesystem::remove_all(dir);
+}

@@ -23,6 +23,7 @@
 #include "CDT.h"
 
 #include <algorithm>
+#include <new>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -53,21 +54,28 @@ struct Dupex {
 };
 
 inline bool operator<(const Dupex &a, const Dupex &b) {
-    // Epsilon-based comparison for cross-platform-consistent sort order.
-    const float epsilon = 1e-9f;
-    if (std::abs(a.r - b.r) < epsilon)
+    // By r, then c, then position in the input. The comparison is exact: duplicates are points whose coordinates are
+    // equal, and an order that also treated nearly equal r as equal was not a consistent one (a < b and b < c did not
+    // give a < c), so a sort by it could leave equal points apart. Ordering equal points by their position in the
+    // input makes the copy that is kept independent of the sort.
+    if (a.r != b.r)
+        return a.r < b.r;
+    if (a.c != b.c)
         return a.c < b.c;
-    return a.r < b.r;
+    return a.id < b.id;
 }
 
-/// Remove duplicate points (identical r and c) from \p pts in place.
+/// Remove duplicate points (identical r and c) from \p pts in place, keeping the order of the rest.
+/// Of the points that share coordinates, the one that comes first in \p pts is kept. The points that remain keep
+/// their \c id, which is how a caller finds what each one was after the removal has shifted their positions.
 /// \param[in,out] pts  Points; duplicates are erased.
-/// \param[out]    outx Indices (into the original \p pts) that were removed.
+/// \param[out]    outx Positions in the original \p pts that were removed, in ascending order.
 /// \return Number of removed points.
 inline int de_duplicate(std::vector<Shx> &pts, std::vector<int> &outx) {
 
     int nump = (int) pts.size();
     std::vector<Dupex> dpx;
+    dpx.reserve(pts.size());
     Dupex d;
     for (int k = 0; k < nump; k++) {
         d.r = pts[k].r;
@@ -89,10 +97,18 @@ inline int de_duplicate(std::vector<Shx> &pts, std::vector<int> &outx) {
 
     std::sort(outx.begin(), outx.end());
 
+    // One pass over the points, closing the gaps the removed ones leave. Erasing them one at a time moved the whole
+    // tail of the array for each duplicate, which took time quadratic in their number.
     int nx = (int) outx.size();
-    for (int k = nx - 1; k >= 0; k--) {
-        pts.erase(pts.begin() + outx[k]);
+    size_t next_removed = 0, kept = 0;
+    for (int k = 0; k < nump; k++) {
+        if (next_removed < outx.size() && outx[next_removed] == k) {
+            next_removed++;
+            continue;
+        }
+        pts[kept++] = pts[k];
     }
+    pts.resize(kept);
 
     return (nx);
 }
@@ -107,15 +123,20 @@ inline int de_duplicate(std::vector<Shx> &pts, std::vector<int> &outx) {
  * This function does NOT de-duplicate internally -- de-duplication is performed
  * by the caller (de_duplicate()) prior to this call, preserving the
  * pts[i] <-> caller-index correspondence. CDT throws on duplicate/degenerate
- * input; such throws are caught here and reported as failure (return 0) so the
- * caller can skip the offending scan.
+ * input, and on running out of memory; such exceptions are passed on to the
+ * caller, so that a scan that could not be tessellated is reported as an error
+ * rather than left out of the triangulation. Coordinates must be finite.
  *
- * \param[in]  pts    Points to triangulate. Shx.r is used as the x-coordinate
- *                    (zenith) and Shx.c as the y-coordinate (azimuth).
- * \param[out] triads Resulting triangles (a/b/c vertex indices into \p pts).
- * \return 1 on success, 0 on failure.
+ * \param[in,out] pts Points to triangulate. Shx.r is used as the x-coordinate
+ *                    (zenith) and Shx.c as the y-coordinate (azimuth). The points
+ *                    are consumed: the vector is emptied and its storage released
+ *                    once the coordinates have been copied, so that it is not
+ *                    held alongside the tessellation.
+ * \param[out] triads Resulting triangles (a/b/c vertex indices into \p pts as it
+ *                    was passed in).
+ * \return 1 on success, 0 if there are fewer than three points (nothing to triangulate).
  */
-inline int triangulate_CDT(const std::vector<Shx> &pts, std::vector<Triad> &triads) {
+inline int triangulate_CDT(std::vector<Shx> &pts, std::vector<Triad> &triads) {
 
     triads.clear();
 
@@ -124,42 +145,35 @@ inline int triangulate_CDT(const std::vector<Shx> &pts, std::vector<Triad> &tria
         return 0;
     }
 
-    try {
-        CDT::Triangulation<float> cdt;
+    CDT::Triangulation<float> cdt;
 
-        std::vector<CDT::V2d<float>> verts;
-        verts.reserve(pts.size());
-        for (const Shx &p: pts) {
-            // s_hull uses (r=zenith, c=azimuth) as the 2D coordinates.
-            verts.push_back(CDT::V2d<float>(p.r, p.c));
-        }
+    std::vector<CDT::V2d<float>> verts;
+    verts.reserve(pts.size());
+    for (const Shx &p: pts) {
+        // s_hull uses (r=zenith, c=azimuth) as the 2D coordinates.
+        verts.push_back(CDT::V2d<float>(p.r, p.c));
+    }
+    std::vector<Shx>().swap(pts);
 
-        cdt.insertVertices(verts);
+    cdt.insertVertices(verts);
 
-        // insertVertices copies the coordinates into CDT's own internal vertex
-        // buffer, so this local copy is dead from here on. Release it before the
-        // (potentially large) triangle extraction below to lower peak memory.
-        std::vector<CDT::V2d<float>>().swap(verts);
+    // insertVertices copies the coordinates into CDT's own internal vertex
+    // buffer, so this local copy is dead from here on. Release it before the
+    // (potentially large) triangle extraction below to lower peak memory.
+    std::vector<CDT::V2d<float>>().swap(verts);
 
-        cdt.eraseSuperTriangle();
+    cdt.eraseSuperTriangle();
 
-        // After eraseSuperTriangle(), CDT subtracts the super-triangle vertex
-        // offset, so triangle vertex indices reference the original input
-        // order (index i == pts[i]).
-        triads.reserve(cdt.triangles.size());
-        for (const CDT::Triangle &t: cdt.triangles) {
-            Triad tri;
-            tri.a = static_cast<int>(t.vertices[0]);
-            tri.b = static_cast<int>(t.vertices[1]);
-            tri.c = static_cast<int>(t.vertices[2]);
-            triads.push_back(tri);
-        }
-
-    } catch (...) {
-        // CDT throws on duplicate/degenerate input. Report failure (fail-fast)
-        // and let the caller's retry/recovery logic handle it.
-        triads.clear();
-        return 0;
+    // After eraseSuperTriangle(), CDT subtracts the super-triangle vertex
+    // offset, so triangle vertex indices reference the original input
+    // order (index i == pts[i]).
+    triads.reserve(cdt.triangles.size());
+    for (const CDT::Triangle &t: cdt.triangles) {
+        Triad tri;
+        tri.a = static_cast<int>(t.vertices[0]);
+        tri.b = static_cast<int>(t.vertices[1]);
+        tri.c = static_cast<int>(t.vertices[2]);
+        triads.push_back(tri);
     }
 
     return 1;

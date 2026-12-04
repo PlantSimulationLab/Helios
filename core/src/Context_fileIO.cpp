@@ -4885,10 +4885,12 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
     std::string line, prop;
 
     std::vector<vec3> vertices;
-    std::vector<std::string> objects;
     std::vector<vec2> texture_uv;
     std::vector<vec3> vertex_normals;
     std::map<std::string, std::vector<std::vector<int>>> face_inds, texture_inds, normal_inds;
+    // The object/group label of each face, parallel to face_inds. Recorded per face (not per vertex) because OBJ grouping applies to elements: exporters commonly write every vertex
+    // first and the 'g'/'o' statements only ahead of the faces, and vertices may be shared between groups.
+    std::map<std::string, std::vector<std::string>> face_objects;
 
     std::map<std::string, OBJmaterial> materials;
 
@@ -4914,6 +4916,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
 
     std::string current_material = "none";
     std::string current_object = "none";
+    std::string current_group = "none";
 
     size_t lineno = 0;
     while (inputOBJ.good()) {
@@ -4935,6 +4938,18 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
         } else if (line == "o") {
             getline(inputOBJ, line);
             current_object = trim_whitespace(line);
+            if (current_object.empty()) {
+                current_object = "none";
+            }
+
+            // ------- GROUP ------- //
+            // Many exporters write 'g' rather than 'o'. A group name is used as the face's object label only when no 'o' name is in effect, so a file that has both keeps its 'o' names.
+        } else if (line == "g") {
+            getline(inputOBJ, line);
+            current_group = trim_whitespace(line);
+            if (current_group.empty()) {
+                current_group = "none";
+            }
 
             // ------- VERTICES --------- //
         } else if (line == "v") {
@@ -4942,7 +4957,6 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
             // parse vertices into points
             vec3 verts(string2vec3(line.c_str()));
             vertices.emplace_back(verts);
-            objects.emplace_back(current_object);
 
             if (verts.z < boxmin) {
                 boxmin = verts.z;
@@ -5050,6 +5064,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
             face_inds[current_material].push_back(f);
             texture_inds[current_material].push_back(u);
             normal_inds[current_material].push_back(n);
+            face_objects[current_material].push_back(current_object != "none" ? current_object : current_group);
 
             // ------ OTHER STUFF --------- //
         } else {
@@ -5123,6 +5138,13 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
             setMaterialTexture(context_matname, mat.texture);
         }
         setMaterialTextureColorOverride(context_matname, mat.textureColorIsOverridden);
+        // The specular surface layer of the .mtl file's Ks, Ns and illum lines, which the visualizer shades and the radiation plug-in simulates
+        if (mat.specular_n >= 0.f) {
+            setMaterialData(context_matname, "specular_n", mat.specular_n);
+        }
+        if (mat.specular_roughness >= 0.f) {
+            setMaterialData(context_matname, "specular_roughness", mat.specular_roughness);
+        }
         if (mat.normal_map_kind != NORMAL_MAP_NONE) {
             if (mat.texture.empty()) {
                 helios_runtime_error("ERROR (Context::loadOBJ): Material '" + matname + "' has the normal or bump map '" + mat.normal_map +
@@ -5158,6 +5180,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
         }
 
         const auto &material_faces = face_inds.at(materialname);
+        const auto &material_face_objects = face_objects.at(materialname);
         const auto &material_texture_inds = texture_inds.count(materialname) ? texture_inds.at(materialname) : std::vector<std::vector<int>>();
         const std::vector<std::vector<int>> empty_normal_inds;
         const auto &material_normal_inds = normal_inds.count(materialname) ? normal_inds.at(materialname) : empty_normal_inds;
@@ -5220,7 +5243,7 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
                         triangleData.color = color;
                         triangleData.textureColorIsOverridden = textureColorIsOverridden;
                         triangleData.materialname = mtl_to_context_material.count(materialname) ? mtl_to_context_material.at(materialname) : materialname;
-                        triangleData.object = objects.at(material_faces[i][0] - 1);
+                        triangleData.object = material_face_objects.at(i);
 
                         // Record which file vertices and normals this triangle came from. The fan uses corners 0, t-1 and t of the original face.
                         triangleData.vertex_index = make_int3(material_faces[i][0] - 1, material_faces[i][t - 1] - 1, material_faces[i][t] - 1);
@@ -5394,6 +5417,53 @@ std::vector<uint> Context::loadOBJ(const char *filename, const vec3 &origin, con
     return UUID;
 }
 
+namespace {
+
+    // Conversions between the specular lines of a .mtl file and the specular surface layer of a material ("specular_roughness" and
+    // "specular_n" material data, shared by the visualizer and the radiation plug-in). They follow Blender's OBJ exporter and
+    // importer, the source of most .mtl files in use, so a material keeps its appearance in both directions:
+    //  - "Ns" is (1 - r)^2 * 1000 for Blender's perceptual roughness r, whose GGX roughness is r^2.
+    //  - "Ks" is Blender's specular level, a gray value with 0.5 meaning the reflectance at normal incidence of a dielectric of
+    //    refractive index 1.5 (0.04); the reflectance is 0.08 times the level.
+
+    //! Range of the GGX roughness of a surface layer, as the radiation plug-in and the visualizer accept it
+    constexpr float min_specular_roughness = 0.05f;
+    constexpr float max_specular_roughness = 1.f;
+    //! Largest refractive index of a surface layer, as the radiation plug-in and the visualizer accept it
+    constexpr float max_specular_refractive_index = 3.f;
+    //! Reflectance at normal incidence per unit of the .mtl specular level ("Ks")
+    constexpr float reflectance_per_mtl_specular_level = 0.08f;
+
+    //! GGX roughness of the surface layer for an "Ns" value, clamped to the range a surface layer accepts
+    float specularRoughnessFromMTL(float mtl_exponent) {
+        const float perceptual_roughness = 1.f - std::sqrt(std::clamp(mtl_exponent, 0.f, 1000.f) / 1000.f);
+        return std::clamp(perceptual_roughness * perceptual_roughness, min_specular_roughness, max_specular_roughness);
+    }
+
+    //! "Ns" value for the GGX roughness of a surface layer
+    float specularRoughnessToMTL(float roughness) {
+        const float smoothness = 1.f - std::sqrt(roughness);
+        return smoothness * smoothness * 1000.f;
+    }
+
+    //! Refractive index of the surface layer for a "Ks" specular level, clamped to the range a surface layer accepts
+    float specularRefractiveIndexFromMTL(float mtl_specular_level) {
+        const float reflectance = std::clamp(reflectance_per_mtl_specular_level * mtl_specular_level, 0.f, 1.f);
+        const float root = std::sqrt(reflectance);
+        if (root >= 1.f) {
+            return max_specular_refractive_index;
+        }
+        return std::clamp((1.f + root) / (1.f - root), 1.f, max_specular_refractive_index);
+    }
+
+    //! "Ks" specular level for the refractive index of a surface layer
+    float specularRefractiveIndexToMTL(float refractive_index) {
+        const float root = (refractive_index - 1.f) / (refractive_index + 1.f);
+        return root * root / reflectance_per_mtl_specular_level;
+    }
+
+} // namespace
+
 std::map<std::string, Context::OBJmaterial> Context::loadMTL(const std::string &filebase, const std::string &material_file, const RGBcolor &default_color) {
     std::ifstream inputMTL;
 
@@ -5438,6 +5508,10 @@ std::map<std::string, Context::OBJmaterial> Context::loadMTL(const std::string &
             std::string map_Kd, map_d;
             std::string norm_file, bump_file;
             float norm_strength = 1.f, bump_strength = 1.f;
+            // Specular lines, negative where the material has none
+            float specular_level = -1.f;
+            float specular_exponent = -1.f;
+            int illumination_model = -1;
 
             while (line != "newmtl" && inputMTL.good()) {
                 inputMTL >> line;
@@ -5491,7 +5565,42 @@ std::map<std::string, Context::OBJmaterial> Context::loadMTL(const std::string &
                         bump_file = map_file;
                         bump_strength = strength;
                     }
-                } else if (line == "map_a" || line == "map_Ka" || line == "Ks" || line == "Ka" || line == "map_Ks") {
+                } else if (line == "Ks") {
+                    // "Ks r [g b]": a gray value, or a color whose mean is taken, since the specular layer reflects every color alike
+                    getline(inputMTL, line);
+                    std::istringstream tokens(line);
+                    std::string token;
+                    std::vector<float> components;
+                    while (tokens >> token) {
+                        float component;
+                        if (!parse_float(token, component) || component < 0.f) {
+                            helios_runtime_error("ERROR (Context::loadOBJ): The Ks line of material '" + material_name + "' in " + resolved_file + " is 'Ks " + trim_whitespace(line) +
+                                                 "', but Helios reads only one or three non-negative numbers there (a gray value or an RGB color). Correct the line, or remove it to load the material without a specular highlight setting.");
+                        }
+                        components.push_back(component);
+                    }
+                    if (components.size() != 1 && components.size() != 3) {
+                        helios_runtime_error("ERROR (Context::loadOBJ): The Ks line of material '" + material_name + "' in " + resolved_file + " has " + std::to_string(components.size()) +
+                                             " values, but it must have one (a gray value) or three (an RGB color).");
+                    }
+                    if (components.size() == 1) {
+                        specular_level = components.front();
+                    } else {
+                        specular_level = (components.at(0) + components.at(1) + components.at(2)) / 3.f;
+                    }
+                } else if (line == "Ns") {
+                    getline(inputMTL, line);
+                    if (!parse_float(trim_whitespace(line), specular_exponent) || specular_exponent < 0.f) {
+                        helios_runtime_error("ERROR (Context::loadOBJ): The Ns line of material '" + material_name + "' in " + resolved_file + " is 'Ns " + trim_whitespace(line) +
+                                             "', but it must be a single non-negative number (the specular exponent).");
+                    }
+                } else if (line == "illum") {
+                    getline(inputMTL, line);
+                    if (!parse_int(trim_whitespace(line), illumination_model) || illumination_model < 0) {
+                        helios_runtime_error("ERROR (Context::loadOBJ): The illum line of material '" + material_name + "' in " + resolved_file + " is 'illum " + trim_whitespace(line) +
+                                             "', but it must be a single non-negative integer (the illumination model).");
+                    }
+                } else if (line == "map_a" || line == "map_Ka" || line == "Ka" || line == "map_Ks") {
                     getline(inputMTL, line);
                 } else if (line == "map_Kd" || line == "map_d") {
                     std::string maptype = line;
@@ -5544,6 +5653,20 @@ std::map<std::string, Context::OBJmaterial> Context::loadMTL(const std::string &
             }
 
             OBJmaterial &obj_material = materials.at(material_name);
+
+            // Illumination models 0 and 1 have no specular highlight whatever Ks says; Blender writes 1 for a material whose specular level is 0
+            if (illumination_model == 0 || illumination_model == 1) {
+                obj_material.specular_n = 1.f;
+            } else {
+                if (specular_level >= 0.f) {
+                    obj_material.specular_n = specularRefractiveIndexFromMTL(specular_level);
+                }
+                // A refractive index of 1 is no layer at all, which has no roughness
+                if (specular_exponent >= 0.f && obj_material.specular_n != 1.f) {
+                    obj_material.specular_roughness = specularRoughnessFromMTL(specular_exponent);
+                }
+            }
+
             if (!norm_file.empty()) {
                 if (!bump_file.empty() && bump_file != norm_file) {
                     std::cerr << "WARNING (Context::loadOBJ): Material '" << material_name << "' in " << resolved_file << " names a normal map ('" << norm_file << "') and a bump map ('" << bump_file
@@ -5717,6 +5840,18 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
             decoded_normal_map = getMaterialNormalMapTexels(prim_ptr->materialID);
             material_key += "|normal map " + std::to_string(reinterpret_cast<std::uintptr_t>(decoded_normal_map.get()));
         }
+        // The specular surface layer, written as the Ks and Ns lines (negative where the material has none)
+        float specular_roughness = -1.f;
+        float specular_n = -1.f;
+        if (primitive_material.doesMaterialDataExist("specular_roughness")) {
+            primitive_material.getMaterialData("specular_roughness", specular_roughness);
+        }
+        if (primitive_material.doesMaterialDataExist("specular_n")) {
+            primitive_material.getMaterialData("specular_n", specular_n);
+        }
+        if (specular_roughness >= 0.f || specular_n >= 0.f) {
+            material_key += "|specular " + std::to_string(specular_roughness) + "," + std::to_string(specular_n);
+        }
 
         uint material_ID;
         auto material_iter = material_cache.find(material_key);
@@ -5736,6 +5871,8 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
             if (texture_color_overridden) {
                 materials.back().textureColorIsOverridden = true;
             }
+            materials.back().specular_roughness = specular_roughness;
+            materials.back().specular_n = specular_n;
             if (decoded_normal_map != nullptr) {
                 // Written as the tangent-space normals Helios applies (strength, green-channel convention and the conversion of a bump map included), at a strength of 1
                 materials.back().normal_map = primitive_material.normal_map_file;
@@ -6337,7 +6474,6 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
             mtlfstream << "newmtl material" << mat << std::endl;
             mtlfstream << "Ka " << current_color.r << " " << current_color.g << " " << current_color.b << std::endl;
             mtlfstream << "Kd " << current_color.r << " " << current_color.g << " " << current_color.b << std::endl;
-            mtlfstream << "Ks 0.0 0.0 0.0" << std::endl;
             mtlfstream << "illum 2 " << std::endl;
         } else {
             std::string current_texture = materials.at(mat).texture;
@@ -6353,10 +6489,17 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
             if (materials.at(mat).textureHasTransparency || (materials.at(mat).textureColorIsOverridden && materials.at(mat).normal_map_kind != NORMAL_MAP_NONE)) {
                 mtlfstream << "map_d " << current_texture << std::endl;
             }
-            mtlfstream << "Ks 0.0 0.0 0.0" << std::endl;
             mtlfstream << "illum 2 " << std::endl;
         }
         const OBJmaterial &written = materials.at(mat);
+        // A material without a specular surface layer gets no Ks or Ns line, so that a program reading the file back (Helios included) gives it its own default highlight
+        if (written.specular_n >= 0.f) {
+            const float specular_level = specularRefractiveIndexToMTL(written.specular_n);
+            mtlfstream << "Ks " << specular_level << " " << specular_level << " " << specular_level << std::endl;
+        }
+        if (written.specular_roughness >= 0.f) {
+            mtlfstream << "Ns " << specularRoughnessToMTL(written.specular_roughness) << std::endl;
+        }
         if (written.normal_map_kind != NORMAL_MAP_NONE && written.texture.empty()) {
             // Without a texture the faces are written without (u,v) coordinates, on which the map could not be placed when the file is read back
             std::cerr << "WARNING (Context::writeOBJ): Primitives with the normal or bump map '" << written.normal_map << "' have no texture, so their faces are written without (u,v) coordinates and the map is left out of the .mtl file."

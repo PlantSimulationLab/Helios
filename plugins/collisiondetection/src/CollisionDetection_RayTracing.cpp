@@ -45,6 +45,15 @@
 
 using namespace helios;
 
+namespace {
+    // Capacity of the fixed-size CPU BVH traversal stacks (no per-ray heap allocation). An iterative DFS that pushes both
+    // children holds at most ~one node per tree level, so the capacity must exceed buildBVHRecursive's MAX_DEPTH (64). 128
+    // leaves generous headroom; the guarded push is a defensive backstop that must never actually trigger for a valid tree.
+    // It is at namespace scope rather than a constexpr local because the traversal lambdas use an explicit capture list, and
+    // MSVC rejects reading an uncaptured constexpr local there (C3493).
+    constexpr int TRAVERSAL_STACK_CAPACITY = 128;
+} // namespace
+
 #ifdef HELIOS_CUDA_AVAILABLE
 // GPU BVH node structure (must match the one in .cu file)
 struct GPUBVHNode {
@@ -765,13 +774,12 @@ void CollisionDetection::castPacketSoATraversal(const helios::vec3 *origins, con
     }
 
     // Fixed-size shared traversal stack (BVH depth bounded by buildBVHRecursive MAX_DEPTH).
-    static constexpr int STACK_CAPACITY = 128;
-    uint32_t node_stack[STACK_CAPACITY];
+    uint32_t node_stack[TRAVERSAL_STACK_CAPACITY];
     int stack_size = 0;
     // A full stack can only come from a malformed tree. Dropping the child would silently lose its primitives, so record the
     // overflow for the caller to raise once the (possibly parallel) traversal is over, as the GPU kernels do.
     auto pushTraversalNode = [this](uint32_t *stack, int &size, uint32_t node) {
-        if (size < STACK_CAPACITY) {
+        if (size < TRAVERSAL_STACK_CAPACITY) {
             stack[size++] = node;
         } else {
             traversal_stack_overflowed.store(true, std::memory_order_relaxed);
@@ -967,16 +975,13 @@ CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQ
     }
     const vec3 ray_direction = query.direction / direction_magnitude;
 
-    // Fixed-size traversal stack (no per-ray heap allocation). An iterative DFS that pushes both children holds at most
-    // ~one node per tree level, so the capacity must exceed buildBVHRecursive's MAX_DEPTH (64). 128 leaves generous
-    // headroom; the guarded push below is a defensive backstop that must never actually trigger for a valid tree.
-    static constexpr int STACK_CAPACITY = 128;
-    uint32_t node_stack[STACK_CAPACITY];
+    // Fixed-size traversal stack (no per-ray heap allocation); see TRAVERSAL_STACK_CAPACITY.
+    uint32_t node_stack[TRAVERSAL_STACK_CAPACITY];
     int stack_size = 0;
     // A full stack can only come from a malformed tree. Dropping the child would silently lose its primitives, so record the
     // overflow for the caller to raise once the (possibly parallel) traversal is over, as the GPU kernels do.
     auto pushTraversalNode = [this](uint32_t *stack, int &size, uint32_t node) {
-        if (size < STACK_CAPACITY) {
+        if (size < TRAVERSAL_STACK_CAPACITY) {
             stack[size++] = node;
         } else {
             traversal_stack_overflowed.store(true, std::memory_order_relaxed);

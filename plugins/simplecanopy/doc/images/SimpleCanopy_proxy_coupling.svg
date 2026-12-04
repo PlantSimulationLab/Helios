@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="600" viewBox="0 0 940 600" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs>
+<rect width="940" height="600" fill="white"/>
+<text x="240.0" y="34" font-size="20" font-weight="bold" text-anchor="middle" fill="#333">Leaf-resolved (3D)</text>
+<text x="700.0" y="34" font-size="20" font-weight="bold" text-anchor="middle" fill="#333">Simple canopy</text>
+<rect x="40" y="56" width="400" height="66" rx="9" fill="#f1f1f1" stroke="#9a9a9a" stroke-width="2"/>
+<text x="240.0" y="83.8" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">Leaf primitives</text>
+<text x="240.0" y="104.8" font-size="15" text-anchor="middle" fill="#222">every leaf of every plant</text>
+<rect x="500" y="56" width="400" height="66" rx="9" fill="#f1f1f1" stroke="#9a9a9a" stroke-width="2"/>
+<text x="700.0" y="83.8" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">Leaf primitives</text>
+<text x="700.0" y="104.8" font-size="15" text-anchor="middle" fill="#222">every leaf of every plant</text>
+<rect x="40" y="172" width="400" height="84" rx="9" fill="#e3eef9" stroke="#4a7fb5" stroke-width="2"/>
+<text x="240.0" y="198.2" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">RadiationModel::runBand()</text>
+<text x="240.0" y="219.2" font-size="15" text-anchor="middle" fill="#222">ray tracing against every leaf;</text>
+<text x="240.0" y="240.2" font-size="15" text-anchor="middle" fill="#222">radiation_flux_* on every leaf</text>
+<rect x="500" y="152" width="400" height="58" rx="9" fill="#e5f2dc" stroke="#4f7f3a" stroke-width="2"/>
+<text x="700.0" y="175.8" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">SimpleCanopyModel::fitCrownEnvelopes()</text>
+<text x="700.0" y="196.8" font-size="15" text-anchor="middle" fill="#222">one envelope per plant</text>
+<rect x="500" y="236" width="400" height="84" rx="9" fill="#e5f2dc" stroke="#4f7f3a" stroke-width="2"/>
+<text x="700.0" y="262.2" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">SimpleCanopyModel::run(), runLongwave()</text>
+<text x="700.0" y="283.2" font-size="15" text-anchor="middle" fill="#222">rays through the envelopes; radiation_flux_*</text>
+<text x="700.0" y="304.2" font-size="15" text-anchor="middle" fill="#222">on two proxy leaves per plant (sunlit, shaded)</text>
+<line x1="240.0" y1="122" x2="240.0" y2="170" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<line x1="700.0" y1="122" x2="700.0" y2="150" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<line x1="700.0" y1="210" x2="700.0" y2="234" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<rect x="40" y="372" width="860" height="92" rx="9" fill="#fcecd9" stroke="#d9822b" stroke-width="2"/>
+<text x="470.0" y="402.2" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">The same leaf-level plug-ins and models</text>
+<text x="470.0" y="423.2" font-size="15" text-anchor="middle" fill="#222">BLConductanceModel  ·  StomatalConductanceModel  ·  EnergyBalanceModel  ·  PhotosynthesisModel</text>
+<text x="470.0" y="444.2" font-size="15" text-anchor="middle" fill="#222">run on every leaf (left) or on the proxy leaves (right)</text>
+<line x1="240.0" y1="256" x2="240.0" y2="370" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<line x1="700.0" y1="320" x2="700.0" y2="370" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<rect x="40" y="512" width="400" height="66" rx="9" fill="#f1f1f1" stroke="#9a9a9a" stroke-width="2"/>
+<text x="240.0" y="539.8" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">Plant totals</text>
+<text x="240.0" y="560.8" font-size="15" text-anchor="middle" fill="#222">sum of the fluxes over the plant's leaves</text>
+<rect x="500" y="512" width="400" height="66" rx="9" fill="#e5f2dc" stroke="#4f7f3a" stroke-width="2"/>
+<text x="700.0" y="539.8" font-size="15" text-anchor="middle" fill="#222" font-weight="bold">SimpleCanopyModel::getPlantLeafExchange()</text>
+<text x="700.0" y="560.8" font-size="15" text-anchor="middle" fill="#222">proxy fluxes × sunlit and shaded leaf area</text>
+<line x1="240.0" y1="464" x2="240.0" y2="510" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+<line x1="700.0" y1="464" x2="700.0" y2="510" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+</svg>

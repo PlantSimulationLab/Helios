@@ -74,6 +74,21 @@ namespace helios {
 
         ~VulkanComputeBackend() override;
 
+        //! Use the compare-and-swap float atomics even when the device supports float atomicAdd
+        /**
+         * INTERNAL TEST-ONLY SWITCH. The ray-generation shaders accumulate energy with float atomicAdd, which needs the device feature
+         * shaderBufferFloat32AtomicAdd; on devices without it, initialize() loads the *_cas.spv shader variants, which add with an
+         * atomicCompSwap loop. This forces those variants so that the test suite exercises them on any device.
+         *
+         * Must be called before initialize().
+         */
+        void forceCompareAndSwapFloatAtomics();
+
+        //! Whether the pipelines use the compare-and-swap float atomic shader variants (set by initialize())
+        [[nodiscard]] bool usesCompareAndSwapFloatAtomics() const {
+            return use_cas_float_atomics;
+        }
+
         // ========== Lifecycle Management ==========
         void initialize() override;
         void shutdown() override;
@@ -431,6 +446,9 @@ namespace helios {
 
         // Descriptor set update tracking
         bool descriptors_dirty = false;
+
+        bool force_cas_float_atomics = false; //!< Set by forceCompareAndSwapFloatAtomics()
+        bool use_cas_float_atomics = false; //!< Set by createPipelines(): the *_cas.spv shader variants are loaded
 
         /**
          * @brief Create Vulkan buffer with VMA

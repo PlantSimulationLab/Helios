@@ -669,7 +669,7 @@ void EnergyBalanceModel::evaluateCanopyAirspace(const std::vector<uint> &UUIDs) 
         context->getGlobalData("air_pressure", Patm);
     }
 
-    // Layer assignment and the canopy base height are cached, so verify the geometry they describe is still present. A primitive deleted since enableCanopyAirspaceModel() would otherwise fail deep inside the reduction.
+    // Layer assignment and the ground height are cached, so verify the geometry they describe is still present. A primitive deleted since enableCanopyAirspaceModel() would otherwise fail deep inside the reduction.
     for (uint UUID: canopy_airspace_UUIDs) {
         if (!context->doesPrimitiveExist(UUID)) {
             helios_runtime_error("ERROR (EnergyBalanceModel::evaluateCanopyAirspace): Canopy primitive UUID " + std::to_string(UUID) +
@@ -831,11 +831,11 @@ void EnergyBalanceModel::evaluateCanopyAirspace(const std::vector<uint> &UUIDs) 
     }
 
     std::vector<size_t> canopy_solve_index(Ncanopy);
-    std::vector<float> canopy_primitive_area(Ncanopy);
     for (size_t u = 0; u < Ncanopy; u++) {
         canopy_solve_index.at(u) = solve_index_of_UUID.at(canopy_airspace_UUIDs.at(u));
-        canopy_primitive_area.at(u) = context->getPrimitiveArea(canopy_airspace_UUIDs.at(u));
     }
+    // Leaf area each canopy primitive exchanges with the airspace. It is read on every call, because representative primitives (e.g. sunlit and shaded proxy leaves) change the leaf area they represent as the sun moves.
+    std::vector<float> canopy_leaf_area = getCanopyAirspaceLeafAreas();
     std::vector<size_t> ground_solve_index(canopy_airspace_ground_UUIDs.size());
     std::vector<float> ground_primitive_area(canopy_airspace_ground_UUIDs.size());
     for (size_t u = 0; u < canopy_airspace_ground_UUIDs.size(); u++) {
@@ -846,7 +846,10 @@ void EnergyBalanceModel::evaluateCanopyAirspace(const std::vector<uint> &UUIDs) 
     // -- Outer fixed-point iteration between the surface energy balance and the airspace state -- //
 
     // Ground area basis for the leaf area weighting. The leaf area index relates total one-sided leaf area to ground area, so the ground area follows from the total canopy area.
-    float total_canopy_area = context->sumPrimitiveSurfaceArea(canopy_airspace_UUIDs);
+    float total_canopy_area = 0.f;
+    for (float leaf_area: canopy_leaf_area) {
+        total_canopy_area += leaf_area;
+    }
     float ground_area = total_canopy_area / canopy_airspace_LAI;
 
     std::vector<float> T_ac_previous(Nlayers);
@@ -904,7 +907,7 @@ void EnergyBalanceModel::evaluateCanopyAirspace(const std::vector<uint> &UUIDs) 
             float T_leaf = T_surface.at(s);
             float g_bl = inputs.gH.at(s);
 
-            float area_fraction = canopy_primitive_area.at(u) / ground_area;
+            float area_fraction = canopy_leaf_area.at(u) / ground_area;
             float weight = g_bl * area_fraction;
 
             sum_gA.at(layer) += weight;
@@ -1099,16 +1102,82 @@ void EnergyBalanceModel::evaluateCanopyAirspace(const std::vector<uint> &UUIDs) 
     warnings.report(std::cerr);
 }
 
+std::vector<float> EnergyBalanceModel::getCanopyAirspaceLeafAreas() const {
+
+    size_t Ncanopy = canopy_airspace_UUIDs.size();
+    std::vector<float> leaf_area(Ncanopy);
+
+    size_t represented_count = 0;
+    for (uint UUID: canopy_airspace_UUIDs) {
+        if (context->doesPrimitiveDataExist(UUID, "represented_leaf_area")) {
+            if (context->getPrimitiveDataType("represented_leaf_area") != helios::HELIOS_TYPE_FLOAT) {
+                helios_runtime_error("ERROR (EnergyBalanceModel::getCanopyAirspaceLeafAreas): Primitive data 'represented_leaf_area' must be of type float.");
+            }
+            represented_count++;
+        }
+    }
+
+    if (represented_count == 0) {
+        for (size_t u = 0; u < Ncanopy; u++) {
+            leaf_area.at(u) = context->getPrimitiveArea(canopy_airspace_UUIDs.at(u));
+        }
+        return leaf_area;
+    }
+
+    if (represented_count != Ncanopy) {
+        helios_runtime_error("ERROR (EnergyBalanceModel::getCanopyAirspaceLeafAreas): " + std::to_string(represented_count) + " of the " + std::to_string(Ncanopy) +
+                             " canopy primitives given to enableCanopyAirspaceModel() have primitive data 'represented_leaf_area'. The canopy airspace weights each primitive by the leaf area it represents, so either every canopy "
+                             "primitive or none must carry this label; otherwise primitives weighted by their represented leaf area and by their own surface area would be mixed.");
+    }
+
+    float total_leaf_area = 0.f;
+    for (size_t u = 0; u < Ncanopy; u++) {
+        uint UUID = canopy_airspace_UUIDs.at(u);
+        context->getPrimitiveData(UUID, "represented_leaf_area", leaf_area.at(u));
+        if (!(leaf_area.at(u) >= 0.f)) {
+            helios_runtime_error("ERROR (EnergyBalanceModel::getCanopyAirspaceLeafAreas): Primitive data 'represented_leaf_area' of canopy primitive UUID " + std::to_string(UUID) + " is " + std::to_string(leaf_area.at(u)) +
+                                 ". The leaf area a primitive represents cannot be negative.");
+        }
+        total_leaf_area += leaf_area.at(u);
+    }
+    if (total_leaf_area <= 0.f) {
+        helios_runtime_error("ERROR (EnergyBalanceModel::getCanopyAirspaceLeafAreas): The canopy primitives given to enableCanopyAirspaceModel() represent no leaf area (every 'represented_leaf_area' is zero), so they cannot exchange heat "
+                             "or water vapor with the canopy airspace.");
+    }
+    return leaf_area;
+}
+
 void EnergyBalanceModel::assignCanopyAirspaceLayers() {
 
     size_t Ncanopy = canopy_airspace_UUIDs.size();
 
     canopy_airspace_layer_index.assign(Ncanopy, 0);
 
-    // Determine the vertical extent of the canopy from the primitives themselves, so that layers span the leaf area rather than the whole domain.
-    vec2 xbounds, ybounds, zbounds;
-    context->getDomainBoundingBox(canopy_airspace_UUIDs, xbounds, ybounds, zbounds);
-    canopy_airspace_base_height_m = zbounds.x;
+    // Heights are measured from the ground, as the canopy height is. Without ground primitives or a user-set ground height, the lowest canopy primitive is taken as the ground, which holds for foliage that reaches it.
+    if (canopy_airspace_ground_height_user_set) {
+        canopy_airspace_ground_height_m = canopy_airspace_ground_height_user_m;
+    } else if (!canopy_airspace_ground_UUIDs.empty()) {
+        float weighted_height = 0.f;
+        float ground_area = 0.f;
+        for (uint UUID: canopy_airspace_ground_UUIDs) {
+            std::vector<vec3> vertices = context->getPrimitiveVertices(UUID);
+            float height = 0.f;
+            for (const vec3 &vertex: vertices) {
+                height += vertex.z;
+            }
+            float area = context->getPrimitiveArea(UUID);
+            weighted_height += area * height / float(vertices.size());
+            ground_area += area;
+        }
+        if (ground_area <= 0.f) {
+            helios_runtime_error("ERROR (EnergyBalanceModel::assignCanopyAirspaceLayers): The ground primitives given to enableCanopyAirspaceModel() have zero total surface area, so the ground height cannot be determined from them.");
+        }
+        canopy_airspace_ground_height_m = weighted_height / ground_area;
+    } else {
+        vec2 xbounds, ybounds, zbounds;
+        context->getDomainBoundingBox(canopy_airspace_UUIDs, xbounds, ybounds, zbounds);
+        canopy_airspace_ground_height_m = zbounds.x;
+    }
 
     if (canopy_airspace_layer_count == 1) {
         canopy_airspace_layer_midpoint_m.assign(1, 0.5f * canopy_height_m);
@@ -1119,7 +1188,7 @@ void EnergyBalanceModel::assignCanopyAirspaceLayers() {
 
     // Sort primitives by centroid height so that equal-area layers can be cut from the bottom upward.
     std::vector<std::pair<float, size_t>> height_index(Ncanopy);
-    std::vector<float> area(Ncanopy);
+    std::vector<float> area = getCanopyAirspaceLeafAreas();
     float total_area = 0.f;
     for (size_t u = 0; u < Ncanopy; u++) {
         uint UUID = canopy_airspace_UUIDs.at(u);
@@ -1130,7 +1199,6 @@ void EnergyBalanceModel::assignCanopyAirspaceLayers() {
         }
         height /= float(vertices.size());
         height_index.at(u) = std::make_pair(height, u);
-        area.at(u) = context->getPrimitiveArea(UUID);
         total_area += area.at(u);
     }
 
@@ -1169,11 +1237,11 @@ void EnergyBalanceModel::assignCanopyAirspaceLayers() {
     canopy_airspace_layer_midpoint_m.assign(canopy_airspace_layer_count, 0.f);
     float layer_bottom = 0.f;
     for (uint j = 0; j < canopy_airspace_layer_count; j++) {
-        // The top of a layer is the height of the highest primitive it contains, referenced to the canopy base.
+        // The top of a layer is the height of the highest primitive it contains, referenced to the ground.
         float layer_top = layer_bottom;
         for (const auto &[height, u]: height_index) {
             if (canopy_airspace_layer_index.at(u) == j) {
-                layer_top = std::fmax(layer_top, height - canopy_airspace_base_height_m);
+                layer_top = std::fmax(layer_top, height - canopy_airspace_ground_height_m);
             }
         }
         layer_top = std::fmin(std::fmax(layer_top, layer_bottom), canopy_height_m);
@@ -1298,7 +1366,7 @@ void EnergyBalanceModel::updateCanopyWindProfile(float wind_speed_canopy_top_m_s
         for (const vec3 &vertex: vertices) {
             height += vertex.z;
         }
-        height = height / float(vertices.size()) - canopy_airspace_base_height_m;
+        height = height / float(vertices.size()) - canopy_airspace_ground_height_m;
 
         // Clamp to the canopy top so that primitives extending above the nominal canopy height do not receive wind speeds greater than that at the canopy top.
         float height_fraction = std::fmin(height / canopy_height_m, 1.f);
@@ -1356,9 +1424,22 @@ void EnergyBalanceModel::enableCanopyAirspaceModel(const std::vector<uint> &cano
     }
 }
 
+void EnergyBalanceModel::setCanopyAirspaceGroundHeight(float ground_height_m) {
+
+    if (!std::isfinite(ground_height_m)) {
+        helios_runtime_error("ERROR (EnergyBalanceModel::setCanopyAirspaceGroundHeight): Ground height must be a finite value.");
+    }
+
+    canopy_airspace_ground_height_user_set = true;
+    canopy_airspace_ground_height_user_m = ground_height_m;
+    // The layers and the wind profile are referenced to the ground, so they must be reassigned.
+    canopy_airspace_layers_assigned = false;
+}
+
 void EnergyBalanceModel::disableCanopyAirspaceModel() {
     canopy_airspace_enabled = false;
     canopy_airspace_layers_assigned = false;
+    canopy_airspace_ground_height_user_set = false;
 }
 
 void EnergyBalanceModel::setCanopyAirspaceConvergence(float tolerance_K, uint max_iterations) {

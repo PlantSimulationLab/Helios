@@ -285,6 +285,11 @@ enum ScanMode {
  * = 1) two surfaces falling within the pulse range-resolution merge into one blended return at an intermediate range,
  * reproducing the "ghost"/"mixed pixel" point that a real single-return instrument records at an edge. A single ray per
  * pulse always produces an idealized exact intersection regardless of mode.
+ *
+ * \ref RETURN_MODE_MULTI is the idealized instrument with no return limit; it ignores \ref ScanMetadata::maxReturns. A
+ * real discrete-return instrument that records up to N echoes per pulse is modeled with \ref RETURN_MODE_SINGLE,
+ * \ref ScanMetadata::maxReturns = N and \ref SINGLE_RETURN_FIRST, which reports the N nearest of the returns
+ * \ref RETURN_MODE_MULTI resolves (with \ref ScanMetadata::recordPartialMisses false the two records are otherwise identical).
  */
 enum ReturnMode {
     //! Report every detected return above the detection threshold (discrete multi-return, no return limit)
@@ -311,6 +316,18 @@ enum SingleReturnSelection {
     //! are the same return. Models the "strongest + last" dual-return mode of real discrete-return scanners. Intrinsically
     //! yields 1 or 2 returns and ignores \ref ScanMetadata::maxReturns.
     SINGLE_RETURN_STRONGEST_PLUS_LAST = 3
+};
+
+//! Additional transmission statistics a leaf-area inversion can gather in the same walk of the beams
+/** Enabled with \ref LiDARcloud::enableLeafAreaChannels(). Each channel is a second Beer's-law inversion over the same
+ *  voxels, solved at G(theta) = 1, so its result is an extinction coefficient (leaf area density times G). */
+enum LeafAreaChannel {
+    //! Every beam's first return alone, as if the scan had recorded one return per pulse ("first hits")
+    LEAFAREA_CHANNEL_FIRST_RETURN = 0,
+    //! Every return of the beams in the subset, equally weighted: the main inversion restricted to those beams
+    LEAFAREA_CHANNEL_SUBSET = 1,
+    //! The first return of the beams in the subset
+    LEAFAREA_CHANNEL_SUBSET_FIRST_RETURN = 2
 };
 
 //! A single rotating wedge prism in a Risley-prism beam deflector
@@ -502,9 +519,10 @@ struct ScanMetadata {
     /**
      * Used only when \ref returnMode is \ref RETURN_MODE_SINGLE. 1 = classic single-return (the default), 2 = dual-return,
      * N = N-return; the kept returns are the subset chosen by \ref singleReturnSelection, always ordered nearest-first.
-     * Ignored when \ref returnMode is \ref RETURN_MODE_MULTI (which reports every detected return), and also ignored when
-     * \ref singleReturnSelection is \ref SINGLE_RETURN_STRONGEST_PLUS_LAST (which intrinsically reports 1 or 2 returns).
-     * Must be >= 1.
+     * Ignored when \ref returnMode is \ref RETURN_MODE_MULTI (which reports every detected return; synthetic scanning prints a
+     * warning when this is not 1 in that mode), and also ignored when \ref singleReturnSelection is
+     * \ref SINGLE_RETURN_STRONGEST_PLUS_LAST (which intrinsically reports 1 or 2 returns). An N-echo discrete-return
+     * instrument is \ref RETURN_MODE_SINGLE with maxReturns N and \ref SINGLE_RETURN_FIRST. Must be >= 1.
      * \note This is only used for synthetic scan generation.
      */
     int maxReturns = 1;
@@ -733,6 +751,55 @@ public:
         uint64_t standins_ignored = 0; //!< Stand-in misses left out of the counts because the inference covered them
     };
 
+    //! A scan's returns held outside the point cloud, read by \ref gapfillMissesStreamed() and \ref triangulateHitPointsStreamed() through a callback
+    /** \c read is asked for the returns in a range of positions, and must write the position of each into \p xyz (x,y,z per
+        return) and one value per label into \p values (row-major, the labels in the order of \c labels), leaving NaN for a
+        value a return does not carry. \p xyz is null on the passes that need only the values. The same range may be asked
+        for any number of times and must give the same returns each time. */
+    struct ScanReturnSource {
+        size_t count = 0; //!< Number of returns in the scan
+        std::vector<std::string> labels; //!< Values supplied per return. Gap-filling reads "timestamp", or "row" and "column", or both, and "origin_x", "origin_y", "origin_z" for a moving-platform scan. Triangulation reads "target_index",
+                                         //!< "target_count", "timestamp" and "is_miss", and the scalar field of a filter. Other labels are ignored.
+        std::function<void(size_t first, size_t n, double *xyz, double *values)> read; //!< Supply returns [first, first+n)
+    };
+
+    //! A scan's gap-filled misses in the compact form the point cloud holds them in
+    /** Gap-filling does not store a point per miss: it records which cells of the scan's raster returned nothing and the
+        angular model that gives each cell its beam direction, from which a miss's position, time and origin are computed
+        when asked for (see \ref gapfillMisses()). This structure is that record, read with \ref getVirtualMisses() and
+        restored with \ref setVirtualMisses(), so a gap-fill result can be kept with a scan and attached again later
+        without the scan's returns. It is a few megabytes for a raster of a hundred million pulses.
+
+        A miss in row \c r and column \c c has zenith <tt>zenith_per_row[r]</tt> (or <tt>zenith_offset + zenith_step*r</tt>
+        when the table is empty) and azimuth <tt>azimuth_offset + azimuth_column_step*c + azimuth_row_step*r</tt> (plus
+        <tt>azimuth_per_row[r]</tt> when that table is not empty), measured in the frame below; it was fired at
+        <tt>t0 + c*line_period + r*pulse_period</tt>, with the column period taken as <tt>Ntheta*pulse_period</tt> when
+        \c line_period is zero. */
+    struct VirtualMissData {
+        uint Ntheta = 0; //!< Rows of the raster the misses lie on (the scan's measured size, see \ref getScanSizeTheta())
+        uint Nphi = 0; //!< Columns of that raster
+        std::vector<uint64_t> vacant; //!< One bit per raster cell, row-major: bit <tt>row*Nphi + column</tt> (64 to a word, least significant first) is set where the cell holds a miss
+        double zenith_offset = 0.0; //!< Zenith of row 0 [rad]
+        double zenith_step = 0.0; //!< Zenith advance per row [rad]
+        double azimuth_offset = 0.0; //!< Azimuth of row 0, column 0 [rad]
+        double azimuth_column_step = 0.0; //!< Azimuth advance per column [rad]
+        double azimuth_row_step = 0.0; //!< Azimuth advance per row [rad]
+        bool tilted_frame = false; //!< Whether the angles are measured in the fitted frame below rather than the world frame
+        helios::vec3 frame_x = helios::make_vec3(1, 0, 0); //!< First axis of the fitted frame
+        helios::vec3 frame_y = helios::make_vec3(0, 1, 0); //!< Second axis of the fitted frame
+        helios::vec3 frame_z = helios::make_vec3(0, 0, 1); //!< Third axis of the fitted frame: the scanner head's rotation axis
+        std::vector<double> zenith_per_row; //!< Zenith of each row [rad], where the sweep is not linear in the row; empty otherwise
+        std::vector<double> azimuth_per_row; //!< Azimuth offset of each row [rad]; empty when there is none
+        double zenith_residual = 0.0; //!< RMS residual of the zenith fit [rad]
+        bool add_flags = false; //!< Whether the misses report `gapfillMisses_code`
+        bool has_timestamps = false; //!< Whether the misses report a reconstructed `timestamp`
+        double t0 = 0.0; //!< Time of the pulse at row 0, column 0 [s]
+        double pulse_period = 1.0; //!< Time between consecutive pulses of a column [s]
+        double line_period = 0.0; //!< Time from one column's first pulse to the next column's [s]; 0 for a continuous pulse train
+        helios::vec3 origin; //!< Origin the misses of a static scan are fired from
+        bool moving = false; //!< Moving-platform scan: each miss is fired from the platform pose at its time
+    };
+
 private:
     std::vector<ScanMetadata> scans;
 
@@ -835,6 +902,8 @@ private:
         void swapAndPop(size_t i);
         //! Remove rows [first, first+count) preserving the order of the rest (mirrors deleteHitPoints).
         void eraseRange(size_t first, size_t count);
+        //! Give back the storage of a column that has no rows left; the column keeps its label and type.
+        void releaseStorage();
         //! Bytes of value storage per row for a column of the given type.
         static size_t valueBytes(HitDataType t) {
             return t == HitDataType::FLOAT64 ? sizeof(double) : 4;
@@ -1024,6 +1093,7 @@ private:
         }
     };
     std::vector<VirtualMissSet> virtual_misses; //!< Parallel to \ref scans.
+    size_t virtual_miss_generation = 0; //!< Counts every change to a scan's virtualized misses, so a chunked inversion can tell that the misses it began with are still the cloud's.
     uint64_t Nvirtual = 0; //!< Total virtual misses across all scans.
     std::vector<uint64_t> scan_virtual_offset; //!< Size scans.size()+1; prefix sum of per-scan counts.
 
@@ -1038,10 +1108,10 @@ private:
     //! raised regardless of the angular step.
     static constexpr double SCAN_GRID_RESIDUAL_FLOOR = 2.0e-3;
 
-    //! Fit a \ref ScanGridModel to a scan's returns from a bounded sample
-    /** Least squares on at most \p sample_limit returns drawn deterministically across the scan.
-        The sample size does not need to be large, because the model has four coefficients and the
-        grid is highly redundant.
+    //! Fit a \ref ScanGridModel to a bounded sample of a scan's returns
+    /** Least squares on a sample of the returns that carry a scan-grid cell, drawn at a fixed stride across the scan by
+        the caller (see \ref gapfillCore()). The sample does not need to be large, because the model has few coefficients
+        and the grid is highly redundant.
 
         \p zenith_residual on the result is the RMS of the zenith fit and doubles as a correctness
         check on the scan origin. Beam directions are recovered as `position - origin`, so a wrong
@@ -1050,13 +1120,20 @@ private:
         grows with the size of the origin error.
 
      * \param[in] scanID Scan to fit
-     * \param[in] sample_limit Maximum returns to use
+     * \param[in] irow Row of each sampled return
+     * \param[in] icol Column of each sampled return
+     * \param[in] sdir Direction of each sampled return from its emission origin (position - origin, any length)
      * \return The fitted model
      */
-    ScanGridModel fitScanGridModel(uint scanID, size_t sample_limit) const;
+    ScanGridModel fitScanGridModel(uint scanID, const std::vector<int> &irow, const std::vector<int> &icol, const std::vector<helios::vec3> &sdir) const;
 
     //! Resolve a global hit index in the virtual range to its (scan, row, column).
     void resolveVirtualMiss(uint index, uint &scanID, int &row, int &col) const;
+
+    //! Make \p vm the virtualized miss population of a scan, replacing any it holds
+    /** Fills the set's per-row counts from its vacancy bits, creates the hit-data columns a gap-filled cloud carries and
+        rebuilds the index of the virtual range. */
+    void attachVirtualMissSet(uint scanID, VirtualMissSet &&vm);
 
     //! Reconstruct a virtual miss's direction from its cell and the stored per-row model.
     helios::SphericalCoord virtualMissDirection(const VirtualMissSet &vm, int row, int col) const;
@@ -1085,13 +1162,17 @@ private:
         \param[out] e3 The head axis (chosen with a non-negative z component) */
     static bool fitHeadAxis(const std::vector<int> &columns, const std::vector<int> &rows, const std::vector<helios::vec3> &dirs, helios::vec3 &e1, helios::vec3 &e2, helios::vec3 &e3);
 
-    //! Determine the pulse time base t = t0 + ordinal*period of a scan from its returns
-    /** The scan's declared (t0, pulse_period) are kept when they reproduce the timestamps of the returns that carry
-        row/column indices (the synthetic scanner's own clock, or a moving scan's trajectory time base). Otherwise --
-        an imported scan whose timestamps are, say, GPS seconds -- the two are estimated by least squares of timestamp
-        on pulse ordinal over a bounded sample. \return false when fewer than two returns carry both a timestamp and a
-        valid row/column, in which case the declared values are returned unchanged. */
-    bool fitPulseTimeBase(uint scanID, size_t sample_limit, double &t0, double &period) const;
+    //! Determine the pulse time base t = t0 + ordinal*period of a scan from a bounded sample of its returns
+    /** The scan's declared (t0, pulse_period) are kept when they reproduce the timestamps of the sampled returns (the
+        synthetic scanner's own clock, or a moving scan's trajectory time base). Otherwise -- an imported scan whose
+        timestamps are, say, GPS seconds -- the two are estimated by least squares of timestamp on pulse ordinal.
+        \param[in] scanID Scan whose clock to determine
+        \param[in] ordinal Pulse ordinal (column*Ntheta + row) of each sampled return
+        \param[in] time Timestamp of each sampled return
+        \param[out] t0 Time of pulse ordinal 0
+        \param[out] period Time between consecutive pulses
+        \return false when the sample holds fewer than two returns or lies in one cell (the declared values are then returned unchanged), or when the fitted period is not positive (the fitted values are returned all the same) */
+    bool fitPulseTimeBase(uint scanID, const std::vector<double> &ordinal, const std::vector<double> &time, double &t0, double &period) const;
 
     //! Look up a virtual miss's value for \p label; returns false when the miss does not carry it.
     bool virtualMissData(uint index, const char *label, double &value) const;
@@ -1179,6 +1260,7 @@ private:
     // inversion is bit-identical). Consumers that need the mesh itself throw while triangles_streamed is set.
     std::function<void(uint, const std::vector<Triangulation> &)> triangulation_sink;
     bool triangles_streamed = false; //!< True once a run has streamed its triangles to the sink (cleared by clearTriangulation)
+    bool triangles_from_sources = false; //!< True when the sums are those of \ref triangulateHitPointsStreamed(), which never retains the mesh (cleared by clearTriangulation)
     std::vector<float> gtheta_stream_num; //!< Per cell: sum of |n.r| * area * |sin(theta)| over streamed triangles
     std::vector<float> gtheta_stream_den; //!< Per cell: sum of |sin(theta)| * area
     std::vector<uint> gtheta_stream_count; //!< Per cell: streamed triangles counted
@@ -1207,31 +1289,89 @@ private:
     std::size_t triangulation_dropped_aspect;
     std::size_t triangulation_dropped_degenerate;
 
-    //! Triangulate a single scan's hit points (the per-scan "second pass" shared by both \ref triangulateHitPoints
-    //! overloads). Gathers scan \p s's hits into (zenith,azimuth) points, de-duplicates, runs the Delaunay
-    //! tessellation, applies the edge-length/aspect/separation filters, and appends the surviving triangles to
-    //! \ref triangles while accumulating the triangulation_* diagnostics counters.
-    /**
-     * \param[in] s Scan index to triangulate.
+    // ---- Triangulation shared by the stored and the source-fed forms ----
+    // A run takes each scan's points from a provider (the stored hit points, or a ScanReturnSource per scan) and puts
+    // them through the same per-scan code, so the two forms give the same mesh from the same returns. The providers
+    // and the point lists they fill are defined in LiDAR.cpp.
+    struct StoredTriangulationPoints;
+    struct SourceTriangulationPoints;
+    struct StoredTriangulationScans;
+    struct SourceTriangulationScans;
+
+    //! Run a triangulation over every scan of \p source (see \ref triangulateHitPoints() and \ref triangulateHitPointsStreamed())
+    /** Checks the memory each scan's tessellation needs before changing anything, runs the multi-return calibration
+        pass when the data is multi-return, then builds the mesh a scan at a time.
+     * \param[in] source Provider of each scan's points.
      * \param[in] Lmax Maximum triangle edge length; longer triangles are dropped.
      * \param[in] max_aspect_ratio Maximum triangle aspect ratio; more elongated triangles are dropped.
-     * \param[in] use_adaptive_threshold True for multi-return data, enabling the separation-ratio filter and
-     *            (when \p scalar_field is nullptr) the first-return auto-filter during gather.
-     * \param[in] adaptive_sep_threshold Separation-ratio threshold from the multi-return first pass.
-     * \param[in] scalar_field Named hit-data field for the filtered overload's gather-time gate, or nullptr for the
-     *            two-argument overload (which instead auto-filters first returns when \p use_adaptive_threshold).
-     * \param[in] threshold Comparison value for the scalar-field gate (ignored when \p scalar_field is nullptr).
-     * \param[in] comparator Comparison operator ("<", ">", "=") for the scalar-field gate (ignored when nullptr).
-     * \param[in,out] Ntriangles Running count of kept triangles across all scans in the current run; incremented for
-     *            each triangle appended to \ref triangles (used only for the end-of-run summary print).
-     * \return false if the run was cancelled via \ref cancel_flag (the caller must discard the mesh and return);
-     *         true otherwise, including scans that were skipped because they contained no triangulable points.
+     * \param[in] caller Name of the public method, for error messages.
      */
-    bool triangulateScanSecondPass(uint s, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, const char *scalar_field, float threshold, const char *comparator, int &Ntriangles);
+    template<class Scans>
+    void triangulateScans(Scans &source, float Lmax, float max_aspect_ratio, const char *caller);
 
-    //! Gather one scan's in-grid stored returns as (zenith, azimuth) points for the multi-return calibration pass of
-    //! \ref triangulateHitPoints(). \p hit_indices receives the global hit index of each point.
-    void gatherFirstReturnsForTriangulation(uint s, bool skip_non_first_returns, std::vector<Shx> &pts, std::vector<int> &hit_indices) const;
+    //! Add to \p ratios the separation ratio of every candidate triangle of one scan that the edge-length filter keeps
+    /** The multi-return calibration pass for one scan: \p pts are its gathered points as (zenith, azimuth) and
+        \p points gives what else is needed of each. Both are consumed. */
+    template<class Points>
+    void collectSeparationRatios(uint s, std::vector<Shx> &pts, Points &points, float Lmax, std::vector<float> &ratios, const char *caller);
+
+    //! Raise an error if a gathered point of scan \p s has no (zenith, azimuth): a return at the scan origin, or one whose position is not a number
+    template<class Points>
+    void requireTriangulableDirections(uint s, const std::vector<Shx> &pts, const Points &points, const char *caller) const;
+
+    //! Run the Delaunay tessellation of scan \p s's points, raising an error if it fails
+    /** \p pts is consumed. \return 1 on success, 0 if there are fewer than three points to triangulate. */
+    int tessellateScan(uint s, std::vector<Shx> &pts, std::vector<Triad> &triads, const char *caller);
+
+    //! Triangulate one scan's gathered points and keep the triangles that pass the filters
+    /**
+     * \param[in] s Scan index.
+     * \param[in,out] pts The scan's gathered points as (zenith, azimuth); consumed.
+     * \param[in,out] points Position, beam direction, voxel and identity of each gathered point; consumed.
+     * \param[in] Lmax Maximum triangle edge length; longer triangles are dropped.
+     * \param[in] max_aspect_ratio Maximum triangle aspect ratio; more elongated triangles are dropped.
+     * \param[in] use_adaptive_threshold True for multi-return data, enabling the separation-ratio filter.
+     * \param[in] adaptive_sep_threshold Separation-ratio threshold from the calibration pass.
+     * \param[in] sums_only True to keep only the per-voxel leaf-angle sums: the scan's triangles are then held only
+     *            if a sink is set to take them. False to retain the mesh, or hand it to the sink, as
+     *            \ref triangulateHitPoints() does.
+     * \param[in,out] Ntriangles Running count of kept triangles across the scans of the run.
+     * \param[in] caller Name of the public method, for error messages.
+     * \return false if the run was cancelled via \ref cancel_flag (the triangulation has been cleared);
+     *         true otherwise, including scans that were skipped because they had fewer than three points to triangulate.
+     */
+    template<class Points>
+    bool triangulateGatheredScan(uint s, std::vector<Shx> &pts, Points &points, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, bool sums_only, int &Ntriangles, const char *caller);
+
+    //! Both \ref triangulateHitPoints() overloads; \p scalar_field is nullptr for the two-argument one
+    void triangulateStoredHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Both \ref triangulateHitPointsStreamed() overloads; \p scalar_field is nullptr for the unfiltered one
+    void triangulateSourceReturns(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Add one triangle to the per-cell G(theta) sums, as \ref computeGtheta() forms them from a retained mesh
+    void addTriangleToGthetaSums(const Triangulation &tri);
+
+    //! Whether a scan's triangulated returns straddle the 0 / 2 pi azimuth seam
+    /** A scan is triangulated in the (zenith, azimuth) plane, which is cut along azimuth 0. When more than 40% of the
+        returns lie in the first or the last quarter turn they are taken to span that cut.
+     * \param[in] count Number of returns.
+     * \param[in] azimuth_of Azimuth of return i, in [0, 2 pi).
+     */
+    static bool azimuthsSpanSeam(size_t count, const std::function<float(size_t)> &azimuth_of);
+
+    //! Move a scan's azimuths half a turn when its points straddle the 0 / 2 pi seam, so that the seam falls outside them
+    /** \return True if the azimuths were shifted (see \ref azimuthsSpanSeam()). */
+    static bool shiftAzimuthsOffSeam(std::vector<Shx> &pts);
+
+    //! Limit on the memory a triangulation may need (see \ref setMaxTriangulationMemory); 0 disables the check
+    size_t max_triangulation_memory = defaultMaxTriangulationMemory();
+
+    //! The default of \ref max_triangulation_memory: four fifths of the machine's physical memory, or 0 if it is not known
+    static size_t defaultMaxTriangulationMemory();
+
+    //! Returns \ref triangulateHitPointsStreamed() asks a source for at a time
+    size_t triangulation_block_size = 1u << 18;
 
     //! Return the index of the grid cell containing point \p p, or -1 if \p p lies outside every
     //! cell. Uses the same axis-aligned containment test (with inverse rotation for rotated cells)
@@ -1362,7 +1502,7 @@ private:
      */
     void calculateLeafArea_inner(helios::Context *context, int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min = nullptr, const helios::int3 *ijk_max = nullptr);
 
-    //! Perform LAD inversion for a single voxel using secant method
+    //! Perform LAD inversion for a single voxel: solve mean(exp(-a dr G)) = P for a by Newton's method from below, with P floored at 1/(2N+2)
     /**
      * \param[in] voxel_index Grid cell index
      * \param[in] P Transmission probability for this voxel
@@ -1372,6 +1512,7 @@ private:
      * \param[in] gridsize Voxel dimensions (x, y, z)
      * \param[out] leaf_area Computed leaf area for this voxel
      * \param[in,out] warnings Warning aggregator for per-voxel convergence warnings
+     * \param[in] var_I Sampling variance of the intercepted fraction I = 1 - P, which sets the finite-sample bias correction; negative uses the binomial I(1-I)/N, 0 returns the uncorrected root
      * \return True if inversion succeeded, false otherwise
      */
     //! Per-voxel collection of beam path lengths, bounded in size regardless of beam count
@@ -1388,7 +1529,7 @@ private:
         mean is used as its representative value rather than the bin centre -- worth roughly an order of
         magnitude of accuracy for free.
 
-        256 bins recovers \f$a\f$ well inside the secant solver's own 5e-5 convergence tolerance. The
+        256 bins recovers \f$a\f$ to within about 5e-5 (relative), below anything the inversion resolves. The
         distribution is favourable for binning: most beams cross a voxel nearly axially, so path lengths
         cluster tightly near the voxel size with a thin tail from grazing beams. Set
         \ref setExactPathLengths() to keep every sample if a scan's geometry is ever less benign. */
@@ -1444,7 +1585,7 @@ private:
     //! Merge \p src into \p dst (used to fold per-thread and per-scan accumulators together).
     void mergePathLengths(PathLengthAccumulator &dst, const PathLengthAccumulator &src, float max_path) const;
 
-    bool invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings);
+    bool invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings, double var_I = -1.0);
 
     //! Result of a per-voxel leaf-area-density inversion, including sampling uncertainty
     struct LADInversionResult {
@@ -1455,7 +1596,7 @@ private:
         float zbar_e = 0.f; //!< Mean beam path length through the voxel [m]
         float var_path = 0.f; //!< Empirical variance of per-beam path lengths [m^2]
         float L1_element = -1.f; //!< Single-element optical depth L1 (-1 if element size unknown)
-        bool converged = false; //!< True if the secant solve converged (false => fallback used)
+        bool converged = false; //!< True if the inversion produced a value (false for a degenerate voxel: no beams, no path length, or G = 0)
         bool element_size_known = false; //!< False => variance is sampling-only (term a; term b omitted)
     };
 
@@ -1545,27 +1686,239 @@ private:
         \ref calculateLeafArea_inner() is used; otherwise the brute-force fallback is used. */
     VoxelLattice detectVoxelLattice() const;
 
-    //! Accumulate one beam's already-classified returns into the equal-weighting transmission statistics for a voxel
-    /** Shared by both the DDA fast path and the brute-force fallback in \ref calculateLeafArea_inner() so the two paths
-        produce identical results. The caller classifies each of the beam's returns relative to the voxel and supplies the
-        per-return path length \p dr (\c |t1-t0|, 0 if the return's ray misses the voxel) and \p hit_location
-        (0=miss-voxel, 1=before, 2=inside, 3=after). This helper folds those into the per-beam transmittance fraction
-        P = E_after/(E_inside+E_after) (Eq. 7) and the per-voxel path-length sample (mean dr over the beam's intersecting
-        returns).
-        \param[in] return_indices Pointer to this beam's return indices (into \p dr / \p hit_location)
-        \param[in] Nreturns Number of returns belonging to this beam
-        \param[in] dr Path length through the voxel per return index [m] (0 if that return's ray does not intersect the voxel)
-        \param[in] hit_location Classification per return index (0=miss-voxel, 1=before, 2=inside, 3=after)
-        \param[in,out] P_equal_numerator Running sum of per-beam transmittance fractions for this voxel
-        \param[in,out] P_equal_denominator Running count of beams contributing to this voxel
-        \param[in,out] P_equal_sumsq Running sum of squared per-beam fractions (sampling-variance guard)
-        \param[in,out] dr_array_cell Per-voxel path-length samples (one push_back per contributing beam)
-        \param[in] max_path Longest path a beam can take through this voxel (its diagonal), bounding the path-length histogram
-        \param[in] extra_after Returns of this beam that were removed from the cloud but are known from `target_count` to
-                   have terminated BEYOND the grid (see \ref inferHiddenReturns()). Folded into E_after whenever the beam
-                   pierces the voxel, so a cropped beam keeps the transmittance fraction its full record would have had. */
-    void accumulateBeamCell(const uint *return_indices, size_t Nreturns, const std::vector<float> &dr, const std::vector<uint> &hit_location, float &P_equal_numerator, float &P_equal_denominator, float &P_equal_sumsq,
-                                   PathLengthAccumulator &dr_array_cell, float max_path, float extra_after = 0.f) const;
+    //! Finds the grid cell that contains a point, as \ref calculateHitGridCell() assigns it
+    /** Holds the voxel geometry in flat arrays so that locating a point costs no lookups: arithmetically on a
+        regular lattice, otherwise by testing the cells in index order. Built once for a pass over many points
+        (see \ref buildGridCellLocator()); it is a snapshot of the grid at that moment. */
+    struct GridCellLocator {
+        std::vector<helios::vec3> cell_min, cell_max, cell_anchor; //!< Per cell: bounds in its un-rotated frame and its rotation pivot
+        std::vector<float> cell_rotation; //!< Per cell: azimuthal rotation about z [rad]
+        std::vector<bool> cell_rotated; //!< Per cell: whether that rotation is non-zero
+        helios::vec3 grid_lo, grid_hi; //!< Box outside which a point is in no cell
+        VoxelLattice lattice; //!< The grid as a regular lattice, when it is one
+        bool lattice_rotated = false; //!< Whether the lattice is rotated about z
+
+        //! Index of the cell containing \p point (the lowest index if it lies on a shared face), or -1 if none does
+        int locate(const helios::vec3 &point) const;
+    };
+
+    //! Build a \ref GridCellLocator for the current grid
+    GridCellLocator buildGridCellLocator() const;
+
+    //! Whether a scan's target_index values count from 0 or from 1
+    /** Decided over the scan's real (non-miss) returns: 0 if any of them has target_index 0, otherwise 1 (every LAS/LAZ
+        export numbers returns from 1). Used wherever "the first return of a pulse" or "return k of n" is needed, so the
+        rule cannot differ between callers.
+        \param[in] scanID Scan to examine
+        \return 0 or 1; 0 when no hit carries target_index */
+    [[nodiscard]] int scanTargetIndexBase(uint scanID) const;
+
+    // -------- LEAF-AREA INVERSION KERNEL --------- //
+    // calculateLeafArea() and the chunked session (beginLeafArea() ... finishLeafArea()) run the same code: the returns of
+    // a scan reach it as one or more ScanBeamSlice batches, each batch is grouped into beams and walked through the
+    // voxels, and what it adds to the per-voxel sums is all that is kept of it.
+
+    //! One batch of one scan's returns, as the leaf-area inversion reads them
+    /** The stored (or supplied) returns come first, the virtualized misses of the batch after them, which is the local
+        order every per-return array below is indexed in. The whole-cloud inversion builds one slice per scan holding
+        every return of it; the chunked session builds one per chunk (or per part of a chunk). */
+    struct ScanBeamSlice {
+        size_t Nreal = 0; //!< Stored or supplied returns; local positions at or past this are virtualized misses
+        std::vector<helios::vec3> xyz; //!< Position of each return
+        std::vector<double> timestamp; //!< Pulse time of each return; NaN where the return has none
+        std::vector<double> target_index; //!< Return number within its pulse; NaN where absent. Empty when no return carries the label.
+        std::vector<double> target_count; //!< Returns its pulse recorded; NaN where absent. Empty when no return carries the label.
+        std::vector<uint8_t> is_miss; //!< 1 for a pulse that returned nothing (flagged, virtualized, or by the legacy range rule), else 0
+        std::vector<uint8_t> subset; //!< 1 for a return whose pulse is in the leaf-area channel subset, else 0. Empty when channels are off.
+        std::vector<helios::vec3> origin; //!< Emission origin of each return; empty when every return shares \ref scan_origin (virtualized misses \ref virtual_origin)
+        helios::vec3 scan_origin; //!< The scan's origin
+        helios::vec3 virtual_origin; //!< Origin the scan's virtualized misses were captured with
+
+        //! Number of returns in the slice, stored and virtualized
+        size_t size() const {
+            return xyz.size();
+        }
+        //! Emission origin of the return at a local position
+        helios::vec3 originOf(size_t local) const {
+            if (!origin.empty()) {
+                return origin[local];
+            }
+            return (local < Nreal) ? scan_origin : virtual_origin;
+        }
+    };
+
+    //! What the beam grouping found wrong with a scan's timestamps and return numbering, summed over its slices
+    /** Whether a scan's timestamps identify its pulses is judged over the whole scan (a few returns displaced by noise
+        must not condemn it), so the counts are kept here and the errors raised once the scan is complete; see
+        \ref raiseBeamValidationErrors(). */
+    struct BeamValidationTally {
+        size_t beams = 0; //!< Beams grouped so far
+        size_t shared_beams = 0; //!< Beams in which several real returns share a timestamp
+        size_t mixed_beams = 0; //!< Of those, beams whose returns point in different directions
+        size_t count_beams = 0; //!< Beams holding more real returns than their pulse's target_count
+        size_t index_beams = 0; //!< Beams in which a target_index repeats
+        size_t numbering_beams = 0; //!< Beams with either numbering offense
+        double largest_angle = 0.0; //!< Largest direction spread found in a mixed beam [rad]
+        double resolution = std::numeric_limits<double>::infinity(); //!< Smallest spacing between distinct beam timestamps [s]
+        std::string first_count_offense; //!< Description of the first count offense
+        std::string first_index_offense; //!< Description of the first index offense
+        size_t shared_miss_beams = 0; //!< Beams holding more than one virtualized miss (each is a pulse of its own, so their times should differ)
+        std::string first_shared_miss; //!< Description of the first such beam
+        bool has_last_time = false; //!< Whether \ref last_time is set
+        double last_time = 0.0; //!< Timestamp of the last beam grouped (the scan's latest so far)
+    };
+
+    //! Per-voxel sums of the transmission statistics of one inversion, indexed by position in the session's list of active cells
+    struct TransmissionSums {
+        std::vector<double> P_num; //!< Sum over beams of the transmitted fraction E_after/(E_inside+E_after)
+        std::vector<double> P_den; //!< Beams that entered the voxel
+        std::vector<double> P_sumsq; //!< Sum of the squared fractions
+        std::vector<PathLengthAccumulator> dr; //!< Path length of each beam that entered the voxel
+
+        //! Size every sum to \p Nactive voxels, zeroed
+        void allocateSums(size_t Nactive) {
+            P_num.assign(Nactive, 0.0);
+            P_den.assign(Nactive, 0.0);
+            P_sumsq.assign(Nactive, 0.0);
+            dr.assign(Nactive, PathLengthAccumulator());
+        }
+        //! Release the sums
+        void releaseSums() {
+            std::vector<double>().swap(P_num);
+            std::vector<double>().swap(P_den);
+            std::vector<double>().swap(P_sumsq);
+            std::vector<PathLengthAccumulator>().swap(dr);
+        }
+        //! Whether the sums are allocated
+        bool allocated() const {
+            return !P_num.empty();
+        }
+    };
+
+    //! Number of \ref LeafAreaChannel values
+    static constexpr size_t LEAFAREA_CHANNEL_COUNT = 3;
+
+    //! The sums of the main inversion, and of each leaf-area channel when channels are enabled
+    struct LeafAreaSums : TransmissionSums {
+        std::vector<TransmissionSums> channel; //!< One per \ref LeafAreaChannel, or empty when channels are off
+
+        //! Size every sum to \p Nactive voxels, zeroed, with the channel sums when \p channels
+        void allocate(size_t Nactive, bool channels = false) {
+            allocateSums(Nactive);
+            channel.assign(channels ? LEAFAREA_CHANNEL_COUNT : 0, TransmissionSums());
+            for (TransmissionSums &c: channel) {
+                c.allocateSums(Nactive);
+            }
+        }
+        //! Release the sums
+        void release() {
+            releaseSums();
+            std::vector<TransmissionSums>().swap(channel);
+        }
+    };
+
+    //! What one beam adds to one voxel it pierces, for one inversion
+    struct CellTransmission {
+        bool entered = false; //!< The beam has a return inside or beyond the voxel
+        float fraction = 0.f; //!< Its transmitted fraction E_after/(E_inside+E_after)
+        bool has_path = false; //!< A path length was measured for it
+        float path = 0.f; //!< Mean path length of its returns through the voxel [m]
+    };
+
+    //! What one beam adds to one voxel it pierces: to the main inversion, and to each leaf-area channel
+    struct BeamCellContribution : CellTransmission {
+        CellTransmission channel[LEAFAREA_CHANNEL_COUNT]; //!< Read only when the session's channels are enabled
+    };
+
+    //! State of the scan a leaf-area session is currently receiving
+    struct LeafAreaScanState {
+        uint scanID = 0;
+        bool grouped = false; //!< Returns are grouped into beams by timestamp (every return carries one)
+        bool has_target_index = false; //!< The scan's returns carry target_index
+        bool has_target_count = false; //!< The scan's returns carry target_count
+        std::vector<std::string> labels; //!< Label set of the scan's chunks, fixed by the first
+        size_t chunks = 0; //!< Chunks received
+        BeamValidationTally tally;
+        //! Base of target_index: 0 or 1 once known, -1 while no real return with index 0 has been seen and the scan is not complete
+        int index_base = -1;
+        //! Sums of the beams whose hidden-return placement depends on the undecided base, under each hypothesis
+        LeafAreaSums side[2];
+        //! Hidden-return tally of the undecided period under each hypothesis
+        CroppedReturnStats side_stats[2];
+        //! Next cell (column-major position, in the direction of increasing time) of the scan's virtualized misses to walk
+        size_t virtual_cursor = 0;
+        bool virtual_ascending = true; //!< Whether time increases along the column-major order of the scan's virtualized misses (else it decreases)
+        bool has_chunk_time = false; //!< Whether \ref chunk_time_max is set
+        double chunk_time_max = 0.0; //!< Latest timestamp among the chunks received
+    };
+
+    //! A leaf-area inversion in progress: its configuration and the per-voxel sums gathered so far
+    struct LeafAreaSession {
+        bool active = false;
+        bool chunked = false; //!< Started by beginLeafArea() rather than by calculateLeafArea()
+        bool channels = false; //!< The leaf-area channels are being accumulated (see enableLeafAreaChannels())
+        std::string channel_label; //!< Hit data label naming the channel subset
+        int min_voxel_hits = 1;
+        float element_width = 0.f;
+        std::vector<float> supplied_Gtheta; //!< Empty: from triangulation; size 1: every voxel; else one value per grid cell
+        VoxelLattice lattice; //!< The lattice walked (restricted to the block for a block inversion)
+        std::vector<uint> active_cells; //!< Grid cells being inverted
+        std::vector<float> cell_max_path; //!< Diagonal of each active cell
+        std::vector<LeafAreaSums> thread_sums; //!< One set of sums per thread, reduced when the session finishes
+        CroppedReturnStats stats; //!< Hidden-return tally of the completed part
+        bool saw_miss = false; //!< Some slice held a miss
+        bool saw_target_index = false; //!< Some scan's returns carried target_index
+        size_t grid_cell_count = 0; //!< Grid cells when the session began
+        size_t virtual_generation = 0; //!< \ref virtual_miss_generation when the session began
+        std::vector<uint8_t> scan_status; //!< Per scan: 0 untouched, 1 receiving, 2 complete
+        bool scan_open = false;
+        LeafAreaScanState scan; //!< The scan being received, while \ref scan_open
+        size_t max_slice = 0; //!< Largest slice processed (returns)
+    };
+    LeafAreaSession leafarea_session;
+
+    //! Returns a chunked session holds in one slice beyond the caller's chunk: the cap on the virtualized misses merged into a slice
+    size_t leafarea_slice_limit = 1u << 20;
+
+    //! Start a session over the whole grid or a block of it (shared by calculateLeafArea_inner and beginLeafArea)
+    void leafAreaBegin(int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min, const helios::int3 *ijk_max, bool chunked, const char *caller);
+
+    //! Group one slice into beams, walk them through the voxels and add them to the session's sums
+    /** \param[in] scanID Scan the slice belongs to (the session's open scan)
+        \param[in] slice The returns
+        \param[in] raise_validation_now Raise the grouping errors for this slice's tally at once (a slice that is the whole scan) */
+    void leafAreaAccumulateSlice(uint scanID, const ScanBeamSlice &slice, bool raise_validation_now);
+
+    //! Fold the open scan's undecided-base sums into the session under the hypothesis that turned out true
+    void leafAreaResolveIndexBase(int index_base);
+
+    //! Validate the arguments common to the beginLeafArea() overloads and start the chunked session
+    void leafAreaBeginChunked(int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min, const helios::int3 *ijk_max);
+
+    //! Throw unless a chunked session is in progress and \p scanID is a scan it can receive
+    void requireLeafAreaSession(const char *caller, uint scanID) const;
+
+    //! Open a scan of the chunked session
+    void leafAreaOpenScan(uint scanID, const std::vector<std::string> &labels, bool every_return_timestamped);
+
+    //! Append to \p slice the open scan's virtualized misses, in time order from the session's cursor, whose time is at most \p time_limit
+    /** At most \p max_count are taken. Returns true when more of them at or before \p time_limit remain. For a scan that is
+        not grouped by timestamp the time limit is ignored. */
+    bool leafAreaTakeVirtualMisses(ScanBeamSlice &slice, double time_limit, size_t max_count);
+
+    //! Reduce the per-thread sums, obtain G(theta), invert every active voxel and write the grid-cell results
+    void leafAreaFinish();
+
+    //! Read every return of a scan (stored returns, then its virtualized misses) into a slice
+    ScanBeamSlice scanBeamSliceFromCloud(uint scanID) const;
+
+    //! Group a slice's returns into beams by shared timestamp, adding what is wrong with them to \p tally
+    /** With \p grouped false every return is its own beam and nothing is checked. Members of the result are local
+        positions in the slice. */
+    BeamGrouping groupSliceIntoBeams(uint scanID, const ScanBeamSlice &slice, bool grouped, BeamValidationTally &tally) const;
+
+    //! Raise the error a scan's grouping tally calls for, if any (timestamps that do not identify pulses; contradictory return numbering; gap-filled misses that share a timestamp)
+    void raiseBeamValidationErrors(uint scanID, const BeamValidationTally &tally, bool any_target_index) const;
 
     //! Recover, per beam, the returns a pulse recorded that are no longer in the cloud, from `target_count` and the surviving `target_index` values
     /** A pulse's returns are ordered by range, and a beam crosses a convex voxel grid in one contiguous segment. So when
@@ -1581,20 +1934,90 @@ private:
 
         Beams whose real returns lack either column, or whose declared count is not larger than the number of real returns
         present, are untouched and behave exactly as before. Misses grouped alone (gap-filled or recorded) are unaffected.
-        \param[in] scanID Scan whose beams are being inverted
-        \param[in] beams Beam grouping for that scan, as returned by \ref groupHitsByTimestamp() (scan-local positions)
+        \param[in] slice The returns the beams were grouped from
+        \param[in] beams Beam grouping of the slice, as returned by \ref groupSliceIntoBeams() (local positions)
+        \param[in] index_base Whether target_index counts from 0 or 1 in this scan (see \ref scanTargetIndexBase())
         \param[out] beam_extra_after Per-beam count of removed returns known to lie beyond the grid (size beams.Nbeams)
-        \param[out] standin_local Per-local-hit flag: 1 if the hit is a stand-in miss to leave out of the counts (size \ref getScanHitCount())
-        Accumulates into \ref cropped_return_stats. */
-    void inferHiddenReturns(uint scanID, const BeamGrouping &beams, std::vector<float> &beam_extra_after, std::vector<uint8_t> &standin_local);
+        \param[out] standin_local Per-local-return flag: 1 if the return is a stand-in miss to leave out of the counts (size of the slice)
+        \param[in,out] stats Tally the inference adds to */
+    void inferSliceHiddenReturns(const ScanBeamSlice &slice, const BeamGrouping &beams, int index_base, std::vector<float> &beam_extra_after, std::vector<uint8_t> &standin_local, CroppedReturnStats &stats) const;
 
-    //! Whether a scan's target_index values count from 0 or from 1
-    /** Decided over the scan's real (non-miss) returns: 0 if any of them has target_index 0, otherwise 1 (every LAS/LAZ
-        export numbers returns from 1). Used wherever "the first return of a pulse" or "return k of n" is needed, so the
-        rule cannot differ between callers.
-        \param[in] scanID Scan to examine
-        \return 0 or 1; 0 when no hit carries target_index */
-    [[nodiscard]] int scanTargetIndexBase(uint scanID) const;
+    //! Whether any real return of a slice has target_index 0
+    static bool sliceHasZeroTargetIndex(const ScanBeamSlice &slice);
+
+    //! Fold one beam's already-classified returns into what it contributes to a voxel's equal-weighting transmission statistics
+    /** Shared by both the DDA fast path and the brute-force fallback of the inversion so the two paths produce identical
+        results. The caller classifies each of the beam's returns relative to the voxel and supplies the per-return path
+        length \p dr (\c |t1-t0|, 0 if the return's ray misses the voxel) and \p hit_location (0=miss-voxel, 1=before,
+        2=inside, 3=after). This folds those into the per-beam transmittance fraction P = E_after/(E_inside+E_after)
+        (Eq. 7) and the per-voxel path-length sample (mean dr over the beam's intersecting returns).
+        \param[in] return_indices Pointer to this beam's return indices (into \p dr / \p hit_location)
+        \param[in] Nreturns Number of returns belonging to this beam
+        \param[in] dr Path length through the voxel per return index [m] (0 if that return's ray does not intersect the voxel)
+        \param[in] hit_location Classification per return index (0=miss-voxel, 1=before, 2=inside, 3=after)
+        \param[in] extra_after Returns of this beam that were removed from the cloud but are known from `target_count` to
+                   have terminated BEYOND the grid (see \ref inferSliceHiddenReturns()). Folded into E_after whenever the
+                   beam pierces the voxel, so a cropped beam keeps the transmittance fraction its full record would have had. */
+    static BeamCellContribution beamCellContribution(const uint *return_indices, size_t Nreturns, const std::vector<float> &dr, const std::vector<uint> &hit_location, float extra_after);
+
+    //! Add a beam's contribution to a voxel's sums, and to its channel sums when they are allocated
+    void addBeamCellContribution(LeafAreaSums &sums, size_t cell, const BeamCellContribution &contribution, float max_path) const;
+
+    //! Add one inversion's contribution of a beam to a voxel's sums
+    void addCellTransmission(TransmissionSums &sums, size_t cell, const CellTransmission &contribution, float max_path) const;
+
+    //! Add every voxel's sums of \p from into \p into (the channel sums too when both hold them)
+    void mergeLeafAreaSums(LeafAreaSums &into, const LeafAreaSums &from, const std::vector<float> &cell_max_path) const;
+
+    //! Fill a beam's channel contributions to one voxel from its main contribution
+    /** The first-return channels see only the beam's first return: the nearest return that is not a stand-in. Its
+        contribution is computed from that return alone, with no returns inferred from target_count, as an inversion of a
+        cloud holding only first returns would compute it. A beam with no such return (only stand-ins) contributes to the
+        first-return channels as it does to the main inversion. The subset channels see the beam only when it is in the
+        subset.
+        \param[in,out] contribution The beam's main contribution; its channels are written
+        \param[in] first_index Index (into \p dr / \p hit_location) of the beam's first return; -1 when it holds only
+                   stand-ins (it then counts as in the main inversion); -2 when its first return was removed before the grid
+                   (it then reaches no voxel)
+        \param[in] dr Path length through the voxel per return index [m]
+        \param[in] hit_location Classification per return index (0=stand-in, 1=before, 2=inside, 3=after)
+        \param[in] in_subset Whether the beam is in the channel subset */
+    static void fillChannelContributions(BeamCellContribution &contribution, int first_index, const std::vector<float> &dr, const std::vector<uint> &hit_location, bool in_subset);
+
+    //! The first return of a beam, for the first-return channels
+    /** With return numbers, the return numbered \p index_base. A beam holding real returns but not that one had its first
+        return removed, before the grid under the crop-to-grid assumption, and gets -2: it reaches no voxel. Without return
+        numbers (or for a beam of misses only), the nearest return that is not a stand-in. -1 when the beam holds only
+        stand-ins.
+        \param[in] slice The slice holding the beam
+        \param[in] members The beam's returns, as positions in the slice
+        \param[in] Nret Number of returns in the beam
+        \param[in] standin Per slice position, 1 for a stand-in miss
+        \param[in] index_base Number of a pulse's first return (0 or 1)
+        \param[in] distance Range of each of the beam's returns from its origin, or null to compute it
+        \return Index into \p members, -1, or -2 */
+    static int beamFirstReturn(const ScanBeamSlice &slice, const uint *members, size_t Nret, const std::vector<uint8_t> &standin, int index_base, const float *distance);
+
+    //! Read the channel subset flag of every return of a slice from \p values, and check that each pulse is wholly in or out
+    /** Raises an error naming the label for a stored return that does not carry it, or a virtualized miss (which carries no
+        data), since either would drop a pulse from the subset without notice. */
+    void checkChannelSubset(uint scanID, const ScanBeamSlice &slice, const BeamGrouping &beams) const;
+
+    //! Solve each leaf-area channel of the finishing session and store the per-cell results
+    void solveLeafAreaChannels(const LeafAreaSums &sums);
+
+    //! Whether the leaf-area channels are gathered (see enableLeafAreaChannels())
+    bool leafarea_channels_enabled = false;
+
+    //! Hit data label naming the channel subset, or empty for none (see enableLeafAreaChannels())
+    std::string leafarea_channel_label;
+
+    //! Per channel, per grid cell: extinction coefficient (G = 1) [1/m], NaN where unsolved
+    std::vector<float> leafarea_channel_extinction[LEAFAREA_CHANNEL_COUNT];
+    //! Per channel, per grid cell: beams that entered the voxel
+    std::vector<int> leafarea_channel_beams[LEAFAREA_CHANNEL_COUNT];
+    //! Per channel, per grid cell: mean path length of those beams through the voxel [m], NaN where unsolved
+    std::vector<float> leafarea_channel_path[LEAFAREA_CHANNEL_COUNT];
 
     //! Helper method for loading TreeQSM cylinder files with different coloring strategies
     /**
@@ -1608,9 +2031,9 @@ private:
     std::vector<uint> loadTreeQSM_impl(helios::Context *context, const std::string &filename, uint radial_subdivisions, bool use_colormap, const std::string &colormap_or_texture);
 
     //! Timestamp-based implementation of gap filling (see \ref gapfillMisses).
-    /** Assigns each return its scan-grid cell from the pulse clock (ordinal = (timestamp - t0) / period, row = ordinal
-        mod Ntheta, column = ordinal / Ntheta), records the cells as row/column hit data, and then runs the shared
-        row/column core (\ref gapfillMisses_rowcolumn) so both paths synthesize the same virtualized miss population.
+    /** Finds each return's scan-grid cell from the pulse clock and the beam angles (\ref gapfillTimestampCells()), records
+        the cells as row/column hit data, and then runs the shared core (\ref gapfillCore()) so both paths synthesize the
+        same virtualized miss population.
      * \param[in] scanID ID of scan to gapfill
      * \param[in] gapfill_grid_only if true, only the rows whose beams can reach the voxel grid are filled (the core measures the grid's zenith window in the fitted model's frame)
      * \param[in] add_flags if true, gapfillMisses_code is added as hitpoint data
@@ -1620,20 +2043,26 @@ private:
      */
     size_t gapfillMisses_timestamp(uint scanID, const bool gapfill_grid_only, const bool add_flags, const bool collect_positions, std::vector<helios::vec3> &xyz_filled);
 
-    //! Verify that a scan's timestamps identify its pulses before a pulse clock is built from them
-    /** The returns of one pulse share its time and lie along one beam, so returns that share an exact timestamp but
-        point in different directions from the emission origin (the scan origin, or a moving platform's pose at that time)
-        belong to different pulses: the timestamps were rounded more coarsely than the pulse clock, and any clock recovered
-        from them is the rounding step. Raises an error naming the timestamp resolution when more than 1% of the
-        shared-timestamp groups mix directions by more than a quarter of the raster step.
-     * \param[in] scanID Scan being gap-filled
-     * \param[in] scan_timestamp Timestamp of each of the scan's real returns, in local order
-     * \param[in] scan_xyz Position of each of the scan's real returns, in local order
+    //! Distance (m) between where a real scanner's beam leaves the instrument and the scan origin that the pulse-timestamp checks allow for
+    /** The returns of one real pulse do not lie exactly on one ray from the scan origin (the instrument's mirror and
+        encoder geometry, for example). On RIEGL multi-return scans of eight positions, stored at 0.25 mm, the returns of
+        a pulse lie on lines that pass about 2 mm (median) and 4 mm (90th percentile) from the best-fitting scan origin.
      */
-    void checkTimestampsIdentifyPulses(uint scanID, const std::vector<double> &scan_timestamp, const std::vector<helios::vec3> &scan_xyz) const;
+    static constexpr double pulse_emission_offset_tolerance = 0.005;
 
-    //! Angle (rad) within which the returns of one pulse of a scan lie along one beam: a quarter of the scan's finer raster step
+    //! Angle (rad) within which the returns of one pulse of a scan lie along one beam fired exactly from the emission origin: a quarter of the scan's finer raster step
     [[nodiscard]] double pulseCollinearityTolerance(uint scanID) const;
+
+    //! Angle (rad) within which the returns of one pulse lie along one beam, seen from the emission origin, when the nearest of them is \p nearest_return_range away
+    /** Returns on a line that passes a distance \f$\delta\f$ from the emission origin point apart,
+        seen from the origin, by up to about \f$\delta\f$ divided by the range of the nearest of them. The tolerance is
+        therefore the larger of \ref pulseCollinearityTolerance(uint) const and the angle that
+        \ref pulse_emission_offset_tolerance subtends at \p nearest_return_range. Timestamps rounded coarsely enough to
+        merge pulses whole raster steps apart still exceed it, except for near returns on a fine raster.
+     * \param[in] scanID Scan the returns belong to
+     * \param[in] nearest_return_range Distance (m) from the emission origin to the nearest return of the group
+     */
+    [[nodiscard]] double pulseCollinearityTolerance(uint scanID, double nearest_return_range) const;
 
     //! Largest angle (rad) between the first of a group of returns sharing one timestamp and any other, seen from where the scan fired at that time
     /**
@@ -1642,8 +2071,9 @@ private:
      * \param[in] scan_xyz Position of each of the scan's hits, in local order
      * \param[in] members Local positions of the group's returns in \p scan_xyz
      * \param[in] member_count Number of entries in \p members
+     * \param[out] nearest_range Distance (m) from the emission origin to the nearest return of the group
      */
-    [[nodiscard]] double sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count) const;
+    [[nodiscard]] double sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count, double &nearest_range) const;
 
     //! A point's fractional position on a static scan's declared raster (the unrounded form of \ref getNominalScanGridCell)
     /**
@@ -1670,6 +2100,9 @@ private:
     //! How to proceed with a scan whose timestamps do not identify its pulses, appended to the errors that detect it
     [[nodiscard]] std::string roundedTimestampRemedy(uint scanID) const;
 
+    //! As \ref roundedTimestampRemedy(uint) const, told whether the returns carry target_index rather than looking in the cloud (the chunked inversion's returns are not stored in it)
+    [[nodiscard]] std::string roundedTimestampRemedy(uint scanID, bool has_target_index) const;
+
     //! Row/column-based implementation of gap filling (see \ref gapfillMisses).
     /**
      * Reconstructs miss-pulse directions from the native scan-grid row/column indices when per-hit timestamps are
@@ -1682,15 +2115,10 @@ private:
      * \param[in] add_flags if true, gapfillMisses_code is added as hitpoint data (0 = original points, 1 = gapfilled).
      * \param[in] collect_positions if true, the filled positions are reconstructed and returned
      * \param[out] filled_count Number of misses synthesized
-     * \param[in] allow_moving Accept a moving-platform scan (each miss is then emitted from the platform pose at its reconstructed time); the row/column-only entry rejects them
-     * \param[in] grid_only_rows Fill only the rows whose model zenith lies within the zenith window of the voxel grid, measured in the model's own frame (the grid-only mode of the timestamp path; see \ref gridZenithRangeInFrame)
-     * \param[in] time_base_t0 If non-null, the pulse time base to stamp misses with (with \p time_base_period); otherwise determined by \ref fitPulseTimeBase
-     * \param[in] time_base_period See \p time_base_t0
-     * \param[in] line_period Time from one column's first pulse to the next's when the mirror has dead time between columns (0: continuous pulse train, Ntheta pulses per column)
+     * \param[in] grid_only_rows Fill only the rows whose model zenith lies within the zenith window of the voxel grid, measured in the model's own frame (see \ref gridZenithRangeInFrame)
      * \return (x,y,z) of missing points added to the scan from gapfilling (empty unless \p collect_positions)
      */
-    std::vector<helios::vec3> gapfillMisses_rowcolumn(uint scanID, const bool add_flags, const bool collect_positions, size_t &filled_count, bool allow_moving = false, bool grid_only_rows = false, const double *time_base_t0 = nullptr,
-                                                      const double *time_base_period = nullptr, double line_period = 0.0);
+    std::vector<helios::vec3> gapfillMisses_rowcolumn(uint scanID, const bool add_flags, const bool collect_positions, size_t &filled_count, bool grid_only_rows = false);
 
     //! Zenith range an axis-aligned box spans as seen from \p origin, measured about the axis of \p model
     /** The frame of a \ref ScanGridModel's zenith: its fitted head axis when \p model is rotated, world +z otherwise. Exact:
@@ -1702,6 +2130,143 @@ private:
 
     //! Shared implementation behind \ref gapfillMisses() and \ref gapfillMissesCount().
     std::vector<helios::vec3> gapfillMissesInner(uint scanID, const bool gapfill_grid_only, const bool add_flags, const bool collect_positions, size_t &filled_count);
+
+    // -------- GAP-FILL ENGINE --------- //
+
+    //! One block of a scan's returns, as the gap-filler reads them
+    struct ScanReturnChunk {
+        size_t first = 0; //!< Position in the reader's order of the block's first return
+        size_t count = 0; //!< Returns in the block
+        std::vector<helios::vec3> xyz; //!< Position of each return (empty when positions were not asked for)
+        std::vector<helios::vec3> origin; //!< Emission origin of each return, as getHitOrigin() reports it (empty when positions were not asked for)
+        std::vector<double> timestamp; //!< Pulse time of each return; NaN where absent
+        std::vector<double> row; //!< Scan-grid row of each return; NaN where absent (empty when positions were not asked for)
+        std::vector<double> column; //!< Scan-grid column of each return; NaN where absent (empty when positions were not asked for)
+        std::vector<size_t> stored; //!< Position of each return in the scan's stored order, the order the bounded samples stride over (empty when positions were not asked for)
+    };
+
+    //! A scan's returns, readable in blocks any number of times
+    /** The gap-filler never holds a scan's returns: it asks a reader for them a block at a time, in as many passes as it
+        needs. \ref cloudScanReturnReader() reads the hit points stored in the cloud; \ref sourceScanReturnReader() reads a
+        caller's \ref ScanReturnSource. The timestamp route needs the returns in time order, which is then the reader's
+        order. */
+    struct ScanReturnReader {
+        size_t count = 0; //!< Returns in the scan
+        bool has_timestamp = false; //!< Some return carries a timestamp
+        bool has_rowcolumn = false; //!< Some return carries both a row and a column
+        bool has_target_index = false; //!< The returns carry target_index (it only changes the advice an error gives)
+        bool timestamp_present = false; //!< Some stored hit has a timestamp marked present (a source's timestamps are judged by value instead: NaN is absent)
+        std::function<void(size_t first, size_t n, bool positions, ScanReturnChunk &chunk)> read; //!< Fill \p chunk with returns [first, first+n): everything when \p positions, the timestamps alone otherwise
+    };
+
+    //! Where the returns of a scan lie on its raster, as determined from their timestamps and beam angles
+    /** Either the declared pulse clock (ordinal = (t - t0)/period, row = ordinal mod Ntheta, column = ordinal / Ntheta),
+        or a raster measured from the returns: the scan cut into the columns it was fired in, each with the row of its
+        first pulse and its column number. A return's cell follows from its time and the column it lies in, so no cell is
+        stored per return. */
+    struct GapfillCellModel {
+        bool measured = false; //!< The raster was measured (else the declared clock gives the cells)
+        double t0 = 0.0; //!< Time of the pulse at row 0, column 0
+        double period = 1.0; //!< Pulse period
+        double line_period = 0.0; //!< Column period of a measured raster; 0 for a continuous pulse train
+        int raster_rows = 0; //!< Rows of the raster the cells lie on
+        int raster_cols = 0; //!< Columns of that raster
+        int declared_rows = 0; //!< Rows of the declared raster (the declared clock's ordinal wraps on it)
+        double declared_cells = 0.0; //!< Cells of the declared raster
+        std::vector<size_t> line_start; //!< Measured raster: position in time order of each column's first return, and the return count at the end
+        std::vector<double> line_time; //!< Measured raster: time of each column's first return
+        std::vector<long long> line_r0; //!< Measured raster: row of each column's first return
+        std::vector<long long> line_k; //!< Measured raster: each column's number, counted from the first column with returns
+        long long c0 = 0; //!< Measured raster: raster column of the first column with returns
+
+        //! Pulses fired between a column's first return and the return at time \p t
+        long long pulsesIntoLine(size_t line, double t) const {
+            return (long long) std::llround((t - line_time[line]) / period);
+        }
+        //! Cell of the return at time \p t lying in column \p line (ignored for the declared clock); false when it falls outside the raster
+        bool cell(size_t line, double t, int &row, int &column) const {
+            if (!measured) {
+                const double ord = std::round((t - t0) / period);
+                if (!(ord >= 0.0) || ord >= declared_cells) {
+                    return false;
+                }
+                const long long ordinal = (long long) ord;
+                row = int(ordinal % declared_rows);
+                column = int(ordinal / declared_rows);
+                return true;
+            }
+            const long long r = pulsesIntoLine(line, t) + line_r0[line];
+            const long long c = c0 + line_k[line];
+            if (r < 0 || r >= raster_rows || c < 0 || c >= raster_cols) {
+                return false;
+            }
+            row = int(r);
+            column = int(c);
+            return true;
+        }
+    };
+
+    //! Returns the gap-filler reads from a reader at a time
+    size_t gapfill_block_size = 1u << 18;
+    //! Values up to which an order statistic over a scan's returns is found by holding them (above it, by selection passes)
+    size_t gapfill_select_limit = 1u << 22;
+    //! Test/diagnostic: the largest block the gap-filler has read, and the passes it has made over a scan's returns
+    size_t gapfill_max_block = 0;
+    size_t gapfill_passes = 0;
+
+    //! Test/diagnostic hook: order statistics of \p values found the way the gap-filler finds them over a scan it cannot hold
+    /** Runs the pass-based selection (holding at most \p memory_limit values) over the given values, as doubles or, with
+        \p as_float, narrowed to floats, and returns the value at each of \p ranks (0-based) with the passes it took. */
+    static std::vector<double> selectOrderStatisticsByPasses(const std::vector<double> &values, const std::vector<uint64_t> &ranks, size_t memory_limit, bool as_float, size_t &passes);
+
+    //! Call \p visit with every block of a reader's returns, in order (one pass)
+    void forEachReturnBlock(const ScanReturnReader &reader, bool positions, const std::function<void(const ScanReturnChunk &)> &visit);
+
+    //! Reader over the hit points a scan has stored in the cloud; in time order when \p time_order (every return must then carry a timestamp)
+    ScanReturnReader cloudScanReturnReader(uint scanID, bool time_order) const;
+
+    //! Reader over a caller's source of a scan's returns
+    ScanReturnReader sourceScanReturnReader(uint scanID, const ScanReturnSource &source) const;
+
+    //! Find where the returns of a timestamped scan lie on its raster: by the declared pulse clock, or by measuring the raster
+    /** Checks that the timestamps identify pulses, keeps the declared clock and raster when they describe the returns, and
+        otherwise recovers the pulse period from the timestamps and measures the raster from the timestamps and beam
+        angles. Replaces the scan's declared raster size with the measured one where they differ. Reads the returns in
+        time order, in several passes. */
+    GapfillCellModel gapfillTimestampCells(uint scanID, const ScanReturnReader &reader);
+
+    //! The gap-filling core: from every return's scan-grid cell to the scan's virtualized misses
+    /** One pass marks the occupied cells and gathers the bounded samples; the angular model and the pulse clock are fitted
+        to those, and every empty cell becomes a virtualized miss (see \ref VirtualMissSet).
+     * \param[in] scanID Scan to gap-fill
+     * \param[in] reader The scan's returns
+     * \param[in] cells Where the returns lie on the raster, from \ref gapfillTimestampCells(); null to take each return's cell from its row/column data
+     * \param[in] add_flags Report gapfillMisses_code on the misses
+     * \param[in] collect_positions Compute the position of every miss into \p xyz_filled
+     * \param[in] grid_only_rows Fill only the rows whose beams can reach the voxel grid
+     * \param[out] xyz_filled Position of every miss (only when \p collect_positions)
+     * \param[in] on_cells Called with each block of returns and their cells (row and column, -1 outside the raster), if set
+     * \param[in] before_fit Called once every return has been read and before anything is fitted, if set
+     * \return Number of misses
+     */
+    size_t gapfillCore(uint scanID, const ScanReturnReader &reader, const GapfillCellModel *cells, const bool add_flags, const bool collect_positions, bool grid_only_rows, std::vector<helios::vec3> &xyz_filled,
+                       const std::function<void(const ScanReturnChunk &, const std::vector<int32_t> &, const std::vector<int32_t> &)> &on_cells, const std::function<void()> &before_fit);
+
+    //! Give a scan's stored returns the flags a gap-filled cloud carries: is_miss = 0 where absent and, with \p add_flags, gapfillMisses_code = 0
+    void flagStoredReturnsForGapfill(uint scanID, bool add_flags);
+
+    //! Spread of the directions of returns that share a timestamp, accumulated one return at a time
+    struct PulseDirectionSpread {
+        helios::vec3 emission_origin; //!< Where the pulse was fired from
+        helios::vec3 reference; //!< Unit direction of the group's first return
+        double nearest_range = 0.0; //!< Range of the nearest return of the group
+        double spread = 0.0; //!< Largest angle between the first return's direction and another's [rad]
+        size_t members = 0; //!< Returns in the group
+    };
+    //! Begin a group of returns sharing \p timestamp with its first return
+    void beginPulseSpread(uint scanID, double timestamp, const helios::vec3 &first_return, PulseDirectionSpread &pulse) const;
+    //! Add another return to the group
+    static void addToPulseSpread(const helios::vec3 &next_return, PulseDirectionSpread &pulse);
 
 public:
     //! LiDAR point cloud constructor
@@ -2083,6 +2648,10 @@ public:
         cloud -- the drain step of a streaming \ref syntheticScan(), see \ref setSyntheticScanHitSink() --
         costs O(count) and leaves earlier indices unchanged. Gap-filled misses held in virtualized form are
         materialized first, as for \ref deleteHitPoint().
+
+        The storage of the deleted points is kept for the points added next, except when the call leaves the
+        cloud empty: then the storage of the points and of their scalar data is released (the scalar-data
+        columns themselves remain, with their types).
      * \param[in] first Index of the first hit to delete
      * \param[in] count Number of hits to delete
      */
@@ -2254,6 +2823,8 @@ public:
     /**
      * \param[in] scanID ID of scan.
      * \param[in] maxReturns Maximum returns per pulse (must be >= 1): 1 = single-return, 2 = dual-return, N = N-return. The kept returns are the subset chosen by \ref setScanSingleReturnSelection. Ignored in \ref RETURN_MODE_MULTI.
+     * \note The cap applies only in \ref RETURN_MODE_SINGLE. To model a discrete-return instrument that records up to N echoes per pulse, set \ref RETURN_MODE_SINGLE with maxReturns N and \ref SINGLE_RETURN_FIRST, which reports the N
+     * nearest of the returns \ref RETURN_MODE_MULTI would resolve. If a scan is in \ref RETURN_MODE_MULTI and maxReturns is not 1 when \ref syntheticScan runs, the cap is ignored and a warning is printed.
      */
     void setScanMaxReturns(uint scanID, int maxReturns);
 
@@ -2961,8 +3532,11 @@ public:
     /**
      * \param[in] Lmax Maximum allowable length of triangle sides.
      * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \note A return inside the grid that lies at its scan's origin, or whose position is not a number, has no direction from the scanner and raises an error, as does a scan whose Delaunay tessellation fails. A scan with fewer than three
+     * returns inside the grid contributes no triangles.
      * \note This call honors the cancellation flag registered via \ref setCancelFlag(): if the flag becomes non-zero (set from another thread) the triangulation aborts, discards any partial mesh, and returns an empty triangulation
-     * (\ref getTriangleCount() == 0) rather than running to completion.
+     * (\ref getTriangleCount() == 0) rather than running to completion. The point cloud is then not triangulated: a leaf-area inversion that takes G(theta) from the
+     * triangulation raises an error until a triangulation has run to completion.
      */
     void triangulateHitPoints(float Lmax, float max_aspect_ratio);
 
@@ -2972,15 +3546,16 @@ public:
      * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
      * \param[in] scalar_field Name of a scalar field defined in the ASCII point cloud data (e.g., "deviation")
      * \param[in] threshold Value for filter threshold
-     * \param[in] comparator Points will not be used in triangulation if "scalar (comparator) threshold", where (comparator) is one of ">", "<", or "="
+     * \param[in] comparator Points will not be used in triangulation if "scalar (comparator) threshold", where (comparator) is one of ">", "<", or "=". Any other comparator raises an error.
      * \note As an example, imagine we wanted to remove all hit points where the deviation is greater than 15 for the purposes of the triangulation. In this case we would call triangulateHitPoints(Lmax, max_aspect_ratio, "deviation", 15, ">" );
      * \note This call honors the cancellation flag registered via \ref setCancelFlag(): if the flag becomes non-zero (set from another thread) the triangulation aborts, discards any partial mesh, and returns an empty triangulation
-     * (\ref getTriangleCount() == 0) rather than running to completion.
+     * (\ref getTriangleCount() == 0) rather than running to completion. The point cloud is then not triangulated: a leaf-area inversion that takes G(theta) from the
+     * triangulation raises an error until a triangulation has run to completion.
      */
     void triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
 
     //! Stream each scan's triangles to a callback instead of retaining the mesh in memory
-    /** A 30-million-return scan triangulates to tens of millions of triangles, each 64 bytes, which the cloud
+    /** A 30-million-return scan triangulates to tens of millions of triangles, each 72 bytes, which the cloud
         would otherwise hold until it is destroyed. With a sink set, \ref triangulateHitPoints() calls it once
         per scan with that scan's finished triangles (after every filter, in the order they would have been
         stored) and then releases them, keeping only the per-voxel leaf-angle sums the leaf-area inversion needs,
@@ -2994,6 +3569,85 @@ public:
      * \param[in] sink Callback receiving (scanID, triangles) once per scan; pass an empty std::function to clear it
      */
     void setTriangulationSink(std::function<void(uint scanID, const std::vector<Triangulation> &triangles)> sink);
+
+    //! Triangulate scans whose returns are read through callbacks instead of being stored in the point cloud
+    /** Gives each voxel the leaf-angle sums \ref triangulateHitPoints() gives it, from which
+        \ref beginLeafArea() and \ref calculateLeafArea() get G(theta), without a single hit point being stored.
+        Each scan's returns are read from its \ref ScanReturnSource in blocks, and only what the triangulation needs
+        of the returns inside the grid is kept while that scan is triangulated (see
+        \ref estimateTriangulationMemory()). The mesh is not retained: set a callback with
+        \ref setTriangulationSink() to receive each scan's triangles.
+
+        The result is that of \ref triangulateHitPoints() on a point cloud that stores every return of every scan
+        in the order its source supplies them: the same triangles, kept by the same filters, and the same sums to
+        the last bit. In particular the decisions that depend on a whole scan or on every scan are made from all of
+        their returns, inside the grid or not: whether the data is multi-return (any \c target_count above 1),
+        whether a scan numbers a pulse's returns from 0 or 1, and the multi-return separation threshold.
+
+        A source supplies each return's position and, for multi-return data, its \c "target_index",
+        \c "target_count" and \c "timestamp"; \c "is_miss" if the source includes misses. Each source is read up
+        to three times (once to make the decisions above, once more for multi-return data, and once to build the
+        mesh), always with positions. Every scan is triangulated in one call because the multi-return decisions are
+        shared between scans.
+
+        An error is raised, and the previous triangulation left as it was, if the point cloud has hit points
+        stored, has no grid, or has a moving-platform scan; if a source lists \c "origin_x", \c "origin_y" or
+        \c "origin_z"; or if a scan's triangulation would need more memory than
+        \ref setMaxTriangulationMemory() allows.
+     * \param[in] sources One source per scan, in scan order. A scan with no returns takes a source whose \c count is 0.
+     * \param[in] Lmax Maximum allowable length of triangle sides.
+     * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \note This call honors the cancellation flag registered via \ref setCancelFlag(), as \ref triangulateHitPoints() does: a cancelled run returns with no triangulation.
+     * \note With a sink set, each triangle's \c ID0, \c ID1 and \c ID2 are the positions of its vertices in the scan's source.
+     */
+    void triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio);
+
+    //! Triangulate scans read through callbacks, leaving out returns by a comparison on scalar data
+    /** The form of \ref triangulateHitPointsStreamed() that corresponds to the filtered overload of
+        \ref triangulateHitPoints(): a return is not triangulated if "scalar (comparator) threshold". The source
+        supplies the scalar as one of its labels; a return whose value is NaN is kept, as is every return when the
+        source does not list the label.
+     * \param[in] sources One source per scan, in scan order. A scan with no returns takes a source whose \c count is 0.
+     * \param[in] Lmax Maximum allowable length of triangle sides.
+     * \param[in] max_aspect_ratio Maximum allowable aspect ratio of triangles.
+     * \param[in] scalar_field Label of the scalar the sources supply (e.g., "deviation")
+     * \param[in] threshold Value for filter threshold
+     * \param[in] comparator One of ">", "<", or "="; any other raises an error
+     */
+    void triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator);
+
+    //! Estimate the memory triangulating one scan needs, in bytes
+    /** The Delaunay tessellation of a scan needs all of the scan's triangulated returns at once, and its working
+        memory is several times what the returns themselves occupy. This is the peak for a scan of \p point_count
+        triangulated returns, on top of the hit points the cloud stores (see \ref estimateHitPointMemory()). The
+        triangulated returns are those inside the grid: the first return of each pulse for multi-return data, or the
+        returns a scalar-field filter keeps.
+     * \param[in] point_count Number of returns of the scan that are triangulated.
+     * \param[in] triangles_held True if the scan's triangles are held while it is triangulated, which
+     *            \ref triangulateHitPoints() always does and \ref triangulateHitPointsStreamed() does only when a
+     *            sink is set (see \ref setTriangulationSink()).
+     * \return Approximate bytes
+     */
+    [[nodiscard]] size_t estimateTriangulationMemory(size_t point_count, bool triangles_held) const;
+
+    //! Limit the memory a triangulation may need before it is refused with an error
+    /** Before triangulating, \ref triangulateHitPoints() and \ref triangulateHitPointsStreamed() add up what each
+        scan will need -- the stored hit points, the triangles retained from earlier scans, and the scan's own
+        tessellation (\ref estimateTriangulationMemory()) -- and raise an error naming the scan and the amounts if
+        that exceeds this limit, leaving the triangulation the point cloud already held as it was. Without the check a triangulation too large
+        for the machine does not fail cleanly: the allocation succeeds and the process is later swapped out or
+        killed.
+
+        The default is four fifths of the machine's physical memory. The check is a prediction from the number of
+        returns; it does not see what other processes are using, nor a memory limit placed on the process (a
+        container's, for example), which is lower than the machine's memory and should be set here by hand.
+     * \param[in] max_bytes Limit in bytes, or 0 to disable the check
+     */
+    void setMaxTriangulationMemory(size_t max_bytes);
+
+    //! Current limit on the memory a triangulation may need (see \ref setMaxTriangulationMemory()); 0 if there is none
+    /** 0 is also the default on a machine whose operating system does not report its physical memory. */
+    [[nodiscard]] size_t getMaxTriangulationMemory() const;
 
     //! Replace the internal triangulation with an externally-supplied world-space mesh
     /**
@@ -3393,6 +4047,27 @@ public:
      */
     size_t gapfillMissesCount();
 
+    //! Gap-fill a scan whose returns are not stored in the point cloud
+    /**
+     * Gives the scan the same virtualized misses \ref gapfillMisses() would give it if its returns were stored in the cloud,
+     * reading them instead from \p source, a block at a time, so that the memory used does not grow with the number of
+     * returns. The returns are read more than once: a scan with row/column indices, or one whose timestamps lie on its
+     * declared pulse clock, in one or two passes; a real scanner's timestamped scan, whose pulse period and raster are
+     * measured from the returns, in about thirty (most of them reading only the timestamps).
+     *
+     * The route is chosen as \ref gapfillMisses() chooses it: row/column indices where the source supplies them, otherwise
+     * timestamps; a moving-platform scan always by its timestamps. For the timestamp route the source must supply the
+     * returns sorted by timestamp. A source with neither is refused: placing returns by their directions alone needs the
+     * whole scan (store it and use \ref gapfillMisses()). The misses can be read with \ref getVirtualMissRange(), kept
+     * with \ref getVirtualMisses(), and are traced by the chunked leaf-area inversion (see \ref beginLeafArea(int, float)).
+     * \param[in] scanID Scan to gap-fill; it must hold no stored hit points
+     * \param[in] source The scan's returns
+     * \param[in] gapfill_grid_only Fill only the rows whose beams can reach the voxel grid (timestamp route only, as for \ref gapfillMisses())
+     * \param[in] add_flags Report `gapfillMisses_code` = 1 on the misses
+     * \return Number of misses synthesized
+     */
+    size_t gapfillMissesStreamed(uint scanID, const ScanReturnSource &source, const bool gapfill_grid_only = false, const bool add_flags = false);
+
     //! Read every hit's position in index order, in one pass
     /** The per-index accessors resolve a virtualized miss by binary-searching to its scan and row and
         then scanning that row's occupancy bits to find its column -- fine for a single lookup, but
@@ -3493,6 +4168,40 @@ public:
 
     //! Whether any gap-filled miss is currently held in virtualized form (see \ref getVirtualMissCount)
     bool hasVirtualMisses() const;
+
+    //! Number of gap-filled misses one scan holds in virtualized form
+    /** \param[in] scanID Scan to count
+        \return Number of virtualized misses of that scan (0 if it has none) */
+    size_t getVirtualMissCount(uint scanID) const;
+
+    //! Read a scan's virtualized gap-filled misses as a compact record that \ref setVirtualMisses() can restore
+    /** \param[in] scanID Scan whose misses to read; it must hold virtualized misses (see \ref getVirtualMissCount(uint) const)
+        \return The scan's miss population: its raster, which cells are misses, the angular model and the pulse clock */
+    [[nodiscard]] VirtualMissData getVirtualMisses(uint scanID) const;
+
+    //! Give a scan the virtualized gap-filled misses recorded by \ref getVirtualMisses()
+    /** Replaces any virtualized misses the scan holds. The scan's declared raster size becomes the record's, as it does
+        when a gap-fill measures the raster. The misses then behave exactly as they did in the cloud they were read from:
+        they are counted by \ref getHitCount(), readable through the hit accessors, and traced by \ref calculateLeafArea()
+        and by the chunked inversion (see \ref beginLeafArea(int, float)). The scan must already exist and be of the kind the
+        record came from (static or moving-platform).
+        \param[in] scanID Scan to attach the misses to
+        \param[in] data Record read by \ref getVirtualMisses() */
+    void setVirtualMisses(uint scanID, const VirtualMissData &data);
+
+    //! Compute a range of a scan's virtualized gap-filled misses
+    /** Misses are numbered within the scan in raster order (row by row, column by column within a row), the order the hit
+        accessors list them in, so a scan's misses can be read in blocks for display or export without ever being stored
+        as points.
+        \param[in] scanID Scan whose misses to compute
+        \param[in] first Index within the scan of the first miss wanted
+        \param[in] count Number of misses wanted; first + count must not exceed \ref getVirtualMissCount(uint) const
+        \param[out] xyz Position of each miss
+        \param[out] timestamp Reconstructed time of each miss [s]; NaN where the scan's misses carry no time
+        \param[out] row Raster row of each miss
+        \param[out] column Raster column of each miss
+        \param[out] origin Emission origin of each miss (the scan origin, or for a moving-platform scan the platform pose at the miss's time) */
+    void getVirtualMissRange(uint scanID, uint64_t first, uint64_t count, std::vector<helios::vec3> &xyz, std::vector<double> &timestamp, std::vector<int> &row, std::vector<int> &column, std::vector<helios::vec3> &origin) const;
 
     //! Estimate the resident memory a cloud of \p hit_count points will occupy, in bytes
     /** Each stored point costs \c sizeof(HitPoint) plus, for every scalar-data label the cloud carries,
@@ -3647,6 +4356,66 @@ public:
      */
     void calculateLeafArea(helios::Context *context, const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width);
 
+    //! Gather additional transmission statistics ("channels") in the same walk of the beams as the leaf-area inversion
+    /**
+     * While enabled, every \ref calculateLeafArea() call (whole grid or block) and every chunked inversion
+     * (\ref beginLeafArea() ... \ref finishLeafArea()) also inverts, voxel by voxel, three more populations of beams,
+     * each solved at G(theta) = 1 (see \ref LeafAreaChannel):
+     * - every beam's first return alone, as an inversion of a cloud holding only first returns and misses would;
+     * - every return of the beams in a subset, equally weighted, as the main inversion of a cloud holding only those
+     *   pulses would;
+     * - the first returns of that subset.
+     *
+     * The beams are walked once and the scans read once, so it costs much less than four separate inversions (the extra
+     * work is the channel sums and their solves). The main inversion's results
+     * are unchanged. Read the channels with \ref getLeafAreaChannelExtinction(), \ref getLeafAreaChannelBeamCount() and
+     * \ref getLeafAreaChannelMeanPathLength().
+     *
+     * A beam's first return is the return numbered first (target_index 0 or 1) when the returns carry return numbers, and
+     * its nearest return otherwise. A pulse whose first return was removed (a crop, or a cull to the grid's beam frustum)
+     * had it before its surviving returns, and before the grid under the crop-to-grid assumption the hidden-return
+     * inference makes; it reaches no voxel in the first-return channels, as in an inversion of the remaining first returns,
+     * which would not hold the pulse.
+     *
+     * The subset is named per return by a hit data value: \p subset_label nonzero puts the return's pulse in the subset.
+     * Every stored return must carry the label, with the same value for every return of a pulse, and the scans must hold
+     * no virtualized misses (from \ref gapfillMisses()), which carry no data; the inversion raises an error otherwise.
+     * Pass an empty label to gather the first-return channel only (the subset channels then hold no beams).
+     *
+     * Used to correct the multi-return bias of equal weighting: where nothing lies behind a voxel, a partly intercepted
+     * pulse leaves no later echo and reads as fully intercepted. With the subset being the pulses whose ray meets a
+     * surface beyond the grid, the ratio of the subset's first-return to equal-weighting extinction measures the
+     * footprint dilation of first returns, by which the first-return channel can be divided.
+     *
+     * \param[in] subset_label Hit data label marking the pulses of the subset, or "" for none
+     */
+    void enableLeafAreaChannels(const std::string &subset_label);
+
+    //! Stop gathering the leaf-area channels (see \ref enableLeafAreaChannels()) and discard their results
+    void disableLeafAreaChannels();
+
+    //! Whether the leaf-area channels are enabled (see \ref enableLeafAreaChannels())
+    [[nodiscard]] bool leafAreaChannelsEnabled() const;
+
+    //! Extinction coefficient of every grid cell for one leaf-area channel, from the last inversion
+    /**
+     * \param[in] channel The channel
+     * \return One value per grid cell, in grid-cell order [1/m]: leaf area density times G(theta), solved at G = 1. NaN for
+     *         a cell not inverted or entered by fewer beams than the inversion's minimum.
+     * \note Raises an error when no inversion has run with channels enabled.
+     */
+    [[nodiscard]] std::vector<float> getLeafAreaChannelExtinction(LeafAreaChannel channel) const;
+
+    //! Beams that entered each grid cell for one leaf-area channel, from the last inversion
+    /** \param[in] channel The channel
+        \return One count per grid cell, in grid-cell order (0 for a cell not inverted) */
+    [[nodiscard]] std::vector<int> getLeafAreaChannelBeamCount(LeafAreaChannel channel) const;
+
+    //! Mean path length through each grid cell of the beams that entered it, for one leaf-area channel
+    /** \param[in] channel The channel
+        \return One value per grid cell, in grid-cell order [m]. NaN where the extinction is NaN. */
+    [[nodiscard]] std::vector<float> getLeafAreaChannelMeanPathLength(LeafAreaChannel channel) const;
+
     //! Calculate the leaf area for only a block of the voxel grid
     /**
      * Inverts only the cells whose lattice index lies in [ijk_min, ijk_max] (inclusive, see \ref getCellGlobalIJK()),
@@ -3688,6 +4457,134 @@ public:
      * \param[in] ijk_max Lattice index of the block's last cell along x, y and z (inclusive)
      */
     void calculateLeafArea(helios::Context *context, const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max);
+
+    //! Begin a leaf-area inversion whose returns are supplied in chunks, with G(theta) taken from the triangulation
+    /**
+     * The chunked inversion gives the results of \ref calculateLeafArea() without the returns ever being stored in the
+     * point cloud: each scan's returns are passed through \ref addLeafAreaChunk() a chunk at a time, added to per-voxel
+     * sums and dropped, so the memory used is that of the voxel grid (the per-voxel sums, kept per thread) plus one chunk
+     * however many returns the scans hold.
+     * The sequence is
+     * \code
+     * cloud.beginLeafArea(0.5f, 1, 0.05f);
+     * for each scan:
+     *     for each chunk of the scan, in time order:
+     *         cloud.addLeafAreaChunk(scanID, n, xyz, labels, values);
+     *     cloud.endLeafAreaScan(scanID);
+     * cloud.finishLeafArea();   // writes the same per-voxel results as calculateLeafArea()
+     * \endcode
+     * The scans and the voxel grid must have been added first, and a scan's gap-filled misses (see
+     * \ref gapfillMissesStreamed() and \ref setVirtualMisses()) are traced with it. Hit points stored in the cloud take
+     * no part, but the cloud must not change under the inversion: adding, deleting or transforming hit points, gap-filling
+     * a scan or changing the grid between this call and \ref finishLeafArea() is an error. Only one inversion can be in
+     * progress, and an error raised by any of its calls cancels it, leaving the grid's results as they were.
+     *
+     * This overload takes G(theta) per voxel from the triangulation, which must have been computed (see
+     * \ref triangulateHitPoints()) from a cloud holding the scans' returns inside the grid; those hit points may be
+     * cleared afterwards. See the "Large Point Clouds" section of the plug-in documentation.
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel (see \ref getCellBeamCount()) for its leaf area to be inverted; voxels with fewer beams are assigned zero leaf area
+     * \param[in] element_width Characteristic vegetation element width [m] (see \ref calculateLeafArea(helios::Context*, int, float)). Pass <= 0 to report sampling-only uncertainty.
+     */
+    void beginLeafArea(int min_voxel_hits, float element_width);
+
+    //! Begin a chunked leaf-area inversion with a single caller-supplied G(theta)
+    /**
+     * \param[in] Gtheta Mean leaf-projection coefficient G(theta), in (0,1], applied to every voxel
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel for its leaf area to be inverted
+     * \param[in] element_width Characteristic vegetation element width [m]; pass <= 0 to report sampling-only uncertainty
+     * \sa beginLeafArea(int, float)
+     */
+    void beginLeafArea(float Gtheta, int min_voxel_hits, float element_width);
+
+    //! Begin a chunked leaf-area inversion with a caller-supplied G(theta) for each voxel
+    /**
+     * \param[in] Gtheta_per_cell G(theta) for every grid cell, in grid-cell order; length \ref getGridCellCount(), every value in (0,1]
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel for its leaf area to be inverted
+     * \param[in] element_width Characteristic vegetation element width [m]; pass <= 0 to report sampling-only uncertainty
+     * \sa beginLeafArea(int, float)
+     */
+    void beginLeafArea(const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width);
+
+    //! Begin a chunked leaf-area inversion of a block of the voxel grid, with G(theta) taken from the triangulation
+    /**
+     * Inverts only the cells whose lattice index lies in [ijk_min, ijk_max] (inclusive), leaving every other cell's
+     * results untouched, as the block overloads of \ref calculateLeafArea() do. The per-voxel sums are sized to the block.
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel for its leaf area to be inverted
+     * \param[in] element_width Characteristic vegetation element width [m]; pass <= 0 to report sampling-only uncertainty
+     * \param[in] ijk_min Lattice index of the block's minimum corner cell
+     * \param[in] ijk_max Lattice index of the block's maximum corner cell (inclusive)
+     * \sa beginLeafArea(int, float)
+     */
+    void beginLeafArea(int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max);
+
+    //! Begin a chunked leaf-area inversion of a block of the voxel grid with a single caller-supplied G(theta)
+    /**
+     * \param[in] Gtheta Mean leaf-projection coefficient G(theta), in (0,1], applied to every voxel
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel for its leaf area to be inverted
+     * \param[in] element_width Characteristic vegetation element width [m]; pass <= 0 to report sampling-only uncertainty
+     * \param[in] ijk_min Lattice index of the block's minimum corner cell
+     * \param[in] ijk_max Lattice index of the block's maximum corner cell (inclusive)
+     * \sa beginLeafArea(int, float)
+     */
+    void beginLeafArea(float Gtheta, int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max);
+
+    //! Begin a chunked leaf-area inversion of a block of the voxel grid with a caller-supplied G(theta) for each voxel
+    /**
+     * \param[in] Gtheta_per_cell G(theta) for every grid cell, in grid-cell order; length \ref getGridCellCount()
+     * \param[in] min_voxel_hits Minimum number of beams that must have entered a voxel for its leaf area to be inverted
+     * \param[in] element_width Characteristic vegetation element width [m]; pass <= 0 to report sampling-only uncertainty
+     * \param[in] ijk_min Lattice index of the block's minimum corner cell
+     * \param[in] ijk_max Lattice index of the block's maximum corner cell (inclusive)
+     * \sa beginLeafArea(int, float)
+     */
+    void beginLeafArea(const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max);
+
+    //! Add one chunk of a scan's returns to the chunked leaf-area inversion
+    /**
+     * The arguments follow \ref addHitPoints(): \p xyz holds \p n positions and \p values holds \p n rows of one value
+     * per label, with NaN marking a value the return does not carry. The labels read are `timestamp`, `target_index`,
+     * `target_count`, `is_miss` and, for a moving-platform scan, `origin_x`, `origin_y`, `origin_z`; any other label is
+     * ignored. Nothing is stored: the chunk's beams are walked through the voxels and added to the per-voxel sums.
+     *
+     * One scan is received at a time, and each must be closed with \ref endLeafAreaScan(). The first chunk of a scan
+     * fixes its labels and how its returns are grouped into beams:
+     * - If every return of the chunk carries a timestamp (and the scan's gap-filled misses, if it has any, do too), returns
+     *   are grouped into pulses by shared timestamp. Each later chunk's earliest timestamp must then be later than every
+     *   timestamp already received, which is what guarantees that no pulse is split between chunks; returns need not be
+     *   ordered within a chunk. Recorded misses must be supplied in that time order with the returns. A later chunk holding
+     *   a return without a timestamp is an error.
+     * - Otherwise every return is its own beam, and chunks may come in any order.
+     *
+     * \param[in] scanID Scan the returns belong to
+     * \param[in] n Number of returns in the chunk
+     * \param[in] xyz Positions, x,y,z per return (length 3*n)
+     * \param[in] labels Names of the per-return values supplied
+     * \param[in] values Per-return values, row-major (length n*labels.size()); NaN where a return lacks the value. May be null when \p labels is empty.
+     * \sa beginLeafArea(int, float)
+     */
+    void addLeafAreaChunk(uint scanID, size_t n, const double *xyz, const std::vector<std::string> &labels, const double *values);
+
+    //! Close a scan of the chunked leaf-area inversion
+    /**
+     * Traces the scan's gap-filled misses that no chunk has reached yet, and raises the errors that can only be judged
+     * over a whole scan: timestamps that do not identify pulses, and return numbering that contradicts them (as
+     * \ref calculateLeafArea() does). A scan that has gap-filled misses but no returns is traced by calling this alone.
+     * Every scan holding gap-filled misses must be closed before \ref finishLeafArea(). A scan without gap-filled misses
+     * for which no chunk is supplied simply contributes nothing, as a scan with no hit points contributes nothing to
+     * \ref calculateLeafArea(); supplying every scan that crosses the grid is the caller's part.
+     * \param[in] scanID Scan to close
+     */
+    void endLeafAreaScan(uint scanID);
+
+    //! Finish the chunked leaf-area inversion: invert every voxel and store its results
+    /**
+     * Writes the per-voxel results \ref calculateLeafArea() writes (leaf area, G(theta), beam count, relative density
+     * index, path length statistics, variance) and the tally \ref getCroppedReturnStats() reports, then ends the session.
+     */
+    void finishLeafArea();
+
+    //! Abandon the chunked leaf-area inversion in progress, if any, leaving the grid's results as they were
+    void cancelLeafArea();
 
     //! Calculate the leaf area for each grid volume (DEPRECATED - use calculateLeafArea)
     /**

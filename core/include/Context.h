@@ -3908,6 +3908,10 @@ namespace helios {
             NormalMapKind normal_map_kind = NORMAL_MAP_NONE;
             //! Strength from the line's "-bm" option (1 if absent)
             float normal_map_strength = 1.f;
+            //! GGX roughness of the material's specular surface layer ("specular_roughness" material data), negative if it has none; read from and written as the "Ns" line
+            float specular_roughness = -1.f;
+            //! Refractive index of the material's specular surface layer ("specular_n" material data), negative if it has none; read from the "Ks" and "illum" lines, written as the "Ks" line
+            float specular_n = -1.f;
 
             OBJmaterial(const RGBcolor &a_color, std::string a_texture, uint a_materialID) : color{a_color}, texture{std::move(a_texture)}, materialID{a_materialID} {};
         };
@@ -9251,6 +9255,8 @@ namespace helios {
          * \param[in] upaxis Direction of "up" vector used when creating OBJ file (one of "XUP", "YUP", or "ZUP" - "ZUP" is default).
          * \param[in] silent [optional] If set to true, output messaged will be disabled
          * \return Vector of UUIDs for each primitive generated from the PLY model
+         * \note The "Ks", "Ns" and "illum" lines of the .mtl file are read as a specular surface layer ("specular_n" and "specular_roughness" material data), which the visualizer shades and the radiation plug-in
+         * simulates; see the User Guide section on reading OBJ files.
          */
         std::vector<uint> loadOBJ(const char *filename, const vec3 &origin, const helios::vec3 &scale, const SphericalCoord &rotation, const RGBcolor &default_color, const char *upaxis, bool silent = false);
 

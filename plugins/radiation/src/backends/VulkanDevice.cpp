@@ -405,7 +405,7 @@ namespace helios {
         VkPhysicalDeviceFeatures device_features{};
         // No special features required for baseline compute
 
-        // Check and enable atomic float if available (needed for atomicAdd in shaders)
+        // Enable float atomicAdd if available; without it, VulkanComputeBackend loads the compare-and-swap shader variants (see supportsAtomicFloat())
         VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float_features{};
         atomic_float_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
         atomic_float_features.pNext = nullptr;
@@ -453,8 +453,18 @@ namespace helios {
         std::vector<const char *> device_extensions;
 
 #ifdef __APPLE__
-        // MoltenVK requires portability subset extension
-        device_extensions.push_back("VK_KHR_portability_subset");
+        // A portability-subset device (MoltenVK) must have VK_KHR_portability_subset enabled. Other drivers on macOS (e.g. SwiftShader)
+        // do not offer the extension, and requesting it makes vkCreateDevice fail with VK_ERROR_EXTENSION_NOT_PRESENT.
+        uint32_t device_extension_count = 0;
+        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &device_extension_count, nullptr);
+        std::vector<VkExtensionProperties> available_device_extensions(device_extension_count);
+        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &device_extension_count, available_device_extensions.data());
+        for (const auto &extension: available_device_extensions) {
+            if (std::strcmp(extension.extensionName, "VK_KHR_portability_subset") == 0) {
+                device_extensions.push_back("VK_KHR_portability_subset");
+                break;
+            }
+        }
 #endif
 
         // Enable atomic float extension if supported

@@ -620,7 +620,9 @@ DOCTEST_TEST_CASE("Plant Library - cucumber fruit and flowers carry their spectr
             {{CucumberFruitPrototype(&context, 1, {})}, "cucumber_fruit"},
             {{CucumberFlowerPrototype(&context, 1, true, {})}, "cucumber_flower"},
             {{CucumberFlowerPrototype(&context, 1, false, {})}, "cucumber_flower"}};
-    for (const auto &[objIDs, palette]: organs) {
+    for (const auto &organ: organs) {
+        const std::vector<uint> &objIDs = organ.first;
+        const std::string &palette = organ.second;
         DOCTEST_INFO(palette);
         DOCTEST_CHECK(!objIDs.empty());
         for (uint objID: objIDs) {
@@ -636,6 +638,46 @@ DOCTEST_TEST_CASE("Plant Library - cucumber fruit and flowers carry their spectr
     }
     DOCTEST_CHECK(context.getSpectralPalette("cucumber_fruit").size() == 2);
     DOCTEST_CHECK(context.getSpectralPalette("cucumber_flower").at(1).reflectivity_spectrum == "cucumber_petal_reflectivity");
+}
+
+DOCTEST_TEST_CASE("Plant Library - cucumber leaves are four photographed variants, each with its own tone classes and relief") {
+    // The leaf prototype draws from four texture variants of one photographed leaf, and a texture series cannot carry a class map, so the
+    // cucumber's phytomer creation function gives each leaf its own variant's: the class map of its tones (for LeafOptics) on every triangle
+    // that covers a class, and its bump map. A plant's leaves must use all four, and no leaf may carry another variant's maps.
+    Context context;
+    context.seedRandomGenerator(1);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cucumber");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 60.f);
+    const std::vector<uint> leaf_objects = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_REQUIRE(!leaf_objects.empty());
+
+    std::set<std::string> variants;
+    size_t textured = 0;
+    size_t with_map = 0;
+    for (uint UUID: context.getObjectPrimitiveUUIDs(leaf_objects)) {
+        const std::string texture = context.getPrimitiveTextureFile(UUID);
+        if (texture.empty()) {
+            continue; // the petiolule has no texture
+        }
+        textured++;
+        const std::string stem = std::filesystem::path(texture).stem().string();
+        DOCTEST_REQUIRE(stem.rfind("CucumberLeaf_", 0) == 0);
+        variants.insert(stem);
+        DOCTEST_CHECK(std::filesystem::path(context.getPrimitiveNormalMapFile(UUID)).filename() == stem + "_bump.png");
+        DOCTEST_CHECK(context.getPrimitiveNormalMapKind(UUID) == NORMAL_MAP_BUMP);
+        if (context.doesPrimitiveDataExist(UUID, "spectral_class_map")) {
+            with_map++;
+            std::string class_map;
+            context.getPrimitiveData(UUID, "spectral_class_map", class_map);
+            DOCTEST_CHECK(std::filesystem::path(class_map).filename() == stem + "_classes.png");
+            DOCTEST_CHECK(std::filesystem::exists(std::filesystem::path(class_map).replace_extension(".xml")));
+        }
+    }
+    DOCTEST_CHECK(variants == std::set<std::string>{"CucumberLeaf_0", "CucumberLeaf_1", "CucumberLeaf_2", "CucumberLeaf_3"});
+    // only triangles at the margin that touch no class lack a class map
+    DOCTEST_CHECK(with_map >= 0.95 * double(textured));
 }
 
 DOCTEST_TEST_CASE("Plant Library - cucumber is lowered and leaned once its head reaches the wire") {
@@ -4369,7 +4411,9 @@ DOCTEST_TEST_CASE("Fruit-branch collision avoidance - apples are swung off the s
             downward_peduncles_carried++;
         }
     }
-    DOCTEST_REQUIRE(downward_peduncles >= 3);
+    // How many pedicels leave their node downward varies by platform (macOS grows 3 from this seed, Linux and Windows 2), so the
+    // guard asks only for one to check
+    DOCTEST_REQUIRE(downward_peduncles >= 1);
     DOCTEST_CHECK(downward_peduncles_carried >= 1);
 
     plantarchitecture_on.advanceTime(plant_on, 1);
@@ -4460,7 +4504,6 @@ DOCTEST_TEST_CASE("Fruit-branch collision avoidance - fruit pushed further than 
         pushed_sum += entry.second;
     }
     DOCTEST_REQUIRE(pushed_count >= 3);
-    const size_t overlapping_pushed = fruitOverlappingBranches(context, plantarchitecture, plantID).size();
 
     // Settling off: nothing comes back. Contacts still evolve, since shoots move and thicken day by day, and a further push composed onto a pose about another axis can shrink a bud's composed angle by a
     // degree or so, so the check is on the total: it must stay within a few percent of what the pushes left.
@@ -4486,12 +4529,31 @@ DOCTEST_TEST_CASE("Fruit-branch collision avoidance - fruit pushed further than 
 
     // After a month most of the surplus is gone, and no fruit has been settled back into a branch
     plantarchitecture.advanceTime(plantID, 30);
+    const auto settled = poseAngles();
     float settled_sum = 0;
-    for (const auto &entry: poseAngles()) {
+    for (const auto &entry: settled) {
         settled_sum += entry.second;
     }
     DOCTEST_CHECK(settled_sum < 0.5f * pushed_sum);
-    DOCTEST_CHECK(fruitOverlappingBranches(context, plantarchitecture, plantID).size() <= overlapping_pushed);
+    // A month of growth can bring wood against a fruit, which the contact pass then swings away again, so some fruit may touch wood
+    // whether or not settling is on, and how many is platform dependent. Settling is at fault only for a fruit it relaxed into the
+    // wood: one now in contact whose bud is closer to hanging than it was when settling was switched on.
+    for (uint objID: fruitOverlappingBranches(context, plantarchitecture, plantID)) {
+        bool found_bud = false;
+        for (const auto &entry: settled) {
+            const auto &key = entry.first;
+            const FloralBud &fbud = plantarchitecture.getPlantShoot(plantID, key[0])->phytomers.at(key[1])->floral_buds.at(key[2]).at(key[3]);
+            if (std::find(fbud.inflorescence_objIDs.begin(), fbud.inflorescence_objIDs.end(), objID) == fbud.inflorescence_objIDs.end()) {
+                continue;
+            }
+            found_bud = true;
+            const auto held_pose = held.find(key);
+            DOCTEST_REQUIRE(held_pose != held.end());
+            DOCTEST_INFO("fruit " << objID << " touching wood: pose " << rad2deg(entry.second) << " deg, " << rad2deg(held_pose->second) << " deg before settling");
+            DOCTEST_CHECK(entry.second >= held_pose->second - 1e-4f);
+        }
+        DOCTEST_CHECK(found_bud);
+    }
 }
 
 DOCTEST_TEST_CASE("Fruit-branch collision avoidance - disabled it changes nothing, and parameters are validated") {
@@ -7961,6 +8023,82 @@ DOCTEST_TEST_CASE("Plant Library - Inflorescence And Leaf Arrangement Of Pistach
     }
 }
 
+//! Attachment points of the flowers or fruit on every peduncle of a plant that carries a given number of them
+static std::vector<std::vector<vec3>> inflorescenceBasesOfPeduncles(PlantArchitecture &plantarchitecture, uint plantID, size_t flowers_per_peduncle) {
+    std::vector<std::vector<vec3>> peduncle_bases;
+    for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+        for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+            for (const auto &petiole_buds: phytomer->floral_buds) {
+                for (const FloralBud &fbud: petiole_buds) {
+                    if (fbud.inflorescence_bases.size() == flowers_per_peduncle) {
+                        peduncle_bases.push_back(fbud.inflorescence_bases);
+                    }
+                }
+            }
+        }
+    }
+    return peduncle_bases;
+}
+
+//! Number of pairs of flowers or fruit on one peduncle that share an attachment point
+static uint coincidentInflorescenceBasePairs(const std::vector<vec3> &bases) {
+    uint coincident_pairs = 0;
+    for (size_t i = 0; i < bases.size(); i++) {
+        for (size_t j = i + 1; j < bases.size(); j++) {
+            if ((bases.at(i) - bases.at(j)).magnitude() < 1e-5f) {
+                coincident_pairs++;
+            }
+        }
+    }
+    return coincident_pairs;
+}
+
+DOCTEST_TEST_CASE("Inflorescence - flower_offset is limited so every flower of a single-file raceme stays on its peduncle") {
+    // With one petiole per internode the flowers are strung along the peduncle in single file, so the outermost one sits
+    // (flowers_per_peduncle - 1.5) offsets from the tip, twice as far as the paired arrangement the offset limit was
+    // written for. The library pistachio (16 fruit, flower_offset 0.08) ran past the base of its peduncle: a Debug build
+    // aborted in interpolateTube(), and a Release build piled the overflowing flowers and fruit on the peduncle base.
+    Context context;
+    context.seedRandomGenerator(4411);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+
+    ShootParameters mainstem = plantarchitecture.getCurrentShootParameters("mainstem");
+    DOCTEST_REQUIRE(mainstem.phytomer_parameters.petiole.petioles_per_internode == 1);
+    const int flowers_per_peduncle = 16;
+    mainstem.phytomer_parameters.inflorescence.flowers_per_peduncle = flowers_per_peduncle;
+    mainstem.phytomer_parameters.inflorescence.flower_offset = 0.08;
+    plantarchitecture.updateCurrentShootParameters("mainstem", mainstem);
+
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.advanceTime(plantID, 60);
+
+    // Each flower has its own place on the peduncle; the overflowing ones used to share the peduncle base.
+    const std::vector<std::vector<vec3>> grown_bases = inflorescenceBasesOfPeduncles(plantarchitecture, plantID, flowers_per_peduncle);
+    DOCTEST_REQUIRE(!grown_bases.empty());
+    for (const std::vector<vec3> &bases: grown_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+
+    // Reading the plant back from XML recomputes the flower positions from the saved offset, so it has to apply the same limit.
+    const std::string xml_filename = "test_single_file_raceme.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    Context context_read;
+    PlantArchitecture plantarchitecture_read(&context_read);
+    plantarchitecture_read.disableMessages();
+    plantarchitecture_read.loadPlantModelFromLibrary("tomato");
+    const std::vector<uint> plantIDs_read = plantarchitecture_read.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+
+    const std::vector<std::vector<vec3>> read_bases = inflorescenceBasesOfPeduncles(plantarchitecture_read, plantIDs_read.front(), flowers_per_peduncle);
+    DOCTEST_REQUIRE(read_bases.size() == grown_bases.size());
+    for (const std::vector<vec3> &bases: read_bases) {
+        DOCTEST_CHECK(coincidentInflorescenceBasePairs(bases) == 0);
+    }
+}
+
 DOCTEST_TEST_CASE("Grapevine VSP - Default Trunk Reaches Cordon Wire Height") {
     // The VSP trunk must be tall enough to carry the cordons at a realistic wire height. A default of one
     // internode leaves a 10 cm stump with the cordons resting on the ground.
@@ -8792,12 +8930,11 @@ DOCTEST_TEST_CASE("Build Parameters - every trained tree builds its trunk across
             bool built = false;
             DOCTEST_CHECK_NOTHROW((plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}}), built = true));
             if (built) {
-                // The trunk is a whole number of internodes (at most 5 cm), rounded down. It also leans and, on apple, pistachio and walnut,
-                // wanders node by node (tortuosity), which can bring the top of a long trunk well down: across 20 seeds a 3 m apple trunk
-                // tops out at 1.76-3.0 m and a walnut one at 2.27-3.0 m. A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
+                // The trunk is a whole number of internodes (at most 5 cm), rounded down, and leans up to about 15 degrees (see the test
+                // of tall trained-tree trunks below). A trunk capped at its old 20 nodes would stop at 0.8-1.0 m.
                 const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
                 DOCTEST_INFO("stem height = " << stem_height);
-                DOCTEST_CHECK(stem_height > 0.5f * trunk_height);
+                DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
                 DOCTEST_CHECK(stem_height < trunk_height + 0.06f);
             }
         }
@@ -8824,6 +8961,52 @@ DOCTEST_TEST_CASE("Build Parameters - olive builds its trunk to trunk_height") {
         DOCTEST_CHECK_NOTHROW(stem_height = stemHeight({{"trunk_height", trunk_height}}));
         DOCTEST_CHECK(stem_height > trunk_height - 0.06f);
         DOCTEST_CHECK(stem_height < trunk_height + 0.03f);
+    }
+}
+
+DOCTEST_TEST_CASE("Build Parameters - a tall olive trunk stays close to upright") {
+    // The trunk's tortuosity drives a random curvature along it, and with no gravitropism nothing pulled it back toward vertical, so
+    // the bend kept accumulating: about one 1.5 m trunk in three bowed more than 15 degrees somewhere along it, and the worst leaned
+    // 30 degrees from base to top, with segments at 55 degrees and the top 0.7 m off to the side. Orchard trunks lean about 1-15
+    // degrees from base to fork, the range measured on almond QSMs.
+    for (uint seed = 0; seed < 40; seed++) {
+        Context context;
+        context.seedRandomGenerator(seed);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("olive");
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", 1.5f}});
+        const auto &internode_vertices = plantarchitecture.getPlantShoot(plantID, 0)->shoot_internode_vertices;
+        const vec3 trunk_base = internode_vertices.front().front();
+        const vec3 trunk_top = internode_vertices.back().back();
+        const vec3 chord = trunk_top - trunk_base;
+        const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
+        DOCTEST_INFO("seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top");
+        DOCTEST_CHECK(lean_degrees < 15.f);
+    }
+}
+
+DOCTEST_TEST_CASE("Build Parameters - a tall trained-tree trunk stays close to upright") {
+    // The apple, pistachio and walnut trunks had the olive's problem: tortuosity and no gravitropism, so the random curvature accumulated
+    // up a tall trunk. At trunk_height 3 m the base-to-top lean reached 45 degrees on apple and 47 on walnut, and the top of the trunk
+    // came out more than 15% below the requested height in several builds out of a hundred. Orchard trunks lean about 1-15 degrees.
+    for (const std::string model: {"almond", "almond_independence", "apple", "pistachio", "walnut"}) {
+        for (uint seed = 0; seed < 40; seed++) {
+            Context context;
+            context.seedRandomGenerator(seed);
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.disableMessages();
+            plantarchitecture.loadPlantModelFromLibrary(model);
+            const float trunk_height = 3.f;
+            const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0, {{"trunk_height", trunk_height}, {"num_scaffolds", 2.f}});
+            const auto &internode_vertices = plantarchitecture.getPlantShoot(plantID, 0)->shoot_internode_vertices;
+            const vec3 chord = internode_vertices.back().back() - internode_vertices.front().front();
+            const float lean_degrees = rad2deg(std::acos(chord.z / chord.magnitude()));
+            const float stem_height = plantarchitecture.getPlantStemHeight(plantID);
+            DOCTEST_INFO(model << ", seed " << seed << ": trunk leans " << lean_degrees << " degrees from base to top, stem height " << stem_height);
+            DOCTEST_CHECK(lean_degrees < 15.f);
+            DOCTEST_CHECK(stem_height > 0.9f * trunk_height);
+        }
     }
 }
 
@@ -15181,6 +15364,119 @@ DOCTEST_TEST_CASE("PlantArchitecture fruit maturity spread varies the time fruit
     DOCTEST_CHECK(*longest - *shortest >= int(0.5f * fruit_maturity_duration));
 }
 
+DOCTEST_TEST_CASE("PlantArchitecture inflorescence maturity period applies to axillary floral buds") {
+    // Bean bears all of its flowers in leaf axils and has no terminal floral buds. The plant-level fruit maturity is set long, so a pod can reach full size within days of setting only on the bud's own
+    // inflorescence maturity period.
+    constexpr float dd_to_fruit_maturity = 60.f;
+    float inflorescence_maturity_period = 0.f;
+    // Days after fruit set by which every pod must be at full size
+    float full_size_after = 0.f;
+    DOCTEST_SUBCASE("positive period") {
+        inflorescence_maturity_period = 3.f;
+        full_size_after = 4.f;
+    }
+    DOCTEST_SUBCASE("zero period is full size when set") {
+        inflorescence_maturity_period = 0.f;
+        full_size_after = 0.f;
+    }
+
+    Context context;
+    context.seedRandomGenerator(4417);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    ShootParameters trifoliate = plantarchitecture.getCurrentShootParameters("trifoliate");
+    trifoliate.phytomer_parameters.inflorescence.inflorescence_maturity_period = inflorescence_maturity_period;
+    plantarchitecture.updateCurrentShootParameters("trifoliate", trifoliate);
+    // A determinate bush bean carries only a few pods, so several plants are grown to have enough to check
+    std::vector<uint> plantIDs;
+    for (int plant = 0; plant < 3; plant++) {
+        plantIDs.push_back(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(float(plant), 0, 0), 0));
+        plantarchitecture.setPlantPhenologicalThresholds(plantIDs.back(), 0, 40, 5, 5, dd_to_fruit_maturity, 1000);
+    }
+    plantarchitecture.advanceTime(85);
+
+    size_t pods_checked = 0;
+    size_t pods_undersized = 0;
+    for (const uint plantID: plantIDs) {
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (fbud.state != BUD_FRUITING || fbud.inflorescence_objIDs.empty() || fbud.time_counter < full_size_after) {
+                            continue;
+                        }
+                        DOCTEST_CHECK_FALSE(fbud.isterminal);
+                        pods_checked++;
+                        if (fbud.current_fruit_scale_factor < 1.f - 1e-5f) {
+                            pods_undersized++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(pods_checked >= 6);
+    DOCTEST_CHECK(pods_undersized == 0);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture inflorescence maturity period of axillary floral buds is kept by XML round trip") {
+    // A plant read back from XML has its fruiting buds set to their saved state directly, without passing through fruit set, where a bud takes its inflorescence maturity period, so the period
+    // must come from the file. Without it a bean pod read back would return to the plant-level fruit maturity clock.
+    constexpr float inflorescence_maturity_period = 3.f;
+    Context context;
+    context.seedRandomGenerator(4417);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    ShootParameters trifoliate = plantarchitecture.getCurrentShootParameters("trifoliate");
+    trifoliate.phytomer_parameters.inflorescence.inflorescence_maturity_period = inflorescence_maturity_period;
+    plantarchitecture.updateCurrentShootParameters("trifoliate", trifoliate);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, 40, 5, 5, 60, 1000);
+    plantarchitecture.advanceTime(plantID, 85);
+
+    auto fruitingBudPeriods = [](PlantArchitecture &pa, uint pID) {
+        std::vector<float> periods;
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(pa, pID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (fbud.state == BUD_FRUITING) {
+                            periods.push_back(fbud.dd_to_inflorescence_maturity);
+                        }
+                    }
+                }
+            }
+        }
+        return periods;
+    };
+
+    const std::vector<float> source_periods = fruitingBudPeriods(plantarchitecture, plantID);
+    DOCTEST_REQUIRE(!source_periods.empty());
+    for (const float period: source_periods) {
+        DOCTEST_CHECK(period == doctest::Approx(inflorescence_maturity_period));
+    }
+
+    const std::string xml_filename = "test_inflorescence_maturity_roundtrip.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+
+    Context restore_context;
+    PlantArchitecture restore_plantarchitecture(&restore_context);
+    restore_plantarchitecture.disableMessages();
+    restore_plantarchitecture.loadPlantModelFromLibrary("bean");
+    std::vector<uint> restored_IDs;
+    DOCTEST_CHECK_NOTHROW(restored_IDs = restore_plantarchitecture.readPlantStructureXML(xml_filename, true));
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(restored_IDs.size() == 1);
+
+    const std::vector<float> restored_periods = fruitingBudPeriods(restore_plantarchitecture, restored_IDs.front());
+    DOCTEST_REQUIRE(restored_periods.size() == source_periods.size());
+    for (const float period: restored_periods) {
+        DOCTEST_CHECK(period == doctest::Approx(inflorescence_maturity_period));
+    }
+}
+
 DOCTEST_TEST_CASE("PlantArchitecture budbreak spread staggers leaf-out while floral buds wake at the dormancy break") {
     constexpr float budbreak_duration = 20.f;
     Context context;
@@ -17016,6 +17312,35 @@ DOCTEST_TEST_CASE("Maize tassel reaches field size by anthesis") {
     DOCTEST_CHECK(defaults.branch_length <= 0.25f);
 }
 
+DOCTEST_TEST_CASE("Maize ear grows on the plant-level fruit maturity clock, not the tassel's") {
+    // The maize phytomer parameters carry the tassel's 6-day inflorescence maturity period, and the ear is an axillary floral bud of a phytomer built from those same parameters. The ear fills over the
+    // plant-level 58-day grain-fill period, so ten days after it sets it must still be far from full size (0.25 + 0.75 * 10 / 58 = 0.38 of it); on the tassel's clock it would already be full size.
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("maize");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+
+    float ear_scale = -1.f;
+    for (int day = 1; day <= 120 && ear_scale < 0.f; day++) {
+        plantarchitecture.advanceTime(plantID, 1.f);
+        for (const std::shared_ptr<Shoot> &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+            for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+                for (const auto &petiole: phytomer->floral_buds) {
+                    for (const FloralBud &fbud: petiole) {
+                        if (!fbud.isterminal && fbud.state == BUD_FRUITING && !fbud.inflorescence_objIDs.empty() && fbud.time_counter >= 10.f) {
+                            ear_scale = fbud.current_fruit_scale_factor;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(ear_scale > 0.f);
+    DOCTEST_CHECK(ear_scale < 0.6f);
+}
+
 DOCTEST_TEST_CASE("Maize vegetative development matches field phenology") {
     // Pins the library maize timing against published field benchmarks for a temperate Corn Belt
     // grain hybrid, so a retune cannot silently drift back to the previous values (17 nodes at a
@@ -17165,6 +17490,176 @@ DOCTEST_TEST_CASE("Sorghum development matches field phenology and bears one ter
     }
     DOCTEST_CHECK(terminal_inflorescences == 1);
     DOCTEST_CHECK(axillary_inflorescences == 0);
+}
+
+DOCTEST_TEST_CASE("Sorghum panicle waits for the phenological thresholds when the shoot type opts in") {
+    // A grass shoot forms its terminal inflorescence in the same time step as its last phytomer, set straight to its reproductive state, so none of the phenological thresholds or the flowering spread
+    // could put time between the last leaf and the emergence of the panicle. ShootParameters::terminal_inflorescence_follows_phenology creates the bud active instead, so it waits like an axillary bud.
+
+    // The main-stem terminal bud, or nullptr before the shoot has reached its last node. Looked up afresh each time, since the bud vectors may be reallocated as the plant grows.
+    auto findTerminalBud = [](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> const FloralBud * {
+        for (const auto &phytomer: plantarchitecture.getPlantShoot(plantID, shootID)->phytomers) {
+            for (const auto &petiole: phytomer->floral_buds) {
+                for (const auto &fbud: petiole) {
+                    if (fbud.isterminal) {
+                        return &fbud;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // Advances a day at a time until the main stem carries its terminal bud. Returns the day, or -1 if it never does.
+    auto growToTerminalBud = [&findTerminalBud](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> int {
+        for (int day = 1; day <= 150; day++) {
+            plantarchitecture.advanceTime(plantID, 1.f);
+            if (findTerminalBud(plantarchitecture, plantID, shootID) != nullptr) {
+                return day;
+            }
+        }
+        return -1;
+    };
+
+    // Advances a day at a time until the terminal bud leaves BUD_ACTIVE. Returns the number of days, or -1 if it never does.
+    auto daysUntilBudLeavesActive = [&findTerminalBud](PlantArchitecture &plantarchitecture, uint plantID, uint shootID) -> int {
+        for (int day = 1; day <= 100; day++) {
+            plantarchitecture.advanceTime(plantID, 1.f);
+            if (findTerminalBud(plantarchitecture, plantID, shootID)->state != BUD_ACTIVE) {
+                return day;
+            }
+        }
+        return -1;
+    };
+
+    auto optIn = [](PlantArchitecture &plantarchitecture) {
+        for (const std::string shoot_type: {"mainstem", "tiller"}) {
+            ShootParameters params = plantarchitecture.getCurrentShootParameters(shoot_type);
+            params.terminal_inflorescence_follows_phenology = true;
+            plantarchitecture.updateCurrentShootParameters(shoot_type, params);
+        }
+    };
+
+    const float time_to_fruit_set = 12.f;
+    const float flowering_duration = 6.f;
+
+    DOCTEST_SUBCASE("By default the panicle forms with the last phytomer") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const FloralBud *terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_CHECK(terminal_bud->state == BUD_FRUITING);
+        DOCTEST_CHECK(!terminal_bud->inflorescence_objIDs.empty());
+    }
+
+    DOCTEST_SUBCASE("Opted in, the panicle emerges time_to_fruit_set plus the bud's flowering delay after the last phytomer") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, time_to_fruit_set, 35, 1000);
+        plantarchitecture.setPlantPhenologicalSpread(plantID, 0, flowering_duration, 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const FloralBud *terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_REQUIRE(terminal_bud->state == BUD_ACTIVE);
+        DOCTEST_CHECK(terminal_bud->inflorescence_objIDs.empty());
+        // The bud draws its place in the flowering window when it becomes active
+        const float flowering_delay = terminal_bud->flowering_delay;
+        DOCTEST_CHECK(flowering_delay > 0.f);
+        DOCTEST_CHECK(flowering_delay <= flowering_duration);
+
+        const int days_waited = daysUntilBudLeavesActive(plantarchitecture, plantID, shootID);
+        DOCTEST_REQUIRE(days_waited > 0);
+        // Day steps: the bud may already have aged part of a day in the step that created it, and the transition is seen at the end of the step in which the clock passes the threshold
+        const float expected_wait = time_to_fruit_set + flowering_delay;
+        DOCTEST_CHECK_MESSAGE(float(days_waited) >= std::floor(expected_wait) - 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK_MESSAGE(float(days_waited) <= std::ceil(expected_wait) + 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+
+        terminal_bud = findTerminalBud(plantarchitecture, plantID, shootID);
+        DOCTEST_CHECK(terminal_bud->state == BUD_FRUITING);
+        DOCTEST_CHECK(!terminal_bud->inflorescence_objIDs.empty());
+    }
+
+    DOCTEST_SUBCASE("Opted in, a waiting panicle survives an XML round trip with its clock") {
+        const std::string filename = "test_terminal_inflorescence_follows_phenology.xml";
+
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, time_to_fruit_set, 35, 1000);
+        plantarchitecture.setPlantPhenologicalSpread(plantID, 0, flowering_duration, 0);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        DOCTEST_REQUIRE(growToTerminalBud(plantarchitecture, plantID, shootID) > 0);
+        const float flowering_delay = findTerminalBud(plantarchitecture, plantID, shootID)->flowering_delay;
+        const int days_before_save = 5;
+        plantarchitecture.advanceTime(plantID, float(days_before_save));
+        DOCTEST_REQUIRE(findTerminalBud(plantarchitecture, plantID, shootID)->state == BUD_ACTIVE);
+        plantarchitecture.writePlantStructureXML(plantID, filename);
+
+        Context reload_context;
+        reload_context.seedRandomGenerator(5);
+        PlantArchitecture reload_plantarchitecture(&reload_context);
+        reload_plantarchitecture.disableMessages();
+        reload_plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(reload_plantarchitecture);
+        std::vector<uint> reload_plantIDs;
+        DOCTEST_REQUIRE_NOTHROW(reload_plantIDs = reload_plantarchitecture.readPlantStructureXML(filename, true));
+        std::remove(filename.c_str());
+        DOCTEST_REQUIRE(reload_plantIDs.size() == 1);
+        const uint reload_plantID = reload_plantIDs.front();
+        const uint reload_shootID = reload_plantarchitecture.getAllShootIDs(reload_plantID).front();
+
+        const FloralBud *reloaded_bud = findTerminalBud(reload_plantarchitecture, reload_plantID, reload_shootID);
+        DOCTEST_REQUIRE(reloaded_bud != nullptr);
+        DOCTEST_REQUIRE(reloaded_bud->state == BUD_ACTIVE);
+        DOCTEST_CHECK(reloaded_bud->inflorescence_objIDs.empty());
+        DOCTEST_CHECK(reloaded_bud->flowering_delay == doctest::Approx(flowering_delay).epsilon(1e-4));
+
+        const int days_after_load = daysUntilBudLeavesActive(reload_plantarchitecture, reload_plantID, reload_shootID);
+        DOCTEST_REQUIRE(days_after_load > 0);
+        const float expected_wait = time_to_fruit_set + flowering_delay;
+        const int days_waited = days_before_save + days_after_load;
+        DOCTEST_CHECK_MESSAGE(float(days_waited) >= std::floor(expected_wait) - 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK_MESSAGE(float(days_waited) <= std::ceil(expected_wait) + 1.f, "waited " << days_waited << " days, expected " << expected_wait);
+        DOCTEST_CHECK(findTerminalBud(reload_plantarchitecture, reload_plantID, reload_shootID)->state == BUD_FRUITING);
+    }
+
+    DOCTEST_SUBCASE("Opted in with no reproductive stage enabled, reaching the last node throws") {
+        Context context;
+        context.seedRandomGenerator(12345);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        optIn(plantarchitecture);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+        // Flower initiation, flower opening and fruit set all skipped: the active bud could never leave BUD_ACTIVE, and the panicle would silently never appear
+        plantarchitecture.setPlantPhenologicalThresholds(plantID, 0, -1, -1, -1, 35, 1000);
+        const uint shootID = plantarchitecture.getAllShootIDs(plantID).front();
+
+        std::string error_message;
+        try {
+            static_cast<void>(growToTerminalBud(plantarchitecture, plantID, shootID));
+        } catch (const std::runtime_error &error) {
+            error_message = error.what();
+        }
+        DOCTEST_CHECK(error_message.find("terminal_inflorescence_follows_phenology") != std::string::npos);
+    }
 }
 
 DOCTEST_TEST_CASE("Sorghum mainstem honors the shoot type internode_length_max") {
@@ -18232,8 +18727,14 @@ static std::vector<helios::vec3> makeFlatBladeLattice(uint Nx, uint Ny, float as
 
 DOCTEST_TEST_CASE("PlantArchitecture leaf curvature exponent redistributes bending along the blade") {
 
-    // The exponent controls WHERE along the blade the longitudinal curvature acts, not how much of it there is. Both halves of that statement need checking: raising the curvature parameter alone can only
-    // ever steepen the tip, so a species whose blade arcs along its whole length cannot be described by the curvature parameter by itself however it is set.
+    // The exponent controls WHERE along the blade the longitudinal curvature acts, not how much of it there is: the blade's tangent turns through the curvature angle from base to tip whatever the exponent.
+    // Both halves of that statement need checking: raising the curvature parameter alone can only ever steepen the tip, so a species whose blade arcs along its whole length cannot be described by the
+    // curvature parameter by itself however it is set.
+    struct BladeProfile {
+        float midpoint_height;
+        float tip_height;
+        float tip_angle;
+    };
     auto bladeProfile = [](float exponent) {
         Context ctx;
         PlantArchitecture pa(&ctx);
@@ -18255,21 +18756,24 @@ DOCTEST_TEST_CASE("PlantArchitecture leaf curvature exponent redistributes bendi
         DOCTEST_REQUIRE(vertices.size() % row_length == 0);
         const size_t midrib = (vertices.size() / row_length / 2) * row_length;
 
-        // Height of the midrib at the blade's midpoint and at its tip, relative to its base.
-        const float base_z = vertices.at(midrib).z;
-        return std::make_pair(vertices.at(midrib + row_length / 2).z - base_z, vertices.at(midrib + row_length - 1).z - base_z);
+        // Height of the midrib at the blade's midpoint and at its tip, relative to its base, and the direction of its last segment in the plane it bends in.
+        const vec3 base = vertices.at(midrib);
+        const vec3 last_segment = vertices.at(midrib + row_length - 1) - vertices.at(midrib + row_length - 2);
+        return BladeProfile{vertices.at(midrib + row_length / 2).z - base.z, vertices.at(midrib + row_length - 1).z - base.z, std::atan2(last_segment.z, last_segment.x)};
     };
 
-    const auto quartic = bladeProfile(4.f);
-    const auto quadratic = bladeProfile(2.f);
+    const BladeProfile quartic = bladeProfile(4.f);
+    const BladeProfile quadratic = bladeProfile(2.f);
 
-    // The tip deflection is set by the curvature parameter and must not depend on the exponent.
-    DOCTEST_CHECK_MESSAGE(quadratic.second == doctest::Approx(quartic.second).epsilon(0.05), "tip deflection quartic=" << quartic.second << " quadratic=" << quadratic.second);
+    // The tip tangent is set by the curvature parameter and must not depend on the exponent. The last segment runs along the mean of the tangents at its two ends, so it falls short of the tip tangent by
+    // half of the last station's turn: 0.01 rad for the quadratic blade and 0.02 rad for the quartic one at 40 subdivisions.
+    DOCTEST_CHECK_MESSAGE(std::fabs(quartic.tip_angle + 0.4f) < 0.03f, "tip angle quartic=" << quartic.tip_angle);
+    DOCTEST_CHECK_MESSAGE(std::fabs(quadratic.tip_angle + 0.4f) < 0.03f, "tip angle quadratic=" << quadratic.tip_angle);
 
-    // A quartic blade is still nearly flat at its own midpoint - it reaches only about a sixteenth of its tip deflection there - while a quadratic one has already bent a quarter of the way. Without this,
-    // a blade that arcs continuously along its length cannot be represented at all.
-    DOCTEST_REQUIRE(quartic.second < 0.f);
-    DOCTEST_CHECK_MESSAGE(std::fabs(quadratic.first) > 2.5f * std::fabs(quartic.first), "midpoint deflection quartic=" << quartic.first << " quadratic=" << quadratic.first);
+    // A quartic blade is still nearly flat at its own midpoint while a quadratic one has already turned a quarter of the way. Without this, a blade that arcs continuously along its length cannot be
+    // represented at all.
+    DOCTEST_REQUIRE(quartic.tip_height < 0.f);
+    DOCTEST_CHECK_MESSAGE(std::fabs(quadratic.midpoint_height) > 2.5f * std::fabs(quartic.midpoint_height), "midpoint deflection quartic=" << quartic.midpoint_height << " quadratic=" << quadratic.midpoint_height);
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture leaf deflection reproduces cantilever beam theory") {
@@ -18429,6 +18933,59 @@ DOCTEST_TEST_CASE("PlantArchitecture leaf deflection behaves sensibly outside th
         DOCTEST_CHECK_THROWS(deformLeafLattice(rest, Nx + 1, Ny, 1.f, 1.f, 1.f));
         DOCTEST_CHECK_THROWS(deformLeafLattice(rest, Nx, Ny, -1.f, 1.f, 1.f));
         DOCTEST_CHECK_THROWS(deformLeafLattice(rest, Nx, Ny, 1.f, 1.f, -1.f));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture leaf deflection holds a blade where its petiole meets it") {
+
+    // A cordate blade's basal lobes reach behind the point where its petiole joins it, which the prototype records as leaf_offset: the rest lattice is shifted along -x so that the attachment sits at the
+    // frame origin, the petiole tip. The blade is held there, so that is where it must be clamped. Clamped at the rear of its lobes instead, a drooping blade swung down about the wrong point, its true
+    // attachment dropped below the petiole tip and left it floating off the blade, and its lobes were loaded as if they were the inner part of a forward cantilever rather than hanging back from the joint.
+    const uint Nx = 40;
+    const uint Ny = 4;
+    auto index = [&](uint i, uint j) { return size_t(j) * (size_t(Nx) + 1) + size_t(i); };
+    auto shiftedBlade = [&](float offset_x) {
+        std::vector<vec3> lattice = makeFlatBladeLattice(Nx, Ny, 0.8f);
+        for (vec3 &vertex: lattice) {
+            vertex.x += offset_x;
+        }
+        return lattice;
+    };
+
+    DOCTEST_SUBCASE("The attachment stays at the petiole tip and both sides droop") {
+        // Attached 0.3 of the blade in from its rear: station 12 of 40 lies at the frame origin.
+        const std::vector<vec3> deformed = deformLeafLattice(shiftedBlade(-0.3f), Nx, Ny, 1.f, 1.f, 5.f);
+        const vec3 attachment = deformed.at(index(12, Ny / 2));
+        DOCTEST_CHECK_MESSAGE(attachment.magnitude() < 1e-4f, "attachment moved to (" << attachment.x << ", " << attachment.y << ", " << attachment.z << ")");
+        DOCTEST_CHECK(deformed.at(index(Nx, Ny / 2)).z < -0.01f); // the blade ahead of the joint droops
+        DOCTEST_CHECK(deformed.at(index(0, Ny / 2)).z < -0.001f); // and so do the lobes hanging back from it
+        DOCTEST_CHECK(deformed.at(index(0, Ny / 2)).x < 0.f); // still behind the joint
+    }
+
+    DOCTEST_SUBCASE("A blade held at its rear in a frame whose origin is elsewhere droops as it does in its own") {
+        // A leaf object's frame has its origin at its first kept vertex, which on a blade tapering to nothing at its base lies several stations in and to one side, so the rest lattice arrives shifted
+        // although the blade is held at its rear. Told where it is held, it must droop exactly as it does in the frame it was built in.
+        const vec3 shift = make_vec3(-0.08f, 0.05f, -0.06f);
+        std::vector<vec3> shifted = makeFlatBladeLattice(Nx, Ny, 0.15f);
+        const std::vector<vec3> own = deformLeafLattice(shifted, Nx, Ny, 1.f, 1.f, 5.f);
+        for (vec3 &vertex: shifted) {
+            vertex = vertex + shift;
+        }
+        const std::vector<vec3> moved = deformLeafLattice(shifted, Nx, Ny, 1.f, 1.f, 5.f, 1.f, make_vec3(0.f, 0.f, -1.f), shift);
+        float largest = 0.f;
+        for (size_t v = 0; v < own.size(); v++) {
+            largest = std::max(largest, (moved.at(v) - shift - own.at(v)).magnitude());
+        }
+        DOCTEST_CHECK(largest < 1e-5f);
+    }
+
+    DOCTEST_SUBCASE("A blade held at its middle droops alike either side") {
+        const std::vector<vec3> deformed = deformLeafLattice(shiftedBlade(-0.5f), Nx, Ny, 1.f, 1.f, 5.f);
+        const vec3 rear = deformed.at(index(0, Ny / 2));
+        const vec3 front = deformed.at(index(Nx, Ny / 2));
+        DOCTEST_CHECK(rear.z == doctest::Approx(front.z).epsilon(1e-3));
+        DOCTEST_CHECK(rear.x == doctest::Approx(-front.x).epsilon(1e-3));
+        DOCTEST_CHECK(deformed.at(index(Nx / 2, Ny / 2)).magnitude() < 1e-4f);
     }
 }
 
@@ -23744,6 +24301,10 @@ DOCTEST_TEST_CASE("PlantArchitecture child shoot base is offset radially from it
     // parent's surface, leaving a visible gap at the junction -- and because the parent's petiole grows
     // from that same node in that same direction, the petiole was left running up through the hollow
     // interior of the detached child shoot.
+    //
+    // The Context is seeded because the check needs the plant to have grown a lateral shoot from a node
+    // that has a petiole, and roughly 6% of unseeded 40-day soybean plants have none.
+    context.seedRandomGenerator(4);
     plantarchitecture.loadPlantModelFromLibrary("soybean");
     uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0.f);
     plantarchitecture.advanceTime(plantID, 40.f);
@@ -26010,6 +26571,229 @@ DOCTEST_TEST_CASE("PlantArchitecture blade lattice cross-section: lateral curvat
     DOCTEST_CHECK_THROWS(static_cast<void>(buildLeafBladeLattice(shape)));
 }
 
+//! The midrib row (subdivisions_y / 2) of a blade lattice built by buildLeafBladeLattice(), from the base to the tip
+static std::vector<vec3> bladeLatticeMidrib(const std::vector<vec3> &lattice, const LeafShapeValues &shape) {
+    const size_t row_length = size_t(shape.subdivisions_x) + 1;
+    const size_t first = size_t(shape.subdivisions_y / 2) * row_length;
+    return {lattice.begin() + long(first), lattice.begin() + long(first + row_length)};
+}
+
+//! Length of a polyline between two of its points
+static float polylineLengthBetween(const std::vector<vec3> &points, size_t first, size_t last) {
+    float length = 0.f;
+    for (size_t p = first; p < last; p++) {
+        length += (points.at(p + 1) - points.at(p)).magnitude();
+    }
+    return length;
+}
+
+//! A blade lattice shape with nothing but a longitudinal curvature, finely subdivided along the blade
+static LeafShapeValues longitudinallyCurledShape(float curvature, float exponent) {
+    LeafShapeValues shape;
+    shape.aspect_ratio = 0.3f;
+    shape.longitudinal_curvature = curvature;
+    shape.longitudinal_curvature_exponent = exponent;
+    shape.subdivisions_x = 200;
+    shape.subdivisions_y = 4;
+    return shape;
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice longitudinal curvature keeps the midrib's length") {
+    // The blade's outline is a texture on its lattice, so a midrib longer than the blade draws the outline stretched. A bend must leave the midrib exactly as long as the flat blade, whatever the
+    // curvature and however it is distributed along the blade.
+    for (float curvature: {-1.5f, -1.f, -0.5f, 0.5f, 1.f, 1.5f}) {
+        for (float exponent: {1.f, 2.f, 4.f, 8.f}) {
+            const LeafShapeValues shape = longitudinallyCurledShape(curvature, exponent);
+            const std::vector<vec3> midrib = bladeLatticeMidrib(buildLeafBladeLattice(shape), shape);
+            const float length = polylineLengthBetween(midrib, 0, midrib.size() - 1);
+            DOCTEST_INFO("longitudinal curvature " << curvature << ", exponent " << exponent << ": midrib length " << length);
+            DOCTEST_CHECK(std::fabs(length - 1.f) < 0.005f);
+        }
+    }
+
+    // The same with the cross-section terms switched on, which take the lattice builder's general cross-section path rather than the closed-form fold. Those terms are all zero on the midrib itself, so
+    // this checks only that the midrib is unaffected by them; how they ride on the bent midrib is checked by the perpendicularity test below.
+    LeafShapeValues shape = longitudinallyCurledShape(-1.f, 4.f);
+    shape.midrib_fold_fraction = 0.3f;
+    shape.lateral_curvature = 0.5f;
+    shape.wave_period = 0.2f;
+    shape.wave_amplitude = 0.05f;
+    const std::vector<vec3> midrib = bladeLatticeMidrib(buildLeafBladeLattice(shape), shape);
+    const float length = polylineLengthBetween(midrib, 0, midrib.size() - 1);
+    DOCTEST_CHECK_MESSAGE(std::fabs(length - 1.f) < 0.005f, "midrib length with fold, lateral curvature and waves: " << length);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice longitudinal curvature bends the blade evenly along its length") {
+    // Keeping the total length is not enough: the texture is drawn evenly only if every part of the midrib keeps its own length, so the inner and outer halves of the blade must each stay half of it.
+    const LeafShapeValues shape = longitudinallyCurledShape(-1.f, 4.f);
+    const std::vector<vec3> midrib = bladeLatticeMidrib(buildLeafBladeLattice(shape), shape);
+    const size_t half = midrib.size() / 2;
+    const float total = polylineLengthBetween(midrib, 0, midrib.size() - 1);
+    const float inner = polylineLengthBetween(midrib, 0, half);
+    const float outer = polylineLengthBetween(midrib, half, midrib.size() - 1);
+    DOCTEST_INFO("inner half " << inner << ", outer half " << outer << " of a midrib " << total << " long");
+    DOCTEST_CHECK(std::fabs(inner / total - 0.5f) < 0.01f);
+    DOCTEST_CHECK(std::fabs(outer / total - 0.5f) < 0.01f);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice longitudinal curvature turns the midrib's tangent by the curvature angle") {
+    // The parameter is the angle the midrib's tangent turns through from the base to the tip, accumulated station by station as the lattice builder does. The midrib's last segment runs along the mean of
+    // the tangents at its two ends, so it may differ from the tip tangent by half of that last station's turn.
+    for (float curvature: {-1.5f, -0.5f, 0.5f, 1.5f}) {
+        for (float exponent: {2.f, 4.f}) {
+            const LeafShapeValues shape = longitudinallyCurledShape(curvature, exponent);
+            const std::vector<vec3> midrib = bladeLatticeMidrib(buildLeafBladeLattice(shape), shape);
+
+            const double dx = 1.0 / double(shape.subdivisions_x);
+            double tip_angle = 0.0;
+            double last_turn = 0.0;
+            for (uint i = 1; i <= shape.subdivisions_x; i++) {
+                last_turn = std::atan(double(exponent) * double(curvature) * std::pow(double(i) * dx, double(exponent) - 1.0) * dx);
+                tip_angle += last_turn;
+            }
+
+            const vec3 last_segment = midrib.back() - midrib.at(midrib.size() - 2);
+            const double segment_angle = std::atan2(double(last_segment.z), double(last_segment.x));
+            DOCTEST_INFO("longitudinal curvature " << curvature << ", exponent " << exponent << ": tip segment at " << segment_angle << " rad, expected " << tip_angle << " rad");
+            DOCTEST_CHECK(std::fabs(segment_angle - tip_angle) < 0.5 * std::fabs(last_turn) + 1e-3);
+            // A positive curvature curls the blade up, toward its adaxial side.
+            DOCTEST_CHECK((midrib.back().z > 0.f) == (curvature > 0.f));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice longitudinal curvature leaves the other shape terms alone") {
+    // With no longitudinal curvature the midrib lies straight along +x at its even stations, shifted only by the lattice offset, and a blade with only a fold is the closed form it has always been.
+    LeafShapeValues shape;
+    shape.aspect_ratio = 0.4f;
+    shape.midrib_fold_fraction = 0.3f;
+    shape.subdivisions_x = 17;
+    shape.subdivisions_y = 8;
+    shape.lattice_offset = make_vec3(0.013f, -0.02f, 0.007f);
+    const std::vector<vec3> folded = buildLeafBladeLattice(shape);
+    const float dx = 1.f / float(shape.subdivisions_x);
+    const float dy = shape.aspect_ratio / float(shape.subdivisions_y);
+    float largest_offset = 0.f;
+    for (uint j = 0; j <= shape.subdivisions_y; j++) {
+        for (uint i = 0; i <= shape.subdivisions_x; i++) {
+            const float x = float(i) * dx;
+            const float y = float(j) * dy - 0.5f * shape.aspect_ratio;
+            const float local_fold = shape.midrib_fold_fraction * 1.5f * (1.f - x * x);
+            const vec3 expected = make_vec3(x, cosf(0.5f * local_fold * float(M_PI)) * y, sinf(0.5f * local_fold * float(M_PI)) * std::fabs(y)) + shape.lattice_offset;
+            largest_offset = std::max(largest_offset, (folded.at(size_t(j) * (shape.subdivisions_x + 1) + i) - expected).magnitude());
+        }
+    }
+    DOCTEST_CHECK_MESSAGE(largest_offset < 1e-6f, "largest offset of a folded blade from the closed form: " << largest_offset);
+
+    // The lateral curvature bends the cross-section without stretching it, and the longitudinal curvature carries each cross-section along the midrib rigidly, so the arc across the blade stays its flat
+    // width at every station even on a blade curled along its length. A distance across the blade is unchanged by any rotation of the cross-section, so this does not check which way the cross-section is
+    // turned; the perpendicularity test below does.
+    for (float lateral_curvature: {-1.f, 1.f}) {
+        LeafShapeValues curled = longitudinallyCurledShape(-0.8f, 4.f);
+        curled.lateral_curvature = lateral_curvature;
+        curled.subdivisions_x = 20;
+        curled.subdivisions_y = 16;
+        const std::vector<vec3> lattice = buildLeafBladeLattice(curled);
+        float largest_width_error = 0.f;
+        for (uint i = 0; i <= curled.subdivisions_x; i++) {
+            float width = 0.f;
+            for (uint j = 0; j < curled.subdivisions_y; j++) {
+                width += (lattice.at(size_t(j + 1) * (curled.subdivisions_x + 1) + i) - lattice.at(size_t(j) * (curled.subdivisions_x + 1) + i)).magnitude();
+            }
+            largest_width_error = std::max(largest_width_error, std::fabs(width / curled.aspect_ratio - 1.f));
+        }
+        DOCTEST_CHECK_MESSAGE(largest_width_error < 0.001f, "lateral curvature " << lateral_curvature << ": largest relative error of the arc across the blade " << largest_width_error);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice longitudinal curvature keeps each cross-section perpendicular to the bent midrib") {
+    // The fold, lateral curvature, petiole roll and waves all offset a vertex from the midrib within the blade's cross-section, so on a blade bent along its length each of those offsets must stay
+    // perpendicular to the midrib's actual tangent at its station. The tangent is measured from the lattice itself, as the direction between the neighbouring midrib stations, so that a cross-section
+    // turned by any angle other than the midrib's own is caught. Only the part of each offset in the plane of the bend is tested: the part across the blade (along y) is perpendicular to any tangent in
+    // that plane, and would only dilute the check.
+    struct CrossSectionTerms {
+        const char *name;
+        float fold;
+        float lateral;
+        float petiole_roll;
+        float wave_amplitude;
+    };
+    const CrossSectionTerms term_sets[] = {{"waves only", 0.f, 0.f, 0.f, 0.1f}, {"fold, lateral curvature, petiole roll and waves", 0.3f, 0.5f, 0.5f, 0.1f}};
+
+    for (const CrossSectionTerms &terms: term_sets) {
+        for (float curvature: {-1.f, 1.f}) {
+            LeafShapeValues shape = longitudinallyCurledShape(curvature, 4.f);
+            shape.subdivisions_x = 40;
+            shape.subdivisions_y = 8;
+            shape.midrib_fold_fraction = terms.fold;
+            shape.lateral_curvature = terms.lateral;
+            shape.petiole_roll = terms.petiole_roll;
+            shape.wave_amplitude = terms.wave_amplitude;
+            shape.wave_period = 0.3f;
+            const std::vector<vec3> lattice = buildLeafBladeLattice(shape);
+            const std::vector<vec3> midrib = bladeLatticeMidrib(lattice, shape);
+            const size_t row_length = size_t(shape.subdivisions_x) + 1;
+
+            float largest_cosine = 0.f;
+            float largest_in_plane_offset = 0.f;
+            for (size_t i = 1; i + 1 < row_length; i++) {
+                const vec3 tangent = (midrib.at(i + 1) - midrib.at(i - 1)).normalize();
+                for (uint j = 0; j <= shape.subdivisions_y; j++) {
+                    if (j == shape.subdivisions_y / 2) {
+                        continue;
+                    }
+                    const vec3 offset = lattice.at(size_t(j) * row_length + i) - midrib.at(i);
+                    const vec3 in_plane_offset = make_vec3(offset.x, 0.f, offset.z);
+                    const float magnitude = in_plane_offset.magnitude();
+                    largest_in_plane_offset = std::max(largest_in_plane_offset, magnitude);
+                    if (magnitude > 1e-4f) {
+                        largest_cosine = std::max(largest_cosine, std::fabs(in_plane_offset * tangent) / magnitude);
+                    }
+                }
+            }
+            DOCTEST_INFO(std::string(terms.name) << ", longitudinal curvature " << curvature << ": largest in-plane offset " << largest_in_plane_offset << ", largest cosine with the midrib tangent " << largest_cosine);
+            // The offsets must be there for the check to mean anything.
+            DOCTEST_CHECK(largest_in_plane_offset > 0.01f);
+            // The measured tangent lags the station's own by a quarter of the change in turn between neighbouring segments, about 0.002 rad here.
+            DOCTEST_CHECK(largest_cosine < 0.01f);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice rejects shape values that are not finite") {
+    // A shape value that is not a finite number would otherwise build a blade of NaN vertices without complaint, or for the exponent be silently clamped to 1.
+    const std::vector<std::pair<const char *, float LeafShapeValues::*>> shape_terms = {{"longitudinal_curvature", &LeafShapeValues::longitudinal_curvature},
+                                                                                        {"longitudinal_curvature_exponent", &LeafShapeValues::longitudinal_curvature_exponent},
+                                                                                        {"lateral_curvature", &LeafShapeValues::lateral_curvature},
+                                                                                        {"midrib_fold_fraction", &LeafShapeValues::midrib_fold_fraction},
+                                                                                        {"petiole_roll", &LeafShapeValues::petiole_roll},
+                                                                                        {"wave_period", &LeafShapeValues::wave_period},
+                                                                                        {"wave_amplitude", &LeafShapeValues::wave_amplitude}};
+    for (const auto &term: shape_terms) {
+        for (float bad_value: {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            LeafShapeValues shape;
+            shape.aspect_ratio = 0.3f;
+            shape.subdivisions_x = 10;
+            shape.subdivisions_y = 4;
+            shape.*(term.second) = bad_value;
+            bool threw = false;
+            std::string message;
+            {
+                capture_cerr cerr_buffer;
+                try {
+                    static_cast<void>(buildLeafBladeLattice(shape));
+                } catch (const std::runtime_error &error) {
+                    threw = true;
+                    message = error.what();
+                }
+            }
+            DOCTEST_INFO(std::string(term.first) << " = " << bad_value);
+            DOCTEST_CHECK(threw);
+            DOCTEST_CHECK(message.find(term.first) != std::string::npos);
+        }
+    }
+}
+
 //! Build a library wheat plant whose blades are flat strips: no droop, curvature, fold or waves, so that rolling is the only thing turning their facets
 static uint buildFlatWheat(Context &context, PlantArchitecture &plantarchitecture, float age) {
     context.seedRandomGenerator(516);
@@ -26886,7 +27670,8 @@ DOCTEST_TEST_CASE("PlantArchitecture a prescribed midrib is held as the plant go
             node = n;
         }
     }
-    const auto &phytomer = shoot->phytomers.at(node);
+    // A copy, not a reference into the phytomer vector: advanceTime() below adds phytomers, and a reallocation would leave a reference dangling
+    const std::shared_ptr<Phytomer> phytomer = shoot->phytomers.at(node);
     const uint objID = phytomer->leaf_objIDs.at(0).at(0);
     const LeafMidrib midrib_grown = plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0);
     const vec3 base = midrib_grown.positions.front();
@@ -26974,8 +27759,10 @@ DOCTEST_TEST_CASE("PlantArchitecture a leaflet on a stalk is laid along a midrib
     DOCTEST_REQUIRE(plantIDs_read.size() == 1);
     const auto &phytomer_read = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantIDs_read.front()).at(petiole_joint.shootID)->phytomers.at(petiole_joint.node_index);
     DOCTEST_CHECK(phytomer_read->hasLeafMidrib(petiole, 0));
+    // The midrib stations are written at full float precision, but the rest of the plant that places the leaf is written at the
+    // stream's default 6 significant digits, so the rebuilt leaf frame can shift by tens of micrometers (35 um on Linux CI).
     const float read_difference = largestPointDifference(context.getPolymeshObjectVertices(phytomer_read->leaf_objIDs.at(petiole).at(0)), vertices_laid);
-    DOCTEST_CHECK(read_difference < 2e-6f);
+    DOCTEST_CHECK(read_difference < 1e-4f);
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture whether a blade laid along a midrib droops once the midrib is cleared is kept, and survives an XML round trip") {

@@ -17,6 +17,7 @@
 */
 
 #include "LiDAR.h"
+#include "SystemMemory.h"
 
 #include <limits> // numeric_limits, for the ray/slab intersection bounds
 #include <random> // per-beam range-noise RNG in the parallelized syntheticScan post-processing
@@ -201,6 +202,17 @@ namespace {
     //! iteration-count guard so the read happens only every ~128k iterations.
     inline bool triangulationCancelled(volatile int *cancel_flag) {
         return cancel_flag != nullptr && *cancel_flag != 0;
+    }
+
+    //! Keep a triangulation's hit indices in step with its points after de_duplicate() has removed some of them.
+    /** The Delaunay step returns positions in the de-duplicated point array, so the array that maps a position to
+        a hit point must lose the same entries. Each remaining point's id is its position before the removal, and
+        the points keep their order, so the entries can be moved down in place. */
+    inline void keepIndicesOfRemainingPoints(const std::vector<Shx> &pts, std::vector<int> &hit_indices) {
+        for (size_t i = 0; i < pts.size(); i++) {
+            hit_indices[i] = hit_indices[size_t(pts[i].id)];
+        }
+        hit_indices.resize(pts.size());
     }
 } // namespace
 
@@ -1177,6 +1189,16 @@ void LiDARcloud::HitDataColumn::eraseRange(size_t first, size_t count) {
     resize(n - count);
 }
 
+void LiDARcloud::HitDataColumn::releaseStorage() {
+    if (length != 0) {
+        helios_runtime_error("ERROR (LiDARcloud::HitDataColumn::releaseStorage): the column still holds " + std::to_string(length) + " rows.");
+    }
+    std::vector<double>().swap(f64);
+    std::vector<float>().swap(f32);
+    std::vector<int32_t>().swap(i32);
+    std::vector<uint64_t>().swap(present);
+}
+
 HitDataType LiDARcloud::defaultHitDataType(const std::string &label) {
     // The starting type of an implicitly created column, for the standard labels the plug-in itself produces. It is
     // only a starting point: such a column widens to double on the first value it does not hold exactly (see
@@ -1312,8 +1334,10 @@ void LiDARcloud::deleteHitData(const char *label) {
     for (VirtualMissSet &vm: virtual_misses) {
         if (key == "timestamp") {
             vm.emit_timestamp = false;
+            virtual_miss_generation++;
         } else if (key == "gapfillMisses_code") {
             vm.add_flags = false;
+            virtual_miss_generation++;
         }
     }
 
@@ -1551,6 +1575,14 @@ void LiDARcloud::deleteHitPoints(size_t first, size_t count) {
     hits.erase(hits.begin() + std::ptrdiff_t(first), hits.begin() + std::ptrdiff_t(first + count));
     for (size_t sl = 0; sl < hit_data_columns.size(); sl++) {
         hit_data_columns[sl].eraseRange(first, count);
+    }
+    if (hits.empty()) {
+        // An erase keeps a vector's storage. A cloud that has been emptied -- one that held a scan's returns only to
+        // triangulate them, say -- gives it back, so what follows does not carry the memory of points that are gone.
+        std::vector<HitPoint>().swap(hits);
+        for (HitDataColumn &column: hit_data_columns) {
+            column.releaseStorage();
+        }
     }
     invalidateScanIndex();
 }
@@ -2322,12 +2354,18 @@ Triangulation LiDARcloud::getTriangle(uint index) const {
 void LiDARcloud::clearTriangulation() {
     triangles.clear();
     triangles_streamed = false;
+    triangles_from_sources = false;
     gtheta_stream_num.clear();
     gtheta_stream_den.clear();
     gtheta_stream_count.clear();
 }
 
 void LiDARcloud::requireRetainedTriangles(const char *caller) const {
+    if (triangles_from_sources) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) +
+                             "): the triangulation was made by triangulateHitPointsStreamed(), which keeps the per-voxel leaf-angle sums and not the mesh. Set a callback with setTriangulationSink() to receive the triangles as they are formed, or "
+                             "store the returns in the point cloud and call triangulateHitPoints() to keep the mesh.");
+    }
     if (triangles_streamed) {
         helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) +
                              "): the triangulation was streamed to the callback set by setTriangulationSink() and is not retained in the point cloud. Clear the sink and triangulate again to keep the mesh.");
@@ -3440,49 +3478,206 @@ bool LiDARcloud::fitHeadAxis(const std::vector<int> &columns, const std::vector<
     return true;
 }
 
-LiDARcloud::ScanGridModel LiDARcloud::fitScanGridModel(uint scanID, size_t sample_limit) const {
+namespace {
+
+    //! Exact order statistics of a stream of values that is read in passes and never held whole
+    /** The gap-filler takes medians and percentiles over every return of a scan (the zenith step per pulse, the spread of
+        the zeniths). Sorting them needs the scan in memory; this finds the same order statistics from repeated passes over
+        the values instead. Each value is given as an integer key that orders as the value does. The first pass counts the
+        keys by their leading 16 bits and, while they fit a memory limit, also keeps them: a small scan is then finished by
+        an ordinary selection after that one pass. Otherwise each later pass counts, among the keys sharing the leading
+        bits already found for a wanted rank, the next 16 bits, so a rank over 64-bit keys is exact after four passes
+        whatever the number of values. */
+    class StreamSelector {
+    public:
+        StreamSelector(size_t memory_limit, int key_bits) : limit(memory_limit), key_bits(key_bits), leading(65536, 0) {
+        }
+
+        void beginPass() {
+            for (State &state: states) {
+                state.histogram.assign(65536, 0);
+            }
+        }
+
+        void add(uint64_t key) {
+            if (pass == 0) {
+                total++;
+                leading[size_t(key >> 48)]++;
+                if (!overflowed) {
+                    if (kept.size() < limit) {
+                        kept.push_back(key);
+                    } else {
+                        overflowed = true;
+                        std::vector<uint64_t>().swap(kept);
+                    }
+                }
+                return;
+            }
+            for (State &state: states) {
+                if (state.bits < key_bits && (key >> (64 - state.bits)) == state.prefix) {
+                    state.histogram[size_t((key >> (64 - state.bits - 16)) & 0xFFFFull)]++;
+                }
+            }
+        }
+
+        void endPass() {
+            if (pass > 0) {
+                for (State &state: states) {
+                    if (state.bits >= key_bits) {
+                        continue;
+                    }
+                    narrow(state, state.histogram);
+                }
+            }
+            pass++;
+        }
+
+        //! Number of values seen (known once the first pass has ended)
+        uint64_t count() const {
+            return total;
+        }
+
+        //! Name the ranks wanted (0-based, each below count()), after the first pass
+        void setRanks(const std::vector<uint64_t> &ranks) {
+            for (uint64_t rank: ranks) {
+                if (rank >= total) {
+                    helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): order statistic " + std::to_string(rank) + " was asked of " + std::to_string(total) + " values.");
+                }
+            }
+            if (!overflowed) {
+                for (uint64_t rank: ranks) {
+                    std::nth_element(kept.begin(), kept.begin() + std::ptrdiff_t(rank), kept.end());
+                    results.push_back(kept[size_t(rank)]);
+                }
+                std::vector<uint64_t>().swap(kept);
+                finished = true;
+                return;
+            }
+            for (uint64_t rank: ranks) {
+                State state;
+                state.rank = rank;
+                narrow(state, leading);
+                states.push_back(state);
+            }
+            ranks_set = true;
+        }
+
+        //! Whether every wanted rank is known
+        bool done() const {
+            if (finished) {
+                return true;
+            }
+            if (!ranks_set) {
+                return false;
+            }
+            for (const State &state: states) {
+                if (state.bits < key_bits) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        //! Key at the i-th wanted rank
+        uint64_t result(size_t i) const {
+            return finished ? results[i] : (states[i].prefix << (64 - states[i].bits));
+        }
+
+    private:
+        struct State {
+            uint64_t rank = 0; //!< Rank wanted among the keys sharing \ref prefix
+            uint64_t prefix = 0; //!< Leading bits of the key at that rank found so far
+            int bits = 0; //!< How many
+            std::vector<uint64_t> histogram;
+        };
+
+        //! Extend a state's prefix by the 16-bit digit holding its rank
+        static void narrow(State &state, const std::vector<uint64_t> &histogram) {
+            uint64_t before = 0;
+            size_t digit = 0;
+            for (; digit + 1 < histogram.size() && before + histogram[digit] <= state.rank; digit++) {
+                before += histogram[digit];
+            }
+            if (before + histogram[digit] <= state.rank) {
+                // Fewer values share the leading bits found so far than the earlier passes counted: the values changed.
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the scan's returns were not the same on every pass over them. A source read by gapfillMissesStreamed() must supply identical returns each time a range is asked for.");
+            }
+            state.prefix = (state.prefix << 16) | uint64_t(digit);
+            state.rank -= before;
+            state.bits += 16;
+        }
+
+        size_t limit;
+        int key_bits;
+        int pass = 0;
+        uint64_t total = 0;
+        bool overflowed = false, finished = false, ranks_set = false;
+        std::vector<uint64_t> leading; //!< Count of keys by their leading 16 bits (first pass)
+        std::vector<uint64_t> kept; //!< The keys themselves, while they fit the limit
+        std::vector<uint64_t> results;
+        std::vector<State> states;
+    };
+
+    //! Integer key that orders as a float does (in the high 32 bits, so 32 key bits)
+    uint64_t orderedKey(float value) {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        bits = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        return uint64_t(bits) << 32;
+    }
+    float floatOfKey(uint64_t key) {
+        uint32_t bits = uint32_t(key >> 32);
+        bits = (bits & 0x80000000u) ? (bits & 0x7FFFFFFFu) : ~bits;
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    //! Integer key that orders as a double does (64 key bits)
+    uint64_t orderedKey(double value) {
+        uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return (bits & 0x8000000000000000ull) ? ~bits : (bits | 0x8000000000000000ull);
+    }
+    double doubleOfKey(uint64_t key) {
+        uint64_t bits = (key & 0x8000000000000000ull) ? (key & 0x7FFFFFFFFFFFFFFFull) : ~key;
+        double value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    //! Ranks whose values give the median of \p count values as median_double() defines it
+    std::vector<uint64_t> medianRanks(uint64_t count) {
+        if (count % 2 == 1) {
+            return {count / 2};
+        }
+        return {count / 2 - 1, count / 2};
+    }
+    //! The median from a selector given medianRanks(): the middle value, or the mean of the two central ones
+    double medianOfSelector(const StreamSelector &selector) {
+        if (selector.count() % 2 == 1) {
+            return doubleOfKey(selector.result(0));
+        }
+        return 0.5 * (doubleOfKey(selector.result(0)) + doubleOfKey(selector.result(1)));
+    }
+
+} // namespace
+
+LiDARcloud::ScanGridModel LiDARcloud::fitScanGridModel(uint scanID, const std::vector<int> &irow, const std::vector<int> &icol, const std::vector<helios::vec3> &sdir) const {
 
     ScanGridModel model;
     const ScanMetadata &scan = scans.at(scanID);
     const int Ntheta = (int) scan.Ntheta;
-    const int Nphi = (int) scan.Nphi;
 
-    // Collect a bounded sample of this scan's returns that carry row/column indices. The stride is
-    // deterministic so the fit is reproducible run to run, and spread across the whole cloud so the
-    // sample is not confined to one part of the grid.
-    ensureScanIndex();
-    const size_t Nreal = scanRealHitCount(scanID);
-    const size_t stride = (sample_limit > 0 && Nreal > sample_limit) ? (Nreal / sample_limit) : 1;
-
-    std::vector<double> srow, scol, szen, saz;
-    std::vector<int> irow, icol;
-    std::vector<helios::vec3> sdir;
-    srow.reserve(sample_limit);
-    scol.reserve(sample_limit);
-    szen.reserve(sample_limit);
-    saz.reserve(sample_limit);
-
-    const int slot_row = getHitDataColumnIndex("row"), slot_col = getHitDataColumnIndex("column");
-    if (slot_row >= 0 && slot_col >= 0) {
-        const HitDataColumn &crow = hit_data_columns[size_t(slot_row)], &ccol = hit_data_columns[size_t(slot_col)];
-        for (size_t local = 0; local < Nreal; local += stride) {
-            const uint r = scanRealHitIndex(scanID, local);
-            if (!crow.isPresent(r) || !ccol.isPresent(r)) {
-                continue;
-            }
-            const int row = (int) std::lround(crow.get(r));
-            const int col = (int) std::lround(ccol.get(r));
-            if (row < 0 || row >= Ntheta || col < 0 || col >= Nphi) {
-                continue;
-            }
-            helios::vec3 d = getHitXYZ(r) - getHitOrigin(r);
-            srow.push_back((double) row);
-            scol.push_back((double) col);
-            irow.push_back(row);
-            icol.push_back(col);
-            sdir.push_back(d);
-        }
+    // The sample is the caller's: returns that carry row/column indices inside the raster, taken at a fixed stride
+    // across the scan's stored order (see gapfillCore). The stride is deterministic so the fit is reproducible run to
+    // run, and spread across the whole scan so the sample is not confined to one part of the grid.
+    std::vector<double> srow(irow.size()), scol(icol.size()), szen, saz;
+    for (size_t i = 0; i < irow.size(); i++) {
+        srow[i] = (double) irow[i];
+        scol[i] = (double) icol[i];
     }
+    szen.reserve(srow.size());
+    saz.reserve(srow.size());
 
     if (srow.size() < 2) {
         helios_runtime_error("ERROR (LiDARcloud::fitScanGridModel): scan " + std::to_string(scanID) + " has fewer than two returns carrying valid 'row'/'column' indices, so its scan-grid geometry cannot be reconstructed.");
@@ -3618,34 +3813,909 @@ LiDARcloud::ScanGridModel LiDARcloud::fitScanGridModel(uint scanID, size_t sampl
     return model;
 }
 
-std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const bool add_flags, const bool collect_positions, size_t &filled_count, bool allow_moving, bool grid_only_rows, const double *time_base_t0, const double *time_base_period,
-                                                              double line_period) {
+std::vector<double> LiDARcloud::selectOrderStatisticsByPasses(const std::vector<double> &values, const std::vector<uint64_t> &ranks, size_t memory_limit, bool as_float, size_t &passes) {
+    StreamSelector selector(memory_limit, as_float ? 32 : 64);
+    passes = 0;
+    bool ranks_named = false;
+    while (!selector.done()) {
+        selector.beginPass();
+        for (double value: values) {
+            selector.add(as_float ? orderedKey(float(value)) : orderedKey(value));
+        }
+        selector.endPass();
+        passes++;
+        if (!ranks_named) {
+            selector.setRanks(ranks);
+            ranks_named = true;
+        }
+    }
+    std::vector<double> selected(ranks.size());
+    for (size_t i = 0; i < ranks.size(); i++) {
+        selected[i] = as_float ? double(floatOfKey(selector.result(i))) : doubleOfKey(selector.result(i));
+    }
+    return selected;
+}
 
-    if (printmessages) {
-        std::cout << "Gap filling complete misses in scan " << scanID << " using row/column indices..." << std::flush;
+// -------- GAP-FILL ENGINE --------- //
+// Gap-filling reads a scan's returns through a ScanReturnReader, block by block and as many times as it needs, and keeps
+// nothing per return: what it carries from one pass to the next is per raster column, per raster cell (one bit) or a
+// bounded sample. The same code therefore fills a scan stored in the cloud (cloudScanReturnReader) and one the caller
+// holds elsewhere and supplies through a callback (sourceScanReturnReader, see gapfillMissesStreamed).
+
+void LiDARcloud::forEachReturnBlock(const ScanReturnReader &reader, bool positions, const std::function<void(const ScanReturnChunk &)> &visit) {
+    ScanReturnChunk chunk;
+    const size_t block = std::max<size_t>(1, gapfill_block_size);
+    gapfill_passes++;
+    for (size_t first = 0; first < reader.count; first += block) {
+        const size_t n = std::min(block, reader.count - first);
+        chunk.first = first;
+        chunk.count = n;
+        reader.read(first, n, positions, chunk);
+        gapfill_max_block = std::max(gapfill_max_block, n);
+        visit(chunk);
+    }
+}
+
+LiDARcloud::ScanReturnReader LiDARcloud::cloudScanReturnReader(uint scanID, bool time_order) const {
+
+    ensureScanIndex();
+    const size_t Nreal = scanRealHitCount(scanID);
+    const int slot_row = getHitDataColumnIndex("row"), slot_col = getHitDataColumnIndex("column"), slot_t = getHitDataColumnIndex("timestamp");
+
+    ScanReturnReader reader;
+    reader.count = Nreal;
+    reader.has_target_index = getHitDataColumnIndex("target_index") >= 0;
+    for (size_t local = 0; local < Nreal && !(reader.has_rowcolumn && reader.has_timestamp); local++) {
+        const uint r = scanRealHitIndex(scanID, local);
+        if (slot_row >= 0 && slot_col >= 0 && hit_data_columns[size_t(slot_row)].isPresent(r) && hit_data_columns[size_t(slot_col)].isPresent(r)) {
+            reader.has_rowcolumn = true;
+        }
+        if (slot_t >= 0 && hit_data_columns[size_t(slot_t)].isPresent(r)) {
+            reader.has_timestamp = true;
+        }
     }
 
-    // Row/column data alone carries no time from which a moving platform's pose could be recovered, so the entry that
-    // dispatches on row/column data rejects moving scans. The timestamp path assigns cells from the pulse clock, whose
-    // time base is the trajectory's, and calls this core with allow_moving; each miss is then emitted from the pose at
-    // its cell's time (see virtualMissOrigin).
-    if (scans.at(scanID).isMoving && !allow_moving) {
-        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the row/column gap-filling path does not support moving-platform scans (see addScanMoving). A moving scan should be gap-filled via its per-pulse timestamps; ensure the scan "
-                             "data carries 'timestamp' (and not 'row'/'column') so the timestamp-based path is used.");
+    // A stored hit carries a timestamp when its column marks one present, whatever the value.
+    reader.timestamp_present = reader.has_timestamp;
+
+    // The timestamp path reads the returns in time order. Stored hits usually are (a scanner's file is); when they are
+    // not, the order is a permutation of the scan's returns, the one array per return this path keeps.
+    std::shared_ptr<std::vector<uint>> order;
+    if (time_order) {
+        std::vector<double> stamps(Nreal);
+        bool ordered = true;
+        for (size_t local = 0; local < Nreal; local++) {
+            const uint r = scanRealHitIndex(scanID, local);
+            if (slot_t < 0 || !hit_data_columns[size_t(slot_t)].isPresent(r)) {
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): Hit " + std::to_string(r) + " is missing required 'timestamp' data. Cannot perform gap filling.");
+            }
+            stamps[local] = hit_data_columns[size_t(slot_t)].get(r);
+            if (std::isnan(stamps[local])) {
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): Hit " + std::to_string(r) + " is missing required 'timestamp' data. Cannot perform gap filling.");
+            }
+            ordered = ordered && (local == 0 || !(stamps[local] < stamps[local - 1]));
+        }
+        if (!ordered) {
+            order = std::make_shared<std::vector<uint>>(Nreal);
+            for (size_t i = 0; i < Nreal; i++) {
+                (*order)[i] = uint(i);
+            }
+            // Stable, so that returns sharing a timestamp keep their stored order.
+            std::stable_sort(order->begin(), order->end(), [&](uint a, uint b) { return stamps[a] < stamps[b]; });
+        }
     }
 
-    const float gap_distance = LIDAR_MISS_DISTANCE; // place gapfilled miss points at the canonical miss distance
+    // The emission origin getHitOrigin() reports for a stored hit -- its own origin_x/y/z where it carries all three, else
+    // the scan origin -- with the three columns located once rather than by name for every return.
+    const int slot_ox = getHitDataColumnIndex("origin_x"), slot_oy = getHitDataColumnIndex("origin_y"), slot_oz = getHitDataColumnIndex("origin_z");
+    const bool origin_columns = slot_ox >= 0 && slot_oy >= 0 && slot_oz >= 0;
+    const helios::vec3 scan_origin = getScanOrigin(scanID);
+
+    reader.read = [this, scanID, order, slot_row, slot_col, slot_t, slot_ox, slot_oy, slot_oz, origin_columns, scan_origin](size_t first, size_t n, bool positions, ScanReturnChunk &chunk) {
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        chunk.timestamp.resize(n);
+        chunk.stored.resize(positions ? n : 0);
+        chunk.row.resize(positions ? n : 0);
+        chunk.column.resize(positions ? n : 0);
+        chunk.xyz.resize(positions ? n : 0);
+        chunk.origin.resize(positions ? n : 0);
+        for (size_t j = 0; j < n; j++) {
+            const size_t local = order ? size_t((*order)[first + j]) : first + j;
+            const uint r = scanRealHitIndex(scanID, local);
+            chunk.timestamp[j] = (slot_t >= 0 && hit_data_columns[size_t(slot_t)].isPresent(r)) ? hit_data_columns[size_t(slot_t)].get(r) : absent;
+            if (!positions) {
+                continue; // a pass over the timestamps alone
+            }
+            chunk.stored[j] = local;
+            chunk.row[j] = (slot_row >= 0 && hit_data_columns[size_t(slot_row)].isPresent(r)) ? hit_data_columns[size_t(slot_row)].get(r) : absent;
+            chunk.column[j] = (slot_col >= 0 && hit_data_columns[size_t(slot_col)].isPresent(r)) ? hit_data_columns[size_t(slot_col)].get(r) : absent;
+            chunk.xyz[j] = hits[r].position;
+            chunk.origin[j] = scan_origin;
+            if (origin_columns && hit_data_columns[size_t(slot_ox)].isPresent(r) && hit_data_columns[size_t(slot_oy)].isPresent(r) && hit_data_columns[size_t(slot_oz)].isPresent(r)) {
+                chunk.origin[j] = helios::make_vec3(float(hit_data_columns[size_t(slot_ox)].get(r)), float(hit_data_columns[size_t(slot_oy)].get(r)), float(hit_data_columns[size_t(slot_oz)].get(r)));
+            }
+        }
+    };
+    return reader;
+}
+
+LiDARcloud::ScanReturnReader LiDARcloud::sourceScanReturnReader(uint scanID, const ScanReturnSource &source) const {
+
+    const size_t K = source.labels.size();
+    int slot_t = -1, slot_row = -1, slot_col = -1, slot_origin[3] = {-1, -1, -1};
+    for (size_t k = 0; k < K; k++) {
+        int *slot = nullptr;
+        if (source.labels[k] == "timestamp") {
+            slot = &slot_t;
+        } else if (source.labels[k] == "row") {
+            slot = &slot_row;
+        } else if (source.labels[k] == "column") {
+            slot = &slot_col;
+        } else if (source.labels[k] == "origin_x") {
+            slot = &slot_origin[0];
+        } else if (source.labels[k] == "origin_y") {
+            slot = &slot_origin[1];
+        } else if (source.labels[k] == "origin_z") {
+            slot = &slot_origin[2];
+        }
+        if (slot == nullptr) {
+            continue; // a label gap-filling does not read
+        }
+        if (*slot >= 0) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): the label '" + source.labels[k] + "' is listed more than once.");
+        }
+        *slot = int(k);
+    }
+    const int origin_labels = (slot_origin[0] >= 0 ? 1 : 0) + (slot_origin[1] >= 0 ? 1 : 0) + (slot_origin[2] >= 0 ? 1 : 0);
+    if (origin_labels != 0 && origin_labels != 3) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): a pulse's emission origin needs all three of 'origin_x', 'origin_y' and 'origin_z'; only " + std::to_string(origin_labels) + " of them were given.");
+    }
+
+    ScanReturnReader reader;
+    reader.count = source.count;
+    reader.has_timestamp = slot_t >= 0;
+    reader.has_rowcolumn = slot_row >= 0 && slot_col >= 0;
+    reader.has_target_index = std::find(source.labels.begin(), source.labels.end(), "target_index") != source.labels.end();
+
+    const helios::vec3 scan_origin = getScanOrigin(scanID);
+    const std::function<void(size_t, size_t, double *, double *)> read_source = source.read;
+    auto positions_buffer = std::make_shared<std::vector<double>>();
+    auto values_buffer = std::make_shared<std::vector<double>>();
+    const int ox = slot_origin[0], oy = slot_origin[1], oz = slot_origin[2];
+    reader.read = [read_source, positions_buffer, values_buffer, K, slot_t, slot_row, slot_col, ox, oy, oz, scan_origin](size_t first, size_t n, bool positions, ScanReturnChunk &chunk) {
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        // Buffers are pre-filled with NaN, so a label the callback leaves unwritten reads as absent rather than as stale data.
+        positions_buffer->assign(positions ? 3 * n : 0, absent);
+        values_buffer->assign(n * K, absent);
+        read_source(first, n, positions ? positions_buffer->data() : nullptr, K > 0 ? values_buffer->data() : nullptr);
+        const std::vector<double> &xyz = *positions_buffer, &values = *values_buffer;
+        chunk.timestamp.resize(n);
+        chunk.stored.resize(positions ? n : 0);
+        chunk.row.resize(positions ? n : 0);
+        chunk.column.resize(positions ? n : 0);
+        chunk.xyz.resize(positions ? n : 0);
+        chunk.origin.resize(positions ? n : 0);
+        for (size_t j = 0; j < n; j++) {
+            chunk.timestamp[j] = slot_t >= 0 ? values[j * K + size_t(slot_t)] : absent;
+            if (positions) {
+                chunk.stored[j] = first + j; // the source's order is the scan's stored order
+                chunk.row[j] = slot_row >= 0 ? values[j * K + size_t(slot_row)] : absent;
+                chunk.column[j] = slot_col >= 0 ? values[j * K + size_t(slot_col)] : absent;
+                // Narrowed to float exactly as a stored hit's position and origin are.
+                chunk.xyz[j] = helios::make_vec3(float(xyz[3 * j]), float(xyz[3 * j + 1]), float(xyz[3 * j + 2]));
+                chunk.origin[j] = scan_origin;
+                if (ox >= 0) {
+                    const double x = values[j * K + size_t(ox)], y = values[j * K + size_t(oy)], z = values[j * K + size_t(oz)];
+                    if (!std::isnan(x) && !std::isnan(y) && !std::isnan(z)) {
+                        chunk.origin[j] = helios::make_vec3(float(x), float(y), float(z));
+                    }
+                }
+            }
+        }
+    };
+    return reader;
+}
+
+LiDARcloud::GapfillCellModel LiDARcloud::gapfillTimestampCells(uint scanID, const ScanReturnReader &reader) {
+
+    const ScanMetadata &scan = scans.at(scanID);
+    const int Ntheta = (int) scan.Ntheta, Nphi = (int) scan.Nphi;
+    const double Ncells = (double) Ntheta * (double) Nphi;
+    const size_t Nreal = reader.count;
+    const helios::vec3 origin = getScanOrigin(scanID);
+    const bool moving = scan.isMoving;
+
+    // ---- 1. The pulse clock and the raster ----
+    // A scan's returns are samples of a pulse train fired column after column. The declared clock (t0, period) with
+    // ordinal = column*Ntheta + row is kept when it reproduces the timestamps and the declared raster describes the
+    // beam angles -- a synthetic scan -- or when the scan is moving (its clock and raster are its trajectory's).
+    // Otherwise the period is recovered from the timestamps and the raster is measured from the timestamps and the
+    // beam angles, so that a declared size which only approximates the instrument's (a caller that estimates it from
+    // the point count, say) still yields the instrument's misses; see 1a.
+    //
+    // The returns are read in time order, block by block, in as many passes as the measurements need: every quantity
+    // carried from one pass to the next is per column of the raster or a bounded sample, never per return.
+    GapfillCellModel model;
+    model.declared_rows = Ntheta;
+    model.declared_cells = Ncells;
+    model.t0 = scan.t0;
+    model.period = scan.pulse_period;
+    model.raster_rows = Ntheta;
+    model.raster_cols = Nphi;
+
+    // First pass. Before any clock is built from the timestamps -- including the declared one, which rounded times that
+    // happen to fall on multiples of its period would reproduce -- make sure a timestamp names one pulse: the returns of
+    // one pulse share its time and lie along one beam, so returns that share an exact timestamp but point in different
+    // directions belong to different pulses. The same pass tests the declared clock against every timestamp, samples the
+    // cells it implies (for the raster check below) and begins the selection of the zenith spread.
+    bool declared_clock = moving || scan.pulse_period > 0.0; // a moving scan's clock is authoritative: its trajectory is parameterized by it
+    size_t shared_groups = 0, mixed_groups = 0;
+    double largest_angle = 0.0;
+    double resolution = std::numeric_limits<double>::infinity();
+    PulseDirectionSpread pulse;
+    bool pulse_open = false;
+    double pulse_time = 0.0;
+    helios::vec3 pulse_first_return;
+    size_t pulse_returns = 0;
+    auto close_pulse = [&]() {
+        if (pulse_returns >= 2) {
+            shared_groups++;
+            if (pulse.spread > pulseCollinearityTolerance(scanID, pulse.nearest_range)) {
+                mixed_groups++;
+                largest_angle = std::max(largest_angle, pulse.spread);
+            }
+        }
+    };
+    size_t distinct_times = 0;
+    double time_first = 0.0, time_last = 0.0;
+
+    struct CellSample {
+        size_t stored;
+        int row, col;
+        helios::vec3 dir;
+    };
+    const size_t residual_stride = std::max<size_t>(1, Nreal / SCAN_GRID_FIT_SAMPLE_LIMIT);
+    const bool sample_declared_cells = !moving && scan.pulse_period > 0.0;
+    std::vector<CellSample> residual_sample;
+
+    StreamSelector zenith_select(gapfill_select_limit, 32);
+    zenith_select.beginPass();
+    forEachReturnBlock(reader, true, [&](const ScanReturnChunk &chunk) {
+        for (size_t j = 0; j < chunk.count; j++) {
+            const double t = chunk.timestamp[j];
+            if (std::isnan(t)) {
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): return " + std::to_string(chunk.first + j) + " of scan " + std::to_string(scanID) + " is missing required 'timestamp' data. Cannot perform gap filling.");
+            }
+            if (pulse_open && t < pulse_time) {
+                std::ostringstream shown;
+                shown << std::setprecision(17) << t << " follows " << pulse_time;
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): the returns of scan " + std::to_string(scanID) + " are not supplied in time order: at return " + std::to_string(chunk.first + j) + ", timestamp " + shown.str() +
+                                     ". The timestamp route reads the scan as the pulse train it is, so the source must deliver its returns sorted by timestamp.");
+            }
+            if (!pulse_open || t != pulse_time) {
+                close_pulse();
+                if (pulse_open) {
+                    resolution = std::min(resolution, t - pulse_time);
+                } else {
+                    time_first = t;
+                }
+                pulse_open = true;
+                pulse_time = t;
+                pulse_first_return = chunk.xyz[j];
+                pulse_returns = 1;
+                distinct_times++;
+            } else {
+                // A second return at this time: only now is the emission origin needed (a pose lookup for a moving scan).
+                if (pulse_returns == 1) {
+                    beginPulseSpread(scanID, t, pulse_first_return, pulse);
+                }
+                addToPulseSpread(chunk.xyz[j], pulse);
+                pulse_returns++;
+            }
+            time_last = t;
+
+            if (!moving && declared_clock) {
+                const double ord = (t - scan.t0) / scan.pulse_period;
+                declared_clock = std::isfinite(ord) && std::fabs(ord - std::round(ord)) <= 1e-6 && ord >= -0.5 && ord < Ncells - 0.5;
+            }
+            if (sample_declared_cells && chunk.stored[j] % residual_stride == 0) {
+                int row = -1, col = -1;
+                if (model.cell(0, t, row, col)) {
+                    helios::vec3 d = chunk.xyz[j] - origin;
+                    d.normalize();
+                    residual_sample.push_back({chunk.stored[j], row, col, d});
+                }
+            }
+            zenith_select.add(orderedKey(cart2sphere(chunk.xyz[j] - origin).zenith));
+        }
+    });
+    close_pulse();
+    zenith_select.endPass();
+
+    if (mixed_groups != 0 && double(mixed_groups) > 0.01 * double(shared_groups)) {
+        const double tolerance = pulseCollinearityTolerance(scanID);
+        const double span = time_last - time_first;
+        const std::string clock = moving ? "the scan's declared pulse period is " + std::to_string(scan.pulse_period) + " s"
+                                         : "the scan's declared " + std::to_string(scan.Ntheta) + " x " + std::to_string(scan.Nphi) + " raster over its " + std::to_string(span) + " s implies about " + std::to_string(span / Ncells) + " s per pulse";
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the timestamps of scan " + std::to_string(scanID) + " do not identify its pulses: " + std::to_string(mixed_groups) + " of the " + std::to_string(shared_groups) +
+                             " timestamps shared by several returns are shared by returns pointing in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, more than a quarter of the raster step of " +
+                             std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees and more than the angle " + std::to_string(std::lround(pulse_emission_offset_tolerance * 1000.0)) +
+                             " mm subtends at the group's nearest return), which the returns of one pulse cannot do. The timestamps appear to have been rounded more coarsely than the scanner fires (a 32-bit float " +
+                             "round-trip, for example): their resolution is " + std::to_string(resolution) + " s (the smallest spacing between distinct timestamps), while " + clock +
+                             ". A pulse clock recovered from them would be the rounding step, and misses synthesized on it would land in the wrong cells." + roundedTimestampRemedy(scanID, reader.has_target_index));
+    }
+
+    // A declared clock fixes every return's pulse ordinal; whether column*Ntheta + row then describes the instrument's
+    // raster is checked against the beam angles, because the declared size may be an estimate. The zenith of the
+    // returns, measured about the fitted head axis, must be linear in the row to within the same tolerance the core
+    // applies (see gapfillCore).
+    bool period_known = false;
+    if (declared_clock && !moving) {
+        std::sort(residual_sample.begin(), residual_sample.end(), [](const CellSample &a, const CellSample &b) { return a.stored < b.stored; });
+        double residual = std::numeric_limits<double>::infinity(), row_step = 0.0;
+        if (residual_sample.size() >= 2) {
+            std::vector<int> icol, irow;
+            std::vector<helios::vec3> dirs;
+            for (const CellSample &sample: residual_sample) {
+                irow.push_back(sample.row);
+                icol.push_back(sample.col);
+                dirs.push_back(sample.dir);
+            }
+            ScanGridModel probe;
+            probe.rotated = fitHeadAxis(icol, irow, dirs, probe.e1, probe.e2, probe.e3);
+            std::vector<double> srow(irow.size()), szen(irow.size());
+            for (size_t i = 0; i < irow.size(); i++) {
+                double zen, az;
+                probe.toFrame(dirs[i], zen, az);
+                srow[i] = irow[i];
+                szen[i] = zen;
+            }
+            double z0, z1;
+            lineFit(srow, szen, z0, z1);
+            double ss = 0.0;
+            for (size_t i = 0; i < srow.size(); i++) {
+                const double e = szen[i] - (z0 + z1 * srow[i]);
+                ss += e * e;
+            }
+            row_step = z1;
+            residual = std::sqrt(ss / (double) srow.size());
+        }
+        if (!(residual <= std::max(SCAN_GRID_RESIDUAL_FLOOR, 20.0 * std::fabs(row_step)))) {
+            declared_clock = false; // the clock is right, but the declared raster is not the instrument's
+            period_known = true;
+        }
+    }
+    std::vector<CellSample>().swap(residual_sample);
+
+    if (!declared_clock) {
+        // ---- 1a. Measure the raster from the timestamps and the beam angles ----
+        // A terrestrial scanner fires its pulses on a regular clock in columns: within a column the beam advances one row
+        // per pulse, and the next column starts one column period later -- Ntheta pulse periods for a continuous pulse
+        // train, many more when the mirror has dead time between columns. Nothing below relies on the declared
+        // Ntheta x Nphi, which may only approximate the instrument's: columns are found where the zenith jumps back, rows
+        // are counted in pulses from each column's first return and anchored to the declared zenith range, and columns
+        // are numbered by the column period and anchored to the declared azimuth range. The raster holds as many rows and
+        // columns of the measured spacing as the declared angular extent spans (the declared count when it agrees to
+        // within one), and the scan's declared size is updated to it.
+        double period = scan.pulse_period;
+
+        // Visit each distinct timestamp of the scan in order, with its index among them.
+        auto for_each_distinct_time = [&](const auto &visit) {
+            bool have = false;
+            double previous = 0.0;
+            size_t index = 0;
+            forEachReturnBlock(reader, false, [&](const ScanReturnChunk &chunk) {
+                for (size_t j = 0; j < chunk.count; j++) {
+                    const double t = chunk.timestamp[j];
+                    if (have && t == previous) {
+                        continue;
+                    }
+                    if (have) {
+                        index++;
+                    }
+                    have = true;
+                    previous = t;
+                    visit(t, index);
+                }
+            });
+        };
+
+        if (!period_known) {
+            // Period. The spacing of consecutive returns is the period up to the absolute precision of the timestamps
+            // (a quarter of a microsecond at GPS magnitudes, so a few tenths of a percent of a 10 kHz period), which over
+            // a scan of millions of pulses drifts by whole pulses. Baselines of many pulses divide that error by their
+            // length, but a baseline can only be counted in pulses once the period is known well enough that the count
+            // rounds correctly -- so the estimate is refined over baselines of increasing length, each stage reliable
+            // because the previous one made it so. The directions are not used for this: the measured raster below is
+            // deliberately independent of the declared Ntheta x Nphi grid, so that an instrument whose true grid differs
+            // from the declared one is still reconstructed from its own timing.
+            if (distinct_times < 2) {
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has returns at fewer than two distinct timestamps, so its pulse period cannot be determined.");
+            }
+            const size_t pair_stride = std::max<size_t>(1, distinct_times / SCAN_GRID_FIT_SAMPLE_LIMIT);
+            std::vector<double> spacing;
+            {
+                double anchor = 0.0;
+                bool anchored = false;
+                for_each_distinct_time([&](double t, size_t index) {
+                    if (anchored) {
+                        spacing.push_back(t - anchor); // the spacing after a sampled timestamp
+                        anchored = false;
+                    }
+                    if (index % pair_stride == 0) {
+                        anchor = t;
+                        anchored = true;
+                    }
+                });
+            }
+            period = median_double(spacing);
+            if (!(period > 0.0) || !std::isfinite(period)) {
+                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has a degenerate timestamp spacing (" + std::to_string(period) + "); cannot reconstruct its pulse clock.");
+            }
+            // The starting estimate can be off by the timestamps' quantum (a GPS-epoch double resolves a quarter
+            // microsecond, a few percent of a fast scanner's period), so the first baseline is short enough that that
+            // error still rounds to the right pulse count, and each stage lengthens it by only what the previous stage's
+            // precision allows. A stage is one pass: each sampled timestamp waits, in order, for the first later one at
+            // least a baseline away.
+            const double span_pulses = (time_last - time_first) / period;
+            for (double baseline = 4.0; baseline < span_pulses; baseline *= 4.0) {
+                std::vector<double> estimates;
+                std::vector<std::pair<double, double>> waiting; // (sampled timestamp, the time a baseline after it)
+                size_t next_waiting = 0;
+                for_each_distinct_time([&](double t, size_t index) {
+                    while (next_waiting < waiting.size() && waiting[next_waiting].second <= t) {
+                        const double start = waiting[next_waiting].first;
+                        next_waiting++;
+                        const double pulses = std::round((t - start) / period);
+                        if (pulses >= 0.5 * baseline && pulses <= 4.0 * baseline) {
+                            estimates.push_back((t - start) / pulses);
+                        }
+                    }
+                    if (index % pair_stride == 0) {
+                        waiting.emplace_back(t, t + baseline * period);
+                    }
+                });
+                if (estimates.empty()) {
+                    break;
+                }
+                period = median_double(estimates);
+            }
+        }
+        model.period = period;
+
+        // Columns. Consecutive returns lie in the same column when the zenith between them advanced by as many rows as
+        // pulses were fired; across a column boundary it falls short by at least a whole column of rows, which is more
+        // than the zenith spread of all the scan's returns. A shortfall above half that spread therefore separates
+        // columns, whatever the column period and whatever the declared size.
+        //
+        // Both thresholds are order statistics over every return (the median zenith step per pulse, and the 1st to 99th
+        // percentile spread of the zeniths), found exactly by selection passes (see StreamSelector).
+        zenith_select.setRanks({uint64_t(Nreal / 100), uint64_t(Nreal - 1 - Nreal / 100)});
+        StreamSelector step_select(gapfill_select_limit, 64);
+        bool first_step_pass = true;
+        while (!step_select.done() || !zenith_select.done()) {
+            const bool feed_steps = !step_select.done(), feed_zenith = !zenith_select.done();
+            if (feed_steps) {
+                step_select.beginPass();
+            }
+            if (feed_zenith) {
+                zenith_select.beginPass();
+            }
+            bool have = false;
+            double previous_time = 0.0;
+            float previous_zenith = 0.f;
+            forEachReturnBlock(reader, true, [&](const ScanReturnChunk &chunk) {
+                for (size_t j = 0; j < chunk.count; j++) {
+                    const double t = chunk.timestamp[j];
+                    const float zenith = cart2sphere(chunk.xyz[j] - origin).zenith;
+                    if (feed_zenith) {
+                        zenith_select.add(orderedKey(zenith));
+                    }
+                    if (feed_steps && have) {
+                        const long long pulses = std::llround((t - previous_time) / period);
+                        if (pulses >= 1 && pulses <= 8) {
+                            step_select.add(orderedKey((double(zenith) - double(previous_zenith)) / double(pulses)));
+                        }
+                    }
+                    have = true;
+                    previous_time = t;
+                    previous_zenith = zenith;
+                }
+            });
+            if (feed_steps) {
+                step_select.endPass();
+                if (first_step_pass) {
+                    first_step_pass = false;
+                    if (step_select.count() < 2) {
+                        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has too few returns in consecutive pulses to determine its row spacing.");
+                    }
+                    step_select.setRanks(medianRanks(step_select.count()));
+                }
+            }
+            if (feed_zenith) {
+                zenith_select.endPass();
+            }
+        }
+        const double pulse_zenith_step = medianOfSelector(step_select);
+        if (!(std::fabs(pulse_zenith_step) > 0.0)) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in zenith from pulse to pulse, so its columns cannot be reconstructed.");
+        }
+        const double zenith_spread = double(floatOfKey(zenith_select.result(1))) - double(floatOfKey(zenith_select.result(0)));
+        const double column_cut = std::max(0.5 * zenith_spread, 4.0 * std::fabs(pulse_zenith_step));
+
+        // The columns: where each starts (its position in time order, and its first return's time).
+        model.line_start.assign(1, 0);
+        {
+            bool have = false;
+            double previous_time = 0.0;
+            float previous_zenith = 0.f;
+            forEachReturnBlock(reader, true, [&](const ScanReturnChunk &chunk) {
+                for (size_t j = 0; j < chunk.count; j++) {
+                    const double t = chunk.timestamp[j];
+                    const float zenith = cart2sphere(chunk.xyz[j] - origin).zenith;
+                    if (!have) {
+                        model.line_time.push_back(t);
+                    } else {
+                        const double pulses = (t - previous_time) / period;
+                        const double shortfall = std::fabs((double(zenith) - double(previous_zenith)) - pulse_zenith_step * pulses);
+                        if (shortfall > column_cut) {
+                            model.line_start.push_back(chunk.first + j);
+                            model.line_time.push_back(t);
+                        }
+                    }
+                    have = true;
+                    previous_time = t;
+                    previous_zenith = zenith;
+                }
+            });
+        }
+        model.line_start.push_back(Nreal);
+        const size_t Nlines = model.line_start.size() - 1;
+
+        // Visit every return with the column it lies in and its position within that column. Pulses are counted from
+        // each column's own first return: counted from the start of the scan, a few parts per million of period error and
+        // the instrument's timing jitter merge neighbouring pulses tens of seconds in.
+        //   visit(chunk, j, line, a, b, q): return j of the chunk is in column `line`, which spans positions [a, b) of the
+        //   scan in time order, q pulses after the column's first return.
+        auto for_each_return_in_columns = [&](const auto &visit) {
+            size_t line = 0;
+            forEachReturnBlock(reader, true, [&](const ScanReturnChunk &chunk) {
+                for (size_t j = 0; j < chunk.count; j++) {
+                    const size_t position = chunk.first + j;
+                    while (position >= model.line_start[line + 1]) {
+                        line++;
+                    }
+                    visit(chunk, j, line, model.line_start[line], model.line_start[line + 1], model.pulsesIntoLine(line, chunk.timestamp[j]));
+                }
+            });
+        };
+
+        // Head axis from the columns' sweep axes; then every return's zenith and azimuth in the head's frame. The same
+        // pass records how many pulses each column spans.
+        std::vector<long long> line_span(Nlines, 0);
+        std::vector<int> ax_col, ax_row;
+        std::vector<helios::vec3> ax_dir;
+        const size_t line_stride = std::max<size_t>(1, Nlines / 2000);
+        for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+            const size_t position = chunk.first + j;
+            if (position == b - 1) {
+                line_span[line] = q;
+            }
+            if (line % line_stride == 0 && (position - a) % std::max<size_t>(1, (b - a) / 64) == 0) {
+                helios::vec3 d = chunk.xyz[j] - origin;
+                d.normalize();
+                ax_col.push_back(int(line));
+                ax_row.push_back(int(q));
+                ax_dir.push_back(d);
+            }
+        });
+        ScanGridModel frame;
+        frame.rotated = fitHeadAxis(ax_col, ax_row, ax_dir, frame.e1, frame.e2, frame.e3);
+        auto frame_angles = [&](const helios::vec3 &position, float &fzen, float &faz) {
+            double zen, az;
+            frame.toFrame(position - origin, zen, az);
+            fzen = float(zen);
+            faz = float(az);
+        };
+
+        // Row step: the zenith advance per pulse period, taken end to end over each column (median across the columns
+        // spanning at least half the longest), not from successive pulses: a real sweep has a small systematic bow, and
+        // the local step's median is not its mean.
+        long long longest_span = 0;
+        for (size_t l = 0; l < Nlines; l++) {
+            longest_span = std::max(longest_span, line_span[l]);
+        }
+        std::vector<double> steps;
+        {
+            float first_zenith = 0.f;
+            for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+                const size_t position = chunk.first + j;
+                if (position != a && position != b - 1) {
+                    return;
+                }
+                float fzen, faz;
+                frame_angles(chunk.xyz[j], fzen, faz);
+                if (position == a) {
+                    first_zenith = fzen;
+                }
+                if (position == b - 1) {
+                    const long long dq = line_span[line];
+                    if (dq >= std::max<long long>(1, longest_span / 2)) {
+                        steps.push_back((double(fzen) - double(first_zenith)) / double(dq));
+                    }
+                }
+                (void) q;
+            });
+        }
+        double zen_step = 0.0;
+        if (steps.size() < 2) {
+            // Short columns only (a small or heavily occluded scan): fall back to successive pulses, with the median over
+            // every such pair of the scan found by selection passes.
+            StreamSelector pair_select(gapfill_select_limit, 64);
+            bool first_pair_pass = true;
+            while (!pair_select.done()) {
+                pair_select.beginPass();
+                for (double step: steps) {
+                    pair_select.add(orderedKey(step));
+                }
+                float previous_zenith = 0.f;
+                long long previous_q = 0;
+                for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+                    float fzen, faz;
+                    frame_angles(chunk.xyz[j], fzen, faz);
+                    if (chunk.first + j != a) {
+                        const long long dq = q - previous_q;
+                        if (dq > 0 && dq <= 8) {
+                            pair_select.add(orderedKey((double(fzen) - double(previous_zenith)) / double(dq)));
+                        }
+                    }
+                    previous_zenith = fzen;
+                    previous_q = q;
+                    (void) line;
+                    (void) b;
+                });
+                pair_select.endPass();
+                if (first_pair_pass) {
+                    first_pair_pass = false;
+                    if (pair_select.count() < 2) {
+                        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has too few returns in consecutive pulses to determine its row spacing.");
+                    }
+                    pair_select.setRanks(medianRanks(pair_select.count()));
+                }
+            }
+            zen_step = medianOfSelector(pair_select);
+        } else {
+            zen_step = median_double(steps);
+        }
+        if (!(std::fabs(zen_step) > 0.0)) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in zenith from pulse to pulse, so its columns cannot be reconstructed.");
+        }
+        // Row 0 is the end of the declared zenith range the sweep starts from.
+        const double sweep_start = zen_step > 0.0 ? double(scan.thetaMin) : double(scan.thetaMax);
+        const long long measured_rows = std::llround((double(scan.thetaMax) - double(scan.thetaMin)) / std::fabs(zen_step)) + 1;
+        const int raster_rows = (std::llabs(measured_rows - (long long) Ntheta) <= 1) ? Ntheta : int(std::max<long long>(measured_rows, 1));
+
+        // Per column: anchor the pulse count to the row its zenith falls at, by the median offset over the column's
+        // returns. Two passes: the first against the linear sweep, the second against the per-row zenith table the first
+        // pass yields (the median zenith of every row over all columns), which removes the sweep's bow from the anchor so
+        // that a column seen only in part anchors like a complete one.
+        model.line_r0.assign(Nlines, 0);
+        std::vector<double> zenith_table; // per-row median zenith, built after the first pass
+        auto row_of_zenith = [&](double zen) -> double {
+            if (zenith_table.empty()) {
+                return (zen - sweep_start) / zen_step;
+            }
+            // Monotonic table: locate by binary search in the sweep's direction, then interpolate.
+            const bool increasing = zenith_table.back() > zenith_table.front();
+            size_t lo = 0, hi = zenith_table.size() - 1;
+            while (hi - lo > 1) {
+                const size_t mid = (lo + hi) / 2;
+                if ((zenith_table[mid] <= zen) == increasing) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            const double span = zenith_table[hi] - zenith_table[lo];
+            return std::fabs(span) > 0.0 ? (double) lo + (zen - zenith_table[lo]) / span : (double) lo;
+        };
+        for (int pass = 0; pass < 2; pass++) {
+            std::vector<double> offsets;
+            for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+                const size_t position = chunk.first + j;
+                if (position == a) {
+                    offsets.clear();
+                }
+                if ((position - a) % std::max<size_t>(1, (b - a) / 256) == 0) {
+                    float fzen, faz;
+                    frame_angles(chunk.xyz[j], fzen, faz);
+                    offsets.push_back(row_of_zenith(double(fzen)) - double(q));
+                }
+                if (position == b - 1) {
+                    long long r0 = (long long) std::llround(median_double(offsets));
+                    // A return cannot lie outside the raster. The anchor comes from the returns' apparent zenith seen from the
+                    // scan origin, which a real beam's few-millimeter emission offset shifts by up to about a raster step at
+                    // close range, so the rounded anchor can land one row off. When that pushes the column's end returns out of
+                    // the raster and a one-row shift fits them all inside, take the shift: the dropped end return would
+                    // otherwise leave an empty cell at the column's other end, filled with a miss that was never fired. A
+                    // larger disagreement is left to surface.
+                    const long long r0_min = 0; // the column's first return is its pulse 0
+                    const long long r0_max = (long long) raster_rows - 1 - line_span[line];
+                    if (r0_min <= r0_max) {
+                        if (r0 == r0_min - 1) {
+                            r0 = r0_min;
+                        } else if (r0 == r0_max + 1) {
+                            r0 = r0_max;
+                        }
+                    }
+                    model.line_r0[line] = r0;
+                }
+            });
+            if (pass == 0 && raster_rows > 1) {
+                std::vector<std::vector<float>> per_row(static_cast<size_t>(raster_rows));
+                const size_t stride = std::max<size_t>(1, Nreal / (32 * size_t(raster_rows)));
+                for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+                    if (chunk.stored[j] % stride != 0) {
+                        return;
+                    }
+                    const long long row = q + model.line_r0[line];
+                    if (row >= 0 && row < raster_rows) {
+                        float fzen, faz;
+                        frame_angles(chunk.xyz[j], fzen, faz);
+                        per_row[size_t(row)].push_back(fzen);
+                    }
+                    (void) a;
+                    (void) b;
+                });
+                zenith_table.assign(size_t(raster_rows), std::numeric_limits<double>::quiet_NaN());
+                int prev = -1;
+                for (int row = 0; row < raster_rows; row++) {
+                    if (per_row[row].size() >= 3) {
+                        std::nth_element(per_row[row].begin(), per_row[row].begin() + per_row[row].size() / 2, per_row[row].end());
+                        zenith_table[row] = per_row[row][per_row[row].size() / 2];
+                        if (prev < 0) {
+                            for (int k = 0; k < row; k++) {
+                                zenith_table[k] = zenith_table[row] - (row - k) * zen_step;
+                            }
+                        } else {
+                            for (int k = prev + 1; k < row; k++) {
+                                zenith_table[k] = zenith_table[prev] + (zenith_table[row] - zenith_table[prev]) * double(k - prev) / double(row - prev);
+                            }
+                        }
+                        prev = row;
+                    }
+                }
+                if (prev < 0) {
+                    zenith_table.clear(); // no row had enough samples; keep the linear anchor
+                    break;
+                }
+                for (int k = prev + 1; k < raster_rows; k++) {
+                    zenith_table[k] = zenith_table[prev] + (k - prev) * zen_step;
+                }
+            }
+        }
+        std::vector<double> line_t0(Nlines);
+        for (size_t l = 0; l < Nlines; l++) {
+            line_t0[l] = model.line_time[l] - (double) model.line_r0[l] * period;
+        }
+
+        // Column period from the columns' nominal first-pulse times (missing columns show up as multiples), refined by
+        // least squares through the first column; then each column's index from its time.
+        std::vector<double> diffs;
+        for (size_t l = 0; l + 1 < Nlines; l++) {
+            diffs.push_back(line_t0[l + 1] - line_t0[l]);
+        }
+        if (diffs.empty()) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): every return of scan " + std::to_string(scanID) + " lies in a single column of its raster, so the spacing of its columns cannot be measured.");
+        }
+        double LP = median_double(diffs);
+        for (int pass = 0; pass < 2; pass++) {
+            double sxx = 0, sxy = 0;
+            for (size_t l = 0; l < Nlines; l++) {
+                const double n = std::round((line_t0[l] - line_t0[0]) / LP);
+                sxx += n * n;
+                sxy += n * (line_t0[l] - line_t0[0]);
+            }
+            if (sxx > 0) {
+                LP = sxy / sxx;
+            }
+        }
+        if (!(LP > (double) raster_rows * period * (1.0 - 1e-6))) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the reconstructed column period (" + std::to_string(LP) + " s) is shorter than a column of " + std::to_string(raster_rows) +
+                                 " pulses; the beam angles are inconsistent with the declared zenith range.");
+        }
+        model.line_k.assign(Nlines, 0);
+        long long last_k = 0;
+        for (size_t l = 0; l < Nlines; l++) {
+            model.line_k[l] = (long long) std::llround((line_t0[l] - line_t0[0]) / LP);
+            last_k = std::max(last_k, model.line_k[l]);
+        }
+
+        // Column spacing and anchor from the azimuth in the head's frame: azimuth = a0 + a1*k + a2*row fitted over a
+        // sample of every column, weighted by how well each return's direction determines its azimuth.
+        std::vector<double> sk, sr, sa, sw;
+        for_each_return_in_columns([&](const ScanReturnChunk &chunk, size_t j, size_t line, size_t a, size_t b, long long q) {
+            const size_t position = chunk.first + j;
+            if (line % line_stride != 0 || (position - a) % std::max<size_t>(1, (b - a) / 64) != 0) {
+                return;
+            }
+            const long long row = q + model.line_r0[line];
+            if (row < 0 || row >= raster_rows) {
+                return;
+            }
+            float fzen, faz;
+            frame_angles(chunk.xyz[j], fzen, faz);
+            const double sz = std::sin(double(fzen));
+            sk.push_back(double(model.line_k[line]));
+            sr.push_back(double(int32_t(row)));
+            sa.push_back(double(faz));
+            sw.push_back(sz * sz);
+        });
+        double col_a0 = 0.0, col_a1 = 0.0, col_a2 = 0.0;
+        fitAzimuthPlane(sk, sr, sa, sw, col_a0, col_a1, col_a2);
+        if (!(std::fabs(col_a1) > 0.0)) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in azimuth from column to column, so its columns cannot be numbered.");
+        }
+        const double phi_range = double(scan.phiMax) - double(scan.phiMin);
+        const bool full_turn = phi_range >= 2.0 * M_PI - 1.5 * std::fabs(col_a1);
+        const long long measured_cols = std::llround(phi_range / std::fabs(col_a1)) + 1;
+        int raster_cols = (std::llabs(measured_cols - (long long) Nphi) <= 1) ? Nphi : int(std::max<long long>(measured_cols, 1));
+        long long c0 = 0;
+        if (full_turn) {
+            // A full turn has no recoverable starting angle (the frame angle at which the instrument started is not
+            // recorded), so column 0 is the first column that returned anything and the raster holds every column.
+            raster_cols = int(std::max<long long>(raster_cols, last_k + 1));
+        } else {
+            // The first column's azimuth at row 0, measured in the head's frame. The declared azimuth range is the
+            // instrument's, about its own axis; the fitted frame's azimuth origin is world x projected onto the head's
+            // plane, which matches a level instrument's exactly and a tilted one's to second order in the tilt. (The
+            // WORLD azimuth of a steep beam from a tilted head is off by the tilt times the cotangent of its zenith --
+            // tens of columns on a fine raster.)
+            const double unscanned = 2.0 * M_PI - phi_range;
+            double into = (col_a1 > 0.0) ? col_a0 - double(scan.phiMin) : double(scan.phiMax) - col_a0;
+            into = std::fmod(into + 0.5 * unscanned, 2.0 * M_PI); // centre the 2pi ambiguity in the unscanned sector
+            if (into < 0.0) {
+                into += 2.0 * M_PI;
+            }
+            into -= 0.5 * unscanned;
+            c0 = std::llround(into / std::fabs(col_a1));
+        }
+        if ((double) raster_rows * (double) raster_cols > 64.0 * std::max(Ncells, double(Nreal))) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the measured raster (" + std::to_string(raster_rows) + " x " + std::to_string(raster_cols) + ") is far larger than the declared " +
+                                 std::to_string(Ntheta) + " x " + std::to_string(Nphi) + "; check the scan's declared angular ranges and its origin.");
+        }
+        model.measured = true;
+        model.raster_rows = raster_rows;
+        model.raster_cols = raster_cols;
+        model.c0 = c0;
+        model.t0 = line_t0[0] - (double) c0 * LP; // column 0's nominal first pulse
+        model.line_period = LP;
+        if (printmessages) {
+            std::cout << "measured " << raster_rows << " x " << raster_cols << " raster from " << Nlines << " columns with returns (column period " << LP << " s = " << LP / period << " pulse periods)..." << std::flush;
+        }
+    }
+    if (model.raster_rows != Ntheta || model.raster_cols != Nphi) {
+        // The declared size did not describe the instrument's raster; every consumer of the scan's size from here on
+        // (a later gap-fill, the row/column data just measured, export) sees the measured one.
+        if (printmessages) {
+            std::cout << "replacing the declared " << Ntheta << " x " << Nphi << " raster size..." << std::flush;
+        }
+        scans.at(scanID).Ntheta = uint(model.raster_rows);
+        scans.at(scanID).Nphi = uint(model.raster_cols);
+    }
+    return model;
+}
+
+size_t LiDARcloud::gapfillCore(uint scanID, const ScanReturnReader &reader, const GapfillCellModel *cells, const bool add_flags, const bool collect_positions, bool grid_only_rows, std::vector<helios::vec3> &xyz_filled,
+                               const std::function<void(const ScanReturnChunk &, const std::vector<int32_t> &, const std::vector<int32_t> &)> &on_cells, const std::function<void()> &before_fit) {
+
     const helios::vec3 origin = getScanOrigin(scanID);
     const int Ntheta = (int) scans.at(scanID).Ntheta;
     const int Nphi = (int) scans.at(scanID).Nphi;
+    const size_t Nreal = reader.count;
+    xyz_filled.clear();
 
-    std::vector<helios::vec3> xyz_filled;
-
-    // ---- 1. Collect this scan's returns that carry row/column indices ---- //
-    // Per row, accumulate the measured (column, zenith, azimuth) of each return. The measured direction comes
-    // from getHitRaydir(), so the fit is grounded in the actual beam geometry (including tilt and sweep), not
-    // the idealized rc2direction model.
-
+    // ---- 1. Every return's scan-grid cell: occupancy, and the samples the fits below are made from ---- //
     // Occupancy of the (row,column) scan grid, one bit per cell. A std::set of pairs costs a ~48-byte
     // red-black-tree node per return (gigabytes on a production scan) and makes both the inserts here and
     // the Ntheta*Nphi lookups in the emit loop below cache-cold tree descents; the grid is dense and its
@@ -3656,68 +4726,104 @@ std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const
         const size_t bit = (size_t) row * (size_t) Nphi + (size_t) col;
         return (occupied[bit >> 6] >> (bit & 63)) & 1ull;
     };
-    auto markOccupied = [&](int row, int col) {
-        const size_t bit = (size_t) row * (size_t) Nphi + (size_t) col;
-        occupied[bit >> 6] |= (1ull << (bit & 63));
-    };
-    size_t noccupied = 0;
 
-    // Located through the per-scan index and read from the columns: no walk of the whole cloud, no string
-    // lookups per hit. The writes below are column writes on stored hits, which renumber nothing, so every other
-    // scan's virtualized misses stay virtual.
-    ensureScanIndex();
-    const size_t Nreal = scanRealHitCount(scanID);
+    // The angular model and the pulse clock are each fitted to a bounded sample of the returns: those at a fixed stride
+    // across the scan's stored order (deterministic, so the fit is reproducible run to run, and spread across the whole
+    // scan), gathered here in whatever order the reader delivers and put back in stored order before fitting.
+    struct ModelSample {
+        size_t stored;
+        int row, col;
+        helios::vec3 dir;
+    };
+    struct ClockSample {
+        size_t stored;
+        double ordinal, time;
+    };
+    const size_t model_limit = std::max<size_t>(SCAN_GRID_FIT_SAMPLE_LIMIT, 16 * size_t(Ntheta));
+    const size_t model_stride = (Nreal > model_limit) ? (Nreal / model_limit) : 1;
+    const size_t clock_stride = (Nreal > SCAN_GRID_FIT_SAMPLE_LIMIT) ? (Nreal / SCAN_GRID_FIT_SAMPLE_LIMIT) : 1;
+    std::vector<ModelSample> model_sample;
+    std::vector<ClockSample> clock_sample;
+
+    // Multi-return clouds group a pulse's returns into a beam by their shared 'timestamp'
+    // (see groupSliceIntoBeams), and that grouping silently degrades to one-hit-per-beam if ANY hit in
+    // the scan lacks the label. Synthesized misses must therefore carry a timestamp too, or gap-filling a
+    // multi-return cloud through this path would corrupt the leaf-area inversion with no error. The
+    // scan-grid pulse ordinal is column*Ntheta + row (the same encoding syntheticScan uses), so the miss's
+    // acquisition time is reproducible from its cell without any per-hit timestamp data.
+    bool emit_timestamp = reader.timestamp_present;
+    size_t assigned = 0;
     {
-        const int slot_is_miss_existing = getHitDataColumnIndex("is_miss");
-        bool needs_is_miss = false;
-        for (size_t local = 0; local < Nreal && !needs_is_miss; local++) {
-            needs_is_miss = slot_is_miss_existing < 0 || !hit_data_columns[size_t(slot_is_miss_existing)].isPresent(scanRealHitIndex(scanID, local));
-        }
-        if (needs_is_miss) {
-            // Canonical miss flag: existing points are returns unless already flagged as misses.
-            HitDataColumn &is_miss = hit_data_columns[getOrCreateHitDataColumn("is_miss")];
-            for (size_t local = 0; local < Nreal; local++) {
-                const uint r = scanRealHitIndex(scanID, local);
-                if (!is_miss.isPresent(r)) {
-                    is_miss.set(r, 0.0);
-                    is_miss.setPresent(r);
+        size_t line = 0;
+        std::vector<int32_t> rows, cols;
+        forEachReturnBlock(reader, true, [&](const ScanReturnChunk &chunk) {
+            rows.assign(chunk.count, -1);
+            cols.assign(chunk.count, -1);
+            for (size_t j = 0; j < chunk.count; j++) {
+                const double t = chunk.timestamp[j];
+                if (!std::isnan(t)) {
+                    emit_timestamp = true;
+                }
+                int row = -1, col = -1;
+                bool in_raster = false;
+                if (cells != nullptr) {
+                    // The cell the pulse clock (and, for a measured raster, the return's column) puts the return in.
+                    if (cells->measured) {
+                        while (chunk.first + j >= cells->line_start[line + 1]) {
+                            line++;
+                        }
+                    }
+                    in_raster = cells->cell(line, t, row, col);
+                    assigned += in_raster ? 1 : 0;
+                } else if (!std::isnan(chunk.row[j]) && !std::isnan(chunk.column[j])) {
+                    row = (int) std::lround(chunk.row[j]);
+                    col = (int) std::lround(chunk.column[j]);
+                    in_raster = row >= 0 && row < Ntheta && col >= 0 && col < Nphi; // an index outside the declared scan grid is ignored
+                }
+                if (!in_raster) {
+                    continue;
+                }
+                rows[j] = row;
+                cols[j] = col;
+                const size_t bit = (size_t) row * (size_t) Nphi + (size_t) col;
+                occupied[bit >> 6] |= (1ull << (bit & 63));
+                if (chunk.stored[j] % model_stride == 0) {
+                    model_sample.push_back({chunk.stored[j], row, col, chunk.xyz[j] - chunk.origin[j]});
+                }
+                if (!std::isnan(t) && chunk.stored[j] % clock_stride == 0) {
+                    clock_sample.push_back({chunk.stored[j], (double) col * (double) Ntheta + (double) row, t});
                 }
             }
-        }
-        if (add_flags) {
-            HitDataColumn &code = hit_data_columns[getOrCreateHitDataColumn("gapfillMisses_code")];
-            for (size_t local = 0; local < Nreal; local++) {
-                const uint r = scanRealHitIndex(scanID, local);
-                code.set(r, 0.0); // 0 = original point
-                code.setPresent(r);
+            if (on_cells) {
+                on_cells(chunk, rows, cols);
             }
-        }
+        });
     }
-    const int slot_row_in = getHitDataColumnIndex("row"), slot_col_in = getHitDataColumnIndex("column");
-    if (slot_row_in >= 0 && slot_col_in >= 0) {
-        const HitDataColumn &crow = hit_data_columns[size_t(slot_row_in)], &ccol = hit_data_columns[size_t(slot_col_in)];
-        for (size_t local = 0; local < Nreal; local++) {
-            const uint r = scanRealHitIndex(scanID, local);
-            if (!crow.isPresent(r) || !ccol.isPresent(r)) {
-                continue;
-            }
-            const int row = (int) std::lround(crow.get(r));
-            const int col = (int) std::lround(ccol.get(r));
-            if (row < 0 || row >= Ntheta || col < 0 || col >= Nphi) {
-                continue; // index out of declared scan grid; ignore
-            }
-            if (!cellOccupied(row, col)) {
-                markOccupied(row, col);
-                noccupied++;
-            }
-        }
+    if (cells != nullptr && assigned < 2) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): fewer than two returns of scan " + std::to_string(scanID) + " fall inside its " + std::to_string(Ntheta) + " x " + std::to_string(Nphi) +
+                             " scan grid on the reconstructed pulse clock (t0 = " + std::to_string(cells->t0) + ", period = " + std::to_string(cells->period) + "). Check the scan's <size> and its origin.");
+    }
+    if (before_fit) {
+        before_fit();
     }
 
     // ---- 2. Fit the scan-grid angular model ---- //
-    // Four coefficients for the whole scan (see ScanGridModel), estimated from a bounded sample rather
+    // A few coefficients for the whole scan (see ScanGridModel), estimated from a bounded sample rather
     // than from every return, which is what allows a cell's direction to be decided without having seen
     // the rest of the grid.
-    const ScanGridModel grid_model = fitScanGridModel(scanID, std::max<size_t>(SCAN_GRID_FIT_SAMPLE_LIMIT, 16 * size_t(Ntheta)));
+    std::sort(model_sample.begin(), model_sample.end(), [](const ModelSample &a, const ModelSample &b) { return a.stored < b.stored; });
+    ScanGridModel grid_model;
+    {
+        std::vector<int> irow(model_sample.size()), icol(model_sample.size());
+        std::vector<helios::vec3> sdir(model_sample.size());
+        for (size_t i = 0; i < model_sample.size(); i++) {
+            irow[i] = model_sample[i].row;
+            icol[i] = model_sample[i].col;
+            sdir[i] = model_sample[i].dir;
+        }
+        std::vector<ModelSample>().swap(model_sample);
+        grid_model = fitScanGridModel(scanID, irow, icol, sdir);
+    }
 
     // The residual of the zenith fit is also a check on the scan origin. Directions are recovered as
     // (position - origin), so a wrong origin perturbs each by ~origin_error/range -- range-dependent,
@@ -3743,73 +4849,38 @@ std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const
         gridZenithRangeInFrame(grid_model, origin, boxmin, boxmax, grid_zenith_min, grid_zenith_max);
     }
 
-    // ---- 4. Emit a miss for every empty grid cell along its reconstructed direction ---- //
-    // Multi-return clouds group a pulse's returns into a beam by their shared 'timestamp'
-    // (see groupHitsByTimestamp), and that grouping silently degrades to one-hit-per-beam if ANY hit in
-    // the scan lacks the label. Synthesized misses must therefore carry a timestamp too, or gap-filling a
-    // multi-return cloud through this path would corrupt the leaf-area inversion with no error. The
-    // scan-grid pulse ordinal is column*Ntheta + row (the same encoding syntheticScan uses), so the miss's
-    // acquisition time is reproducible from its cell without any per-hit timestamp data.
-    bool emit_timestamp = false;
-    {
-        const int slot_t = getHitDataColumnIndex("timestamp");
-        if (slot_t >= 0) {
-            const HitDataColumn &ct = hit_data_columns[size_t(slot_t)];
-            for (size_t local = 0; local < Nreal && !emit_timestamp; local++) {
-                emit_timestamp = ct.isPresent(scanRealHitIndex(scanID, local));
-            }
-        }
-    }
-    // The pulse clock the misses are stamped with: supplied by the timestamp path (which already determined it to
-    // assign cells), or -- for a static scan whose returns carry timestamps -- determined here so that an imported
-    // scan's misses carry times on the same base as its returns rather than the declared default (0, 1). A moving
-    // scan's clock is its trajectory time base.
+    // ---- 3. The pulse clock the misses are stamped with ---- //
+    // Supplied by the timestamp path (which already determined it to assign cells), or -- for a static scan whose
+    // returns carry timestamps -- determined here so that an imported scan's misses carry times on the same base as its
+    // returns rather than the declared default (0, 1). A moving scan's clock is its trajectory time base.
     double pulse_t0 = scans.at(scanID).t0;
     double pulse_period = scans.at(scanID).pulse_period;
-    if (time_base_t0 != nullptr && time_base_period != nullptr) {
-        pulse_t0 = *time_base_t0;
-        pulse_period = *time_base_period;
+    double line_period = 0.0;
+    if (cells != nullptr) {
+        pulse_t0 = cells->t0;
+        pulse_period = cells->period;
+        line_period = cells->line_period;
     } else if (emit_timestamp && !scans.at(scanID).isMoving) {
-        fitPulseTimeBase(scanID, SCAN_GRID_FIT_SAMPLE_LIMIT, pulse_t0, pulse_period);
+        std::sort(clock_sample.begin(), clock_sample.end(), [](const ClockSample &a, const ClockSample &b) { return a.stored < b.stored; });
+        std::vector<double> ordinal(clock_sample.size()), time(clock_sample.size());
+        for (size_t i = 0; i < clock_sample.size(); i++) {
+            ordinal[i] = clock_sample[i].ordinal;
+            time[i] = clock_sample[i].time;
+        }
+        // The fit's verdict is not used: whatever clock it arrives at stamps the misses, as it always has -- including a
+        // negative period for returns whose times fall as the raster ordinal rises.
+        static_cast<void>(fitPulseTimeBase(scanID, ordinal, time, pulse_t0, pulse_period));
     }
+    std::vector<ClockSample>().swap(clock_sample);
 
-    // The number of cells to fill is known exactly before the loop, so `hits` and every hit-data column
-    // can be grown once instead of reallocating geometrically as the misses are appended. Without this,
-    // `hits` and each of the columns independently double-and-copy their way up to the final size, and the
-    // transient old+new copies dominate peak memory on a large raster.
-
-    // Resolve each label to its column slot ONCE. The per-cell std::map<std::string,double> this replaces
-    // cost 4-6 tree-node allocations plus a string construction per miss, and appendHitData() then did a
-    // hash lookup per key per miss -- hundreds of millions of allocations on a production scan, purely to
-    // pass a handful of doubles into columns that already exist.
-    // Created in the same order the std::map this replaces would have yielded (alphabetical), so a
-    // cloud that did not already carry these labels ends up with an identical column order and its
-    // default-format ASCII export is byte-for-byte unchanged.
-    const size_t slot_column = getOrCreateHitDataColumn("column");
-    const size_t slot_code = add_flags ? getOrCreateHitDataColumn("gapfillMisses_code") : 0;
-    const size_t slot_is_miss = getOrCreateHitDataColumn("is_miss");
-    const size_t slot_nrayshit = getOrCreateHitDataColumn("nRaysHit");
-    const size_t slot_row = getOrCreateHitDataColumn("row");
-    const size_t slot_timestamp = emit_timestamp ? getOrCreateHitDataColumn("timestamp") : 0;
-    // ---- Virtualize the miss population instead of materializing it ---- //
-    // Every synthesized miss is a pure function of (row, column) plus the per-row model fitted above and
+    // ---- 4. Virtualize the miss population instead of materializing it ---- //
+    // Every synthesized miss is a pure function of (row, column) plus the model fitted above and
     // the scan origin, so the whole population is stored as one bit per grid cell plus that model rather
     // than as a HitPoint and a row across every hit-data column per miss. On a production raster that is
     // ~12 MB in place of ~10 GB, and the saving is persistent: it is the steady state of the cloud after
     // this call returns, not scratch. The misses remain visible through getHitCount() and every
     // index-based accessor; see VirtualMissSet.
-    if (virtual_misses.size() < scans.size()) {
-        virtual_misses.resize(scans.size());
-    }
-    // A second gap-fill of the same scan replaces the previous virtual population; materialize any other
-    // scan's misses first so the index space stays a simple [real | virtual] split.
-    if (virtual_misses.at(scanID).active) {
-        virtual_misses.at(scanID) = VirtualMissSet();
-        rebuildVirtualMissIndex();
-    }
-
     VirtualMissSet vm;
-    vm.active = true;
     vm.Ntheta = Ntheta;
     vm.Nphi = Nphi;
     vm.add_flags = add_flags;
@@ -3821,21 +4892,13 @@ std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const
     vm.moving = scans.at(scanID).isMoving;
     vm.grid_model = grid_model;
 
-    // The vacancy bitset is the complement of `occupied` over the declared grid, and row_prefix makes
-    // "which cell is the n-th virtual miss of this scan" an O(log Ntheta) + O(Nphi/64) lookup.
+    // The vacancy bitset is the complement of `occupied` over the declared grid.
     vm.vacant.assign(occupied.size(), 0);
-    vm.row_prefix.assign(size_t(Ntheta) + 1, 0);
-    // Every cell now comes from the same whole-scan fit, so there is no longer an "extrapolated row"
-    // class to count separately (the old per-row fit distinguished rows it could fit directly from rows
-    // whose parameters were interpolated from neighbours).
-    uint npoints_interior = 0;
     for (int row = 0; row < Ntheta; row++) {
-        uint64_t nrow = 0;
         // Grid-only mode: a row whose beams point outside the voxel grid's zenith window is left unfilled.
         if (grid_only_rows) {
             const double zenith = grid_model.zenith(row);
             if (zenith < grid_zenith_min || zenith > grid_zenith_max) {
-                vm.row_prefix[row + 1] = vm.row_prefix[row];
                 continue;
             }
         }
@@ -3845,47 +4908,185 @@ std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const
             }
             const size_t bit = (size_t) row * (size_t) Nphi + (size_t) col;
             vm.vacant[bit >> 6] |= (1ull << (bit & 63));
-            nrow++;
         }
-        vm.row_prefix[row + 1] = vm.row_prefix[row] + nrow;
-        npoints_interior += uint(nrow);
     }
-
-    const uint64_t nfilled = vm.row_prefix[Ntheta];
-    virtual_misses.at(scanID) = std::move(vm);
-    rebuildVirtualMissIndex();
+    attachVirtualMissSet(scanID, std::move(vm));
+    const VirtualMissSet &attached = virtual_misses.at(scanID);
+    const uint64_t nfilled = attached.count();
 
     // Collect the filled positions only if the caller asked for them. Reconstructing them costs one
     // vec3 per miss, which for a fine raster is a large allocation a caller that only wants the count
     // does not need (see gapfillMissesCount).
     if (collect_positions) {
         xyz_filled.resize(nfilled);
-        const VirtualMissSet &vmr = virtual_misses.at(scanID);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 8)
 #endif
         for (int row = 0; row < Ntheta; row++) {
-            size_t write = (size_t) vmr.row_prefix[row];
+            size_t write = (size_t) attached.row_prefix[row];
             for (int col = 0; col < Nphi; col++) {
                 const size_t bit = (size_t) row * (size_t) Nphi + (size_t) col;
-                if (((vmr.vacant[bit >> 6] >> (bit & 63)) & 1ull) == 0) {
+                if (((attached.vacant[bit >> 6] >> (bit & 63)) & 1ull) == 0) {
                     continue;
                 }
-                const helios::SphericalCoord spherical = virtualMissDirection(vmr, row, col);
-                xyz_filled[write++] = virtualMissOrigin(vmr, scanID, row, col) + helios::sphere2cart(spherical);
+                const helios::SphericalCoord spherical = virtualMissDirection(attached, row, col);
+                xyz_filled[write++] = virtualMissOrigin(attached, scanID, row, col) + helios::sphere2cart(spherical);
             }
         }
-    } else {
-        // Report the count through the same channel the callers read; the positions stay unmaterialized.
-        xyz_filled.clear();
     }
-    filled_count = size_t(nfilled);
 
     if (printmessages) {
-        std::cout << "filled " << npoints_interior << " points." << std::endl;
+        std::cout << "filled " << nfilled << " points." << std::endl;
+    }
+    return size_t(nfilled);
+}
+
+void LiDARcloud::flagStoredReturnsForGapfill(uint scanID, bool add_flags) {
+    // Column writes on stored hits renumber nothing, so every other scan's virtualized misses stay virtual.
+    ensureScanIndex();
+    const size_t Nreal = scanRealHitCount(scanID);
+    const int slot_is_miss_existing = getHitDataColumnIndex("is_miss");
+    bool needs_is_miss = false;
+    for (size_t local = 0; local < Nreal && !needs_is_miss; local++) {
+        needs_is_miss = slot_is_miss_existing < 0 || !hit_data_columns[size_t(slot_is_miss_existing)].isPresent(scanRealHitIndex(scanID, local));
+    }
+    if (needs_is_miss) {
+        // Canonical miss flag: existing points are returns unless already flagged as misses.
+        HitDataColumn &is_miss = hit_data_columns[getOrCreateHitDataColumn("is_miss")];
+        for (size_t local = 0; local < Nreal; local++) {
+            const uint r = scanRealHitIndex(scanID, local);
+            if (!is_miss.isPresent(r)) {
+                is_miss.set(r, 0.0);
+                is_miss.setPresent(r);
+            }
+        }
+    }
+    if (add_flags) {
+        HitDataColumn &code = hit_data_columns[getOrCreateHitDataColumn("gapfillMisses_code")];
+        for (size_t local = 0; local < Nreal; local++) {
+            const uint r = scanRealHitIndex(scanID, local);
+            code.set(r, 0.0); // 0 = original point
+            code.setPresent(r);
+        }
+    }
+}
+
+std::vector<helios::vec3> LiDARcloud::gapfillMisses_rowcolumn(uint scanID, const bool add_flags, const bool collect_positions, size_t &filled_count, bool grid_only_rows) {
+
+    if (printmessages) {
+        std::cout << "Gap filling complete misses in scan " << scanID << " using row/column indices..." << std::flush;
     }
 
+    // Row/column data alone carries no time from which a moving platform's pose could be recovered, so the entry that
+    // dispatches on row/column data rejects moving scans. The timestamp path assigns cells from the pulse clock, whose
+    // time base is the trajectory's; each miss is then emitted from the pose at its cell's time (see virtualMissOrigin).
+    if (scans.at(scanID).isMoving) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the row/column gap-filling path does not support moving-platform scans (see addScanMoving). A moving scan should be gap-filled via its per-pulse timestamps; ensure the scan "
+                             "data carries 'timestamp' (and not 'row'/'column') so the timestamp-based path is used.");
+    }
+
+    const ScanReturnReader reader = cloudScanReturnReader(scanID, false);
+    std::vector<helios::vec3> xyz_filled;
+    filled_count = gapfillCore(scanID, reader, nullptr, add_flags, collect_positions, grid_only_rows, xyz_filled, nullptr, [&]() { flagStoredReturnsForGapfill(scanID, add_flags); });
     return xyz_filled;
+}
+
+size_t LiDARcloud::gapfillMisses_timestamp(uint scanID, const bool gapfill_grid_only, const bool add_flags, const bool collect_positions, std::vector<helios::vec3> &xyz_filled) {
+
+    if (printmessages) {
+        std::cout << "Gap filling complete misses in scan " << scanID << " using timestamps..." << std::flush;
+    }
+    xyz_filled.clear();
+
+    ensureScanIndex();
+    if (scanRealHitCount(scanID) == 0) {
+        if (printmessages) {
+            std::cout << "scan has no hits. Skipping gap fill." << std::endl;
+        }
+        return 0;
+    }
+
+    // ---- 1. The pulse clock and the raster: every return's scan-grid cell ----
+    const ScanReturnReader reader = cloudScanReturnReader(scanID, true);
+    const GapfillCellModel cells = gapfillTimestampCells(scanID, reader);
+
+    // ---- 2. Record every return's scan-grid cell as row/column hit data ----
+    // From here on the scan is indistinguishable from one whose file carried row/column indices: the same core
+    // fits the same angular model and synthesizes the same virtualized miss population, and a later gap-fill of
+    // this scan takes the row/column path directly.
+    // Column writes on stored hits renumber nothing, so every other scan's virtualized misses stay virtual.
+    const size_t slot_row = getOrCreateHitDataColumn("row");
+    const size_t slot_col = getOrCreateHitDataColumn("column");
+    auto record_cells = [&](const ScanReturnChunk &chunk, const std::vector<int32_t> &rows, const std::vector<int32_t> &cols) {
+        HitDataColumn &crow = hit_data_columns[slot_row];
+        HitDataColumn &ccol = hit_data_columns[slot_col];
+        for (size_t j = 0; j < chunk.count; j++) {
+            if (rows[j] < 0) {
+                continue; // outside the raster: carries no cell, and the core ignores it
+            }
+            const uint r = scanRealHitIndex(scanID, chunk.stored[j]);
+            crow.set(r, double(rows[j]));
+            crow.setPresent(r);
+            ccol.set(r, double(cols[j]));
+            ccol.setPresent(r);
+        }
+    };
+
+    // ---- 3. Shared core ----
+    // In grid-only mode the core restricts the fill to the rows whose beams can reach the voxel grid, measuring the
+    // grid's zenith window in the frame of the model it fits (see gridZenithRangeInFrame).
+    return gapfillCore(scanID, reader, &cells, add_flags, collect_positions, gapfill_grid_only, xyz_filled, record_cells, [&]() { flagStoredReturnsForGapfill(scanID, add_flags); });
+}
+
+size_t LiDARcloud::gapfillMissesStreamed(uint scanID, const ScanReturnSource &source, const bool gapfill_grid_only, const bool add_flags) {
+
+    if (scanID >= getScanCount()) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): Invalid scanID " + std::to_string(scanID) + ". Only " + std::to_string(getScanCount()) + " scans exist.");
+    }
+    if (!source.read) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): the source has no read function.");
+    }
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): a chunked leaf-area inversion is in progress. Gap-fill every scan before beginLeafArea().");
+    }
+    ensureScanIndex();
+    if (scanRealHitCount(scanID) > 0) {
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): scan " + std::to_string(scanID) + " has " + std::to_string(scanRealHitCount(scanID)) +
+                             " hit points stored in the cloud. The streamed gap-fill takes a scan's returns from the source alone, so a cell holding only a stored return would be filled with a miss. Use gapfillMisses() for a scan held "
+                             "in the cloud, or supply all of the scan's returns through the source.");
+    }
+    if (printmessages) {
+        std::cout << "Gap filling complete misses in scan " << scanID << " from a streamed source..." << std::flush;
+    }
+    if (source.count == 0) {
+        if (printmessages) {
+            std::cout << "the source holds no returns. Skipping gap fill." << std::endl;
+        }
+        return 0;
+    }
+
+    const ScanReturnReader reader = sourceScanReturnReader(scanID, source);
+    const ScanMetadata &scan = scans.at(scanID);
+    std::vector<helios::vec3> positions_unused;
+
+    // The same choice of route gapfillMisses() makes: a moving scan by its timestamps always, otherwise row/column
+    // indices where the returns carry them, otherwise timestamps.
+    if (reader.has_timestamp && (scan.isMoving || !reader.has_rowcolumn)) {
+        const GapfillCellModel cells = gapfillTimestampCells(scanID, reader);
+        return gapfillCore(scanID, reader, &cells, add_flags, false, gapfill_grid_only, positions_unused, nullptr, nullptr);
+    }
+    if (reader.has_rowcolumn) {
+        if (scan.isMoving) {
+            helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): scan " + std::to_string(scanID) +
+                                 " is a moving-platform scan whose source supplies no 'timestamp'. Its misses are fired from the platform pose at each pulse's time, so they cannot be reconstructed without per-pulse timestamps.");
+        }
+        // As for gapfillMisses(), the grid-only mode applies to the timestamp route only.
+        return gapfillCore(scanID, reader, nullptr, add_flags, false, false, positions_unused, nullptr, nullptr);
+    }
+    helios_runtime_error("ERROR (LiDARcloud::gapfillMissesStreamed): the source of scan " + std::to_string(scanID) +
+                         " supplies neither 'timestamp' nor 'row' and 'column'. Placing returns on the declared raster from their directions alone needs the whole scan at once; store the scan's returns in the cloud and use gapfillMisses() "
+                         "for that, or supply per-pulse timestamps or scan row/column indices.");
+    return 0;
 }
 
 void LiDARcloud::gridZenithRangeInFrame(const ScanGridModel &model, const helios::vec3 &origin, const helios::vec3 &boxmin, const helios::vec3 &boxmax, double &zenith_min, double &zenith_max) {
@@ -3969,6 +5170,8 @@ void LiDARcloud::gridZenithRangeInFrame(const ScanGridModel &model, const helios
 }
 
 void LiDARcloud::rebuildVirtualMissIndex() {
+    // Every change to a scan's virtualized misses comes through here; a chunked inversion in progress notices by this count.
+    virtual_miss_generation++;
     // The per-scan index covers stored hits only (each scan's virtual block is located through scan_virtual_offset),
     // so it stays valid here.
     scan_virtual_offset.assign(virtual_misses.size() + 1, 0);
@@ -4042,61 +5245,47 @@ helios::vec3 LiDARcloud::virtualMissOrigin(const VirtualMissSet &vm, uint scanID
     return pos + quat_rotate(quat, scan.lever_arm);
 }
 
-bool LiDARcloud::fitPulseTimeBase(uint scanID, size_t sample_limit, double &t0, double &period) const {
+bool LiDARcloud::fitPulseTimeBase(uint scanID, const std::vector<double> &ordinal, const std::vector<double> &time, double &t0, double &period) const {
     const ScanMetadata &scan = scans.at(scanID);
-    const int Ntheta = (int) scan.Ntheta, Nphi = (int) scan.Nphi;
     t0 = scan.t0;
     period = scan.pulse_period;
 
-    ensureScanIndex();
-    const size_t Nreal = scanRealHitCount(scanID);
-    const int slot_row = getHitDataColumnIndex("row"), slot_col = getHitDataColumnIndex("column"), slot_t = getHitDataColumnIndex("timestamp");
-    if (Nreal == 0 || slot_row < 0 || slot_col < 0 || slot_t < 0) {
-        return false;
-    }
-    const HitDataColumn &crow = hit_data_columns[size_t(slot_row)], &ccol = hit_data_columns[size_t(slot_col)], &ct = hit_data_columns[size_t(slot_t)];
-
-    const size_t stride = (sample_limit > 0 && Nreal > sample_limit) ? (Nreal / sample_limit) : 1;
-    std::vector<double> ordinal, time;
-    bool declared_consistent = true;
-    for (size_t local = 0; local < Nreal; local += stride) {
-        const uint r = scanRealHitIndex(scanID, local);
-        if (!crow.isPresent(r) || !ccol.isPresent(r) || !ct.isPresent(r)) {
-            continue;
-        }
-        const int row = (int) std::lround(crow.get(r)), col = (int) std::lround(ccol.get(r));
-        if (row < 0 || row >= Ntheta || col < 0 || col >= Nphi) {
-            continue;
-        }
-        const double ord = (double) col * (double) Ntheta + (double) row;
-        const double t = ct.get(r);
-        ordinal.push_back(ord);
-        time.push_back(t);
-        if (std::fabs(t - (scan.t0 + ord * scan.pulse_period)) > 1e-6 * std::fabs(scan.pulse_period)) {
-            declared_consistent = false;
-        }
-    }
+    // The sample is the caller's: the returns carrying a timestamp and a row/column inside the raster, at a fixed stride
+    // across the scan's stored order (see gapfillCore), each as its pulse ordinal column*Ntheta + row and its time.
     if (ordinal.size() < 2) {
         return false;
+    }
+    bool declared_consistent = true;
+    for (size_t i = 0; i < ordinal.size() && declared_consistent; i++) {
+        declared_consistent = !(std::fabs(time[i] - (scan.t0 + ordinal[i] * scan.pulse_period)) > 1e-6 * std::fabs(scan.pulse_period));
     }
     if (declared_consistent) {
         return true; // the declared clock reproduces the returns' timestamps: keep it exactly
     }
-    // Least squares of timestamp on pulse ordinal.
+    // Least squares of timestamp on pulse ordinal, in centered form. Timestamps are often seconds since an epoch (~1e9),
+    // and the raw sums of the textbook formula lose the pulse period to rounding -- returns that all share one time would
+    // fit a small nonzero period whose size and sign depend on the platform. Times are taken relative to the first
+    // sample, so equal times give a period of exactly zero.
     const double n = (double) ordinal.size();
-    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    const double time_ref = time[0];
+    double sum_ordinal = 0, sum_dtime = 0;
     for (size_t i = 0; i < ordinal.size(); i++) {
-        sx += ordinal[i];
-        sy += time[i];
-        sxx += ordinal[i] * ordinal[i];
-        sxy += ordinal[i] * time[i];
+        sum_ordinal += ordinal[i];
+        sum_dtime += time[i] - time_ref;
     }
-    const double denom = n * sxx - sx * sx;
-    if (std::fabs(denom) < 1e-12) {
+    const double mean_ordinal = sum_ordinal / n;
+    const double mean_dtime = sum_dtime / n;
+    double sxx = 0, sxy = 0;
+    for (size_t i = 0; i < ordinal.size(); i++) {
+        const double dx = ordinal[i] - mean_ordinal;
+        sxx += dx * dx;
+        sxy += dx * (time[i] - time_ref - mean_dtime);
+    }
+    if (n * sxx < 1e-12) {
         return false; // every sample in one cell
     }
-    period = (n * sxy - sx * sy) / denom;
-    t0 = (sy - period * sx) / n;
+    period = sxy / sxx;
+    t0 = time_ref + mean_dtime - period * mean_ordinal;
     return std::isfinite(period) && period > 0.0 && std::isfinite(t0);
 }
 
@@ -4657,7 +5846,8 @@ void LiDARcloud::assignDirectionScanGridCells(uint scanID, const std::vector<hel
                 coherence[c] = std::sqrt(sum_cos * sum_cos + sum_sin * sum_sin) / double(sample_count);
                 best = std::max(best, coherence[c]);
             }
-            finding = std::to_string(long(std::lround(100.0 * row_off_centre))) + "% of the returns lie more than a quarter of a row from the centre of their cell, where a raster matching the scanner puts almost every return within a small fraction of a row of it";
+            finding = std::to_string(long(std::lround(100.0 * row_off_centre))) +
+                      "% of the returns lie more than a quarter of a row from the centre of their cell, where a raster matching the scanner puts almost every return within a small fraction of a row of it";
             if (best >= 0.7) {
                 size_t chosen = 0;
                 for (size_t c = 0; c < candidate_count; c++) {
@@ -4673,8 +5863,9 @@ void LiDARcloud::assignDirectionScanGridCells(uint scanID, const std::vector<hel
             }
         }
         if (column_off_centre > max_off_centre_fraction) {
-            finding += std::string(finding.empty() ? "" : "; and ") + std::to_string(long(std::lround(100.0 * column_off_centre))) +
-                       "% of the returns lie more than a quarter of a column from the centre of their cell (check the declared azimuth range, its number of columns, the scan's azimuth offset, and its number of rows, which sets how far the head turns during each column)";
+            finding +=
+                    std::string(finding.empty() ? "" : "; and ") + std::to_string(long(std::lround(100.0 * column_off_centre))) +
+                    "% of the returns lie more than a quarter of a column from the centre of their cell (check the declared azimuth range, its number of columns, the scan's azimuth offset, and its number of rows, which sets how far the head turns during each column)";
         }
         helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the returns of " + scan_label + " do not lie on its " + declared + ": " + finding +
                              ". Its returns carry neither timestamps nor row/column indices, so their cells, and the directions of the misses synthesized for the empty cells, come from this raster, and on it they would land in the "
@@ -4728,9 +5919,9 @@ void LiDARcloud::assignDirectionScanGridCells(uint scanID, const std::vector<hel
         }
         const uint declared_count = along_rows ? scan.Ntheta : scan.Nphi;
         const std::string axis = along_rows ? "row" : "column";
-        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the " + declared + " of " + scan_label + " is finer than the scanner's: " + std::to_string(size_t(std::lround(100.0 * double(multiples) / double(spacings)))) + "% of the spacings between occupied " +
-                             axis + "s are multiples of " + std::to_string(commonest) + ", so only one " + axis + " in every " + std::to_string(commonest) + " holds returns. The instrument's raster has about " +
-                             std::to_string((declared_count - 1) / uint(commonest) + 1) + " " + axis + "s over the declared range rather than " + std::to_string(declared_count) +
+        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the " + declared + " of " + scan_label + " is finer than the scanner's: " + std::to_string(size_t(std::lround(100.0 * double(multiples) / double(spacings)))) +
+                             "% of the spacings between occupied " + axis + "s are multiples of " + std::to_string(commonest) + ", so only one " + axis + " in every " + std::to_string(commonest) +
+                             " holds returns. The instrument's raster has about " + std::to_string((declared_count - 1) / uint(commonest) + 1) + " " + axis + "s over the declared range rather than " + std::to_string(declared_count) +
                              ". Its returns carry neither timestamps nor row/column indices, so on this raster a miss would be synthesized in every " + axis + " the scanner never fired. Correct the scan's size to the instrument's.");
     };
     if (scan.Ntheta > 1) {
@@ -4770,6 +5961,233 @@ bool LiDARcloud::hasVirtualMisses() const {
     return Nvirtual > 0;
 }
 
+size_t LiDARcloud::getVirtualMissCount(uint scanID) const {
+    if (scanID >= scans.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::getVirtualMissCount): scan " + std::to_string(scanID) + " does not exist; only " + std::to_string(scans.size()) + " scans have been added.");
+    }
+    return scanVirtualMissCount(scanID);
+}
+
+void LiDARcloud::attachVirtualMissSet(uint scanID, VirtualMissSet &&vm) {
+
+    if (virtual_misses.size() < scans.size()) {
+        virtual_misses.resize(scans.size());
+    }
+    // The set replaces whatever virtual population the scan held.
+    if (virtual_misses.at(scanID).active) {
+        virtual_misses.at(scanID) = VirtualMissSet();
+        rebuildVirtualMissIndex();
+    }
+
+    // The labels a gap-filled cloud carries, created in the order gapfillMisses() creates them (alphabetical), so a cloud
+    // given its misses this way has the same columns as one that was gap-filled in place.
+    getOrCreateHitDataColumn("column");
+    if (vm.add_flags) {
+        getOrCreateHitDataColumn("gapfillMisses_code");
+    }
+    getOrCreateHitDataColumn("is_miss");
+    getOrCreateHitDataColumn("nRaysHit");
+    getOrCreateHitDataColumn("row");
+    if (vm.emit_timestamp) {
+        getOrCreateHitDataColumn("timestamp");
+    }
+
+    // row_prefix makes "which cell is the n-th virtual miss of this scan" an O(log Ntheta) + O(Nphi/64) lookup.
+    vm.active = true;
+    vm.row_prefix.assign(size_t(vm.Ntheta) + 1, 0);
+    for (int row = 0; row < vm.Ntheta; row++) {
+        uint64_t in_row = 0;
+        for (int col = 0; col < vm.Nphi; col++) {
+            const size_t bit = (size_t) row * (size_t) vm.Nphi + (size_t) col;
+            in_row += (vm.vacant[bit >> 6] >> (bit & 63)) & 1ull;
+        }
+        vm.row_prefix[size_t(row) + 1] = vm.row_prefix[size_t(row)] + in_row;
+    }
+
+    virtual_misses.at(scanID) = std::move(vm);
+    rebuildVirtualMissIndex();
+}
+
+LiDARcloud::VirtualMissData LiDARcloud::getVirtualMisses(uint scanID) const {
+
+    if (scanID >= scans.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::getVirtualMisses): scan " + std::to_string(scanID) + " does not exist; only " + std::to_string(scans.size()) + " scans have been added.");
+    }
+    if (scanID >= virtual_misses.size() || !virtual_misses[scanID].active) {
+        helios_runtime_error("ERROR (LiDARcloud::getVirtualMisses): scan " + std::to_string(scanID) +
+                             " holds no virtualized gap-filled misses. They exist after gapfillMisses() (or setVirtualMisses()) and until the scan's hits are next added to, deleted or transformed, which stores them as ordinary points.");
+    }
+    const VirtualMissSet &vm = virtual_misses[scanID];
+    VirtualMissData data;
+    data.Ntheta = uint(vm.Ntheta);
+    data.Nphi = uint(vm.Nphi);
+    data.vacant = vm.vacant;
+    data.zenith_offset = vm.grid_model.z0;
+    data.zenith_step = vm.grid_model.z1;
+    data.azimuth_offset = vm.grid_model.a0;
+    data.azimuth_column_step = vm.grid_model.a1;
+    data.azimuth_row_step = vm.grid_model.a2;
+    data.tilted_frame = vm.grid_model.rotated;
+    data.frame_x = vm.grid_model.e1;
+    data.frame_y = vm.grid_model.e2;
+    data.frame_z = vm.grid_model.e3;
+    data.zenith_per_row = vm.grid_model.zenith_per_row;
+    data.azimuth_per_row = vm.grid_model.azimuth_per_row;
+    data.zenith_residual = vm.grid_model.zenith_residual;
+    data.add_flags = vm.add_flags;
+    data.has_timestamps = vm.emit_timestamp;
+    data.t0 = vm.t0;
+    data.pulse_period = vm.pulse_period;
+    data.line_period = vm.line_period;
+    data.origin = vm.origin;
+    data.moving = vm.moving;
+    return data;
+}
+
+void LiDARcloud::setVirtualMisses(uint scanID, const VirtualMissData &data) {
+
+    if (scanID >= scans.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): scan " + std::to_string(scanID) + " does not exist; only " + std::to_string(scans.size()) + " scans have been added. Add the scan before attaching its misses.");
+    }
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): a chunked leaf-area inversion is in progress. Attach every scan's misses before beginLeafArea().");
+    }
+    if (data.Ntheta == 0 || data.Nphi == 0) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's raster is " + std::to_string(data.Ntheta) + " x " + std::to_string(data.Nphi) + "; both dimensions must be positive.");
+    }
+    const size_t cells = size_t(data.Ntheta) * size_t(data.Nphi);
+    const size_t words_needed = (cells + 63) / 64;
+    if (data.vacant.size() < words_needed) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's vacancy bitset holds " + std::to_string(data.vacant.size()) + " 64-bit words, but a " + std::to_string(data.Ntheta) + " x " + std::to_string(data.Nphi) +
+                             " raster needs " + std::to_string(words_needed) + " (one bit per cell).");
+    }
+    if (data.moving != scans[scanID].isMoving) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record was read from a " + std::string(data.moving ? "moving-platform" : "static") + " scan, but scan " + std::to_string(scanID) + " is a " +
+                             std::string(scans[scanID].isMoving ? "moving-platform" : "static") + " scan. A moving scan's misses are fired from its trajectory, so the two cannot be exchanged.");
+    }
+    if ((data.has_timestamps || data.moving) && !(std::isfinite(data.t0) && std::isfinite(data.pulse_period) && std::isfinite(data.line_period) && data.pulse_period != 0.0 && data.line_period >= 0.0)) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's pulse clock (t0 = " + std::to_string(data.t0) + ", pulse period = " + std::to_string(data.pulse_period) + ", column period = " + std::to_string(data.line_period) +
+                             ") is not usable: every value must be finite, the pulse period nonzero and the column period zero or positive.");
+    }
+    const double model_values[6] = {data.zenith_offset, data.zenith_step, data.azimuth_offset, data.azimuth_column_step, data.azimuth_row_step, data.zenith_residual};
+    bool model_finite = true;
+    for (double v: model_values) {
+        model_finite = model_finite && std::isfinite(v);
+    }
+    for (double v: data.zenith_per_row) {
+        model_finite = model_finite && std::isfinite(v);
+    }
+    for (double v: data.azimuth_per_row) {
+        model_finite = model_finite && std::isfinite(v);
+    }
+    if (!model_finite) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's angular model holds a value that is not finite.");
+    }
+    if ((!data.zenith_per_row.empty() && data.zenith_per_row.size() != size_t(data.Ntheta)) || (!data.azimuth_per_row.empty() && data.azimuth_per_row.size() != size_t(data.Ntheta))) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's per-row tables hold " + std::to_string(data.zenith_per_row.size()) + " zeniths and " + std::to_string(data.azimuth_per_row.size()) +
+                             " azimuth offsets; each must be empty or hold one value for each of the raster's " + std::to_string(data.Ntheta) + " rows.");
+    }
+    if (!(std::isfinite(data.origin.x) && std::isfinite(data.origin.y) && std::isfinite(data.origin.z))) {
+        helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's origin is not finite.");
+    }
+    if (data.tilted_frame) {
+        // The three axes of the fitted frame are unit vectors at right angles; anything else turns every miss direction
+        // into a wrong or undefined one.
+        const helios::vec3 axes[3] = {data.frame_x, data.frame_y, data.frame_z};
+        bool orthonormal = true;
+        for (int i = 0; i < 3; i++) {
+            for (int j = i; j < 3; j++) {
+                const float dot = axes[i] * axes[j];
+                orthonormal = orthonormal && std::isfinite(dot) && std::fabs(dot - (i == j ? 1.f : 0.f)) < 1e-3f;
+            }
+        }
+        if (!orthonormal) {
+            helios_runtime_error("ERROR (LiDARcloud::setVirtualMisses): the record's fitted frame (frame_x, frame_y, frame_z) is not three unit vectors at right angles.");
+        }
+    }
+
+    VirtualMissSet vm;
+    vm.Ntheta = int(data.Ntheta);
+    vm.Nphi = int(data.Nphi);
+    // The cloud keeps cells/64 + 1 words; bits past the last cell are never read as cells, and are cleared so the
+    // per-row counts cannot see them.
+    vm.vacant.assign(cells / 64 + 1, 0);
+    std::copy(data.vacant.begin(), data.vacant.begin() + std::ptrdiff_t(std::min(data.vacant.size(), vm.vacant.size())), vm.vacant.begin());
+    for (size_t bit = cells; bit < vm.vacant.size() * 64; bit++) {
+        vm.vacant[bit >> 6] &= ~(1ull << (bit & 63));
+    }
+    vm.grid_model.z0 = data.zenith_offset;
+    vm.grid_model.z1 = data.zenith_step;
+    vm.grid_model.a0 = data.azimuth_offset;
+    vm.grid_model.a1 = data.azimuth_column_step;
+    vm.grid_model.a2 = data.azimuth_row_step;
+    vm.grid_model.rotated = data.tilted_frame;
+    vm.grid_model.e1 = data.frame_x;
+    vm.grid_model.e2 = data.frame_y;
+    vm.grid_model.e3 = data.frame_z;
+    vm.grid_model.zenith_per_row = data.zenith_per_row;
+    vm.grid_model.azimuth_per_row = data.azimuth_per_row;
+    vm.grid_model.zenith_residual = data.zenith_residual;
+    vm.add_flags = data.add_flags;
+    vm.emit_timestamp = data.has_timestamps;
+    vm.t0 = data.t0;
+    vm.pulse_period = data.pulse_period;
+    vm.line_period = data.line_period;
+    vm.origin = data.origin;
+    vm.moving = data.moving;
+
+    // The misses lie on the record's raster, which a gap-fill may have measured to differ from the size the scan was
+    // declared with; every consumer of the scan's size must see the one its misses are indexed by.
+    scans[scanID].Ntheta = data.Ntheta;
+    scans[scanID].Nphi = data.Nphi;
+    attachVirtualMissSet(scanID, std::move(vm));
+}
+
+void LiDARcloud::getVirtualMissRange(uint scanID, uint64_t first, uint64_t count, std::vector<helios::vec3> &xyz, std::vector<double> &timestamp, std::vector<int> &row, std::vector<int> &column, std::vector<helios::vec3> &origin) const {
+
+    if (scanID >= scans.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::getVirtualMissRange): scan " + std::to_string(scanID) + " does not exist; only " + std::to_string(scans.size()) + " scans have been added.");
+    }
+    const uint64_t available = scanVirtualMissCount(scanID);
+    if (first > available || count > available - first) {
+        helios_runtime_error("ERROR (LiDARcloud::getVirtualMissRange): misses [" + std::to_string(first) + ", " + std::to_string(first + count) + ") were requested, but scan " + std::to_string(scanID) + " holds " + std::to_string(available) +
+                             " virtualized misses.");
+    }
+    xyz.resize(size_t(count));
+    timestamp.resize(size_t(count));
+    row.resize(size_t(count));
+    column.resize(size_t(count));
+    origin.resize(size_t(count));
+    if (count == 0) {
+        return;
+    }
+    const VirtualMissSet &vm = virtual_misses[scanID];
+    const double no_timestamp = std::numeric_limits<double>::quiet_NaN();
+
+    // The row holding miss `first`: the last row whose preceding rows hold at most `first` misses.
+    int r = int(std::upper_bound(vm.row_prefix.begin(), vm.row_prefix.end(), first) - vm.row_prefix.begin()) - 1;
+    uint64_t index_in_scan = vm.row_prefix[size_t(r)];
+    size_t written = 0;
+    for (; r < vm.Ntheta && written < count; r++) {
+        for (int c = 0; c < vm.Nphi && written < count; c++) {
+            const size_t bit = (size_t) r * (size_t) vm.Nphi + (size_t) c;
+            if (((vm.vacant[bit >> 6] >> (bit & 63)) & 1ull) == 0) {
+                continue;
+            }
+            if (index_in_scan++ < first) {
+                continue;
+            }
+            const helios::vec3 miss_origin = virtualMissOrigin(vm, scanID, r, c);
+            xyz[written] = miss_origin + helios::sphere2cart(virtualMissDirection(vm, r, c));
+            timestamp[written] = vm.emit_timestamp ? virtualMissTimestamp(vm, r, c) : no_timestamp;
+            row[written] = r;
+            column[written] = c;
+            origin[written] = miss_origin;
+            written++;
+        }
+    }
+}
+
 size_t LiDARcloud::estimateHitPointMemory(size_t hit_count) const {
     // Dense columnar storage: every label costs its value type on EVERY point, whether or not that point
     // carries a value for it (see the invariant on hit_data_columns), plus one presence bit per point
@@ -4799,8 +6217,8 @@ void LiDARcloud::checkHitPointCapacity(size_t projected_hit_count) const {
     // how much memory it would have needed.
     const size_t required_mb = estimateHitPointMemory(projected_hit_count) / (1024 * 1024);
     const size_t permitted_mb = estimateHitPointMemory(max_hit_points) / (1024 * 1024);
-    helios_runtime_error("ERROR (LiDARcloud): this operation would bring the point cloud to " + std::to_string(projected_hit_count) + " hit points (about " + std::to_string(required_mb) +
-                         " MB of hit storage), exceeding the limit of " + std::to_string(max_hit_points) + " (about " + std::to_string(permitted_mb) +
+    helios_runtime_error("ERROR (LiDARcloud): this operation would bring the point cloud to " + std::to_string(projected_hit_count) + " hit points (about " + std::to_string(required_mb) + " MB of hit storage), exceeding the limit of " +
+                         std::to_string(max_hit_points) + " (about " + std::to_string(permitted_mb) +
                          " MB). If the machine has the memory, raise the limit with setMaxHitPoints(); note that gap-filling a scan adds one point per empty cell of its declared Ntheta x Nphi grid, so an "
                          "over-fine grid in the scan XML is a common cause of an unexpectedly large count.");
 }
@@ -4928,8 +6346,8 @@ std::vector<helios::vec3> LiDARcloud::gapfillMissesInner(uint scanID, const bool
                              "either per-hit timestamps or scan row/column indices.");
     }
     if (printmessages) {
-        std::cout << "Gap filling complete misses in scan " << scanID << ": its returns carry neither timestamps nor row/column indices, so each is placed on the declared " << scan.Ntheta << " x " << scan.Nphi
-                  << " raster by its direction..." << std::endl;
+        std::cout << "Gap filling complete misses in scan " << scanID << ": its returns carry neither timestamps nor row/column indices, so each is placed on the declared " << scan.Ntheta << " x " << scan.Nphi << " raster by its direction..."
+                  << std::endl;
     }
     std::vector<helios::vec3> scan_xyz;
     getScanHitXYZColumn(scanID, scan_xyz);
@@ -4957,7 +6375,7 @@ std::vector<helios::vec3> LiDARcloud::gapfillMissesInner(uint scanID, const bool
         helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): fewer than two returns of scan " + std::to_string(scanID) + " point into its declared " + std::to_string(scan.Ntheta) + " x " + std::to_string(scan.Nphi) +
                              " raster. The returns carry neither timestamps nor row/column indices, so their cells are found from their directions; check the scan's declared size, zenith and azimuth ranges, tilt and origin.");
     }
-    return gapfillMisses_rowcolumn(scanID, add_flags, collect_positions, filled_count, false, gapfill_grid_only);
+    return gapfillMisses_rowcolumn(scanID, add_flags, collect_positions, filled_count, gapfill_grid_only);
 }
 
 double LiDARcloud::pulseCollinearityTolerance(uint scanID) const {
@@ -4980,35 +6398,59 @@ double LiDARcloud::pulseCollinearityTolerance(uint scanID) const {
     return 0.25 * raster_step;
 }
 
-double LiDARcloud::sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count) const {
-    if (member_count < 2) {
-        return 0.0;
-    }
+double LiDARcloud::pulseCollinearityTolerance(uint scanID, double nearest_return_range) const {
+    // A beam leaving the instrument pulse_emission_offset_tolerance from the origin makes its returns point apart, seen
+    // from the origin, by up to about that offset over the nearest return's range. atan2 keeps a return at the origin finite.
+    return std::max(pulseCollinearityTolerance(scanID), std::atan2(pulse_emission_offset_tolerance, std::max(nearest_return_range, 0.0)));
+}
+
+void LiDARcloud::beginPulseSpread(uint scanID, double timestamp, const helios::vec3 &first_return, PulseDirectionSpread &pulse) const {
     // Every return of the group was fired (if it is one pulse) from the same place at the same time.
     const ScanMetadata &scan = scans.at(scanID);
-    helios::vec3 emission_origin = getScanOrigin(scanID);
+    pulse.emission_origin = getScanOrigin(scanID);
     if (scan.isMoving) {
         helios::vec3 pos;
         helios::vec4 quat;
         scan.poseAt(timestamp, pos, quat);
-        emission_origin = pos + quat_rotate(quat, scan.lever_arm);
+        pulse.emission_origin = pos + quat_rotate(quat, scan.lever_arm);
     }
-    helios::vec3 reference = scan_xyz[members[0]] - emission_origin;
-    reference.normalize();
-    double spread = 0.0;
+    pulse.reference = first_return - pulse.emission_origin;
+    pulse.nearest_range = double(pulse.reference.magnitude());
+    pulse.reference.normalize();
+    pulse.spread = 0.0;
+    pulse.members = 1;
+}
+
+void LiDARcloud::addToPulseSpread(const helios::vec3 &next_return, PulseDirectionSpread &pulse) {
+    helios::vec3 direction = next_return - pulse.emission_origin;
+    pulse.nearest_range = std::min(pulse.nearest_range, double(direction.magnitude()));
+    direction.normalize();
+    pulse.spread = std::max(pulse.spread, std::atan2(double(cross(pulse.reference, direction).magnitude()), double(pulse.reference * direction)));
+    pulse.members++;
+}
+
+double LiDARcloud::sharedTimestampSpread(uint scanID, double timestamp, const std::vector<helios::vec3> &scan_xyz, const uint *members, size_t member_count, double &nearest_range) const {
+    nearest_range = 0.0;
+    if (member_count < 2) {
+        return 0.0;
+    }
+    PulseDirectionSpread pulse;
+    beginPulseSpread(scanID, timestamp, scan_xyz[members[0]], pulse);
     for (size_t i = 1; i < member_count; i++) {
-        helios::vec3 direction = scan_xyz[members[i]] - emission_origin;
-        direction.normalize();
-        spread = std::max(spread, std::atan2(double(cross(reference, direction).magnitude()), double(reference * direction)));
+        addToPulseSpread(scan_xyz[members[i]], pulse);
     }
-    return spread;
+    nearest_range = pulse.nearest_range;
+    return pulse.spread;
 }
 
 std::string LiDARcloud::roundedTimestampRemedy(uint scanID) const {
+    return roundedTimestampRemedy(scanID, getHitDataColumnIndex("target_index") >= 0);
+}
+
+std::string LiDARcloud::roundedTimestampRemedy(uint scanID, bool has_target_index) const {
     if (scans.at(scanID).isMoving) {
         return " A moving scan's misses are placed from the platform pose at their pulse's time, and its beams are grouped by it, so it cannot be processed without per-pulse timestamps: re-export them at full (64-bit) precision.";
     }
-    const bool has_target_index = getHitDataColumnIndex("target_index") >= 0;
     std::string remedy = " The exact fix is to re-export the scan with its GPS time at full (64-bit) precision and the scanner's original return numbers. To process this data as it is, call deleteHitData(\"timestamp\")";
     if (has_target_index) {
         remedy += " and deleteHitData(\"target_index\")";
@@ -5020,716 +6462,576 @@ std::string LiDARcloud::roundedTimestampRemedy(uint scanID) const {
     return remedy;
 }
 
-void LiDARcloud::checkTimestampsIdentifyPulses(uint scanID, const std::vector<double> &scan_timestamp, const std::vector<helios::vec3> &scan_xyz) const {
-    const ScanMetadata &scan = scans.at(scanID);
-    const size_t Nreal = scanRealHitCount(scanID); // the column readers also report any virtual misses of an earlier gap-fill
-    const double tolerance = pulseCollinearityTolerance(scanID);
+namespace {
 
-    std::vector<uint> order(Nreal);
-    for (size_t i = 0; i < Nreal; i++) {
-        order[i] = uint(i);
+    //! Largest ratio of an edge's length to the angle between its two beams, over a triangle's three edges
+    /** Returns of one surface are about as far apart as their beams; an edge that joins two surfaces is much longer
+        than that. \p L0, \p L1 and \p L2 are the lengths of edges 0-1, 0-2 and 1-2. */
+    float maxSeparationRatio(float L0, float L1, float L2, const helios::SphericalCoord &raydir0, const helios::SphericalCoord &raydir1, const helios::SphericalCoord &raydir2) {
+        float ang01 = sqrt(pow(raydir0.zenith - raydir1.zenith, 2) + pow(raydir0.azimuth - raydir1.azimuth, 2));
+        float ang02 = sqrt(pow(raydir0.zenith - raydir2.zenith, 2) + pow(raydir0.azimuth - raydir2.azimuth, 2));
+        float ang12 = sqrt(pow(raydir1.zenith - raydir2.zenith, 2) + pow(raydir1.azimuth - raydir2.azimuth, 2));
+
+        float ratio01 = L0 / (ang01 + 1e-6);
+        float ratio02 = L1 / (ang02 + 1e-6);
+        float ratio12 = L2 / (ang12 + 1e-6);
+        return max(max(ratio01, ratio02), ratio12);
     }
-    std::stable_sort(order.begin(), order.end(), [&](uint a, uint b) { return scan_timestamp[a] < scan_timestamp[b]; });
 
-    size_t shared_groups = 0, mixed_groups = 0;
-    double largest_angle = 0.0;
-    double resolution = std::numeric_limits<double>::infinity();
-    for (size_t start = 0; start < Nreal;) {
-        const double t = scan_timestamp[order[start]];
-        size_t end = start + 1;
-        while (end < Nreal && scan_timestamp[order[end]] == t) {
-            end++;
+    //! Refuse a filtered triangulation whose field or comparator is missing, or whose comparator is not one of the three
+    /** A comparator the filter does not know used to leave every return in, as if no filter had been asked for. */
+    void requireTriangulationFilter(const char *caller, const char *scalar_field, const char *comparator) {
+        if (scalar_field == nullptr || comparator == nullptr) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the scalar field and the comparator of the filtered overload must not be null.");
         }
-        if (end < Nreal) {
-            resolution = std::min(resolution, scan_timestamp[order[end]] - t);
+        if (strcmp(comparator, "<") != 0 && strcmp(comparator, ">") != 0 && strcmp(comparator, "=") != 0) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the comparator '" + std::string(comparator) + "' is not one of '<', '>' and '='. A return is left out of the triangulation when its '" + std::string(scalar_field) +
+                                 "' is less than, greater than or equal to the threshold.");
         }
-        if (end - start >= 2) {
-            shared_groups++;
-            const double group_angle = sharedTimestampSpread(scanID, t, scan_xyz, order.data() + start, end - start);
-            if (group_angle > tolerance) {
-                mixed_groups++;
-                largest_angle = std::max(largest_angle, group_angle);
+    }
+
+    //! Whether a return is left out of a triangulation by the scalar-field filter of the filtered overloads
+    bool excludedByScalarFilter(double value, float threshold, const char *comparator) {
+        if (strcmp(comparator, "<") == 0) {
+            return value < threshold;
+        }
+        if (strcmp(comparator, ">") == 0) {
+            return value > threshold;
+        }
+        if (strcmp(comparator, "=") == 0) {
+            return value == threshold;
+        }
+        return false;
+    }
+
+    //! Bytes a scan's Delaunay tessellation needs at its peak for each point it triangulates
+    /** Measured as the heap in use while triangulating scans of 3 to 20 million points, synthetic and real: what is
+        kept of each point, the tessellation's own arrays, and the copy of its triangles handed back. A real scan's
+        uneven point density costs somewhat more than an even raster, and the value covers it. */
+    const size_t TRIANGULATION_BYTES_PER_POINT = 190;
+
+    //! Bytes still held for each point once the tessellation's arrays are released, while its triangles are filtered
+    const size_t TRIANGULATION_BYTES_PER_POINT_AFTER = 48;
+
+    //! Candidate triangles a tessellation forms for each point (twice the points, less the hull)
+    const size_t TRIANGULATION_TRIANGLES_PER_POINT = 2;
+
+} // namespace
+
+// The returns of one scan that a triangulation pass works on, read where they are stored. The tessellation is of the
+// returns' (zenith, azimuth) from the scan origin; everything else about a return -- its position, its beam direction,
+// its voxel -- is looked up by its place in the gathered list.
+struct LiDARcloud::StoredTriangulationPoints {
+    const LiDARcloud *cloud = nullptr;
+    std::vector<int> hit; //!< Index in the cloud of each gathered return
+
+    helios::vec3 xyz(int i) const {
+        return cloud->getHitXYZ(uint(hit.at(size_t(i))));
+    }
+    helios::SphericalCoord raydir(int i) const {
+        return cloud->getHitRaydir(uint(hit.at(size_t(i))));
+    }
+    int gridcell(int i) const {
+        return cloud->getHitGridCell(uint(hit.at(size_t(i))));
+    }
+    helios::RGBcolor color(int i) const {
+        return cloud->hits.at(size_t(hit.at(size_t(i)))).color;
+    }
+    int id(int i) const {
+        return hit.at(size_t(i));
+    }
+    //! How an error message names gathered point \p i
+    std::string describe(int i) const {
+        return "hit point " + std::to_string(id(i));
+    }
+    //! Drop the entries of the points de_duplicate() removed from \p pts
+    void keepRemaining(const std::vector<Shx> &pts) {
+        keepIndicesOfRemainingPoints(pts, hit);
+    }
+};
+
+// The same, for returns read from a ScanReturnSource: only what the triangulation needs of each in-grid return is kept.
+struct LiDARcloud::SourceTriangulationPoints {
+    helios::vec3 origin; //!< Scan origin
+    std::vector<helios::vec3> position; //!< Position of each gathered return, narrowed to float as a stored hit's is
+    std::vector<int> cell; //!< Grid cell of each gathered return
+    std::vector<int> ordinal; //!< Position of each gathered return in its scan's source
+
+    helios::vec3 xyz(int i) const {
+        return position.at(size_t(i));
+    }
+    helios::SphericalCoord raydir(int i) const {
+        return cart2sphere(position.at(size_t(i)) - origin);
+    }
+    int gridcell(int i) const {
+        return cell.at(size_t(i));
+    }
+    helios::RGBcolor color(int) const {
+        return helios::RGB::red; // the color addHitPoints() gives a stored return
+    }
+    int id(int i) const {
+        return ordinal.at(size_t(i));
+    }
+    //! How an error message names gathered point \p i
+    std::string describe(int i) const {
+        return "return " + std::to_string(id(i)) + " of the source";
+    }
+    void keepRemaining(const std::vector<Shx> &pts) {
+        for (size_t i = 0; i < pts.size(); i++) {
+            const size_t from = size_t(pts[i].id);
+            position[i] = position[from];
+            cell[i] = cell[from];
+            ordinal[i] = ordinal[from];
+        }
+        position.resize(pts.size());
+        cell.resize(pts.size());
+        ordinal.resize(pts.size());
+    }
+};
+
+// Where a triangulation run gets each scan's points from. A run asks three things of it: whether the data is
+// multi-return, how many points a pass over a scan will triangulate (for the memory check, before anything is
+// changed), and the points themselves. Pass 1 is the multi-return calibration pass; pass 2 builds the mesh.
+struct LiDARcloud::StoredTriangulationScans {
+    typedef StoredTriangulationPoints Points;
+
+    LiDARcloud &cloud;
+    const char *scalar_field; //!< Field of the filtered overload, or nullptr for the two-argument overload
+    float threshold;
+    const char *comparator;
+    bool multi_return = false;
+
+    static const bool from_sources = false;
+
+    StoredTriangulationScans(LiDARcloud &cloud, const char *scalar_field, float threshold, const char *comparator) : cloud(cloud), scalar_field(scalar_field), threshold(threshold), comparator(comparator) {
+        multi_return = cloud.isMultiReturnData();
+    }
+
+    //! Visit, in stored order, the returns of scan \p s that pass \p pass triangulates. \return False if cancelled.
+    template<class Visit>
+    bool forEachGathered(uint s, int pass, bool poll_cancel, bool warn, size_t &filtered_out, Visit visit) const {
+        // Only this scan's STORED returns, through the per-scan index (a virtualized miss sits at LIDAR_MISS_DISTANCE,
+        // outside every voxel, so it can never qualify). The label slots are resolved once here rather than by a
+        // string lookup per hit, and the hit's fields are read directly.
+        //
+        // The two-argument overload keeps the first return of each pulse when the data is multi-return, in both
+        // passes. The filtered overload applies its scalar-field comparison instead, and only when it builds the
+        // mesh: its calibration pass works on every in-grid return.
+        const bool first_returns_only = (scalar_field == nullptr) && multi_return;
+        const bool use_scalar_filter = (scalar_field != nullptr) && pass == 2;
+        cloud.ensureScanIndex();
+        const size_t Nreal_s = cloud.scanRealHitCount(s);
+        const int slot_field = use_scalar_filter ? cloud.getHitDataColumnIndex(scalar_field) : -1;
+        const int slot_tindex = cloud.getHitDataColumnIndex("target_index");
+        const int min_tindex = (first_returns_only && slot_tindex >= 0) ? cloud.scanTargetIndexBase(s) : 0;
+        bool warned_unset_cell = false;
+        filtered_out = 0;
+        for (size_t local = 0; local < Nreal_s; local++) {
+
+            // Coarse cancellation poll (~every 128k hits) so a huge single scan can be aborted before it even reaches
+            // the Delaunay call.
+            if (poll_cancel && (local & 0x1FFFF) == 0 && triangulationCancelled(cloud.cancel_flag)) {
+                return false;
             }
-        }
-        start = end;
-    }
-    if (mixed_groups == 0 || double(mixed_groups) <= 0.01 * double(shared_groups)) {
-        return;
-    }
 
-    const double span = scan_timestamp[order[Nreal - 1]] - scan_timestamp[order[0]];
-    const double cells = double(scan.Ntheta) * double(scan.Nphi);
-    const std::string clock = scan.isMoving ? "the scan's declared pulse period is " + std::to_string(scan.pulse_period) + " s"
-                                            : "the scan's declared " + std::to_string(scan.Ntheta) + " x " + std::to_string(scan.Nphi) + " raster over its " + std::to_string(span) + " s implies about " + std::to_string(span / cells) + " s per pulse";
-    helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): the timestamps of scan " + std::to_string(scanID) + " do not identify its pulses: " + std::to_string(mixed_groups) + " of the " + std::to_string(shared_groups) +
-                         " timestamps shared by several returns are shared by returns pointing in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, against a raster step of " +
-                         std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees), which the returns of one pulse cannot do. The timestamps appear to have been rounded more coarsely than the scanner fires (a 32-bit float " +
-                         "round-trip, for example): their resolution is " + std::to_string(resolution) + " s (the smallest spacing between distinct timestamps), while " + clock +
-                         ". A pulse clock recovered from them would be the rounding step, and misses synthesized on it would land in the wrong cells." + roundedTimestampRemedy(scanID));
-}
-
-size_t LiDARcloud::gapfillMisses_timestamp(uint scanID, const bool gapfill_grid_only, const bool add_flags, const bool collect_positions, std::vector<helios::vec3> &xyz_filled) {
-
-    if (printmessages) {
-        std::cout << "Gap filling complete misses in scan " << scanID << " using timestamps..." << std::flush;
-    }
-    xyz_filled.clear();
-
-    const ScanMetadata &scan = scans.at(scanID);
-    const int Ntheta = (int) scan.Ntheta, Nphi = (int) scan.Nphi;
-    const double Ncells = (double) Ntheta * (double) Nphi;
-
-    ensureScanIndex();
-    const size_t Nreal = scanRealHitCount(scanID);
-    if (Nreal == 0) {
-        if (printmessages) {
-            std::cout << "scan has no hits. Skipping gap fill." << std::endl;
-        }
-        return 0;
-    }
-
-    // ---- 1. The pulse clock and the raster ----
-    // A scan's returns are samples of a pulse train fired column after column. The declared clock (t0, period) with
-    // ordinal = column*Ntheta + row is kept when it reproduces the timestamps and the declared raster describes the
-    // beam angles -- a synthetic scan -- or when the scan is moving (its clock and raster are its trajectory's).
-    // Otherwise the period is recovered from the timestamps and the raster is measured from the timestamps and the
-    // beam angles, so that a declared size which only approximates the instrument's (a caller that estimates it from
-    // the point count, say) still yields the instrument's misses; see 1a.
-    const double no_timestamp = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> scan_timestamp;
-    getScanHitDataColumn(scanID, "timestamp", scan_timestamp, no_timestamp);
-    for (size_t local = 0; local < Nreal; local++) {
-        if (std::isnan(scan_timestamp[local])) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): Hit " + std::to_string(scanRealHitIndex(scanID, local)) + " is missing required 'timestamp' data. Cannot perform gap filling.");
-        }
-    }
-    std::vector<helios::vec3> scan_xyz;
-    getScanHitXYZColumn(scanID, scan_xyz);
-    // Before any clock is built from the timestamps -- including the declared one, which rounded times that happen to
-    // fall on multiples of its period would reproduce -- make sure a timestamp names one pulse.
-    checkTimestampsIdentifyPulses(scanID, scan_timestamp, scan_xyz);
-
-    double t0 = scan.t0, period = scan.pulse_period, line_period = 0.0;
-    bool declared_clock = scan.isMoving; // a moving scan's clock is authoritative: its trajectory is parameterized by it
-    if (!declared_clock) {
-        declared_clock = period > 0.0;
-        for (size_t local = 0; local < Nreal && declared_clock; local++) {
-            const double ord = (scan_timestamp[local] - t0) / period;
-            declared_clock = std::isfinite(ord) && std::fabs(ord - std::round(ord)) <= 1e-6 && ord >= -0.5 && ord < Ncells - 0.5;
-        }
-    }
-
-    // The cell of each return, filled in by whichever clock model applies (-1: outside the declared raster).
-    std::vector<int32_t> cell_row(Nreal, -1), cell_col(Nreal, -1);
-    auto assign_continuous = [&](double clock_t0, double clock_period) {
-        for (size_t local = 0; local < Nreal; local++) {
-            const double ord = std::round((scan_timestamp[local] - clock_t0) / clock_period);
-            if (!(ord >= 0.0) || ord >= Ncells) {
-                cell_row[local] = cell_col[local] = -1;
+            const uint r = cloud.scanRealHitIndex(s, local);
+            const HitPoint &hit = cloud.hits[r];
+            if (warn && hit.gridcell == -2 && !warned_unset_cell) {
+                warned_unset_cell = true;
+                std::cerr << "WARNING (LiDARcloud::triangulateHitPoints): hit grid cells for scan " << s << " were never set. Treating those points as outside the grid. Did you forget to call calculateHitGridCell[*] first?" << std::endl;
+            }
+            if (hit.gridcell < 0) {
                 continue;
             }
-            const long long ordinal = (long long) ord;
-            cell_row[local] = int32_t(ordinal % Ntheta);
-            cell_col[local] = int32_t(ordinal / Ntheta);
-        }
-    };
-    // Does a cell assignment describe a raster? The zenith of the returns, measured about the fitted head axis,
-    // must be linear in the row to within the same tolerance the core applies (see gapfillMisses_rowcolumn).
-    const helios::vec3 origin = getScanOrigin(scanID);
-    auto raster_residual = [&](double &row_step) -> double {
-        std::vector<int> icol, irow;
-        std::vector<helios::vec3> dirs;
-        const size_t stride = std::max<size_t>(1, Nreal / SCAN_GRID_FIT_SAMPLE_LIMIT);
-        for (size_t local = 0; local < Nreal; local += stride) {
-            if (cell_row[local] < 0) {
-                continue;
-            }
-            helios::vec3 d = scan_xyz[local] - origin;
-            d.normalize();
-            irow.push_back(cell_row[local]);
-            icol.push_back(cell_col[local]);
-            dirs.push_back(d);
-        }
-        if (irow.size() < 2) {
-            row_step = 0.0;
-            return std::numeric_limits<double>::infinity();
-        }
-        ScanGridModel probe;
-        probe.rotated = fitHeadAxis(icol, irow, dirs, probe.e1, probe.e2, probe.e3);
-        std::vector<double> srow(irow.size()), szen(irow.size());
-        for (size_t i = 0; i < irow.size(); i++) {
-            double zen, az;
-            probe.toFrame(dirs[i], zen, az);
-            srow[i] = irow[i];
-            szen[i] = zen;
-        }
-        double z0, z1;
-        lineFit(srow, szen, z0, z1);
-        double ss = 0.0;
-        for (size_t i = 0; i < srow.size(); i++) {
-            const double e = szen[i] - (z0 + z1 * srow[i]);
-            ss += e * e;
-        }
-        row_step = z1;
-        return std::sqrt(ss / (double) srow.size());
-    };
-
-    // A declared clock fixes every return's pulse ordinal; whether column*Ntheta + row then describes the instrument's
-    // raster is checked against the beam angles, because the declared size may be an estimate.
-    bool period_known = false;
-    if (declared_clock) {
-        assign_continuous(t0, period);
-        if (!scan.isMoving) {
-            double row_step = 0.0;
-            const double residual = raster_residual(row_step);
-            if (!(residual <= std::max(SCAN_GRID_RESIDUAL_FLOOR, 20.0 * std::fabs(row_step)))) {
-                declared_clock = false; // the clock is right, but the declared raster is not the instrument's
-                period_known = true;
-            }
-        }
-    }
-
-    // The raster the misses are synthesized on: the declared one, or the one measured below.
-    int raster_rows = Ntheta, raster_cols = Nphi;
-
-    if (!declared_clock) {
-        // ---- 1a. Measure the raster from the timestamps and the beam angles ----
-        // A terrestrial scanner fires its pulses on a regular clock in columns: within a column the beam advances one row
-        // per pulse, and the next column starts one column period later -- Ntheta pulse periods for a continuous pulse
-        // train, many more when the mirror has dead time between columns. Nothing below relies on the declared
-        // Ntheta x Nphi, which may only approximate the instrument's: columns are found where the zenith jumps back, rows
-        // are counted in pulses from each column's first return and anchored to the declared zenith range, and columns
-        // are numbered by the column period and anchored to the declared azimuth range. The raster holds as many rows and
-        // columns of the measured spacing as the declared angular extent spans (the declared count when it agrees to
-        // within one), and the scan's declared size is updated to it.
-        std::vector<uint> order(Nreal);
-        for (size_t i = 0; i < Nreal; i++) {
-            order[i] = uint(i);
-        }
-        std::stable_sort(order.begin(), order.end(), [&](uint a, uint b) { return scan_timestamp[a] < scan_timestamp[b]; });
-
-        if (!period_known) {
-            // Period. The spacing of consecutive returns is the period up to the absolute precision of the timestamps
-            // (a quarter of a microsecond at GPS magnitudes, so a few tenths of a percent of a 10 kHz period), which over
-            // a scan of millions of pulses drifts by whole pulses. Baselines of many pulses divide that error by their
-            // length, but a baseline can only be counted in pulses once the period is known well enough that the count
-            // rounds correctly -- so the estimate is refined over baselines of increasing length, each stage reliable
-            // because the previous one made it so. The directions are not used for this: the measured raster below is
-            // deliberately independent of the declared Ntheta x Nphi grid, so that an instrument whose true grid differs
-            // from the declared one is still reconstructed from its own timing.
-            std::vector<double> sorted_t(scan_timestamp.begin(), scan_timestamp.begin() + std::ptrdiff_t(Nreal));
-            std::sort(sorted_t.begin(), sorted_t.end());
-            sorted_t.erase(std::unique(sorted_t.begin(), sorted_t.end()), sorted_t.end());
-            if (sorted_t.size() < 2) {
-                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has returns at fewer than two distinct timestamps, so its pulse period cannot be determined.");
-            }
-            const size_t pair_stride = std::max<size_t>(1, sorted_t.size() / SCAN_GRID_FIT_SAMPLE_LIMIT);
-            std::vector<double> spacing;
-            for (size_t i = 0; i + 1 < sorted_t.size(); i += pair_stride) {
-                spacing.push_back(sorted_t[i + 1] - sorted_t[i]);
-            }
-            period = median_double(spacing);
-            if (!(period > 0.0) || !std::isfinite(period)) {
-                helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has a degenerate timestamp spacing (" + std::to_string(period) + "); cannot reconstruct its pulse clock.");
-            }
-            // The starting estimate can be off by the timestamps' quantum (a GPS-epoch double resolves a quarter
-            // microsecond, a few percent of a fast scanner's period), so the first baseline is short enough that that
-            // error still rounds to the right pulse count, and each stage lengthens it by only what the previous stage's
-            // precision allows.
-            const double span_pulses = (sorted_t.back() - sorted_t.front()) / period;
-            for (double baseline = 4.0; baseline < span_pulses; baseline *= 4.0) {
-                std::vector<double> estimates;
-                for (size_t i = 0; i < sorted_t.size(); i += pair_stride) {
-                    const double target = sorted_t[i] + baseline * period;
-                    auto it = std::lower_bound(sorted_t.begin() + std::ptrdiff_t(i) + 1, sorted_t.end(), target);
-                    if (it == sorted_t.end()) {
-                        break;
-                    }
-                    const double pulses = std::round((*it - sorted_t[i]) / period);
-                    if (pulses >= 0.5 * baseline && pulses <= 4.0 * baseline) {
-                        estimates.push_back((*it - sorted_t[i]) / pulses);
-                    }
-                }
-                if (estimates.empty()) {
-                    break;
-                }
-                period = median_double(estimates);
-            }
-        }
-
-        // Columns. Consecutive returns lie in the same column when the zenith between them advanced by as many rows as
-        // pulses were fired; across a column boundary it falls short by at least a whole column of rows, which is more
-        // than the zenith spread of all the scan's returns. A shortfall above half that spread therefore separates
-        // columns, whatever the column period and whatever the declared size.
-        std::vector<float> world_zenith(Nreal);
-        for (size_t local = 0; local < Nreal; local++) {
-            world_zenith[local] = cart2sphere(scan_xyz[local] - origin).zenith;
-        }
-        std::vector<double> pulse_steps;
-        for (size_t i = 0; i + 1 < Nreal; i++) {
-            const long long pulses = std::llround((scan_timestamp[order[i + 1]] - scan_timestamp[order[i]]) / period);
-            if (pulses >= 1 && pulses <= 8) {
-                pulse_steps.push_back((double(world_zenith[order[i + 1]]) - double(world_zenith[order[i]])) / double(pulses));
-            }
-        }
-        if (pulse_steps.size() < 2) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has too few returns in consecutive pulses to determine its row spacing.");
-        }
-        const double pulse_zenith_step = median_double(pulse_steps);
-        if (!(std::fabs(pulse_zenith_step) > 0.0)) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in zenith from pulse to pulse, so its columns cannot be reconstructed.");
-        }
-        double zenith_spread = 0.0;
-        {
-            std::vector<float> z(world_zenith);
-            const size_t lo = z.size() / 100, hi = z.size() - 1 - z.size() / 100;
-            std::nth_element(z.begin(), z.begin() + std::ptrdiff_t(lo), z.end());
-            const double zlo = double(z[lo]);
-            std::nth_element(z.begin(), z.begin() + std::ptrdiff_t(hi), z.end());
-            zenith_spread = double(z[hi]) - zlo;
-        }
-        const double column_cut = std::max(0.5 * zenith_spread, 4.0 * std::fabs(pulse_zenith_step));
-        std::vector<size_t> line_start{0};
-        for (size_t i = 0; i + 1 < Nreal; i++) {
-            const double pulses = (scan_timestamp[order[i + 1]] - scan_timestamp[order[i]]) / period;
-            const double shortfall = std::fabs((double(world_zenith[order[i + 1]]) - double(world_zenith[order[i]])) - pulse_zenith_step * pulses);
-            if (shortfall > column_cut) {
-                line_start.push_back(i + 1);
-            }
-        }
-        line_start.push_back(Nreal);
-        std::vector<float>().swap(world_zenith);
-        const size_t Nlines = line_start.size() - 1;
-        // Pulses are counted from each column's own first return: counted from the start of the scan, a few parts per
-        // million of period error and the instrument's timing jitter merge neighbouring pulses tens of seconds in.
-        std::vector<long long> q(Nreal);
-        for (size_t l = 0; l < Nlines; l++) {
-            const double t_a = scan_timestamp[order[line_start[l]]];
-            for (size_t i = line_start[l]; i < line_start[l + 1]; i++) {
-                q[order[i]] = (long long) std::llround((scan_timestamp[order[i]] - t_a) / period);
-            }
-        }
-
-        // Head axis from the columns' sweep axes; then every return's zenith and azimuth in the head's frame.
-        std::vector<int> ax_col, ax_row;
-        std::vector<helios::vec3> ax_dir;
-        {
-            const size_t line_stride = std::max<size_t>(1, Nlines / 2000);
-            for (size_t l = 0; l < Nlines; l += line_stride) {
-                const size_t a = line_start[l], b = line_start[l + 1];
-                const size_t within = std::max<size_t>(1, (b - a) / 64);
-                for (size_t i = a; i < b; i += within) {
-                    helios::vec3 d = scan_xyz[order[i]] - origin;
-                    d.normalize();
-                    ax_col.push_back(int(l));
-                    ax_row.push_back(int(q[order[i]]));
-                    ax_dir.push_back(d);
-                }
-            }
-        }
-        ScanGridModel frame;
-        frame.rotated = fitHeadAxis(ax_col, ax_row, ax_dir, frame.e1, frame.e2, frame.e3);
-        std::vector<float> fzen(Nreal), faz(Nreal);
-        for (size_t local = 0; local < Nreal; local++) {
-            double zen, az;
-            frame.toFrame(scan_xyz[local] - origin, zen, az);
-            fzen[local] = float(zen);
-            faz[local] = float(az);
-        }
-
-        // Row step: the zenith advance per pulse period, taken end to end over each column (median across the columns
-        // spanning at least half the longest), not from successive pulses: a real sweep has a small systematic bow, and
-        // the local step's median is not its mean.
-        long long longest_span = 0;
-        for (size_t l = 0; l < Nlines; l++) {
-            longest_span = std::max(longest_span, q[order[line_start[l + 1] - 1]] - q[order[line_start[l]]]);
-        }
-        std::vector<double> steps;
-        for (size_t l = 0; l < Nlines; l++) {
-            const size_t a = line_start[l], b = line_start[l + 1];
-            const long long dq = q[order[b - 1]] - q[order[a]];
-            if (dq >= std::max<long long>(1, longest_span / 2)) {
-                steps.push_back((double(fzen[order[b - 1]]) - double(fzen[order[a]])) / double(dq));
-            }
-        }
-        if (steps.size() < 2) {
-            // Short columns only (a small or heavily occluded scan): fall back to successive pulses.
-            for (size_t l = 0; l < Nlines; l++) {
-                for (size_t i = line_start[l]; i + 1 < line_start[l + 1]; i++) {
-                    const long long dq = q[order[i + 1]] - q[order[i]];
-                    if (dq > 0 && dq <= 8) {
-                        steps.push_back((double(fzen[order[i + 1]]) - double(fzen[order[i]])) / double(dq));
-                    }
-                }
-            }
-        }
-        if (steps.size() < 2) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + " has too few returns in consecutive pulses to determine its row spacing.");
-        }
-        const double zen_step = median_double(steps);
-        if (!(std::fabs(zen_step) > 0.0)) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in zenith from pulse to pulse, so its columns cannot be reconstructed.");
-        }
-        // Row 0 is the end of the declared zenith range the sweep starts from.
-        const double sweep_start = zen_step > 0.0 ? double(scan.thetaMin) : double(scan.thetaMax);
-        const long long measured_rows = std::llround((double(scan.thetaMax) - double(scan.thetaMin)) / std::fabs(zen_step)) + 1;
-        raster_rows = (std::llabs(measured_rows - (long long) Ntheta) <= 1) ? Ntheta : int(std::max<long long>(measured_rows, 1));
-
-        // Per column: anchor the pulse count to the row its zenith falls at, by the median offset over the column's
-        // returns. Two passes: the first against the linear sweep, the second against the per-row zenith table the first
-        // pass yields (the median zenith of every row over all columns), which removes the sweep's bow from the anchor so
-        // that a column seen only in part anchors like a complete one.
-        std::vector<long long> line_r0(Nlines, 0);
-        std::vector<double> zenith_table; // per-row median zenith, built after the first pass
-        auto row_of_zenith = [&](double zen) -> double {
-            if (zenith_table.empty()) {
-                return (zen - sweep_start) / zen_step;
-            }
-            // Monotonic table: locate by binary search in the sweep's direction, then interpolate.
-            const bool increasing = zenith_table.back() > zenith_table.front();
-            size_t lo = 0, hi = zenith_table.size() - 1;
-            while (hi - lo > 1) {
-                const size_t mid = (lo + hi) / 2;
-                if ((zenith_table[mid] <= zen) == increasing) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            const double span = zenith_table[hi] - zenith_table[lo];
-            return std::fabs(span) > 0.0 ? (double) lo + (zen - zenith_table[lo]) / span : (double) lo;
-        };
-        for (int pass = 0; pass < 2; pass++) {
-            for (size_t l = 0; l < Nlines; l++) {
-                const size_t a = line_start[l], b = line_start[l + 1];
-                std::vector<double> offsets;
-                const size_t within = std::max<size_t>(1, (b - a) / 256);
-                for (size_t i = a; i < b; i += within) {
-                    offsets.push_back(row_of_zenith(double(fzen[order[i]])) - double(q[order[i]]));
-                }
-                line_r0[l] = (long long) std::llround(median_double(offsets));
-                for (size_t i = a; i < b; i++) {
-                    const long long row = q[order[i]] + line_r0[l];
-                    cell_row[order[i]] = (row >= 0 && row < raster_rows) ? int32_t(row) : -1;
-                }
-            }
-            if (pass == 0 && raster_rows > 1) {
-                std::vector<std::vector<float>> per_row(static_cast<size_t>(raster_rows));
-                const size_t stride = std::max<size_t>(1, Nreal / (32 * size_t(raster_rows)));
-                for (size_t local = 0; local < Nreal; local += stride) {
-                    if (cell_row[local] >= 0) {
-                        per_row[size_t(cell_row[local])].push_back(fzen[local]);
-                    }
-                }
-                zenith_table.assign(size_t(raster_rows), std::numeric_limits<double>::quiet_NaN());
-                int prev = -1;
-                for (int row = 0; row < raster_rows; row++) {
-                    if (per_row[row].size() >= 3) {
-                        std::nth_element(per_row[row].begin(), per_row[row].begin() + per_row[row].size() / 2, per_row[row].end());
-                        zenith_table[row] = per_row[row][per_row[row].size() / 2];
-                        if (prev < 0) {
-                            for (int k = 0; k < row; k++) {
-                                zenith_table[k] = zenith_table[row] - (row - k) * zen_step;
-                            }
-                        } else {
-                            for (int k = prev + 1; k < row; k++) {
-                                zenith_table[k] = zenith_table[prev] + (zenith_table[row] - zenith_table[prev]) * double(k - prev) / double(row - prev);
-                            }
-                        }
-                        prev = row;
-                    }
-                }
-                if (prev < 0) {
-                    zenith_table.clear(); // no row had enough samples; keep the linear anchor
-                    break;
-                }
-                for (int k = prev + 1; k < raster_rows; k++) {
-                    zenith_table[k] = zenith_table[prev] + (k - prev) * zen_step;
-                }
-            }
-        }
-        std::vector<double> line_t0(Nlines);
-        for (size_t l = 0; l < Nlines; l++) {
-            line_t0[l] = scan_timestamp[order[line_start[l]]] - (double) line_r0[l] * period;
-        }
-
-        // Column period from the columns' nominal first-pulse times (missing columns show up as multiples), refined by
-        // least squares through the first column; then each column's index from its time.
-        std::vector<double> diffs;
-        for (size_t l = 0; l + 1 < Nlines; l++) {
-            diffs.push_back(line_t0[l + 1] - line_t0[l]);
-        }
-        if (diffs.empty()) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): every return of scan " + std::to_string(scanID) + " lies in a single column of its raster, so the spacing of its columns cannot be measured.");
-        }
-        double LP = median_double(diffs);
-        for (int pass = 0; pass < 2; pass++) {
-            double sxx = 0, sxy = 0;
-            for (size_t l = 0; l < Nlines; l++) {
-                const double n = std::round((line_t0[l] - line_t0[0]) / LP);
-                sxx += n * n;
-                sxy += n * (line_t0[l] - line_t0[0]);
-            }
-            if (sxx > 0) {
-                LP = sxy / sxx;
-            }
-        }
-        if (!(LP > (double) raster_rows * period * (1.0 - 1e-6))) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the reconstructed column period (" + std::to_string(LP) + " s) is shorter than a column of " + std::to_string(raster_rows) +
-                                 " pulses; the beam angles are inconsistent with the declared zenith range.");
-        }
-        std::vector<long long> line_k(Nlines);
-        long long last_k = 0;
-        for (size_t l = 0; l < Nlines; l++) {
-            line_k[l] = (long long) std::llround((line_t0[l] - line_t0[0]) / LP);
-            last_k = std::max(last_k, line_k[l]);
-        }
-
-        // Column spacing and anchor from the azimuth in the head's frame: azimuth = a0 + a1*k + a2*row fitted over a
-        // sample of every column, weighted by how well each return's direction determines its azimuth.
-        std::vector<double> sk, sr, sa, sw;
-        {
-            const size_t line_stride = std::max<size_t>(1, Nlines / 2000);
-            for (size_t l = 0; l < Nlines; l += line_stride) {
-                const size_t a = line_start[l], b = line_start[l + 1];
-                const size_t within = std::max<size_t>(1, (b - a) / 64);
-                for (size_t i = a; i < b; i += within) {
-                    const uint local = order[i];
-                    if (cell_row[local] < 0) {
-                        continue;
-                    }
-                    const double sz = std::sin(double(fzen[local]));
-                    sk.push_back(double(line_k[l]));
-                    sr.push_back(double(cell_row[local]));
-                    sa.push_back(double(faz[local]));
-                    sw.push_back(sz * sz);
-                }
-            }
-        }
-        double col_a0 = 0.0, col_a1 = 0.0, col_a2 = 0.0;
-        fitAzimuthPlane(sk, sr, sa, sw, col_a0, col_a1, col_a2);
-        if (!(std::fabs(col_a1) > 0.0)) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the beam does not advance in azimuth from column to column, so its columns cannot be numbered.");
-        }
-        const double phi_range = double(scan.phiMax) - double(scan.phiMin);
-        const bool full_turn = phi_range >= 2.0 * M_PI - 1.5 * std::fabs(col_a1);
-        const long long measured_cols = std::llround(phi_range / std::fabs(col_a1)) + 1;
-        raster_cols = (std::llabs(measured_cols - (long long) Nphi) <= 1) ? Nphi : int(std::max<long long>(measured_cols, 1));
-        long long c0 = 0;
-        if (full_turn) {
-            // A full turn has no recoverable starting angle (the frame angle at which the instrument started is not
-            // recorded), so column 0 is the first column that returned anything and the raster holds every column.
-            raster_cols = int(std::max<long long>(raster_cols, last_k + 1));
-        } else {
-            // The first column's azimuth at row 0, measured in the head's frame. The declared azimuth range is the
-            // instrument's, about its own axis; the fitted frame's azimuth origin is world x projected onto the head's
-            // plane, which matches a level instrument's exactly and a tilted one's to second order in the tilt. (The
-            // WORLD azimuth of a steep beam from a tilted head is off by the tilt times the cotangent of its zenith --
-            // tens of columns on a fine raster.)
-            const double unscanned = 2.0 * M_PI - phi_range;
-            double into = (col_a1 > 0.0) ? col_a0 - double(scan.phiMin) : double(scan.phiMax) - col_a0;
-            into = std::fmod(into + 0.5 * unscanned, 2.0 * M_PI); // centre the 2pi ambiguity in the unscanned sector
-            if (into < 0.0) {
-                into += 2.0 * M_PI;
-            }
-            into -= 0.5 * unscanned;
-            c0 = std::llround(into / std::fabs(col_a1));
-        }
-        if ((double) raster_rows * (double) raster_cols > 64.0 * std::max(Ncells, double(Nreal))) {
-            helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): scan " + std::to_string(scanID) + ": the measured raster (" + std::to_string(raster_rows) + " x " + std::to_string(raster_cols) + ") is far larger than the declared " +
-                                 std::to_string(Ntheta) + " x " + std::to_string(Nphi) + "; check the scan's declared angular ranges and its origin.");
-        }
-        for (size_t l = 0; l < Nlines; l++) {
-            const long long col = c0 + line_k[l];
-            for (size_t i = line_start[l]; i < line_start[l + 1]; i++) {
-                cell_col[order[i]] = (col >= 0 && col < raster_cols && cell_row[order[i]] >= 0) ? int32_t(col) : -1;
-                if (cell_col[order[i]] < 0) {
-                    cell_row[order[i]] = -1;
-                }
-            }
-        }
-        t0 = line_t0[0] - (double) c0 * LP; // column 0's nominal first pulse
-        line_period = LP;
-        if (printmessages) {
-            std::cout << "measured " << raster_rows << " x " << raster_cols << " raster from " << Nlines << " columns with returns (column period " << LP << " s = " << LP / period << " pulse periods)..." << std::flush;
-        }
-    }
-    if (raster_rows != Ntheta || raster_cols != Nphi) {
-        // The declared size did not describe the instrument's raster; every consumer of the scan's size from here on
-        // (a later gap-fill, the row/column data just measured, export) sees the measured one.
-        if (printmessages) {
-            std::cout << "replacing the declared " << Ntheta << " x " << Nphi << " raster size..." << std::flush;
-        }
-        scans.at(scanID).Ntheta = uint(raster_rows);
-        scans.at(scanID).Nphi = uint(raster_cols);
-    }
-    std::vector<helios::vec3>().swap(scan_xyz);
-
-    // ---- 2. Record every return's scan-grid cell as row/column hit data ----
-    // From here on the scan is indistinguishable from one whose file carried row/column indices: the same core
-    // fits the same angular model and synthesizes the same virtualized miss population, and a later gap-fill of
-    // this scan takes the row/column path directly.
-    // Column writes on stored hits renumber nothing, so every other scan's virtualized misses stay virtual.
-    // Resolve both slots before taking references: creating the second column can reallocate the column vector.
-    const size_t slot_row = getOrCreateHitDataColumn("row");
-    const size_t slot_col = getOrCreateHitDataColumn("column");
-    HitDataColumn &crow = hit_data_columns[slot_row];
-    HitDataColumn &ccol = hit_data_columns[slot_col];
-    size_t assigned = 0;
-    for (size_t local = 0; local < Nreal; local++) {
-        if (cell_row[local] < 0) {
-            continue; // outside the declared raster: carries no cell, and the core ignores it
-        }
-        const uint r = scanRealHitIndex(scanID, local);
-        crow.set(r, double(cell_row[local]));
-        crow.setPresent(r);
-        ccol.set(r, double(cell_col[local]));
-        ccol.setPresent(r);
-        assigned++;
-    }
-    std::vector<double>().swap(scan_timestamp);
-    if (assigned < 2) {
-        helios_runtime_error("ERROR (LiDARcloud::gapfillMisses): fewer than two returns of scan " + std::to_string(scanID) + " fall inside its " + std::to_string(raster_rows) + " x " + std::to_string(raster_cols) +
-                             " scan grid on the reconstructed pulse clock (t0 = " + std::to_string(t0) + ", period = " + std::to_string(period) + "). Check the scan's <size> and its origin.");
-    }
-
-    // ---- 3. Grid-only mode ----
-    // The core restricts the fill to the rows whose beams can reach the voxel grid, measuring the grid's zenith window in
-    // the frame of the model it fits (see gridZenithRangeInFrame).
-
-    // ---- 4. Shared core ----
-    size_t filled_count = 0;
-    xyz_filled = gapfillMisses_rowcolumn(scanID, add_flags, collect_positions, filled_count, true, gapfill_grid_only, &t0, &period, line_period);
-    return filled_count;
-}
-
-void LiDARcloud::gatherFirstReturnsForTriangulation(uint s, bool skip_non_first_returns, std::vector<Shx> &pts, std::vector<int> &hit_indices) const {
-    // The gather used by the multi-return calibration pass of both triangulateHitPoints overloads: this
-    // scan's stored returns that lie inside a grid cell, projected into (zenith, azimuth) from the scan
-    // origin. Located through the per-scan index and read directly from the hit, with the target_index
-    // slot resolved once, so the cost is O(hits in this scan) with no per-hit string lookups.
-    ensureScanIndex();
-    const size_t Nreal_s = scanRealHitCount(s);
-    const int slot_tindex = getHitDataColumnIndex("target_index");
-    const int min_tindex = (skip_non_first_returns && slot_tindex >= 0) ? scanTargetIndexBase(s) : 0;
-    const helios::vec3 scan_origin = getScanOrigin(s);
-    pts.clear();
-    hit_indices.clear();
-    for (size_t local = 0; local < Nreal_s; local++) {
-        const uint r = scanRealHitIndex(s, local);
-        const HitPoint &hit = hits[r];
-        if (hit.gridcell < 0) {
-            continue;
-        }
-        if (skip_non_first_returns && slot_tindex >= 0 && hit_data_columns[size_t(slot_tindex)].isPresent(r) && hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
-            continue; // Skip non-first returns
-        }
-        const helios::SphericalCoord direction = cart2sphere(hit.position - scan_origin);
-        Shx pt;
-        pt.id = int(pts.size());
-        pt.r = direction.zenith;
-        pt.c = direction.azimuth;
-        pts.push_back(pt);
-        hit_indices.push_back(int(r));
-    }
-}
-
-bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, const char *scalar_field, float threshold, const char *comparator, int &Ntriangles) {
-
-    // Shared per-scan "second pass" for both triangulateHitPoints overloads. The only behavioral difference between the
-    // two callers is the gather-time gate: the two-argument overload (scalar_field == nullptr) auto-filters first
-    // returns for multi-return data, while the filtered overload (scalar_field != nullptr) applies a scalar-field
-    // comparison. Everything downstream (wrap handling, coordinate snapping, de-duplication, the Delaunay call, and the
-    // edge-length/aspect/separation filtering) is identical, so it lives here once. Returns false only on cancellation.
-
-    const bool use_scalar_filter = (scalar_field != nullptr);
-
-    std::vector<int> Delaunay_inds;
-
-    std::vector<Shx> pts;
-
-    std::size_t delete_count = 0;
-    int count = 0;
-
-    // Gather only this scan's STORED returns, through the per-scan index (a virtualized miss sits at
-    // LIDAR_MISS_DISTANCE, outside every voxel, so it can never qualify). The label slots are resolved
-    // once here rather than by a string lookup per hit, and the hit's fields are read directly.
-    ensureScanIndex();
-    const size_t Nreal_s = scanRealHitCount(s);
-    const int slot_field = use_scalar_filter ? getHitDataColumnIndex(scalar_field) : -1;
-    const int slot_tindex = getHitDataColumnIndex("target_index");
-    const int min_tindex = (!use_scalar_filter && use_adaptive_threshold && slot_tindex >= 0) ? scanTargetIndexBase(s) : 0;
-    const helios::vec3 scan_origin = getScanOrigin(s);
-    bool warned_unset_cell = false;
-    for (size_t local = 0; local < Nreal_s; local++) {
-
-        // Coarse cancellation poll inside the gather loop (~every 128k hits) so a huge single
-        // scan can be aborted before it even reaches the Delaunay call.
-        if ((local & 0x1FFFF) == 0 && triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return false;
-        }
-
-        const uint r = scanRealHitIndex(s, local);
-        const HitPoint &hit = hits[r];
-        if (hit.gridcell == -2 && !warned_unset_cell) {
-            warned_unset_cell = true;
-            std::cerr << "WARNING (LiDARcloud::triangulateHitPoints): hit grid cells for scan " << s << " were never set. Treating those points as outside the grid. Did you forget to call calculateHitGridCell[*] first?" << std::endl;
-        }
-        if (hit.gridcell >= 0) {
-
             if (use_scalar_filter) {
-                if (slot_field >= 0 && hit_data_columns[size_t(slot_field)].isPresent(r)) {
-                    double R = hit_data_columns[size_t(slot_field)].get(r);
-                    if (strcmp(comparator, "<") == 0) {
-                        if (R < threshold) {
-                            delete_count++;
-                            continue;
-                        }
-                    } else if (strcmp(comparator, ">") == 0) {
-                        if (R > threshold) {
-                            delete_count++;
-                            continue;
-                        }
-                    } else if (strcmp(comparator, "=") == 0) {
-                        if (R == threshold) {
-
-                            delete_count++;
-                            continue;
-                        }
-                    }
+                if (slot_field >= 0 && cloud.hit_data_columns[size_t(slot_field)].isPresent(r) && excludedByScalarFilter(cloud.hit_data_columns[size_t(slot_field)].get(r), threshold, comparator)) {
+                    filtered_out++;
+                    continue;
                 }
-            } else if (use_adaptive_threshold) {
-                // Auto-filter first returns for multi-return data
-                if (slot_tindex >= 0 && hit_data_columns[size_t(slot_tindex)].isPresent(r) && hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
-                    continue; // Skip non-first returns (target_index may count from 0 or 1; see scanTargetIndexBase)
+            } else if (first_returns_only) {
+                // target_index may count from 0 or 1; see scanTargetIndexBase
+                if (slot_tindex >= 0 && cloud.hit_data_columns[size_t(slot_tindex)].isPresent(r) && cloud.hit_data_columns[size_t(slot_tindex)].get(r) != double(min_tindex)) {
+                    continue;
                 }
             }
+            visit(r, hit);
+        }
+        return true;
+    }
 
+    size_t pointCount(uint s, int pass) const {
+        size_t count = 0, filtered_out = 0;
+        forEachGathered(s, pass, false, false, filtered_out, [&](uint, const HitPoint &) { count++; });
+        return count;
+    }
+
+    bool gather(uint s, int pass, std::vector<Shx> &pts, Points &points) const {
+        const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+        points.cloud = &cloud;
+        size_t filtered_out = 0;
+        const bool completed = forEachGathered(s, pass, pass == 2, pass == 2, filtered_out, [&](uint r, const HitPoint &hit) {
             // Project into the scan's (zenith, azimuth) grid from the scan origin.
-            helios::vec3 direction_cart = hit.position - scan_origin;
-            helios::SphericalCoord direction = cart2sphere(direction_cart);
-
+            const helios::SphericalCoord direction = cart2sphere(hit.position - scan_origin);
             Shx pt;
-            pt.id = count;
+            pt.id = int(pts.size());
             pt.r = direction.zenith;
             pt.c = direction.azimuth;
-
             pts.push_back(pt);
+            points.hit.push_back(int(r));
+        });
+        if (completed && pass == 2 && cloud.printmessages && scalar_field != nullptr) {
+            std::cout << "Scan " << s << " triangulation: " << pts.size() << " points used, " << filtered_out << " points filtered out";
+            if (strlen(scalar_field) > 0) {
+                std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+            }
+            std::cout << std::endl;
+        }
+        return completed;
+    }
+};
 
-            Delaunay_inds.push_back(int(r));
+struct LiDARcloud::SourceTriangulationScans {
+    typedef SourceTriangulationPoints Points;
 
-            count++;
+    //! Where in a source's values each label the triangulation reads is found (-1 if the source does not supply it)
+    struct LabelSlots {
+        int target_index = -1, target_count = -1, timestamp = -1, is_miss = -1, field = -1;
+    };
+    //! What a scan's in-grid returns hold, counted before anything is triangulated
+    struct Tally {
+        size_t in_grid = 0;
+        size_t target_index_zero = 0, target_index_one = 0, target_index_other = 0; //!< In-grid returns numbered 0, 1 and anything else
+        size_t excluded_by_filter = 0; //!< In-grid returns the scalar-field filter leaves out
+    };
+
+    LiDARcloud &cloud;
+    const std::vector<ScanReturnSource> &sources;
+    const char *scalar_field;
+    float threshold;
+    const char *comparator;
+    const char *caller;
+    GridCellLocator locator;
+    std::vector<LabelSlots> slots;
+    std::vector<Tally> tally;
+    std::vector<int> index_base; //!< Number each scan gives a pulse's first return
+    bool multi_return = false;
+    bool cancelled = false; //!< True if the cancellation flag was raised while the sources were first read
+
+    static const bool from_sources = true;
+
+    SourceTriangulationScans(LiDARcloud &cloud, const std::vector<ScanReturnSource> &sources, const char *scalar_field, float threshold, const char *comparator, const char *caller) :
+        cloud(cloud), sources(sources), scalar_field(scalar_field), threshold(threshold), comparator(comparator), caller(caller) {
+
+        const std::string prefix = "ERROR (LiDARcloud::" + std::string(caller) + "): ";
+        const uint Nscans = cloud.getScanCount();
+        slots.resize(Nscans);
+        for (uint s = 0; s < Nscans; s++) {
+            const ScanReturnSource &source = sources.at(s);
+            if (source.count > 0 && !source.read) {
+                helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " has no read function.");
+            }
+            if (source.count > size_t(std::numeric_limits<int>::max())) {
+                helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " holds " + std::to_string(source.count) + " returns, more than the " + std::to_string(std::numeric_limits<int>::max()) + " a triangulated scan can have.");
+            }
+            for (size_t k = 0; k < source.labels.size(); k++) {
+                const std::string &label = source.labels[k];
+                if (label == "origin_x" || label == "origin_y" || label == "origin_z") {
+                    helios_runtime_error(prefix + "the source of scan " + std::to_string(s) + " lists '" + label +
+                                         "'. A per-return origin belongs to a moving-platform scan, which has no fixed theta-phi scan grid to triangulate; every return of a triangulated scan is taken to come from the scan origin. Remove the label.");
+                }
+                const bool is_read = label == "target_index" || label == "target_count" || label == "timestamp" || label == "is_miss" || (scalar_field != nullptr && label == scalar_field);
+                if (!is_read) {
+                    continue; // a label the triangulation does not read
+                }
+                if (std::find(source.labels.begin(), source.labels.begin() + std::ptrdiff_t(k), label) != source.labels.begin() + std::ptrdiff_t(k)) {
+                    helios_runtime_error(prefix + "the label '" + label + "' is listed more than once in the source of scan " + std::to_string(s) + ".");
+                }
+                if (label == "target_index") {
+                    slots[s].target_index = int(k);
+                } else if (label == "target_count") {
+                    slots[s].target_count = int(k);
+                } else if (label == "timestamp") {
+                    slots[s].timestamp = int(k);
+                } else if (label == "is_miss") {
+                    slots[s].is_miss = int(k);
+                }
+                if (scalar_field != nullptr && label == scalar_field) {
+                    slots[s].field = int(k); // the filter's field may also be one of the labels above
+                }
+            }
+        }
+
+        // One read of every scan settles what the stored triangulation decides from the whole cloud: whether any pulse
+        // has several returns, and whether each scan numbers a pulse's returns from 0 or from 1. The same read counts
+        // the in-grid returns, so the memory each scan's tessellation needs is known before anything is changed.
+        locator = cloud.buildGridCellLocator();
+        tally.assign(Nscans, Tally());
+        index_base.assign(Nscans, 1);
+        for (uint s = 0; s < Nscans; s++) {
+            const LabelSlots &slot = slots[s];
+            const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+            if (slot.target_index < 0) {
+                index_base[s] = 0;
+            }
+            const bool completed = forEachReturn(s, true, [&](size_t ordinal, const helios::vec3 &position, const double *values) {
+                const double count = slot.target_count >= 0 ? values[slot.target_count] : std::numeric_limits<double>::quiet_NaN();
+                const double index = slot.target_index >= 0 ? values[slot.target_index] : std::numeric_limits<double>::quiet_NaN();
+                if (!multi_return && count > 1) {
+                    // As isMultiReturnData() requires of a stored cloud.
+                    if (slot.timestamp < 0 || std::isnan(values[slot.timestamp])) {
+                        helios_runtime_error(prefix + "multi-return data detected (target_count > 1 at return " + std::to_string(ordinal) + " of scan " + std::to_string(s) + ") but its 'timestamp' is missing. Cannot group hits into beams.");
+                    }
+                    if (std::isnan(index)) {
+                        helios_runtime_error(prefix + "multi-return data detected (target_count > 1 at return " + std::to_string(ordinal) + " of scan " + std::to_string(s) +
+                                             ") but its 'target_index' is missing. Cannot filter first returns for triangulation.");
+                    }
+                    multi_return = true;
+                }
+                if (index == 0.0 && index_base[s] != 0) {
+                    // A real return numbered 0 means the scan counts from 0. A miss's index is not a return number (see
+                    // scanTargetIndexBase), and a miss is known by its flag or, without one, by its distance.
+                    const double flag = slot.is_miss >= 0 ? values[slot.is_miss] : std::numeric_limits<double>::quiet_NaN();
+                    const bool miss = !std::isnan(flag) ? flag != 0.0 : (position - scan_origin).magnitude() >= 0.98f * LIDAR_MISS_DISTANCE;
+                    if (!miss) {
+                        index_base[s] = 0;
+                    }
+                }
+                if (locator.locate(position) < 0) {
+                    return;
+                }
+                Tally &t = tally[s];
+                t.in_grid++;
+                if (index == 0.0) {
+                    t.target_index_zero++;
+                } else if (index == 1.0) {
+                    t.target_index_one++;
+                } else if (!std::isnan(index)) {
+                    t.target_index_other++;
+                }
+                if (slot.field >= 0 && !std::isnan(values[slot.field]) && excludedByScalarFilter(values[slot.field], threshold, comparator)) {
+                    t.excluded_by_filter++;
+                }
+            });
+            if (!completed) {
+                cancelled = true;
+                return;
+            }
         }
     }
 
-    if (printmessages && use_scalar_filter) {
-        std::cout << "Scan " << s << " triangulation: " << count << " points used, " << delete_count << " points filtered out";
-        if (strlen(scalar_field) > 0) {
-            std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+    //! Read scan \p s from its source in blocks and visit every return in order. \return False if cancelled.
+    template<class Visit>
+    bool forEachReturn(uint s, bool poll_cancel, Visit visit) const {
+        const ScanReturnSource &source = sources.at(s);
+        const size_t K = source.labels.size();
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+        std::vector<double> xyz, values;
+        for (size_t first = 0; first < source.count; first += cloud.triangulation_block_size) {
+            if (poll_cancel && triangulationCancelled(cloud.cancel_flag)) {
+                return false;
+            }
+            const size_t n = std::min(cloud.triangulation_block_size, source.count - first);
+            // Pre-filled with NaN, so a value the callback leaves unwritten reads as absent rather than as stale data.
+            xyz.assign(3 * n, absent);
+            values.assign(n * K, absent);
+            source.read(first, n, xyz.data(), K > 0 ? values.data() : nullptr);
+            for (size_t j = 0; j < n; j++) {
+                // Narrowed to float exactly as a stored hit's position is.
+                const helios::vec3 position = helios::make_vec3(float(xyz[3 * j]), float(xyz[3 * j + 1]), float(xyz[3 * j + 2]));
+                visit(first + j, position, K > 0 ? &values[j * K] : nullptr);
+            }
         }
-        std::cout << std::endl;
+        return true;
     }
+
+    //! Whether pass \p pass triangulates an in-grid return of scan \p s with these values
+    bool gathered(uint s, int pass, const double *values) const {
+        const LabelSlots &slot = slots[s];
+        if (scalar_field != nullptr) {
+            return !(pass == 2 && slot.field >= 0 && !std::isnan(values[slot.field]) && excludedByScalarFilter(values[slot.field], threshold, comparator));
+        }
+        if (multi_return && slot.target_index >= 0) {
+            const double index = values[slot.target_index];
+            return std::isnan(index) || index == double(index_base[s]);
+        }
+        return true;
+    }
+
+    size_t pointCount(uint s, int pass) const {
+        const Tally &t = tally[s];
+        if (scalar_field != nullptr) {
+            return pass == 2 ? t.in_grid - t.excluded_by_filter : t.in_grid;
+        }
+        if (multi_return && slots[s].target_index >= 0) {
+            return t.in_grid - t.target_index_other - (index_base[s] == 0 ? t.target_index_one : t.target_index_zero);
+        }
+        return t.in_grid;
+    }
+
+    bool gather(uint s, int pass, std::vector<Shx> &pts, Points &points) const {
+        const helios::vec3 scan_origin = cloud.getScanOrigin(s);
+        const size_t expected = pointCount(s, pass);
+        points.origin = scan_origin;
+        pts.reserve(expected);
+        points.position.reserve(expected);
+        points.cell.reserve(expected);
+        points.ordinal.reserve(expected);
+        const bool completed = forEachReturn(s, true, [&](size_t ordinal, const helios::vec3 &position, const double *values) {
+            const int cell = locator.locate(position);
+            if (cell < 0 || !gathered(s, pass, values)) {
+                return;
+            }
+            const helios::SphericalCoord direction = cart2sphere(position - scan_origin);
+            Shx pt;
+            pt.id = int(pts.size());
+            pt.r = direction.zenith;
+            pt.c = direction.azimuth;
+            pts.push_back(pt);
+            points.position.push_back(position);
+            points.cell.push_back(cell);
+            points.ordinal.push_back(int(ordinal));
+        });
+        if (completed && pts.size() != expected) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the returns of scan " + std::to_string(s) + " were not the same on every read of its source: " + std::to_string(expected) +
+                                 " of them were to be triangulated on the first read and " + std::to_string(pts.size()) + " on a later one. The source must give the same returns each time a range is asked for.");
+        }
+        if (completed && pass == 2 && cloud.printmessages && scalar_field != nullptr) {
+            std::cout << "Scan " << s << " triangulation: " << pts.size() << " points used, " << tally[s].excluded_by_filter << " points filtered out";
+            if (strlen(scalar_field) > 0) {
+                std::cout << " (filter: " << scalar_field << " " << comparator << " " << threshold << ")";
+            }
+            std::cout << std::endl;
+        }
+        return completed;
+    }
+};
+
+bool LiDARcloud::shiftAzimuthsOffSeam(std::vector<Shx> &pts) {
+    if (!azimuthsSpanSeam(pts.size(), [&pts](size_t i) { return pts[i].c; })) {
+        return false;
+    }
+    for (size_t r = 0; r < pts.size(); r++) {
+        pts[r].c += M_PI;
+        if (pts[r].c > 2.f * M_PI) {
+            pts[r].c -= 2.f * M_PI;
+        }
+    }
+    return true;
+}
+
+bool LiDARcloud::azimuthsSpanSeam(size_t count, const std::function<float(size_t)> &azimuth_of) {
+    // Counted in integers: a single-precision count stops at 2^24, which a large scan's returns exceed.
+    size_t first_quarter = 0, last_quarter = 0;
+    for (size_t r = 0; r < count; r++) {
+        const float azimuth = azimuth_of(r);
+        if (azimuth < 0.5 * M_PI) {
+            first_quarter++;
+        } else if (azimuth > 1.5 * M_PI) {
+            last_quarter++;
+        }
+    }
+    const float h[2] = {float(first_quarter) / float(count), float(last_quarter) / float(count)};
+    return h[0] + h[1] > 0.4;
+}
+
+int LiDARcloud::tessellateScan(uint s, std::vector<Shx> &pts, std::vector<Triad> &triads, const char *caller) {
+    // CDT uses robust geometric predicates, so the s_hull-era rotate-and-retry recovery is no longer needed: a failure
+    // is deterministic. It is raised as an error, since a scan left out of the mesh without one gives a G(theta) that
+    // looks like any other.
+    try {
+        return triangulate_CDT(pts, triads);
+    } catch (const std::bad_alloc &) {
+        throw; // reported by the run as a whole (see triangulateScans)
+    } catch (const std::exception &e) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the Delaunay tessellation of scan " + std::to_string(s) + " failed: " + e.what() + ". No triangulation was kept.");
+    }
+    return 0;
+}
+
+template<class Points>
+void LiDARcloud::requireTriangulableDirections(uint s, const std::vector<Shx> &pts, const Points &points, const char *caller) const {
+    // A return at the scan origin, or whose position is not a number, has no (zenith, azimuth): it cannot be ordered
+    // or tessellated with the rest, and used to take its whole scan out of the mesh.
+    for (size_t i = 0; i < pts.size(); i++) {
+        if (!std::isfinite(pts[i].r) || !std::isfinite(pts[i].c)) {
+            const helios::vec3 scan_origin = getScanOrigin(s);
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): " + points.describe(int(i)) + " of scan " + std::to_string(s) + " has no direction from the scanner: it lies at the scan origin (" + std::to_string(scan_origin.x) +
+                                 ", " + std::to_string(scan_origin.y) + ", " + std::to_string(scan_origin.z) + ") or its position is not a number. Such a return cannot be triangulated; remove it from the scan.");
+        }
+    }
+}
+
+void LiDARcloud::addTriangleToGthetaSums(const Triangulation &tri) {
+    // What computeGtheta() forms from a retained mesh, one triangle at a time and in the same (scan, triangle) order.
+    const int cell = tri.gridcell;
+    if (cell < 0 || cell >= int(gtheta_stream_num.size())) {
+        return;
+    }
+    helios::vec3 v0 = tri.vertex1 - tri.vertex0;
+    helios::vec3 v1 = tri.vertex2 - tri.vertex0;
+    helios::vec3 v2 = tri.vertex2 - tri.vertex1;
+    float L0 = v0.magnitude();
+    float L1 = v1.magnitude();
+    float L2 = v2.magnitude();
+    float S = 0.5f * (L0 + L1 + L2);
+    float area = sqrt(S * (S - L0) * (S - L1) * (S - L2));
+    helios::vec3 normal = cross(v0, v1);
+    normal.normalize();
+    helios::vec3 raydir = tri.vertex0 - getScanOrigin(tri.scanID);
+    raydir.normalize();
+    float theta = fabs(acos_safe(raydir.z));
+    if (std::isfinite(area) && area > 0.f) {
+        float normal_dot_ray = fabs(normal * raydir);
+        gtheta_stream_num.at(cell) += normal_dot_ray * area * fabs(sin(theta));
+        gtheta_stream_den.at(cell) += fabs(sin(theta)) * area;
+        gtheta_stream_count.at(cell) += 1;
+    }
+}
+
+template<class Points>
+void LiDARcloud::collectSeparationRatios(uint s, std::vector<Shx> &pts, Points &points, float Lmax, std::vector<float> &ratios, const char *caller) {
+
+    // The calibration pass for multi-return data: the separation ratio of every candidate triangle of one scan that the
+    // edge-length filter would keep. Unlike the pass that builds the mesh, it does not snap the coordinates.
+    requireTriangulableDirections(s, pts, points, caller);
+    shiftAzimuthsOffSeam(pts);
+
+    std::vector<int> dupes;
+    if (de_duplicate(pts, dupes) > 0) {
+        points.keepRemaining(pts);
+    }
+    std::vector<int>().swap(dupes);
+
+    std::vector<Triad> triads;
+    if (tessellateScan(s, pts, triads, caller) != 1) { // releases pts
+        return; // fewer than three points: nothing to triangulate
+    }
+
+    for (size_t t = 0; t < triads.size(); t++) {
+        const int i0 = triads[t].a, i1 = triads[t].b, i2 = triads[t].c;
+
+        helios::vec3 v0 = points.xyz(i0);
+        helios::vec3 v1 = points.xyz(i1);
+        helios::vec3 v2 = points.xyz(i2);
+
+        float L0 = (v0 - v1).magnitude();
+        float L1 = (v0 - v2).magnitude();
+        float L2 = (v1 - v2).magnitude();
+
+        // Skip triangles that fail edge length filter
+        if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
+            continue;
+        }
+
+        ratios.push_back(maxSeparationRatio(L0, L1, L2, points.raydir(i0), points.raydir(i1), points.raydir(i2)));
+    }
+}
+
+template<class Points>
+bool LiDARcloud::triangulateGatheredScan(uint s, std::vector<Shx> &pts, Points &points, float Lmax, float max_aspect_ratio, bool use_adaptive_threshold, float adaptive_sep_threshold, bool sums_only, int &Ntriangles, const char *caller) {
+
+    // One scan of the pass that builds the mesh: wrap handling, coordinate snapping, de-duplication, the Delaunay call
+    // and the edge-length/aspect/separation filtering. Returns false only on cancellation.
 
     if (pts.size() == 0) {
         if (printmessages) {
@@ -5738,26 +7040,10 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
         return true;
     }
 
-    float h[2] = {0, 0};
-    for (int r = 0; r < pts.size(); r++) {
-        if (pts.at(r).c < 0.5 * M_PI) {
-            h[0] += 1.f;
-        } else if (pts.at(r).c > 1.5 * M_PI) {
-            h[1] += 1.f;
-        }
-    }
-    h[0] /= float(pts.size());
-    h[1] /= float(pts.size());
-    if (h[0] + h[1] > 0.4) {
-        if (printmessages) {
-            std::cout << "Shifting scan " << s << std::endl;
-        }
-        for (int r = 0; r < pts.size(); r++) {
-            pts.at(r).c += M_PI;
-            if (pts.at(r).c > 2.f * M_PI) {
-                pts.at(r).c -= 2.f * M_PI;
-            }
-        }
+    requireTriangulableDirections(s, pts, points, caller);
+
+    if (shiftAzimuthsOffSeam(pts) && printmessages) {
+        std::cout << "Shifting scan " << s << std::endl;
     }
 
     // Snap coordinates to fixed precision for cross-platform consistency.
@@ -5773,8 +7059,9 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
     }
 
     std::vector<int> dupes;
-    int nx = de_duplicate(pts, dupes);
-    (void) nx;
+    if (de_duplicate(pts, dupes) > 0) {
+        points.keepRemaining(pts);
+    }
     // dupes is dead once de_duplicate returns; release it before the (uninterruptible) Delaunay call.
     std::vector<int>().swap(dupes);
 
@@ -5791,10 +7078,9 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
         return false;
     }
 
-    // CDT uses robust geometric predicates, so the s_hull-era
-    // rotate-and-retry recovery is no longer needed; a failure here is
-    // deterministic and the scan is skipped.
-    int success = triangulate_CDT(pts, triads);
+    // The call releases pts once it has copied the coordinates: the loop below reads the points through `points`.
+    // A tessellation that fails raises an error; what comes back as "no success" is a scan with fewer than three points.
+    int success = tessellateScan(s, pts, triads, caller);
 
     // Cancellation poll immediately after CDT: bail before building the output mesh so a run
     // cancelled during the (one-scan-bounded) tessellation still aborts promptly.
@@ -5805,24 +7091,25 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
 
     if (success != 1) {
         if (printmessages) {
-            std::cout << "FAILED: could not triangulate scan " << s << ". Skipping this scan." << std::endl;
+            std::cout << "Scan " << s << " has fewer than three points to triangulate. Skipping this scan." << std::endl;
         }
         return true;
     } else if (printmessages) {
         std::cout << "finished triangulation" << std::endl;
     }
 
-    // pts is dead once the triads reference indices back through Delaunay_inds (the triad-build loop below
-    // uses Delaunay_inds + getHitXYZ/getHitRaydir, not pts). Release it across the entire triad-build loop.
-    std::vector<Shx>().swap(pts);
-
     triangulation_candidate_count += triads.size();
 
-    // This scan's kept triangles, appended to the retained mesh (or handed to the sink) once the loop finishes.
+    // A run that keeps only the per-cell sums adds each kept triangle to them as it is formed. The scan's triangles
+    // are held only when something will take them: the retained mesh, or a sink.
+    const bool streamed = sums_only || bool(triangulation_sink);
+    const bool hold_triangles = !sums_only || bool(triangulation_sink);
     std::vector<Triangulation> scan_triangles;
-    scan_triangles.reserve(triads.size());
+    if (hold_triangles) {
+        scan_triangles.reserve(triads.size());
+    }
 
-    for (int t = 0; t < triads.size(); t++) {
+    for (size_t t = 0; t < triads.size(); t++) {
 
         // Coarse cancellation poll inside the triad-build loop (~every 128k triangles).
         if ((t & 0x1FFFF) == 0 && triangulationCancelled(cancel_flag)) {
@@ -5830,18 +7117,13 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
             return false;
         }
 
-        int ID0 = Delaunay_inds.at(triads.at(t).a);
-        int ID1 = Delaunay_inds.at(triads.at(t).b);
-        int ID2 = Delaunay_inds.at(triads.at(t).c);
+        const int i0 = triads.at(t).a;
+        const int i1 = triads.at(t).b;
+        const int i2 = triads.at(t).c;
 
-        helios::vec3 vertex0 = getHitXYZ(ID0);
-        helios::SphericalCoord raydir0 = getHitRaydir(ID0);
-
-        helios::vec3 vertex1 = getHitXYZ(ID1);
-        helios::SphericalCoord raydir1 = getHitRaydir(ID1);
-
-        helios::vec3 vertex2 = getHitXYZ(ID2);
-        helios::SphericalCoord raydir2 = getHitRaydir(ID2);
+        helios::vec3 vertex0 = points.xyz(i0);
+        helios::vec3 vertex1 = points.xyz(i1);
+        helios::vec3 vertex2 = points.xyz(i2);
 
         helios::vec3 v;
         v = vertex0 - vertex1;
@@ -5862,14 +7144,7 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
 
         if (use_adaptive_threshold) {
             // Multi-return: use BOTH separation ratio filter AND aspect ratio filter
-            float ang01 = sqrt(pow(raydir0.zenith - raydir1.zenith, 2) + pow(raydir0.azimuth - raydir1.azimuth, 2));
-            float ang02 = sqrt(pow(raydir0.zenith - raydir2.zenith, 2) + pow(raydir0.azimuth - raydir2.azimuth, 2));
-            float ang12 = sqrt(pow(raydir1.zenith - raydir2.zenith, 2) + pow(raydir1.azimuth - raydir2.azimuth, 2));
-
-            float ratio01 = L0 / (ang01 + 1e-6);
-            float ratio02 = L1 / (ang02 + 1e-6);
-            float ratio12 = L2 / (ang12 + 1e-6);
-            float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
+            float max_sep_ratio = maxSeparationRatio(L0, L1, L2, points.raydir(i0), points.raydir(i1), points.raydir(i2));
 
             dropped_aspect = (max_sep_ratio > adaptive_sep_threshold) || (aspect_ratio > max_aspect_ratio);
         } else {
@@ -5886,60 +7161,39 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
             continue;
         }
 
-        int gridcell = getHitGridCell(ID0);
+        // A triangle belongs to the voxel of its first vertex.
+        int gridcell = points.gridcell(i0);
 
-        if (printmessages && gridcell == -2) {
-            cout << "WARNING (triangulateHitPoints): You typically want to define the hit grid cell for all hit points before performing triangulation." << endl;
-        }
-
+        const RGBcolor color0 = points.color(i0), color1 = points.color(i1), color2 = points.color(i2);
         RGBcolor color = make_RGBcolor(0, 0, 0);
-        color.r = (hits.at(ID0).color.r + hits.at(ID1).color.r + hits.at(ID2).color.r) / 3.f;
-        color.g = (hits.at(ID0).color.g + hits.at(ID1).color.g + hits.at(ID2).color.g) / 3.f;
-        color.b = (hits.at(ID0).color.b + hits.at(ID1).color.b + hits.at(ID2).color.b) / 3.f;
+        color.r = (color0.r + color1.r + color2.r) / 3.f;
+        color.g = (color0.g + color1.g + color2.g) / 3.f;
+        color.b = (color0.b + color1.b + color2.b) / 3.f;
 
-        Triangulation tri(s, vertex0, vertex1, vertex2, ID0, ID1, ID2, color, gridcell);
+        Triangulation tri(s, vertex0, vertex1, vertex2, points.id(i0), points.id(i1), points.id(i2), color, gridcell);
 
         if (tri.area != tri.area) {
             triangulation_dropped_degenerate++;
             continue;
         }
 
-        scan_triangles.push_back(tri);
+        if (streamed) {
+            // Keep what the leaf-area inversion needs of the mesh: the per-cell G(theta) sums, formed per triangle
+            // exactly as computeGtheta() forms them and in the same (scan, triangle) order.
+            addTriangleToGthetaSums(tri);
+        }
+        if (hold_triangles) {
+            scan_triangles.push_back(tri);
+        }
 
         Ntriangles++;
     }
 
-    if (triangulation_sink) {
-        // Keep only what the leaf-area inversion needs from this scan's mesh: the per-cell G(theta) sums, formed
-        // per triangle exactly as computeGtheta() forms them and in the same (scan, triangle) order.
-        const uint Ncells = getGridCellCount();
-        for (const Triangulation &tri: scan_triangles) {
-            const int cell = tri.gridcell;
-            if (cell < 0 || cell >= int(Ncells)) {
-                continue;
-            }
-            helios::vec3 v0 = tri.vertex1 - tri.vertex0;
-            helios::vec3 v1 = tri.vertex2 - tri.vertex0;
-            helios::vec3 v2 = tri.vertex2 - tri.vertex1;
-            float L0 = v0.magnitude();
-            float L1 = v1.magnitude();
-            float L2 = v2.magnitude();
-            float S = 0.5f * (L0 + L1 + L2);
-            float area = sqrt(S * (S - L0) * (S - L1) * (S - L2));
-            helios::vec3 normal = cross(v0, v1);
-            normal.normalize();
-            helios::vec3 raydir = tri.vertex0 - getScanOrigin(tri.scanID);
-            raydir.normalize();
-            float theta = fabs(acos_safe(raydir.z));
-            if (std::isfinite(area) && area > 0.f) {
-                float normal_dot_ray = fabs(normal * raydir);
-                gtheta_stream_num.at(cell) += normal_dot_ray * area * fabs(sin(theta));
-                gtheta_stream_den.at(cell) += fabs(sin(theta)) * area;
-                gtheta_stream_count.at(cell) += 1;
-            }
-        }
+    if (streamed) {
         triangles_streamed = true;
-        triangulation_sink(s, scan_triangles);
+        if (triangulation_sink) {
+            triangulation_sink(s, scan_triangles);
+        }
     } else {
         triangles.insert(triangles.end(), scan_triangles.begin(), scan_triangles.end());
     }
@@ -5947,7 +7201,184 @@ bool LiDARcloud::triangulateScanSecondPass(uint s, float Lmax, float max_aspect_
     return true;
 }
 
-void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
+size_t LiDARcloud::estimateTriangulationMemory(size_t point_count, bool triangles_held) const {
+    // Two peaks, of which the larger counts: the tessellation itself, and then, with its arrays released, the scan's
+    // candidate triangles being filtered -- into a vector with room for all of them when the triangles are held.
+    const size_t tessellation = point_count * TRIANGULATION_BYTES_PER_POINT;
+    size_t filtering = point_count * TRIANGULATION_BYTES_PER_POINT_AFTER;
+    if (triangles_held) {
+        filtering += point_count * TRIANGULATION_TRIANGLES_PER_POINT * sizeof(Triangulation);
+    }
+    return std::max(tessellation, filtering);
+}
+
+size_t LiDARcloud::defaultMaxTriangulationMemory() {
+    // Four fifths of the machine's memory: the rest is left to the operating system and to whatever else is running.
+    return size_t(0.8 * double(lidarPhysicalMemoryBytes()));
+}
+
+void LiDARcloud::setMaxTriangulationMemory(size_t max_bytes) {
+    max_triangulation_memory = max_bytes;
+}
+
+size_t LiDARcloud::getMaxTriangulationMemory() const {
+    return max_triangulation_memory;
+}
+
+template<class Scans>
+void LiDARcloud::triangulateScans(Scans &source, float Lmax, float max_aspect_ratio, const char *caller) {
+
+    const uint Nscans = getScanCount();
+
+    // Multi-return data gets a calibration pass first, which sets the separation-ratio threshold of the pass that
+    // builds the mesh.
+    const bool use_adaptive_threshold = source.multi_return;
+
+    // A run that keeps only the per-cell sums never holds a scan's triangles unless a sink is there to take them.
+    const bool sums_only = Scans::from_sources;
+    const bool triangles_held = !sums_only || bool(triangulation_sink);
+    const bool mesh_retained = !sums_only && !triangulation_sink;
+
+    // Refuse a run whose tessellation would not fit in memory, before anything is changed: the previous triangulation,
+    // if there is one, is left as it was. An allocation that large does not fail cleanly on most systems; the process
+    // is swapped out or killed instead.
+    // The points each pass will triangulate in each scan, counted before anything is changed.
+    std::vector<size_t> mesh_points(Nscans, 0), calibration_points(Nscans, 0);
+    size_t ratio_count = 0; // room for the calibration pass's separation ratios, pooled over every scan
+    for (uint s = 0; s < Nscans; s++) {
+        mesh_points[s] = source.pointCount(s, 2);
+        if (use_adaptive_threshold) {
+            calibration_points[s] = source.pointCount(s, 1);
+            ratio_count += calibration_points[s] * TRIANGULATION_TRIANGLES_PER_POINT;
+        }
+    }
+
+    if (max_triangulation_memory > 0) {
+        const size_t megabyte = 1024 * 1024;
+        const size_t stored_bytes = estimateHitPointMemory(hits.size());
+        const size_t ratio_bytes = ratio_count * sizeof(float);
+        size_t retained_bytes = 0; // the mesh kept from the scans so far, this one included
+        for (uint s = 0; s < Nscans; s++) {
+            if (mesh_retained) {
+                retained_bytes += mesh_points[s] * TRIANGULATION_TRIANGLES_PER_POINT * sizeof(Triangulation);
+            }
+            const size_t calibration_bytes = use_adaptive_threshold ? ratio_bytes + estimateTriangulationMemory(calibration_points[s], false) : 0;
+            const size_t mesh_bytes = retained_bytes + estimateTriangulationMemory(mesh_points[s], triangles_held);
+            const size_t needed = stored_bytes + std::max(calibration_bytes, mesh_bytes);
+            if (needed > max_triangulation_memory) {
+                helios_runtime_error(
+                        "ERROR (LiDARcloud::" + std::string(caller) + "): triangulating scan " + std::to_string(s) + " (" + std::to_string(std::max(mesh_points[s], calibration_points[s])) + " returns inside the grid) would need about " +
+                        std::to_string(needed / megabyte) + " MB, of which " + std::to_string(stored_bytes / megabyte) + " MB is the stored hit points, more than the limit of " + std::to_string(max_triangulation_memory / megabyte) +
+                        " MB. The triangulation the point cloud already held, if any, was left as it was. Triangulate fewer returns (a smaller grid, or a filter), free memory held elsewhere, or, if the machine has the memory, raise the limit with setMaxTriangulationMemory(); 0 removes it.");
+            }
+        }
+    }
+
+    int Ntriangles = 0;
+
+    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
+    // (a run no longer appends to the triangles of a previous call).
+    triangulation_candidate_count = 0;
+    triangulation_dropped_lmax = 0;
+    triangulation_dropped_aspect = 0;
+    triangulation_dropped_degenerate = 0;
+    clearTriangulation();
+    // From here the previous triangulation is gone, and until this run finishes there is none: a run that is
+    // cancelled or fails part-way must not leave the cloud passing for triangulated.
+    triangulationcomputed = false;
+    if (sums_only || triangulation_sink) {
+        gtheta_stream_num.assign(getGridCellCount(), 0.f);
+        gtheta_stream_den.assign(getGridCellCount(), 0.f);
+        gtheta_stream_count.assign(getGridCellCount(), 0);
+    }
+    if (sums_only) {
+        triangles_streamed = true;
+        triangles_from_sources = true;
+    }
+
+    float adaptive_sep_threshold = 0.0f;
+
+    try {
+
+        if (use_adaptive_threshold) {
+            if (printmessages) {
+                std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
+            }
+
+            // First pass: collect separation ratios from all potential triangles. A tessellation forms fewer than two
+            // triangles per point, so this is room for all of them and the vector never has to grow.
+            std::vector<float> all_separation_ratios;
+            all_separation_ratios.reserve(ratio_count);
+
+            for (uint s = 0; s < Nscans; s++) {
+                std::vector<Shx> pts_pass1;
+                typename Scans::Points points_pass1;
+                if (!source.gather(s, 1, pts_pass1, points_pass1)) {
+                    clearTriangulation();
+                    return;
+                }
+                if (pts_pass1.size() == 0) {
+                    continue;
+                }
+                collectSeparationRatios(s, pts_pass1, points_pass1, Lmax, all_separation_ratios, caller);
+            }
+
+            // Calculate 25th percentile and set adaptive threshold
+            if (!all_separation_ratios.empty()) {
+                std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
+                size_t idx_25 = all_separation_ratios.size() / 4;
+                float percentile_25 = all_separation_ratios[idx_25];
+                adaptive_sep_threshold = 8.5f * percentile_25;
+
+                if (printmessages) {
+                    std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
+                    std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
+                }
+            }
+        }
+
+        // Second pass: perform triangulation with adaptive filtering.
+        for (uint s = 0; s < Nscans; s++) {
+
+            // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
+            // returns empty, with triangulationcomputed false, rather than starting the next scan.
+            if (triangulationCancelled(cancel_flag)) {
+                clearTriangulation();
+                return;
+            }
+
+            std::vector<Shx> pts;
+            typename Scans::Points points;
+            if (!source.gather(s, 2, pts, points)) {
+                clearTriangulation();
+                return; // cancelled while gathering
+            }
+            if (!triangulateGatheredScan(s, pts, points, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, sums_only, Ntriangles, caller)) {
+                return; // cancelled mid-scan (mesh already cleared)
+            }
+        }
+
+    } catch (const std::bad_alloc &) {
+        // The estimate above can fall short, and so can the machine. A triangulation that ran out of memory part-way
+        // leaves nothing behind for the leaf-area inversion to pick up by mistake.
+        clearTriangulation();
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the triangulation ran out of memory. No triangulation was kept. Triangulate fewer returns (a smaller grid, or a filter) or free memory held elsewhere.");
+    } catch (...) {
+        // Any other failure part-way (a source that changed between reads, an error raised by the sink) likewise leaves
+        // no partial triangulation behind.
+        clearTriangulation();
+        throw;
+    }
+
+    triangulationcomputed = true;
+
+    if (printmessages) {
+        cout << "\r                                           ";
+        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
+    }
+}
+
+void LiDARcloud::triangulateStoredHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
 
     // Triangulation projects hits into the scan's (zenith, azimuth) grid space from a single origin. A moving-platform
     // scan has no fixed theta-phi grid (each pulse fires from a different pose), so the projection is meaningless and
@@ -5974,146 +7405,62 @@ void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
         calculateHitGridCell();
     }
 
-    int Ntriangles = 0;
+    StoredTriangulationScans stored(*this, scalar_field, threshold, comparator);
+    triangulateScans(stored, Lmax, max_aspect_ratio, "triangulateHitPoints");
+}
 
-    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
-    // (a run no longer appends to the triangles of a previous call).
-    triangulation_candidate_count = 0;
-    triangulation_dropped_lmax = 0;
-    triangulation_dropped_aspect = 0;
-    triangulation_dropped_degenerate = 0;
-    clearTriangulation();
-    if (triangulation_sink) {
-        gtheta_stream_num.assign(getGridCellCount(), 0.f);
-        gtheta_stream_den.assign(getGridCellCount(), 0.f);
-        gtheta_stream_count.assign(getGridCellCount(), 0);
+void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio) {
+    // The two-argument overload keeps the first return of each pulse when the data is multi-return.
+    triangulateStoredHitPoints(Lmax, max_aspect_ratio, nullptr, 0.f, nullptr);
+}
+
+void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+    requireTriangulationFilter("triangulateHitPoints", scalar_field, comparator);
+    triangulateStoredHitPoints(Lmax, max_aspect_ratio, scalar_field, threshold, comparator);
+}
+
+void LiDARcloud::triangulateSourceReturns(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+
+    const char *caller = "triangulateHitPointsStreamed";
+    const std::string prefix = "ERROR (LiDARcloud::triangulateHitPointsStreamed): ";
+
+    if (anyScanMoving()) {
+        helios_runtime_error(prefix + "triangulation is not supported for moving-platform scans (see addScanMoving), which have no fixed theta-phi scan grid to triangulate. For leaf-area inversion of a moving scan, give beginLeafArea() "
+                                      "a G(theta) argument (it does not require triangulation).");
+    }
+    if (leafarea_session.active) {
+        helios_runtime_error(prefix + "a chunked leaf-area inversion is in progress. Triangulate before beginLeafArea().");
+    }
+    if (sources.size() != getScanCount()) {
+        helios_runtime_error(prefix + std::to_string(sources.size()) + " sources were given for " + std::to_string(getScanCount()) + " scans. Give one source per scan, in scan order; a scan with no returns takes a source whose count is 0.");
+    }
+    if (getScanCount() == 0) {
+        helios_runtime_error(prefix + "no scans have been added to the point cloud.");
+    }
+    if (getGridCellCount() == 0) {
+        helios_runtime_error(prefix + "the point cloud has no grid. The triangulation is of the returns inside the grid and gives each voxel its G(theta), so the grid must be added first (see addGrid).");
+    }
+    if (!hits.empty()) {
+        helios_runtime_error(prefix + "the point cloud has " + std::to_string(hits.size()) + " hit points stored. Returns are triangulated either from the cloud, with triangulateHitPoints(), or from sources, not from both.");
     }
 
-    // For multi-return data, calculate adaptive separation ratio threshold
-    bool use_adaptive_threshold = isMultiReturnData();
-    float adaptive_sep_threshold = 0.0f;
-
-    if (use_adaptive_threshold) {
-        if (printmessages) {
-            std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
-        }
-
-        // First pass: collect separation ratios from all potential triangles
-        std::vector<float> all_separation_ratios;
-
-        for (uint s = 0; s < getScanCount(); s++) {
-            std::vector<int> Delaunay_inds_pass1;
-            std::vector<Shx> pts_pass1;
-            int count_pass1 = 0;
-
-            gatherFirstReturnsForTriangulation(s, use_adaptive_threshold, pts_pass1, Delaunay_inds_pass1);
-            count_pass1 = int(pts_pass1.size());
-
-            if (pts_pass1.size() == 0)
-                continue;
-
-            // Handle coordinate wrapping
-            float h[2] = {0, 0};
-            for (int r = 0; r < pts_pass1.size(); r++) {
-                if (pts_pass1.at(r).c < 0.5 * M_PI)
-                    h[0] += 1.f;
-                else if (pts_pass1.at(r).c > 1.5 * M_PI)
-                    h[1] += 1.f;
-            }
-            h[0] /= float(pts_pass1.size());
-            h[1] /= float(pts_pass1.size());
-            if (h[0] + h[1] > 0.4) {
-                for (int r = 0; r < pts_pass1.size(); r++) {
-                    pts_pass1.at(r).c += M_PI;
-                    if (pts_pass1.at(r).c > 2.f * M_PI)
-                        pts_pass1.at(r).c -= 2.f * M_PI;
-                }
-            }
-
-            std::vector<int> dupes_pass1;
-            de_duplicate(pts_pass1, dupes_pass1);
-
-            std::vector<Triad> triads_pass1;
-            // CDT uses robust geometric predicates, so the s_hull-era
-            // rotate-and-retry recovery is no longer needed; a failure here is
-            // deterministic and the scan is skipped.
-            int success = triangulate_CDT(pts_pass1, triads_pass1);
-
-            if (success != 1)
-                continue;
-
-            // Collect separation ratios (pre-filter by edge length)
-            for (int t = 0; t < triads_pass1.size(); t++) {
-                int ID0 = Delaunay_inds_pass1.at(triads_pass1.at(t).a);
-                int ID1 = Delaunay_inds_pass1.at(triads_pass1.at(t).b);
-                int ID2 = Delaunay_inds_pass1.at(triads_pass1.at(t).c);
-
-                helios::vec3 v0 = getHitXYZ(ID0);
-                helios::vec3 v1 = getHitXYZ(ID1);
-                helios::vec3 v2 = getHitXYZ(ID2);
-                helios::SphericalCoord r0 = getHitRaydir(ID0);
-                helios::SphericalCoord r1 = getHitRaydir(ID1);
-                helios::SphericalCoord r2 = getHitRaydir(ID2);
-
-                float L0 = (v0 - v1).magnitude();
-                float L1 = (v0 - v2).magnitude();
-                float L2 = (v1 - v2).magnitude();
-
-                // Skip triangles that fail edge length filter
-                if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
-                    continue;
-                }
-
-                float ang01 = sqrt(pow(r0.zenith - r1.zenith, 2) + pow(r0.azimuth - r1.azimuth, 2));
-                float ang02 = sqrt(pow(r0.zenith - r2.zenith, 2) + pow(r0.azimuth - r2.azimuth, 2));
-                float ang12 = sqrt(pow(r1.zenith - r2.zenith, 2) + pow(r1.azimuth - r2.azimuth, 2));
-
-                float ratio01 = L0 / (ang01 + 1e-6);
-                float ratio02 = L1 / (ang02 + 1e-6);
-                float ratio12 = L2 / (ang12 + 1e-6);
-                float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
-
-                all_separation_ratios.push_back(max_sep_ratio);
-            }
-        }
-
-        // Calculate 25th percentile and set adaptive threshold
-        if (!all_separation_ratios.empty()) {
-            std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
-            size_t idx_25 = all_separation_ratios.size() / 4;
-            float percentile_25 = all_separation_ratios[idx_25];
-            adaptive_sep_threshold = 8.5f * percentile_25;
-
-            if (printmessages) {
-                std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
-                std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
-            }
-        }
+    SourceTriangulationScans from_sources(*this, sources, scalar_field, threshold, comparator, caller);
+    if (from_sources.cancelled) {
+        // Cancelled while the sources were first read. As for any cancelled run, no triangulation is left.
+        clearTriangulation();
+        triangulationcomputed = false;
+        return;
     }
+    triangulateScans(from_sources, Lmax, max_aspect_ratio, caller);
+}
 
-    // Second pass: perform triangulation with adaptive filtering. The per-scan body is shared with the filtered
-    // overload via triangulateScanSecondPass(); passing scalar_field == nullptr selects the first-return auto-filter
-    // gather used by this two-argument overload.
-    for (uint s = 0; s < getScanCount(); s++) {
+void LiDARcloud::triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio) {
+    triangulateSourceReturns(sources, Lmax, max_aspect_ratio, nullptr, 0.f, nullptr);
+}
 
-        // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
-        // returns empty (triangulationcomputed stays false) rather than starting the next scan.
-        if (triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return;
-        }
-
-        if (!triangulateScanSecondPass(s, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, nullptr, 0.f, nullptr, Ntriangles)) {
-            return; // cancelled mid-scan (mesh already cleared by the helper)
-        }
-    }
-
-    triangulationcomputed = true;
-
-    if (printmessages) {
-        cout << "\r                                           ";
-        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
-    }
+void LiDARcloud::triangulateHitPointsStreamed(const std::vector<ScanReturnSource> &sources, float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
+    requireTriangulationFilter("triangulateHitPointsStreamed", scalar_field, comparator);
+    triangulateSourceReturns(sources, Lmax, max_aspect_ratio, scalar_field, threshold, comparator);
 }
 
 int LiDARcloud::getContainingGridCell(const helios::vec3 &p) const {
@@ -6205,172 +7552,6 @@ void LiDARcloud::setExternalTriangulation(const std::vector<helios::vec3> &trian
 
     if (printmessages) {
         std::cout << "Set external triangulation: " << triangles.size() << " triangles (" << triangulation_dropped_degenerate << " degenerate dropped)." << std::endl;
-    }
-}
-
-void LiDARcloud::triangulateHitPoints(float Lmax, float max_aspect_ratio, const char *scalar_field, float threshold, const char *comparator) {
-
-    // See the two-argument overload: triangulation requires a fixed theta-phi scan grid that moving-platform scans lack.
-    if (anyScanMoving()) {
-        helios_runtime_error("ERROR (LiDARcloud::triangulateHitPoints): triangulation is not supported for moving-platform scans (see addScanMoving), which have no fixed theta-phi scan grid to triangulate. For leaf-area inversion of a "
-                             "moving scan, call the calculateLeafArea overload that takes a G(theta) argument (it does not require triangulation).");
-    }
-
-    if (getScanCount() == 0) {
-        if (printmessages) {
-            cout << "WARNING (triangulateHitPoints): No scans have been added to the point cloud.  Skipping triangulation..." << endl;
-        }
-        return;
-    } else if (getHitCount() == 0) {
-        if (printmessages) {
-            cout << "WARNING (triangulateHitPoints): No hit points have been added to the point cloud.  Skipping triangulation..." << endl;
-        }
-        return;
-    }
-
-    if (!hitgridcellcomputed) {
-        calculateHitGridCell();
-    }
-
-    int Ntriangles = 0;
-
-    // Reset triangulation diagnostics for this run (see getTriangulation* getters), and start from an empty mesh
-    // (a run no longer appends to the triangles of a previous call).
-    triangulation_candidate_count = 0;
-    triangulation_dropped_lmax = 0;
-    triangulation_dropped_aspect = 0;
-    triangulation_dropped_degenerate = 0;
-    clearTriangulation();
-    if (triangulation_sink) {
-        gtheta_stream_num.assign(getGridCellCount(), 0.f);
-        gtheta_stream_den.assign(getGridCellCount(), 0.f);
-        gtheta_stream_count.assign(getGridCellCount(), 0);
-    }
-
-    // For multi-return data, calculate adaptive separation ratio threshold
-    bool use_adaptive_threshold = isMultiReturnData();
-    float adaptive_sep_threshold = 0.0f;
-
-    if (use_adaptive_threshold) {
-        if (printmessages) {
-            std::cout << "Multi-return data detected - calculating adaptive separation ratio threshold..." << std::endl;
-        }
-
-        // First pass: collect separation ratios from all potential triangles
-        std::vector<float> all_separation_ratios;
-
-        for (uint s = 0; s < getScanCount(); s++) {
-            std::vector<int> Delaunay_inds_pass1;
-            std::vector<Shx> pts_pass1;
-            int count_pass1 = 0;
-
-            gatherFirstReturnsForTriangulation(s, false, pts_pass1, Delaunay_inds_pass1);
-            count_pass1 = int(pts_pass1.size());
-
-            if (pts_pass1.size() == 0)
-                continue;
-
-            // Handle coordinate wrapping
-            float h[2] = {0, 0};
-            for (int r = 0; r < pts_pass1.size(); r++) {
-                if (pts_pass1.at(r).c < 0.5 * M_PI)
-                    h[0] += 1.f;
-                else if (pts_pass1.at(r).c > 1.5 * M_PI)
-                    h[1] += 1.f;
-            }
-            h[0] /= float(pts_pass1.size());
-            h[1] /= float(pts_pass1.size());
-            if (h[0] + h[1] > 0.4) {
-                for (int r = 0; r < pts_pass1.size(); r++) {
-                    pts_pass1.at(r).c += M_PI;
-                    if (pts_pass1.at(r).c > 2.f * M_PI)
-                        pts_pass1.at(r).c -= 2.f * M_PI;
-                }
-            }
-
-            std::vector<int> dupes_pass1;
-            de_duplicate(pts_pass1, dupes_pass1);
-
-            std::vector<Triad> triads_pass1;
-            // CDT uses robust geometric predicates, so the s_hull-era
-            // rotate-and-retry recovery is no longer needed; a failure here is
-            // deterministic and the scan is skipped.
-            int success = triangulate_CDT(pts_pass1, triads_pass1);
-
-            if (success != 1)
-                continue;
-
-            // Collect separation ratios (pre-filter by edge length)
-            for (int t = 0; t < triads_pass1.size(); t++) {
-                int ID0 = Delaunay_inds_pass1.at(triads_pass1.at(t).a);
-                int ID1 = Delaunay_inds_pass1.at(triads_pass1.at(t).b);
-                int ID2 = Delaunay_inds_pass1.at(triads_pass1.at(t).c);
-
-                helios::vec3 v0 = getHitXYZ(ID0);
-                helios::vec3 v1 = getHitXYZ(ID1);
-                helios::vec3 v2 = getHitXYZ(ID2);
-                helios::SphericalCoord r0 = getHitRaydir(ID0);
-                helios::SphericalCoord r1 = getHitRaydir(ID1);
-                helios::SphericalCoord r2 = getHitRaydir(ID2);
-
-                float L0 = (v0 - v1).magnitude();
-                float L1 = (v0 - v2).magnitude();
-                float L2 = (v1 - v2).magnitude();
-
-                // Skip triangles that fail edge length filter
-                if (L0 > Lmax || L1 > Lmax || L2 > Lmax) {
-                    continue;
-                }
-
-                float ang01 = sqrt(pow(r0.zenith - r1.zenith, 2) + pow(r0.azimuth - r1.azimuth, 2));
-                float ang02 = sqrt(pow(r0.zenith - r2.zenith, 2) + pow(r0.azimuth - r2.azimuth, 2));
-                float ang12 = sqrt(pow(r1.zenith - r2.zenith, 2) + pow(r1.azimuth - r2.azimuth, 2));
-
-                float ratio01 = L0 / (ang01 + 1e-6);
-                float ratio02 = L1 / (ang02 + 1e-6);
-                float ratio12 = L2 / (ang12 + 1e-6);
-                float max_sep_ratio = max(max(ratio01, ratio02), ratio12);
-
-                all_separation_ratios.push_back(max_sep_ratio);
-            }
-        }
-
-        // Calculate 25th percentile and set adaptive threshold
-        if (!all_separation_ratios.empty()) {
-            std::sort(all_separation_ratios.begin(), all_separation_ratios.end());
-            size_t idx_25 = all_separation_ratios.size() / 4;
-            float percentile_25 = all_separation_ratios[idx_25];
-            adaptive_sep_threshold = 8.5f * percentile_25;
-
-            if (printmessages) {
-                std::cout << "  25th percentile separation ratio: " << percentile_25 << std::endl;
-                std::cout << "  Adaptive threshold: " << adaptive_sep_threshold << std::endl;
-            }
-        }
-    }
-
-    // Second pass: perform triangulation with adaptive filtering. The per-scan body is shared with the two-argument
-    // overload via triangulateScanSecondPass(); the scalar_field/threshold/comparator arguments select the gather-time
-    // scalar-field gate used by this filtered overload.
-    for (uint s = 0; s < getScanCount(); s++) {
-
-        // Cancellation checkpoint between scans: a cancelled run discards any mesh built so far and
-        // returns empty (triangulationcomputed stays false) rather than starting the next scan.
-        if (triangulationCancelled(cancel_flag)) {
-            clearTriangulation();
-            return;
-        }
-
-        if (!triangulateScanSecondPass(s, Lmax, max_aspect_ratio, use_adaptive_threshold, adaptive_sep_threshold, scalar_field, threshold, comparator, Ntriangles)) {
-            return; // cancelled mid-scan (mesh already cleared by the helper)
-        }
-    }
-
-    triangulationcomputed = true;
-
-    if (printmessages) {
-        cout << "\r                                           ";
-        cout << "\rTriangulating...formed " << Ntriangles << " total triangles." << endl;
     }
 }
 
@@ -7332,7 +8513,7 @@ void LiDARcloud::computeGtheta(uint Ncells, uint Nscans, std::vector<float> &Gth
     }
 }
 
-bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings) {
+bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, int min_voxel_hits, const helios::vec3 &gridsize, float &leaf_area, helios::WarningAggregator &warnings, double var_I) {
 
     // Validation checks
     if (Gtheta == 0 || Gtheta != Gtheta) { // Check for zero or NaN
@@ -7346,81 +8527,95 @@ bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLe
     }
     const double dr_weight_total = double(dr_samples.total);
 
-    // Secant method parameters
-    float etol = 5e-5f;
-    uint maxiter = 100;
-
-    // Relative-error denominator. P is a transmission probability in [0,1]; a fully
-    // intercepted voxel (P==0, dense closed canopy) is physically valid but would make
-    // the relative error fabs(mean-P)/P divide by zero. Clamp the denominator to a small
-    // positive value so the secant iteration stays finite; the analytic fallback below
-    // additionally guards -log(P).
-    const float P_error_denom = fmax(P, 1e-6f);
-
-    // Initial guesses
-    float a = 0.1f;
-    float h = 0.01f;
-
-    // Compute initial error
-    double mean_acc = 0.0;
-    forEachPathLength(dr_samples, [&](float d, double w) { mean_acc += w * exp(-a * d * Gtheta); });
-    float mean = float(mean_acc / dr_weight_total);
-    float error = fabs(mean - P) / P_error_denom;
-
-    float tmp = a;
-    a = a + h;
-
-    // Secant method iteration
-    uint iter = 0;
-    float aold, eold;
-    while (error > etol && iter < maxiter) {
-
-        aold = tmp;
-        eold = error;
-
-        mean_acc = 0.0;
-        forEachPathLength(dr_samples, [&](float d, double w) { mean_acc += w * exp(-a * d * Gtheta); });
-        mean = float(mean_acc / dr_weight_total);
-        error = fabs(mean - P) / P_error_denom;
-
-        tmp = a;
-
-        if (error == eold) {
-            break; // No progress
-        }
-
-        // Secant update
-        a = fabs((aold * error - a * eold) / (error - eold));
-        iter++;
+    // Solve mean_w(exp(-a d G)) = P for the leaf area density a, over the voxel's beam path lengths d.
+    //
+    // No beam intercepted: no leaf area.
+    if (P >= 1.f) {
+        leaf_area = 0.f;
+        return true;
     }
+    // N beams cannot resolve a transmission below about 1/(2N+2) (Pimont et al. 2018, Eq. C26, the bound the
+    // variance below also uses), and a voxel that stopped every beam (P = 0) has no finite solution at all.
+    // Floor P there, so a fully intercepted voxel gets the densest value its own beam count can support,
+    // rather than a fixed limit on leaf area density.
+    const double N = dr_weight_total;
+    const double P_solve = std::max(double(P), 1.0 / (2.0 * N + 2.0));
+    const double G = double(Gtheta);
 
-    // Calculate mean dr
     double dr_bar_acc = 0.0;
-    forEachPathLength(dr_samples, [&](float d, double w) { dr_bar_acc += w * double(d); });
-    float dr_bar = float(dr_bar_acc / dr_weight_total);
-
-    // Check convergence and use fallback if needed. The secant loop can terminate
-    // without finding a root (the "no progress" break at error == eold, or hitting
-    // maxiter), leaving 'a' near the 0.1 initial guess. Such a stall must NOT be
-    // treated as converged: require the achieved error to actually be below the
-    // tolerance, not merely that 'a' is finite. Otherwise a stalled solve silently
-    // returns leaf_area ~= 0.1 * volume instead of the physically-correct fallback.
-    bool converged = (error <= etol && a == a && a <= 100);
-    bool used_fallback = false;
-
-    if (!converged) {
-        warnings.addWarning("invertLAD_did_not_converge", "LAD inversion failed for volume #" + std::to_string(voxel_index) + ". Using average dr formulation.");
-        a = (1.f - P) / (dr_bar * Gtheta);
-        used_fallback = true;
+    double dr_min = std::numeric_limits<double>::max();
+    forEachPathLength(dr_samples, [&](float d, double w) {
+        dr_bar_acc += w * double(d);
+        dr_min = std::min(dr_min, double(d));
+    });
+    const double dr_bar = dr_bar_acc / dr_weight_total;
+    if (!(dr_bar > 0.0) || !(dr_min > 0.0)) {
+        leaf_area = 0.f;
+        return false;
     }
 
-    // Additional constraint for high LAD values
-    if (a > 5) {
-        a = fmin((1.f - P) / dr_bar / Gtheta, -log(P_error_denom) / dr_bar / Gtheta);
+    // f(a) = mean_w(exp(-a d G)) - P is decreasing and convex in a, so Newton's method started anywhere f >= 0
+    // climbs to the root without overshooting it (each tangent lies below the curve). The mean-path value
+    // -ln(P)/(dr_bar G) is such a start: by Jensen, mean(exp(-a d G)) >= exp(-a dr_bar G), so f >= 0 there. It
+    // is the exact answer when every beam crosses the voxel with the same path length. The upper bound
+    // -ln(P)/(dr_min G), where f <= 0, only guards against floating-point error.
+    const double log_P = std::log(P_solve);
+    double a = -log_P / (dr_bar * G);
+    const double a_max = -log_P / (dr_min * G);
+    bool converged = false;
+    for (int iter = 0; iter < 200; iter++) {
+        double mean = 0.0, slope = 0.0;
+        forEachPathLength(dr_samples, [&](float d, double w) {
+            const double e = w * std::exp(-a * double(d) * G);
+            mean += e;
+            slope += e * double(d) * G;
+        });
+        mean /= dr_weight_total;
+        slope /= dr_weight_total;
+        const double f = mean - P_solve;
+        if (f <= 0.0 || slope <= 0.0) { // at the root, to rounding
+            converged = true;
+            break;
+        }
+        const double step = f / slope;
+        a = std::min(a + step, a_max);
+        if (step <= 1e-9 * a || a >= a_max) {
+            converged = true;
+            break;
+        }
+    }
+    if (!converged) {
+        warnings.addWarning("invertLAD_did_not_converge", "LAD inversion did not converge for volume #" + std::to_string(voxel_index) + ". Using the last iterate.");
+    }
+
+    // Finite-sample bias correction. P is estimated from N beams, and the root a = h(I) of the equation above, with
+    // I = 1 - P, is convex in I, so E[h(I_hat)] exceeds h(E[I]) by about h''(I) var(I) / 2 (Pimont et al. 2018: a
+    // "convexity bias", positive, and largest when few beams are transmitted). Subtract that. Differentiating
+    // F(h(I)) = 1 - I, with F(a) = mean_w(exp(-a d G)), gives h'' = F''(a) / |F'(a)|^3; for equal path lengths
+    // d this is exactly Pimont's Eq. 25, a = (-ln(1-I) - I / (2N(1-I))) / (d G), and it carries over to unequal
+    // path lengths without the second-order approximation of their Eq. 27. A floored voxel is left as it is: that
+    // is their rule for I = 1, log(2N+2)/(d G).
+    if (P_solve == double(P) && P < 1.f) {
+        const double I = 1.0 - double(P);
+        const double vI = (var_I < 0.0) ? I * (1.0 - I) / N : var_I;
+        if (vI > 0.0) {
+            double F1 = 0.0, F2 = 0.0;
+            forEachPathLength(dr_samples, [&](float d, double w) {
+                const double k = double(d) * G;
+                const double e = w * std::exp(-a * k);
+                F1 += e * k;
+                F2 += e * k * k;
+            });
+            F1 /= dr_weight_total;
+            F2 /= dr_weight_total;
+            if (F1 > 0.0) {
+                a = std::max(0.0, a - 0.5 * (F2 / (F1 * F1 * F1)) * vI);
+            }
+        }
     }
 
     // Compute final leaf area
-    leaf_area = a * gridsize.x * gridsize.y * gridsize.z;
+    leaf_area = float(a) * gridsize.x * gridsize.y * gridsize.z;
 
     return true;
 }
@@ -7428,7 +8623,7 @@ bool LiDARcloud::invertLAD(uint voxel_index, float P, float Gtheta, const PathLe
 LiDARcloud::LADInversionResult LiDARcloud::invertLADWithVariance(uint voxel_index, float P, float Gtheta, const PathLengthAccumulator &dr_samples, float sum_frac_sq, float element_width, int min_voxel_hits, const helios::vec3 &gridsize,
                                                                  helios::WarningAggregator &warnings) {
 
-    // The point estimate is produced by the existing Beer-Lambert inversion (unchanged). On top of
+    // The point estimate is produced by the Beer-Lambert inversion, invertLAD(). On top of
     // it we compute the per-voxel statistical SAMPLING variance of LAD following Pimont et al.
     // (2018), RSE 215:343-370. The point estimator solves mean(exp(-a*dr*Gtheta)) = P, which for
     // equal path lengths is a = -log(1-I)/(dr_bar*Gtheta), i.e. the Beer-Lambert estimator with
@@ -7443,9 +8638,16 @@ LiDARcloud::LADInversionResult LiDARcloud::invertLADWithVariance(uint voxel_inde
     result.beam_count = (int) dr_samples.total;
     result.I_rdi = 1.f - P;
 
-    // Point estimate (unchanged behavior).
+    // Point estimate. Its finite-sample bias correction uses the sampling variance of I: the variance of the per-beam
+    // transmitted fractions over N, which is the binomial I(1-I)/N for single-return data (fractions 0 or 1) and smaller
+    // for multi-return data, whose fractions carry sub-beam information.
     float leaf_area = 0.f;
-    bool ok = invertLAD(voxel_index, P, Gtheta, dr_samples, min_voxel_hits, gridsize, leaf_area, warnings);
+    double var_I_bias = -1.0;
+    if (dr_samples.total > 0) {
+        const double Nb = double(dr_samples.total);
+        var_I_bias = std::max(0.0, (double(sum_frac_sq) / Nb - double(P) * double(P)) / Nb);
+    }
+    bool ok = invertLAD(voxel_index, P, Gtheta, dr_samples, min_voxel_hits, gridsize, leaf_area, warnings, var_I_bias);
     result.leaf_area = leaf_area;
     result.converged = ok;
 
@@ -7704,10 +8906,9 @@ void LiDARcloud::mergePathLengths(PathLengthAccumulator &dst, const PathLengthAc
     }
 }
 
-void LiDARcloud::accumulateBeamCell(const uint *return_indices, size_t Nreturns, const std::vector<float> &dr, const std::vector<uint> &hit_location, float &P_equal_numerator, float &P_equal_denominator, float &P_equal_sumsq,
-                                    PathLengthAccumulator &dr_array_cell, float max_path, float extra_after) const {
+LiDARcloud::BeamCellContribution LiDARcloud::beamCellContribution(const uint *return_indices, size_t Nreturns, const std::vector<float> &dr, const std::vector<uint> &hit_location, float extra_after) {
 
-    float E_before = 0, E_inside = 0, E_after = 0;
+    float E_inside = 0, E_after = 0;
     float drr = 0;
     int dr_count = 0; // Count returns with dr > 0
 
@@ -7720,15 +8921,13 @@ void LiDARcloud::accumulateBeamCell(const uint *return_indices, size_t Nreturns,
             dr_count++;
         }
 
-        if (hit_location[local_index] == 1)
-            E_before++;
-        else if (hit_location[local_index] == 2)
+        if (hit_location[local_index] == 2)
             E_inside++;
         else if (hit_location[local_index] == 3)
             E_after++;
     }
 
-    // Returns the pulse recorded beyond the grid that are no longer in the cloud (see inferHiddenReturns). They
+    // Returns the pulse recorded beyond the grid that are no longer in the cloud (see inferSliceHiddenReturns). They
     // count as transmitted through every voxel the beam pierces; dr_count > 0 is the pierce test in both callers.
     if (extra_after > 0.f && dr_count > 0) {
         E_after += extra_after;
@@ -7750,19 +8949,181 @@ void LiDARcloud::accumulateBeamCell(const uint *return_indices, size_t Nreturns,
     // inflated N by every beam blocked in front of the voxel, which shrank the
     // binomial variance I(1-I)/N and the confidence interval of any occluded
     // voxel by that ratio.
-    const bool beam_entered_voxel = (E_inside != 0 || E_after != 0);
-    if (beam_entered_voxel) {
-        float frac = E_after / (E_inside + E_after);
-        P_equal_numerator += frac;
-        P_equal_sumsq += frac * frac;
-        P_equal_denominator += 1;
+    BeamCellContribution contribution;
+    contribution.entered = (E_inside != 0 || E_after != 0);
+    if (contribution.entered) {
+        contribution.fraction = E_after / (E_inside + E_after);
+        // Average dr over the returns of a beam that entered the voxel
+        if (dr_count > 0) {
+            contribution.has_path = true;
+            contribution.path = drr / float(dr_count);
+        }
     }
+    return contribution;
+}
 
-    // Average dr over the returns of a beam that entered the voxel
-    if (beam_entered_voxel && dr_count > 0) {
-        float drrx = drr / float(dr_count);
-        addPathLength(dr_array_cell, drrx, max_path);
+void LiDARcloud::addCellTransmission(TransmissionSums &sums, size_t cell, const CellTransmission &contribution, float max_path) const {
+    if (!contribution.entered) {
+        return;
     }
+    // The sums are double: a voxel of a large scan is entered by tens of millions of beams, more than a float can count
+    // (2^24) and far more than it can sum fractions over without losing them.
+    sums.P_num[cell] += double(contribution.fraction);
+    sums.P_sumsq[cell] += double(contribution.fraction * contribution.fraction);
+    sums.P_den[cell] += 1.0;
+    if (contribution.has_path) {
+        addPathLength(sums.dr[cell], contribution.path, max_path);
+    }
+}
+
+void LiDARcloud::addBeamCellContribution(LeafAreaSums &sums, size_t cell, const BeamCellContribution &contribution, float max_path) const {
+    addCellTransmission(sums, cell, contribution, max_path);
+    for (size_t ch = 0; ch < sums.channel.size(); ch++) {
+        addCellTransmission(sums.channel[ch], cell, contribution.channel[ch], max_path);
+    }
+}
+
+void LiDARcloud::mergeLeafAreaSums(LeafAreaSums &into, const LeafAreaSums &from, const std::vector<float> &cell_max_path) const {
+    auto merge = [&](TransmissionSums &a, const TransmissionSums &b) {
+        for (size_t c = 0; c < b.P_num.size(); c++) {
+            a.P_num[c] += b.P_num[c];
+            a.P_den[c] += b.P_den[c];
+            a.P_sumsq[c] += b.P_sumsq[c];
+            mergePathLengths(a.dr[c], b.dr[c], cell_max_path[c]);
+        }
+    };
+    merge(into, from);
+    for (size_t ch = 0; ch < std::min(into.channel.size(), from.channel.size()); ch++) {
+        merge(into.channel[ch], from.channel[ch]);
+    }
+}
+
+int LiDARcloud::beamFirstReturn(const ScanBeamSlice &slice, const uint *members, size_t Nret, const std::vector<uint8_t> &standin, int index_base, const float *distance) {
+    // With return numbers, the first return is the one numbered first. A pulse holding real returns but not that one had it
+    // removed, and a removed return numbered below every surviving one lies before them; under the crop-to-grid assumption
+    // the hidden-return inference makes (inferSliceHiddenReturns), before the grid. Its first return then never reached a
+    // voxel, as a cloud holding only first returns would show by not holding the pulse at all.
+    const bool numbered = !slice.target_index.empty();
+    int nearest = -1, numbered_first = -1;
+    bool has_numbered_real = false;
+    float best = std::numeric_limits<float>::max();
+    for (size_t j = 0; j < Nret; j++) {
+        const uint m = members[j];
+        if (standin[m]) {
+            continue;
+        }
+        const float d = distance != nullptr ? distance[j] : (slice.xyz[m] - slice.originOf(m)).magnitude();
+        if (d < best) {
+            best = d;
+            nearest = int(j);
+        }
+        if (numbered && slice.is_miss[m] == 0 && !std::isnan(slice.target_index[m])) {
+            has_numbered_real = true;
+            if (int(std::lround(slice.target_index[m])) == index_base) {
+                numbered_first = int(j);
+            }
+        }
+    }
+    if (has_numbered_real) {
+        return numbered_first >= 0 ? numbered_first : -2;
+    }
+    return nearest; // no numbered real return: a sky miss, or data without return numbers
+}
+
+void LiDARcloud::fillChannelContributions(BeamCellContribution &contribution, int first_index, const std::vector<float> &dr, const std::vector<uint> &hit_location, bool in_subset) {
+    CellTransmission first = contribution; // a beam holding only stand-ins counts as it does in the main inversion
+    if (first_index == -2) {
+        first = CellTransmission(); // its first return was removed, before the grid: it reached no voxel
+    } else if (first_index >= 0) {
+        // The first return alone, with nothing inferred beyond the grid: what an inversion of a cloud holding only first
+        // returns (and misses) computes for this pulse.
+        const uint index = uint(first_index);
+        first = beamCellContribution(&index, 1, dr, hit_location, 0.f);
+    }
+    contribution.channel[LEAFAREA_CHANNEL_FIRST_RETURN] = first;
+    contribution.channel[LEAFAREA_CHANNEL_SUBSET] = in_subset ? static_cast<const CellTransmission &>(contribution) : CellTransmission();
+    contribution.channel[LEAFAREA_CHANNEL_SUBSET_FIRST_RETURN] = in_subset ? first : CellTransmission();
+}
+
+void LiDARcloud::checkChannelSubset(uint scanID, const ScanBeamSlice &slice, const BeamGrouping &beams) const {
+    const std::string &label = leafarea_session.channel_label;
+    if (label.empty()) {
+        return;
+    }
+    if (slice.subset.size() != slice.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): the leaf-area channel subset of scan " + std::to_string(scanID) + " was not read (internal error).");
+    }
+    if (slice.size() > slice.Nreal) {
+        helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): scan " + std::to_string(scanID) + " holds " + std::to_string(slice.size() - slice.Nreal) + " virtualized misses (from gapfillMisses()), which carry no '" + label +
+                             "' value, so the pulses they stand for would drop out of the leaf-area channel subset. Store the misses as hit points carrying the label, or disable the channels.");
+    }
+    for (uint k = 0; k < beams.Nbeams; k++) {
+        const uint start = beams.beam_offsets[k], end = beams.beam_offsets[k + 1];
+        for (uint m = start + 1; m < end; m++) {
+            if (slice.subset[beams.beam_members[m]] != slice.subset[beams.beam_members[start]]) {
+                helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): the returns of one pulse of scan " + std::to_string(scanID) + " (timestamp " + std::to_string(slice.timestamp[beams.beam_members[start]]) + ") disagree on '" + label +
+                                     "'. A pulse is in the leaf-area channel subset or not as a whole: give every return of a pulse the same value.");
+            }
+        }
+    }
+}
+
+void LiDARcloud::enableLeafAreaChannels(const std::string &subset_label) {
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::enableLeafAreaChannels): a chunked leaf-area inversion is in progress. Enable the channels before beginLeafArea().");
+    }
+    leafarea_channels_enabled = true;
+    leafarea_channel_label = subset_label;
+}
+
+void LiDARcloud::disableLeafAreaChannels() {
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::disableLeafAreaChannels): a chunked leaf-area inversion is in progress. Finish or cancel it first.");
+    }
+    leafarea_channels_enabled = false;
+    leafarea_channel_label.clear();
+    for (size_t ch = 0; ch < LEAFAREA_CHANNEL_COUNT; ch++) {
+        std::vector<float>().swap(leafarea_channel_extinction[ch]);
+        std::vector<int>().swap(leafarea_channel_beams[ch]);
+        std::vector<float>().swap(leafarea_channel_path[ch]);
+    }
+}
+
+bool LiDARcloud::leafAreaChannelsEnabled() const {
+    return leafarea_channels_enabled;
+}
+
+namespace {
+    size_t checkedChannel(int channel, const char *caller) {
+        if (channel < 0 || size_t(channel) >= 3) {
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): " + std::to_string(channel) + " is not a leaf-area channel (LEAFAREA_CHANNEL_FIRST_RETURN, LEAFAREA_CHANNEL_SUBSET or LEAFAREA_CHANNEL_SUBSET_FIRST_RETURN).");
+        }
+        return size_t(channel);
+    }
+} // namespace
+
+std::vector<float> LiDARcloud::getLeafAreaChannelExtinction(LeafAreaChannel channel) const {
+    const size_t ch = checkedChannel(int(channel), "getLeafAreaChannelExtinction");
+    if (leafarea_channel_extinction[ch].empty()) {
+        helios_runtime_error("ERROR (LiDARcloud::getLeafAreaChannelExtinction): no leaf-area inversion has run with the channels enabled. Call enableLeafAreaChannels() before calculateLeafArea().");
+    }
+    return leafarea_channel_extinction[ch];
+}
+
+std::vector<int> LiDARcloud::getLeafAreaChannelBeamCount(LeafAreaChannel channel) const {
+    const size_t ch = checkedChannel(int(channel), "getLeafAreaChannelBeamCount");
+    if (leafarea_channel_beams[ch].empty()) {
+        helios_runtime_error("ERROR (LiDARcloud::getLeafAreaChannelBeamCount): no leaf-area inversion has run with the channels enabled. Call enableLeafAreaChannels() before calculateLeafArea().");
+    }
+    return leafarea_channel_beams[ch];
+}
+
+std::vector<float> LiDARcloud::getLeafAreaChannelMeanPathLength(LeafAreaChannel channel) const {
+    const size_t ch = checkedChannel(int(channel), "getLeafAreaChannelMeanPathLength");
+    if (leafarea_channel_path[ch].empty()) {
+        helios_runtime_error("ERROR (LiDARcloud::getLeafAreaChannelMeanPathLength): no leaf-area inversion has run with the channels enabled. Call enableLeafAreaChannels() before calculateLeafArea().");
+    }
+    return leafarea_channel_path[ch];
 }
 
 LiDARcloud::CroppedReturnStats LiDARcloud::getCroppedReturnStats() const {
@@ -7794,37 +9155,34 @@ int LiDARcloud::scanTargetIndexBase(uint scanID) const {
     return 1;
 }
 
-void LiDARcloud::inferHiddenReturns(uint scanID, const BeamGrouping &beams, std::vector<float> &beam_extra_after, std::vector<uint8_t> &standin_local) {
+bool LiDARcloud::sliceHasZeroTargetIndex(const ScanBeamSlice &slice) {
+    // The rule of scanTargetIndexBase(), over a slice: a real (non-miss) return numbered 0 means the scan counts its
+    // returns from 0. A miss's index is not a return number (syntheticScan gives its misses 99).
+    if (slice.target_index.empty()) {
+        return false;
+    }
+    for (size_t local = 0; local < slice.Nreal; local++) {
+        if (slice.target_index[local] == 0.0 && slice.is_miss[local] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
-    const size_t Nhits_local = getScanHitCount(scanID);
+void LiDARcloud::inferSliceHiddenReturns(const ScanBeamSlice &slice, const BeamGrouping &beams, int index_base, std::vector<float> &beam_extra_after, std::vector<uint8_t> &standin_local, CroppedReturnStats &stats) const {
+
     beam_extra_after.assign(beams.Nbeams, 0.f);
-    standin_local.assign(Nhits_local, 0);
+    standin_local.assign(slice.size(), 0);
 
-    // No hit in the cloud carries both per-pulse columns, so there is nothing to infer.
-    if (getHitDataColumnIndex("target_index") < 0 || getHitDataColumnIndex("target_count") < 0) {
+    // No return carries both per-pulse columns, so there is nothing to infer.
+    if (slice.target_index.empty() || slice.target_count.empty()) {
         return;
     }
 
-    // Read the columns once for this scan, in the same local order beams.beam_members indexes. NaN marks a hit that
-    // lacks the label. A virtualized gap-filled miss (local position past the scan's stored returns) is a miss by
-    // construction and carries neither per-pulse column.
-    const double absent = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> target_index, target_count, is_miss;
-    getScanHitDataColumn(scanID, "target_index", target_index, absent);
-    getScanHitDataColumn(scanID, "target_count", target_count, absent);
-    getScanHitDataColumn(scanID, "is_miss", is_miss, absent);
-    const size_t Nreal = scanRealHitCount(scanID);
-    auto is_miss_local = [&](uint local) -> bool {
-        if (local >= Nreal) {
-            return true;
-        }
-        if (!std::isnan(is_miss[local])) {
-            return is_miss[local] != 0.0;
-        }
-        return isHitMiss(scanRealHitIndex(scanID, local)); // legacy data without the flag: isHitMiss() applies its distance rule
-    };
-
-    const int min_tindex = scanTargetIndexBase(scanID);
+    // NaN marks a return that lacks the label. A virtualized gap-filled miss (local position past the slice's stored
+    // returns) is a miss by construction and carries neither per-pulse column.
+    const std::vector<double> &target_index = slice.target_index;
+    const std::vector<double> &target_count = slice.target_count;
 
     std::vector<uint> miss_locals;
     for (uint k = 0; k < beams.Nbeams; k++) {
@@ -7836,7 +9194,7 @@ void LiDARcloud::inferHiddenReturns(uint scanID, const BeamGrouping &beams, std:
         bool complete = true;
         for (uint m = beams.beam_offsets[k]; m < beams.beam_offsets[k + 1]; m++) {
             const uint local = beams.beam_members[m];
-            if (is_miss_local(local)) {
+            if (slice.is_miss[local] != 0) {
                 miss_locals.push_back(local);
                 continue;
             }
@@ -7857,9 +9215,9 @@ void LiDARcloud::inferHiddenReturns(uint scanID, const BeamGrouping &beams, std:
             continue;
         }
         const long hidden_total = declared - long(Nreal_beam);
-        long hidden_before = std::max(0L, min_idx - min_tindex);
-        long hidden_after = std::max(0L, (declared - 1 + min_tindex) - max_idx);
-        // Indices outside [min_tindex, declared-1+min_tindex] are malformed; never let the placement exceed the count.
+        long hidden_before = std::max(0L, min_idx - index_base);
+        long hidden_after = std::max(0L, (declared - 1 + index_base) - max_idx);
+        // Indices outside [index_base, declared-1+index_base] are malformed; never let the placement exceed the count.
         hidden_before = std::min(hidden_before, hidden_total);
         hidden_after = std::min(hidden_after, hidden_total - hidden_before);
         const long hidden_between = hidden_total - hidden_before - hidden_after;
@@ -7869,14 +9227,14 @@ void LiDARcloud::inferHiddenReturns(uint scanID, const BeamGrouping &beams, std:
             standin_local[l] = 1;
         }
 
-        cropped_return_stats.beams_with_hidden_returns++;
-        cropped_return_stats.hidden_before += uint64_t(hidden_before);
-        cropped_return_stats.hidden_after += uint64_t(hidden_after);
-        cropped_return_stats.hidden_ambiguous += uint64_t(hidden_between);
+        stats.beams_with_hidden_returns++;
+        stats.hidden_before += uint64_t(hidden_before);
+        stats.hidden_after += uint64_t(hidden_after);
+        stats.hidden_ambiguous += uint64_t(hidden_between);
         if (hidden_between > 0) {
-            cropped_return_stats.beams_ambiguous++;
+            stats.beams_ambiguous++;
         }
-        cropped_return_stats.standins_ignored += uint64_t(miss_locals.size());
+        stats.standins_ignored += uint64_t(miss_locals.size());
     }
 }
 
@@ -8028,6 +9386,18 @@ LiDARcloud::VoxelLattice LiDARcloud::detectVoxelLattice() const {
     return lattice;
 }
 
+namespace {
+    //! Add one hidden-return tally into another
+    void addCroppedReturnStats(LiDARcloud::CroppedReturnStats &total, const LiDARcloud::CroppedReturnStats &part) {
+        total.beams_with_hidden_returns += part.beams_with_hidden_returns;
+        total.hidden_before += part.hidden_before;
+        total.hidden_after += part.hidden_after;
+        total.hidden_ambiguous += part.hidden_ambiguous;
+        total.beams_ambiguous += part.beams_ambiguous;
+        total.standins_ignored += part.standins_ignored;
+    }
+} // namespace
+
 void LiDARcloud::calculateLeafArea_inner(helios::Context *context, int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min, const helios::int3 *ijk_max) {
 
     // An empty vector means "compute G(theta) per voxel from triangulation"; a non-empty vector (size 1 = broadcast, or
@@ -8036,6 +9406,10 @@ void LiDARcloud::calculateLeafArea_inner(helios::Context *context, int min_voxel
 
     if (printmessages) {
         std::cout << "Calculating leaf area (CollisionDetection)..." << std::endl;
+    }
+
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): a chunked leaf-area inversion started with beginLeafArea() is in progress. Call finishLeafArea() or cancelLeafArea() before inverting the cloud's stored hits.");
     }
 
     // Validation checks (same as GPU version). Triangulation is required only to estimate G(theta); when the caller
@@ -8053,7 +9427,6 @@ void LiDARcloud::calculateLeafArea_inner(helios::Context *context, int min_voxel
     initializeCollisionDetection(context);
 
     const uint Nscans = getScanCount();
-    const uint Ncells = getGridCellCount();
 
     cropped_return_stats = CroppedReturnStats{};
 
@@ -8079,24 +9452,94 @@ void LiDARcloud::calculateLeafArea_inner(helios::Context *context, int min_voxel
         }
     }
 
+    // The inversion itself is the session the chunked API drives (beginLeafArea() ... finishLeafArea()), fed here with
+    // one slice per scan holding every return of it. A failure anywhere leaves no session behind.
+    struct SessionGuard {
+        LeafAreaSession &session;
+        bool completed = false;
+        ~SessionGuard() {
+            if (!completed) {
+                session = LeafAreaSession();
+            }
+        }
+    };
+    leafAreaBegin(min_voxel_hits, element_width, supplied_Gtheta, ijk_min, ijk_max, false, "calculateLeafArea");
+    SessionGuard guard{leafarea_session};
+    leafarea_session.saw_target_index = getHitDataColumnIndex("target_index") >= 0;
+
+    // Process each scan. Every per-scan array is sized to THIS scan's hits: the scan's stored
+    // returns are located through the per-scan index (built once for the whole cloud and kept until
+    // it changes, see ensureScanIndex) and its virtualized misses are walked in occupancy order, so
+    // nothing in this loop scales with the size of the cloud. A previous version read the whole
+    // cloud's positions and scan IDs and then, for EVERY scan, allocated a getHitCount()-sized
+    // global-to-local map and walked all N hits to find the scan's own: O(Nscans * N) time and
+    // 4 bytes per hit per scan of scratch before any inversion happened.
+    leafarea_max_scan_scratch = 0;
+    for (uint s = 0; s < Nscans; s++) {
+
+        const size_t Nhits = getScanHitCount(s);
+        if (Nhits == 0)
+            continue;
+        leafarea_max_scan_scratch = std::max(leafarea_max_scan_scratch, Nhits);
+
+        const ScanBeamSlice slice = scanBeamSliceFromCloud(s);
+
+        // The whole scan is in hand, so everything a chunked session has to settle as the scan arrives is known now:
+        // whether its returns are grouped by timestamp (all of them carry one), and whether target_index counts from 0.
+        LeafAreaScanState &scan = leafarea_session.scan;
+        scan = LeafAreaScanState();
+        scan.scanID = s;
+        scan.grouped = true;
+        for (size_t i = 0; i < Nhits && scan.grouped; i++) {
+            scan.grouped = !std::isnan(slice.timestamp[i]);
+        }
+        scan.has_target_index = !slice.target_index.empty();
+        scan.has_target_count = !slice.target_count.empty();
+        scan.index_base = (scan.has_target_index && !sliceHasZeroTargetIndex(slice)) ? 1 : 0;
+        scan.chunks = 1;
+        leafarea_session.scan_open = true;
+        leafarea_session.scan_status[s] = 1;
+
+        leafAreaAccumulateSlice(s, slice, true);
+
+        leafarea_session.scan_open = false;
+        leafarea_session.scan_status[s] = 2;
+    }
+
+    leafAreaFinish();
+    guard.completed = true;
+}
+
+void LiDARcloud::leafAreaBegin(int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min, const helios::int3 *ijk_max, bool chunked, const char *caller) {
+
+    const uint Ncells = getGridCellCount();
+
+    LeafAreaSession session;
+    session.chunked = chunked;
+    session.min_voxel_hits = min_voxel_hits;
+    session.element_width = element_width;
+    session.supplied_Gtheta = supplied_Gtheta;
+    session.channels = leafarea_channels_enabled;
+    session.channel_label = leafarea_channel_label;
+
     // When the grid cells form a regular lattice (the common addGrid() case), walk each beam through only the
     // voxels it pierces (3D-DDA) instead of testing every hit against every voxel. This reduces the inversion from
     // O(Nscans * Ncells * Nhits) to O(Nscans * Nbeams * cells_pierced_per_beam). Grids that are not a regular
     // lattice (e.g. assembled cell-by-cell with mixed sizes/rotations) fall back to the brute-force per-cell loop.
-    VoxelLattice lattice = detectVoxelLattice();
+    session.lattice = detectVoxelLattice();
 
     // The cells being inverted: every cell, or -- for a block call -- only those inside [ijk_min, ijk_max]. Every
-    // per-cell accumulator below is indexed by position in this list, so a block call's scratch (including the
-    // per-thread copies of it) is sized to the block, not the grid.
-    std::vector<uint> active_cells;
+    // per-cell sum is indexed by position in this list, so a block call's sums (including the per-thread copies of
+    // them) are sized to the block, not the grid.
     std::vector<int> cell_to_active(Ncells, -1);
     if (ijk_min != nullptr && ijk_max != nullptr) {
+        const VoxelLattice &lattice = session.lattice;
         if (!lattice.valid) {
-            helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): a block of the grid can only be inverted when the grid cells form a regular lattice (see addGrid()); this grid does not.");
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): a block of the grid can only be inverted when the grid cells form a regular lattice (see addGrid()); this grid does not.");
         }
         const helios::int3 lo = *ijk_min, hi = *ijk_max;
         if (lo.x < 0 || lo.y < 0 || lo.z < 0 || hi.x >= lattice.count.x || hi.y >= lattice.count.y || hi.z >= lattice.count.z || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) {
-            helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): the block [" + std::to_string(lo.x) + "," + std::to_string(lo.y) + "," + std::to_string(lo.z) + "] .. [" + std::to_string(hi.x) + "," + std::to_string(hi.y) + "," +
+            helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the block [" + std::to_string(lo.x) + "," + std::to_string(lo.y) + "," + std::to_string(lo.z) + "] .. [" + std::to_string(hi.x) + "," + std::to_string(hi.y) + "," +
                                  std::to_string(hi.z) + "] is not a valid range of lattice cells for a " + std::to_string(lattice.count.x) + " x " + std::to_string(lattice.count.y) + " x " + std::to_string(lattice.count.z) +
                                  " grid (indices are inclusive and must satisfy 0 <= min <= max < count on every axis).");
         }
@@ -8105,537 +9548,1130 @@ void LiDARcloud::calculateLeafArea_inner(helios::Context *context, int min_voxel
                 for (int i = lo.x; i <= hi.x; i++) {
                     const int c = lattice.ijk_to_index[((size_t) k * lattice.count.y + j) * lattice.count.x + i];
                     if (c >= 0) {
-                        cell_to_active[size_t(c)] = int(active_cells.size());
-                        active_cells.push_back(uint(c));
+                        cell_to_active[size_t(c)] = int(session.active_cells.size());
+                        session.active_cells.push_back(uint(c));
                     }
                 }
             }
         }
-        // Restrict the walk to the block: beams then traverse only block voxels and index block-sized scratch.
-        lattice = restrictLattice(lattice, lo, hi, cell_to_active);
+        // Restrict the walk to the block: beams then traverse only block voxels and index block-sized sums.
+        session.lattice = restrictLattice(lattice, lo, hi, cell_to_active);
     } else {
-        active_cells.resize(Ncells);
-        for (uint c = 0; c < Ncells; c++) {
-            active_cells[c] = c;
-            cell_to_active[c] = int(c);
-        }
         // Identity mapping: with every cell active, an active index IS the cell index.
-    }
-    const uint Nactive = uint(active_cells.size());
-
-    {
-        // ============ BEAM-BASED EQUAL WEIGHTING ALGORITHM (CPU) ============
-
-        // Additional arrays for equal weighting P calculation (indexed by active cell)
-        std::vector<std::vector<float>> P_equal_numerator_array(Nactive);
-        std::vector<std::vector<float>> P_equal_denominator_array(Nactive);
-        // Sum of squared per-beam transmittance fractions, per scan per voxel. Used by the
-        // LAD sampling-variance estimate to guard the binomial variance against the empirical
-        // spread of multi-return per-beam fractions (see invertLADWithVariance()).
-        std::vector<std::vector<float>> P_equal_sumsq_array(Nactive);
-        // Per-voxel beam path lengths. Bounded in size: see PathLengthAccumulator.
-        std::vector<PathLengthAccumulator> dr_array(Nactive);
-
-        // Longest path a beam can take through each voxel (its diagonal), which sets the histogram range.
-        std::vector<float> cell_max_path(Nactive, 0.f);
-        for (uint a = 0; a < Nactive; a++) {
-            const helios::vec3 sz = getCellSize(active_cells[a]);
-            cell_max_path[a] = std::sqrt(sz.x * sz.x + sz.y * sz.y + sz.z * sz.z);
+        session.active_cells.resize(Ncells);
+        for (uint c = 0; c < Ncells; c++) {
+            session.active_cells[c] = c;
         }
+    }
+    const size_t Nactive = session.active_cells.size();
 
-        // Initialize aggregation arrays
-        std::vector<PathLengthAccumulator> dr_agg;
-        dr_agg.resize(Nactive);
-        std::vector<float> Gtheta_bar;
-        Gtheta_bar.resize(Ncells, 0.f);
+    // Longest path a beam can take through each voxel (its diagonal), which sets the path-length histogram range.
+    session.cell_max_path.assign(Nactive, 0.f);
+    for (size_t a = 0; a < Nactive; a++) {
+        const helios::vec3 sz = getCellSize(session.active_cells[a]);
+        session.cell_max_path[a] = std::sqrt(sz.x * sz.x + sz.y * sz.y + sz.z * sz.z);
+    }
 
-        // Process each scan. Every per-scan array below is sized to THIS scan's hits: the scan's stored
-        // returns are located through the per-scan index (built once for the whole cloud and kept until
-        // it changes, see ensureScanIndex) and its virtualized misses are walked in occupancy order, so
-        // nothing in this loop scales with the size of the cloud. A previous version read the whole
-        // cloud's positions and scan IDs and then, for EVERY scan, allocated a getHitCount()-sized
-        // global-to-local map and walked all N hits to find the scan's own: O(Nscans * N) time and
-        // 4 bytes per hit per scan of scratch before any inversion happened.
-        leafarea_max_scan_scratch = 0;
-        for (uint s = 0; s < Nscans; s++) {
+    // One set of sums per thread. Beams are independent, so each thread adds into its own and the sets are reduced in
+    // ascending thread order when the session finishes. The order in which beams reach a voxel still depends on how
+    // they are distributed across threads, so its sums differ at the rounding level from the serial order.
+#ifdef _OPENMP
+    const int num_threads = std::max(1, omp_get_max_threads());
+#else
+    const int num_threads = 1;
+#endif
+    session.thread_sums.resize(size_t(num_threads));
+    for (LeafAreaSums &sums: session.thread_sums) {
+        sums.allocate(Nactive, session.channels);
+    }
 
-            const size_t Nhits = getScanHitCount(s);
-            if (Nhits == 0)
-                continue;
-            const size_t Nreal = scanRealHitCount(s);
-            leafarea_max_scan_scratch = std::max(leafarea_max_scan_scratch, Nhits);
+    session.scan_status.assign(getScanCount(), 0);
+    session.active = true;
+    leafarea_session = std::move(session);
+}
 
-            std::vector<helios::vec3> this_scan_xyz;
-            getScanHitXYZColumn(s, this_scan_xyz);
+void LiDARcloud::leafAreaResolveIndexBase(int index_base) {
+    LeafAreaSession &session = leafarea_session;
+    LeafAreaScanState &scan = session.scan;
+    LeafAreaSums &chosen = scan.side[index_base];
+    if (chosen.allocated()) {
+        mergeLeafAreaSums(session.thread_sums[0], chosen, session.cell_max_path);
+    }
+    addCroppedReturnStats(session.stats, scan.side_stats[index_base]);
+    scan.side[0].release();
+    scan.side[1].release();
+    scan.side_stats[0] = CroppedReturnStats{};
+    scan.side_stats[1] = CroppedReturnStats{};
+    scan.index_base = index_base;
+}
 
-            // Group hits by timestamp into beams (CSR layout). beam_members holds this scan's LOCAL positions
-            // (indices into this_scan_xyz), which is also what the per-voxel classification arrays use.
-            BeamGrouping beams = groupHitsByTimestamp(s);
-            uint Nbeams = beams.Nbeams;
-            const std::vector<uint> &beam_members_local = beams.beam_members;
+void LiDARcloud::leafAreaAccumulateSlice(uint scanID, const ScanBeamSlice &slice, bool raise_validation_now) {
 
-            // Per-hit beam emission origin. For a moving-platform scan each pulse was fired from a different position,
-            // so the beam geometry (direction and voxel entry/exit) must be measured from that pulse's own origin,
-            // recorded on the hit as origin_x/y/z. A static scan shares one origin (a virtualized miss keeps the
-            // origin captured at gap-fill time, as getHitOrigin() reports), so no per-hit array is built for it.
-            const helios::vec3 scan_origin = getScanOrigin(s);
-            const VirtualMissSet *scan_virtual = (s < virtual_misses.size() && virtual_misses[s].active) ? &virtual_misses[s] : nullptr;
-            const helios::vec3 virtual_origin = (scan_virtual != nullptr) ? scan_virtual->origin : scan_origin;
-            std::vector<helios::vec3> this_scan_origin; // filled only when origins vary from pulse to pulse
-            if (getHitDataColumnIndex("origin_x") < 0 && scan_virtual != nullptr && scan_virtual->moving) {
-                // No stored hit carries an origin, but a moving scan's virtualized misses were each fired from the platform
-                // pose at their pulse's time -- the origin getHitOrigin() reports for them -- so they are walked in index
-                // order (the vacancy bitset, row-major) and given it.
-                this_scan_origin.assign(Nhits, scan_origin);
-                const VirtualMissSet &vm = *scan_virtual;
-                size_t w = Nreal;
-                for (int row = 0; row < vm.Ntheta; row++) {
-                    for (int col = 0; col < vm.Nphi; col++) {
-                        const size_t bit = (size_t) row * (size_t) vm.Nphi + (size_t) col;
-                        if (((vm.vacant[bit >> 6] >> (bit & 63)) & 1ull) != 0) {
-                            this_scan_origin[w++] = virtualMissOrigin(vm, s, row, col);
-                        }
-                    }
+    LeafAreaSession &session = leafarea_session;
+    LeafAreaScanState &scan = session.scan;
+
+    const size_t Nhits = slice.size();
+    if (Nhits == 0) {
+        return;
+    }
+    session.max_slice = std::max(session.max_slice, Nhits);
+    if (!session.saw_miss) {
+        for (size_t i = 0; i < Nhits; i++) {
+            if (slice.is_miss[i] != 0) {
+                session.saw_miss = true;
+                break;
+            }
+        }
+    }
+
+    const VoxelLattice &lattice = session.lattice;
+    const std::vector<float> &cell_max_path = session.cell_max_path;
+    const uint Nactive = uint(session.active_cells.size());
+
+    // Group hits by timestamp into beams (CSR layout). beam_members holds LOCAL positions in the slice, which is also
+    // what the per-voxel classification arrays use.
+    const BeamGrouping beams = groupSliceIntoBeams(scanID, slice, scan.grouped, scan.tally);
+    if (raise_validation_now) {
+        raiseBeamValidationErrors(scanID, scan.tally, session.saw_target_index);
+    }
+    const uint Nbeams = beams.Nbeams;
+    const std::vector<uint> &beam_members_local = beams.beam_members;
+    if (session.channels) {
+        checkChannelSubset(scanID, slice, beams);
+    }
+    const bool channels = session.channels;
+    auto beam_in_subset = [&](uint k) -> bool { return channels && !slice.subset.empty() && slice.subset[beam_members_local[beams.beam_offsets[k]]] != 0; };
+
+    // Returns each pulse recorded that are no longer present, recovered from target_count so a cloud cropped to the
+    // grid keeps the transmittance its full record implied (see inferSliceHiddenReturns). Where a removed return is
+    // placed depends on whether target_index counts from 0 or 1, which is a property of the whole scan (any real return
+    // numbered 0 settles it). A scan arriving in chunks may not have shown one yet: until it does, or the scan ends,
+    // each affected beam is added under both hypotheses to sums kept apart from the session's, and the pair that turns
+    // out true is folded in (leafAreaResolveIndexBase).
+    const bool can_infer = !slice.target_index.empty() && !slice.target_count.empty();
+    if (scan.index_base < 0 && can_infer && sliceHasZeroTargetIndex(slice)) {
+        leafAreaResolveIndexBase(0);
+    }
+    const bool undecided = scan.index_base < 0 && can_infer;
+    // Return numbering base for the first-return channels, read after this slice has had the chance to settle it (a return
+    // numbered 0 settles it as 0). A chunked scan still undecided has shown no return numbered 0, so its returns are taken
+    // as numbered from 1, the base it resolves to unless a 0 appears later.
+    const int first_base = scan.index_base >= 0 ? scan.index_base : 1;
+    std::vector<float> beam_extra_after, beam_extra_after_alt;
+    std::vector<uint8_t> standin_local;
+    if (undecided) {
+        std::vector<uint8_t> standin_alt;
+        inferSliceHiddenReturns(slice, beams, 0, beam_extra_after, standin_local, scan.side_stats[0]);
+        inferSliceHiddenReturns(slice, beams, 1, beam_extra_after_alt, standin_alt, scan.side_stats[1]);
+    } else {
+        inferSliceHiddenReturns(slice, beams, std::max(scan.index_base, 0), beam_extra_after, standin_local, session.stats);
+    }
+    // A beam whose count of returns beyond the grid is the same either way adds the same thing either way.
+    auto base_dependent = [&](uint k) -> bool { return undecided && beam_extra_after[k] != beam_extra_after_alt[k]; };
+    auto ensure_side_sums = [&]() {
+        for (LeafAreaSums &side: scan.side) {
+            if (!side.allocated()) {
+                side.allocate(Nactive, session.channels);
+            }
+        }
+    };
+
+    if (lattice.valid && !force_bruteforce_LAD) {
+
+        // -------- FAST PATH: per-beam 3D-DDA over the voxel lattice --------
+
+        // What a base-dependent beam adds to one voxel under each hypothesis, held until the threads have finished a
+        // batch and then applied serially to the two side sums.
+        struct PendingContribution {
+            uint cell;
+            BeamCellContribution base0, base1;
+        };
+
+        // Walk one beam through the lattice, classifying its returns in each pierced voxel and accumulating
+        // into the supplied per-cell sums. Factored into a lambda so it can run with thread-private sums.
+        // The caller supplies reusable per-thread scratch buffers (ret_dist/dr_cell/hl_cell/local_seq) so the
+        // hot per-beam path performs no heap allocation - with millions of beams, per-call allocation would
+        // dominate the runtime and serialize the threads through the allocator lock.
+        const helios::vec3 global_origin = lattice.global_origin; // stored, never rederived from a block's shifted origin
+        auto process_beam = [&](uint k, LeafAreaSums &sums, std::vector<PendingContribution> &pending, std::vector<float> &ret_dist, std::vector<float> &dr_cell, std::vector<uint> &hl_cell, std::vector<uint> &local_seq) {
+            const uint beam_start = beams.beam_offsets[k];
+            const size_t Nret = beams.beam_offsets[k + 1] - beam_start;
+            if (Nret == 0)
+                return;
+            const bool both_bases = base_dependent(k);
+
+            // All returns of a pulse share one emission origin; use the first return's origin.
+            helios::vec3 origin = slice.originOf(beam_members_local[beam_start]);
+
+            // Beam direction: use the farthest return (typically the miss point) so the ray spans the
+            // full beam. Transform origin and hit points into the un-rotated lattice frame (rotation is
+            // shared across all cells and pivots on the lattice anchor - matches calculateHitGridCell()).
+            helios::vec3 origin_L = origin;
+            if (fabs(lattice.rotation) > 1e-6f) {
+                origin_L = rotatePointAboutLine(origin - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
+            }
+
+            helios::vec3 direction(0, 0, 0);
+            float max_hit_distance = -1.f;
+            // Per-return distance from origin (lattice frame), into the reusable buffer.
+            ret_dist.resize(Nret);
+            for (size_t j = 0; j < Nret; j++) {
+                uint i = beam_members_local[beam_start + j];
+                helios::vec3 hit_L = slice.xyz[i];
+                if (fabs(lattice.rotation) > 1e-6f) {
+                    hit_L = rotatePointAboutLine(hit_L - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
                 }
-            } else if (getHitDataColumnIndex("origin_x") >= 0 && getHitDataColumnIndex("origin_y") >= 0 && getHitDataColumnIndex("origin_z") >= 0) {
-                const float absent = std::numeric_limits<float>::quiet_NaN();
-                std::vector<float> ox, oy, oz;
-                getScanHitDataColumn(s, "origin_x", ox, absent);
-                getScanHitDataColumn(s, "origin_y", oy, absent);
-                getScanHitDataColumn(s, "origin_z", oz, absent);
-                this_scan_origin.resize(Nhits);
-                for (size_t i = 0; i < Nhits; i++) {
-                    if (std::isfinite(ox[i]) && std::isfinite(oy[i]) && std::isfinite(oz[i])) {
-                        this_scan_origin[i] = helios::make_vec3(ox[i], oy[i], oz[i]);
-                    } else {
-                        this_scan_origin[i] = (i < Nreal) ? scan_origin : virtual_origin;
-                    }
+                helios::vec3 d = hit_L - origin_L;
+                float dist = d.magnitude();
+                ret_dist[j] = dist;
+                if (dist > max_hit_distance) {
+                    max_hit_distance = dist;
+                    direction = d;
                 }
             }
-            auto origin_of = [&](size_t local) -> helios::vec3 {
-                if (!this_scan_origin.empty()) {
-                    return this_scan_origin[local];
+            if (max_hit_distance <= 0.f)
+                return;
+            direction.normalize();
+
+            // The beam's first return for the first-return channels (see beamFirstReturn).
+            const int first_j = channels ? beamFirstReturn(slice, &beam_members_local[beam_start], Nret, standin_local, first_base, ret_dist.data()) : -1;
+            const bool in_subset = beam_in_subset(k);
+
+            // Slab-test the beam against the walked lattice's AABB (the whole grid, or the block) to find the entry/exit
+            // parameters. The walk below runs in GLOBAL lattice indices from the stored whole-grid origin, evaluating
+            // the same expressions the whole-grid walk does, so a block walk reproduces it cell for cell.
+            const int lo_arr[3] = {lattice.ijk_offset.x, lattice.ijk_offset.y, lattice.ijk_offset.z};
+            const int hi_arr[3] = {lattice.ijk_offset.x + lattice.count.x - 1, lattice.ijk_offset.y + lattice.count.y - 1, lattice.ijk_offset.z + lattice.count.z - 1};
+            helios::vec3 grid_min = global_origin + make_vec3(lattice.cell_extent.x * float(lo_arr[0]), lattice.cell_extent.y * float(lo_arr[1]), lattice.cell_extent.z * float(lo_arr[2]));
+            helios::vec3 grid_max = global_origin + make_vec3(lattice.cell_extent.x * float(hi_arr[0] + 1), lattice.cell_extent.y * float(hi_arr[1] + 1), lattice.cell_extent.z * float(hi_arr[2] + 1));
+
+            float t_enter, t_exit;
+            if (!rayGridIntersect(origin_L, direction, grid_min, grid_max, t_enter, t_exit))
+                return; // beam misses the grid entirely
+
+            float t_start = std::max(t_enter, 0.f);
+            if (t_exit <= 1e-6f)
+                return; // grid entirely behind the origin
+
+            // Amanatides-Woo DDA initialization.
+            helios::vec3 entry = origin_L + direction * t_start;
+            int ijk[3];
+            int step[3];
+            float tMax[3];
+            float tDelta[3];
+            const float origin_arr[3] = {origin_L.x, origin_L.y, origin_L.z};
+            const float dir_arr[3] = {direction.x, direction.y, direction.z};
+            const float entry_arr[3] = {entry.x, entry.y, entry.z};
+            const float gmin_arr[3] = {global_origin.x, global_origin.y, global_origin.z};
+            const float extent_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
+            const int count_arr[3] = {lattice.count.x, lattice.count.y, lattice.count.z};
+            for (int ax = 0; ax < 3; ax++) {
+                int idx = (int) std::floor((entry_arr[ax] - gmin_arr[ax]) / extent_arr[ax]);
+                if (idx < lo_arr[ax])
+                    idx = lo_arr[ax];
+                if (idx > hi_arr[ax])
+                    idx = hi_arr[ax];
+                ijk[ax] = idx;
+                if (fabs(dir_arr[ax]) < 1e-9f) {
+                    // Ray parallel to this axis' slabs: never crosses a boundary on this axis.
+                    step[ax] = 0;
+                    tMax[ax] = std::numeric_limits<float>::max();
+                    tDelta[ax] = std::numeric_limits<float>::max();
+                } else {
+                    step[ax] = (dir_arr[ax] > 0) ? 1 : -1;
+                    float next_boundary = gmin_arr[ax] + float(idx + (step[ax] > 0 ? 1 : 0)) * extent_arr[ax];
+                    tMax[ax] = (next_boundary - origin_arr[ax]) / dir_arr[ax];
+                    tDelta[ax] = extent_arr[ax] / fabs(dir_arr[ax]);
                 }
-                return (local < Nreal) ? scan_origin : virtual_origin;
-            };
+            }
 
-            // Returns each pulse recorded that are no longer in the cloud, recovered from target_count so a cloud
-            // cropped to the grid keeps the transmittance its full record implied (see inferHiddenReturns).
-            std::vector<float> beam_extra_after;
-            std::vector<uint8_t> standin_local;
-            inferHiddenReturns(s, beams, beam_extra_after, standin_local);
+            // Walk the lattice from entry to exit, classifying the beam's returns in each pierced voxel.
+            // dr_cell/hl_cell/local_seq are the caller's reusable buffers; size them to this beam.
+            dr_cell.assign(Nret, 0.f);
+            hl_cell.assign(Nret, 0);
+            local_seq.resize(Nret);
+            for (uint j = 0; j < Nret; j++)
+                local_seq[j] = j;
 
-            if (lattice.valid && !force_bruteforce_LAD) {
+            const size_t max_steps = (size_t) count_arr[0] + count_arr[1] + count_arr[2] + 3;
+            for (size_t stepcount = 0; stepcount <= max_steps; stepcount++) {
+                if (ijk[0] < lo_arr[0] || ijk[0] > hi_arr[0] || ijk[1] < lo_arr[1] || ijk[1] > hi_arr[1] || ijk[2] < lo_arr[2] || ijk[2] > hi_arr[2])
+                    break;
 
-                // -------- FAST PATH: per-beam 3D-DDA over the voxel lattice --------
+                const size_t flat = ((size_t) (ijk[2] - lo_arr[2]) * count_arr[1] + (ijk[1] - lo_arr[1])) * count_arr[0] + (ijk[0] - lo_arr[0]);
+                int cell_index = lattice.ijk_to_index[flat];
+                if (cell_index >= 0) {
+                    // Compute (t0,t1) from this cell's own corners with the SAME slab expression the
+                    // brute-force path uses, so classification is bit-identical (not from running tMax).
+                    // Cell bounds from the GLOBAL lattice index and the stored whole-grid origin, so a block
+                    // walk reproduces the whole-grid walk's bounds bit for bit.
+                    helios::vec3 cmin = global_origin + make_vec3(ijk[0] * lattice.cell_extent.x, ijk[1] * lattice.cell_extent.y, ijk[2] * lattice.cell_extent.z);
+                    helios::vec3 cmax = cmin + lattice.cell_extent;
 
-                // Walk one beam through the lattice, classifying its returns in each pierced voxel and accumulating
-                // into the supplied per-cell scratch. Factored into a lambda so it can run with thread-private scratch.
-                // The caller supplies reusable per-thread scratch buffers (ret_dist/dr_cell/hl_cell/local_seq) so the
-                // hot per-beam path performs no heap allocation - with millions of beams, per-call allocation would
-                // dominate the runtime and serialize the threads through the allocator lock.
-                const helios::vec3 global_origin = lattice.global_origin; // stored, never rederived from a block's shifted origin
-                auto process_beam = [&](uint k, std::vector<float> &P_num, std::vector<float> &P_denom, std::vector<float> &P_sumsq, std::vector<PathLengthAccumulator> &dr_cells, std::vector<float> &ret_dist, std::vector<float> &dr_cell,
-                                        std::vector<uint> &hl_cell, std::vector<uint> &local_seq) {
-                    const uint beam_start = beams.beam_offsets[k];
-                    const size_t Nret = beams.beam_offsets[k + 1] - beam_start;
-                    if (Nret == 0)
-                        return;
-
-                    // All returns of a pulse share one emission origin; use the first return's origin.
-                    helios::vec3 origin = origin_of(beam_members_local[beam_start]);
-
-                    // Beam direction: use the farthest return (typically the miss point) so the ray spans the
-                    // full beam. Transform origin and hit points into the un-rotated lattice frame (rotation is
-                    // shared across all cells and pivots on the lattice anchor - matches calculateHitGridCell()).
-                    helios::vec3 origin_L = origin;
-                    if (fabs(lattice.rotation) > 1e-6f) {
-                        origin_L = rotatePointAboutLine(origin - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
-                    }
-
-                    helios::vec3 direction(0, 0, 0);
-                    float max_hit_distance = -1.f;
-                    // Per-return distance from origin (lattice frame), into the reusable buffer.
-                    ret_dist.resize(Nret);
-                    for (size_t j = 0; j < Nret; j++) {
-                        uint i = beam_members_local[beam_start + j];
-                        helios::vec3 hit_L = this_scan_xyz[i];
-                        if (fabs(lattice.rotation) > 1e-6f) {
-                            hit_L = rotatePointAboutLine(hit_L - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
+                    float ct0, ct1;
+                    if (cellSlab(origin_L, direction, cmin, cmax, ct0, ct1) && ct1 > 1e-6f) {
+                        float drval = fabs(ct1 - ct0);
+                        // Classify each return of this beam against [ct0,ct1]. A stand-in miss keeps its
+                        // path length (it set the beam direction) but is left out of the counts.
+                        for (size_t j = 0; j < Nret; j++) {
+                            float hd = ret_dist[j];
+                            dr_cell[j] = drval;
+                            if (standin_local[beam_members_local[beam_start + j]])
+                                hl_cell[j] = 0;
+                            else if (hd >= ct0 && hd <= ct1)
+                                hl_cell[j] = 2;
+                            else if (hd > ct1)
+                                hl_cell[j] = 3;
+                            else
+                                hl_cell[j] = 1;
                         }
-                        helios::vec3 d = hit_L - origin_L;
-                        float dist = d.magnitude();
-                        ret_dist[j] = dist;
-                        if (dist > max_hit_distance) {
-                            max_hit_distance = dist;
-                            direction = d;
-                        }
-                    }
-                    if (max_hit_distance <= 0.f)
-                        return;
-                    direction.normalize();
-
-                    // Slab-test the beam against the walked lattice's AABB (the whole grid, or the block) to find the entry/exit
-                    // parameters. The walk below runs in GLOBAL lattice indices from the stored whole-grid origin, evaluating
-                    // the same expressions the whole-grid walk does, so a block walk reproduces it cell for cell.
-                    const int lo_arr[3] = {lattice.ijk_offset.x, lattice.ijk_offset.y, lattice.ijk_offset.z};
-                    const int hi_arr[3] = {lattice.ijk_offset.x + lattice.count.x - 1, lattice.ijk_offset.y + lattice.count.y - 1, lattice.ijk_offset.z + lattice.count.z - 1};
-                    helios::vec3 grid_min = global_origin + make_vec3(lattice.cell_extent.x * float(lo_arr[0]), lattice.cell_extent.y * float(lo_arr[1]), lattice.cell_extent.z * float(lo_arr[2]));
-                    helios::vec3 grid_max = global_origin + make_vec3(lattice.cell_extent.x * float(hi_arr[0] + 1), lattice.cell_extent.y * float(hi_arr[1] + 1), lattice.cell_extent.z * float(hi_arr[2] + 1));
-
-                    float t_enter, t_exit;
-                    if (!rayGridIntersect(origin_L, direction, grid_min, grid_max, t_enter, t_exit))
-                        return; // beam misses the grid entirely
-
-                    float t_start = std::max(t_enter, 0.f);
-                    if (t_exit <= 1e-6f)
-                        return; // grid entirely behind the origin
-
-                    // Amanatides-Woo DDA initialization.
-                    helios::vec3 entry = origin_L + direction * t_start;
-                    int ijk[3];
-                    int step[3];
-                    float tMax[3];
-                    float tDelta[3];
-                    const float origin_arr[3] = {origin_L.x, origin_L.y, origin_L.z};
-                    const float dir_arr[3] = {direction.x, direction.y, direction.z};
-                    const float entry_arr[3] = {entry.x, entry.y, entry.z};
-                    const float gmin_arr[3] = {global_origin.x, global_origin.y, global_origin.z};
-                    const float extent_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
-                    const int count_arr[3] = {lattice.count.x, lattice.count.y, lattice.count.z};
-                    for (int ax = 0; ax < 3; ax++) {
-                        int idx = (int) std::floor((entry_arr[ax] - gmin_arr[ax]) / extent_arr[ax]);
-                        if (idx < lo_arr[ax])
-                            idx = lo_arr[ax];
-                        if (idx > hi_arr[ax])
-                            idx = hi_arr[ax];
-                        ijk[ax] = idx;
-                        if (fabs(dir_arr[ax]) < 1e-9f) {
-                            // Ray parallel to this axis' slabs: never crosses a boundary on this axis.
-                            step[ax] = 0;
-                            tMax[ax] = std::numeric_limits<float>::max();
-                            tDelta[ax] = std::numeric_limits<float>::max();
-                        } else {
-                            step[ax] = (dir_arr[ax] > 0) ? 1 : -1;
-                            float next_boundary = gmin_arr[ax] + float(idx + (step[ax] > 0 ? 1 : 0)) * extent_arr[ax];
-                            tMax[ax] = (next_boundary - origin_arr[ax]) / dir_arr[ax];
-                            tDelta[ax] = extent_arr[ax] / fabs(dir_arr[ax]);
-                        }
-                    }
-
-                    // Walk the lattice from entry to exit, classifying the beam's returns in each pierced voxel.
-                    // dr_cell/hl_cell/local_seq are the caller's reusable buffers; size them to this beam.
-                    dr_cell.assign(Nret, 0.f);
-                    hl_cell.assign(Nret, 0);
-                    local_seq.resize(Nret);
-                    for (uint j = 0; j < Nret; j++)
-                        local_seq[j] = j;
-
-                    const size_t max_steps = (size_t) count_arr[0] + count_arr[1] + count_arr[2] + 3;
-                    for (size_t stepcount = 0; stepcount <= max_steps; stepcount++) {
-                        if (ijk[0] < lo_arr[0] || ijk[0] > hi_arr[0] || ijk[1] < lo_arr[1] || ijk[1] > hi_arr[1] || ijk[2] < lo_arr[2] || ijk[2] > hi_arr[2])
-                            break;
-
-                        const size_t flat = ((size_t) (ijk[2] - lo_arr[2]) * count_arr[1] + (ijk[1] - lo_arr[1])) * count_arr[0] + (ijk[0] - lo_arr[0]);
-                        int cell_index = lattice.ijk_to_index[flat];
-                        if (cell_index >= 0) {
-                            // Compute (t0,t1) from this cell's own corners with the SAME slab expression the
-                            // brute-force path uses, so classification is bit-identical (not from running tMax).
-                            // Cell bounds from the GLOBAL lattice index and the stored whole-grid origin, so a block
-                            // walk reproduces the whole-grid walk's bounds bit for bit.
-                            helios::vec3 cmin = global_origin + make_vec3(ijk[0] * lattice.cell_extent.x, ijk[1] * lattice.cell_extent.y, ijk[2] * lattice.cell_extent.z);
-                            helios::vec3 cmax = cmin + lattice.cell_extent;
-
-                            float ct0, ct1;
-                            if (cellSlab(origin_L, direction, cmin, cmax, ct0, ct1) && ct1 > 1e-6f) {
-                                float drval = fabs(ct1 - ct0);
-                                // Classify each return of this beam against [ct0,ct1]. A stand-in miss keeps its
-                                // path length (it set the beam direction) but is left out of the counts.
-                                for (size_t j = 0; j < Nret; j++) {
-                                    float hd = ret_dist[j];
-                                    dr_cell[j] = drval;
-                                    if (standin_local[beam_members_local[beam_start + j]])
-                                        hl_cell[j] = 0;
-                                    else if (hd >= ct0 && hd <= ct1)
-                                        hl_cell[j] = 2;
-                                    else if (hd > ct1)
-                                        hl_cell[j] = 3;
-                                    else
-                                        hl_cell[j] = 1;
-                                }
-                                accumulateBeamCell(local_seq.data(), Nret, dr_cell, hl_cell, P_num[cell_index], P_denom[cell_index], P_sumsq[cell_index], dr_cells[cell_index], cell_max_path[cell_index], beam_extra_after[k]);
+                        if (both_bases) {
+                            PendingContribution contribution;
+                            contribution.cell = uint(cell_index);
+                            contribution.base0 = beamCellContribution(local_seq.data(), Nret, dr_cell, hl_cell, beam_extra_after[k]);
+                            contribution.base1 = beamCellContribution(local_seq.data(), Nret, dr_cell, hl_cell, beam_extra_after_alt[k]);
+                            if (channels) {
+                                fillChannelContributions(contribution.base0, first_j, dr_cell, hl_cell, in_subset);
+                                fillChannelContributions(contribution.base1, first_j, dr_cell, hl_cell, in_subset);
                             }
+                            pending.push_back(contribution);
+                        } else {
+                            BeamCellContribution contribution = beamCellContribution(local_seq.data(), Nret, dr_cell, hl_cell, beam_extra_after[k]);
+                            if (channels) {
+                                fillChannelContributions(contribution, first_j, dr_cell, hl_cell, in_subset);
+                            }
+                            addBeamCellContribution(sums, size_t(cell_index), contribution, cell_max_path[size_t(cell_index)]);
                         }
-
-                        // Advance to the next voxel along the smallest tMax.
-                        int axis = 0;
-                        if (tMax[1] < tMax[axis])
-                            axis = 1;
-                        if (tMax[2] < tMax[axis])
-                            axis = 2;
-                        if (tMax[axis] > t_exit)
-                            break; // exited the grid
-                        if (step[axis] == 0)
-                            break; // no further progress possible
-                        ijk[axis] += step[axis];
-                        tMax[axis] += tDelta[axis];
                     }
-                };
+                }
 
-                // Per-(scan,cell) accumulators. The brute-force path pushes one value per scan into
-                // P_equal_*_array[c]; with per-beam nesting we accumulate here and flush once at scan end.
-                std::vector<float> P_num_scratch(Nactive, 0.f);
-                std::vector<float> P_denom_scratch(Nactive, 0.f);
-                std::vector<float> P_sumsq_scratch(Nactive, 0.f);
-                std::vector<PathLengthAccumulator> dr_scratch(Nactive);
+                // Advance to the next voxel along the smallest tMax.
+                int axis = 0;
+                if (tMax[1] < tMax[axis])
+                    axis = 1;
+                if (tMax[2] < tMax[axis])
+                    axis = 2;
+                if (tMax[axis] > t_exit)
+                    break; // exited the grid
+                if (step[axis] == 0)
+                    break; // no further progress possible
+                ijk[axis] += step[axis];
+                tMax[axis] += tDelta[axis];
+            }
+        };
 
-                // Parallelize over beams (independent). Each thread accumulates into private scratch, then the threads'
-                // results are reduced in ascending thread-id order. The dr-sample order still depends on how beams are
-                // distributed across threads, so the per-voxel dr mean differs at the FP-rounding level from the serial
-                // order - immaterial to the inversion (which uses the mean and count), exactly as the prior
-                // OpenMP-over-hits brute-force path was already order-dependent.
+        // Parallelize over beams (independent). Each thread accumulates into its own set of the session's sums. While
+        // the target_index base is undecided the beams are taken in batches, so that the contributions held for the
+        // side sums stay bounded however many of the slice's beams depend on it.
+        const int num_threads = int(session.thread_sums.size());
+        std::vector<std::vector<PendingContribution>> pending_thread(static_cast<size_t>(num_threads));
+        const uint batch_beams = undecided ? uint(1u << 16) : std::max(Nbeams, 1u);
+        for (uint batch_start = 0; batch_start < Nbeams; batch_start += batch_beams) {
+            const int batch_end = int(std::min<size_t>(size_t(batch_start) + batch_beams, Nbeams));
+#pragma omp parallel num_threads(num_threads) if (batch_end - int(batch_start) > 512)
+            {
 #ifdef _OPENMP
-                int num_threads = omp_get_max_threads();
+                const int tid = omp_get_thread_num();
 #else
-                int num_threads = 1;
+                const int tid = 0;
 #endif
-                std::vector<std::vector<float>> P_num_thread(num_threads, std::vector<float>(Nactive, 0.f));
-                std::vector<std::vector<float>> P_denom_thread(num_threads, std::vector<float>(Nactive, 0.f));
-                std::vector<std::vector<float>> P_sumsq_thread(num_threads, std::vector<float>(Nactive, 0.f));
-                std::vector<std::vector<PathLengthAccumulator>> dr_thread(num_threads, std::vector<PathLengthAccumulator>(Nactive));
-
-#pragma omp parallel
-                {
-#ifdef _OPENMP
-                    int tid = omp_get_thread_num();
-#else
-                    int tid = 0;
-#endif
-                    // Per-thread reusable scratch buffers (no per-beam allocation in the hot loop).
-                    std::vector<float> ret_dist, dr_cell;
-                    std::vector<uint> hl_cell, local_seq;
+                // Per-thread reusable scratch buffers (no per-beam allocation in the hot loop).
+                std::vector<float> ret_dist, dr_cell;
+                std::vector<uint> hl_cell, local_seq;
 #pragma omp for schedule(dynamic, 256)
-                    for (int k = 0; k < static_cast<int>(Nbeams); k++) {
-                        process_beam((uint) k, P_num_thread[tid], P_denom_thread[tid], P_sumsq_thread[tid], dr_thread[tid], ret_dist, dr_cell, hl_cell, local_seq);
+                for (int k = int(batch_start); k < batch_end; k++) {
+                    process_beam((uint) k, session.thread_sums[size_t(tid)], pending_thread[size_t(tid)], ret_dist, dr_cell, hl_cell, local_seq);
+                }
+            }
+            if (undecided) {
+                for (std::vector<PendingContribution> &pending: pending_thread) {
+                    if (pending.empty()) {
+                        continue;
                     }
-                }
-
-                // Deterministic reduction across threads (ascending thread id).
-                for (int t = 0; t < num_threads; t++) {
-                    for (uint c = 0; c < Nactive; c++) {
-                        P_num_scratch[c] += P_num_thread[t][c];
-                        P_denom_scratch[c] += P_denom_thread[t][c];
-                        P_sumsq_scratch[c] += P_sumsq_thread[t][c];
-                        mergePathLengths(dr_scratch[c], dr_thread[t][c], cell_max_path[c]);
+                    ensure_side_sums();
+                    for (const PendingContribution &contribution: pending) {
+                        addBeamCellContribution(scan.side[0], contribution.cell, contribution.base0, cell_max_path[contribution.cell]);
+                        addBeamCellContribution(scan.side[1], contribution.cell, contribution.base1, cell_max_path[contribution.cell]);
                     }
+                    pending.clear();
                 }
+            }
+        }
 
-                // Flush per-(scan,cell) accumulators into the cross-scan arrays.
-                for (uint c = 0; c < Nactive; c++) {
-                    P_equal_numerator_array.at(c).push_back(P_num_scratch[c]);
-                    P_equal_denominator_array.at(c).push_back(P_denom_scratch[c]);
-                    P_equal_sumsq_array.at(c).push_back(P_sumsq_scratch[c]);
-                    mergePathLengths(dr_array.at(c), dr_scratch[c], cell_max_path[c]);
-                }
+    } else {
 
-            } else {
+        // -------- FALLBACK PATH: brute-force per-cell slab test (non-lattice grids) --------
 
-                // -------- FALLBACK PATH: brute-force per-cell slab test (non-lattice grids) --------
+        // CPU-based voxel intersection with hit_location classification
+        std::vector<float> dr(Nhits, 0.0f);
+        std::vector<uint> hit_location(Nhits, 0);
+        LeafAreaSums &sums = session.thread_sums[0];
 
-                // CPU-based voxel intersection with hit_location classification
-                std::vector<float> dr(Nhits, 0.0f);
-                std::vector<uint> hit_location(Nhits, 0);
+        // Each beam's first return for the first-return channels (its nearest return that is not a stand-in), as a
+        // position in the slice, found once rather than per voxel.
+        std::vector<int> beam_first;
+        if (channels) {
+            beam_first.assign(Nbeams, -1);
+            for (uint k = 0; k < Nbeams; k++) {
+                const uint *members = &beam_members_local[beams.beam_offsets[k]];
+                const int j = beamFirstReturn(slice, members, beams.beamSize(k), standin_local, first_base, nullptr);
+                beam_first[k] = (j >= 0) ? int(members[j]) : j; // a position in the slice, or -1 / -2
+            }
+        }
 
-                // Process each voxel being inverted (c indexes the accumulators; cell is the grid cell)
-                for (uint c = 0; c < Nactive; c++) {
-                    const uint cell = active_cells[c];
+        // Process each voxel being inverted (c indexes the sums; cell is the grid cell)
+        for (uint c = 0; c < Nactive; c++) {
+            const uint cell = session.active_cells[c];
 
-                    helios::vec3 center = getCellCenterUnrotated(cell);
-                    helios::vec3 size = getCellSize(cell);
-                    float rotation = getCellRotationRadians(cell);
-                    helios::vec3 anchor = getCellGlobalAnchor(cell); // rotate about the grid anchor (matches calculateHitGridCell())
+            helios::vec3 center = getCellCenterUnrotated(cell);
+            helios::vec3 size = getCellSize(cell);
+            float rotation = getCellRotationRadians(cell);
+            helios::vec3 anchor = getCellGlobalAnchor(cell); // rotate about the grid anchor (matches calculateHitGridCell())
 
-                    // Reset for this voxel
-                    std::fill(dr.begin(), dr.end(), 0.0f);
-                    std::fill(hit_location.begin(), hit_location.end(), 0);
+            // Reset for this voxel
+            std::fill(dr.begin(), dr.end(), 0.0f);
+            std::fill(hit_location.begin(), hit_location.end(), 0);
 
 // Test each hit against this voxel (CPU/OpenMP)
 #pragma omp parallel for
-                    for (int i = 0; i < static_cast<int>(Nhits); i++) {
-                        helios::vec3 hit_xyz = this_scan_xyz[i];
-                        helios::vec3 origin = origin_of(i); // this beam's emission origin (per-pulse for moving scans)
+            for (int i = 0; i < static_cast<int>(Nhits); i++) {
+                helios::vec3 hit_xyz = slice.xyz[i];
+                helios::vec3 origin = slice.originOf(size_t(i)); // this beam's emission origin (per-pulse for moving scans)
 
-                        // Inverse rotate if needed. Apply the same inverse rotation (about the grid anchor) to BOTH
-                        // the hit point and the beam origin so the ray-voxel geometry stays consistent with hit binning.
-                        if (fabs(rotation) > 1e-6f) {
-                            hit_xyz = rotatePointAboutLine(hit_xyz - anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -rotation) + anchor;
-                            origin = rotatePointAboutLine(origin - anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -rotation) + anchor;
-                        }
+                // Inverse rotate if needed. Apply the same inverse rotation (about the grid anchor) to BOTH
+                // the hit point and the beam origin so the ray-voxel geometry stays consistent with hit binning.
+                if (fabs(rotation) > 1e-6f) {
+                    hit_xyz = rotatePointAboutLine(hit_xyz - anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -rotation) + anchor;
+                    origin = rotatePointAboutLine(origin - anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -rotation) + anchor;
+                }
 
-                        // Ray from origin to hit
-                        helios::vec3 direction = hit_xyz - origin;
-                        float hit_distance = direction.magnitude();
-                        direction.normalize();
+                // Ray from origin to hit
+                helios::vec3 direction = hit_xyz - origin;
+                float hit_distance = direction.magnitude();
+                direction.normalize();
 
-                        // AABB bounds
-                        helios::vec3 voxel_min = center - size * 0.5f;
-                        helios::vec3 voxel_max = center + size * 0.5f;
+                // AABB bounds
+                helios::vec3 voxel_min = center - size * 0.5f;
+                helios::vec3 voxel_max = center + size * 0.5f;
 
-                        // Ray-AABB intersection (slab method)
-                        float tx_min = (voxel_min.x - origin.x) / direction.x;
-                        float tx_max = (voxel_max.x - origin.x) / direction.x;
-                        if (tx_min > tx_max)
-                            std::swap(tx_min, tx_max);
+                // Ray-AABB intersection (slab method)
+                float tx_min = (voxel_min.x - origin.x) / direction.x;
+                float tx_max = (voxel_max.x - origin.x) / direction.x;
+                if (tx_min > tx_max)
+                    std::swap(tx_min, tx_max);
 
-                        float ty_min = (voxel_min.y - origin.y) / direction.y;
-                        float ty_max = (voxel_max.y - origin.y) / direction.y;
-                        if (ty_min > ty_max)
-                            std::swap(ty_min, ty_max);
+                float ty_min = (voxel_min.y - origin.y) / direction.y;
+                float ty_max = (voxel_max.y - origin.y) / direction.y;
+                if (ty_min > ty_max)
+                    std::swap(ty_min, ty_max);
 
-                        float tz_min = (voxel_min.z - origin.z) / direction.z;
-                        float tz_max = (voxel_max.z - origin.z) / direction.z;
-                        if (tz_min > tz_max)
-                            std::swap(tz_min, tz_max);
+                float tz_min = (voxel_min.z - origin.z) / direction.z;
+                float tz_max = (voxel_max.z - origin.z) / direction.z;
+                if (tz_min > tz_max)
+                    std::swap(tz_min, tz_max);
 
-                        float t0 = std::max({tx_min, ty_min, tz_min});
-                        float t1 = std::min({tx_max, ty_max, tz_max});
+                float t0 = std::max({tx_min, ty_min, tz_min});
+                float t1 = std::min({tx_max, ty_max, tz_max});
 
-                        // Classify each hit/beam termination by where it lies along the beam
-                        // relative to this voxel's entry (t0) and exit (t1):
-                        //   1 = before voxel (return stopped short of it)
-                        //   2 = inside voxel (return terminated within it)
-                        //   3 = after voxel (beam passed through and terminated beyond the exit)
-                        // A "miss" (a fired pulse that returned nothing, placed far out along the
-                        // beam) is, geometrically, simply a beam that passed through and kept going,
-                        // so it is class-3 like any other transmitted beam. Classification is
-                        // therefore purely geometric and INDEPENDENT of the absolute placement
-                        // distance of the miss point: a miss at 1001 m and a miss at 20000 m both
-                        // classify as "after voxel" and contribute identically to the transmission
-                        // probability P. This is the correct Beer-Lambert treatment - a transmitted
-                        // beam is a transmission event regardless of where (or whether) it eventually
-                        // returned.
-                        if (t0 < t1 && t1 > 1e-6f) {
-                            dr[i] = fabs(t1 - t0);
+                // Classify each hit/beam termination by where it lies along the beam
+                // relative to this voxel's entry (t0) and exit (t1):
+                //   1 = before voxel (return stopped short of it)
+                //   2 = inside voxel (return terminated within it)
+                //   3 = after voxel (beam passed through and terminated beyond the exit)
+                // A "miss" (a fired pulse that returned nothing, placed far out along the
+                // beam) is, geometrically, simply a beam that passed through and kept going,
+                // so it is class-3 like any other transmitted beam. Classification is
+                // therefore purely geometric and INDEPENDENT of the absolute placement
+                // distance of the miss point: a miss at 1001 m and a miss at 20000 m both
+                // classify as "after voxel" and contribute identically to the transmission
+                // probability P. This is the correct Beer-Lambert treatment - a transmitted
+                // beam is a transmission event regardless of where (or whether) it eventually
+                // returned.
+                if (t0 < t1 && t1 > 1e-6f) {
+                    dr[i] = fabs(t1 - t0);
 
-                            if (standin_local[i]) {
-                                hit_location[i] = 0; // stand-in miss: path length only, not counted (see inferHiddenReturns)
-                            } else if (hit_distance >= t0 && hit_distance <= t1) {
-                                hit_location[i] = 2; // Inside voxel
-                            } else if (hit_distance > t1) {
-                                hit_location[i] = 3; // After voxel (transmitted through, incl. misses)
-                            } else if (hit_distance < t0) {
-                                hit_location[i] = 1; // Before voxel
-                            }
-                        }
+                    if (standin_local[i]) {
+                        hit_location[i] = 0; // stand-in miss: path length only, not counted (see inferSliceHiddenReturns)
+                    } else if (hit_distance >= t0 && hit_distance <= t1) {
+                        hit_location[i] = 2; // Inside voxel
+                    } else if (hit_distance > t1) {
+                        hit_location[i] = 3; // After voxel (transmitted through, incl. misses)
+                    } else if (hit_distance < t0) {
+                        hit_location[i] = 1; // Before voxel
                     }
+                }
+            }
 
-                    // Beam-level processing
-                    float P_equal_numerator = 0;
-                    float P_equal_denominator = 0;
-                    float P_equal_sumsq = 0; // sum of squared per-beam fractions (for sampling-variance guard)
-
-                    for (uint k = 0; k < Nbeams; k++) {
-                        accumulateBeamCell(&beam_members_local[beams.beam_offsets[k]], beams.beamSize(k), dr, hit_location, P_equal_numerator, P_equal_denominator, P_equal_sumsq, dr_array.at(c), cell_max_path[c], beam_extra_after[k]);
+            // Beam-level processing
+            for (uint k = 0; k < Nbeams; k++) {
+                const uint *members = &beam_members_local[beams.beam_offsets[k]];
+                auto contribution_for = [&](float extra_after) {
+                    BeamCellContribution contribution = beamCellContribution(members, beams.beamSize(k), dr, hit_location, extra_after);
+                    if (channels) {
+                        fillChannelContributions(contribution, beam_first[k], dr, hit_location, beam_in_subset(k));
                     }
+                    return contribution;
+                };
+                if (base_dependent(k)) {
+                    ensure_side_sums();
+                    addBeamCellContribution(scan.side[0], c, contribution_for(beam_extra_after[k]), cell_max_path[c]);
+                    addBeamCellContribution(scan.side[1], c, contribution_for(beam_extra_after_alt[k]), cell_max_path[c]);
+                } else {
+                    addBeamCellContribution(sums, c, contribution_for(beam_extra_after[k]), cell_max_path[c]);
+                }
+            }
+        }
+    }
+}
 
-                    P_equal_numerator_array.at(c).push_back(P_equal_numerator);
-                    P_equal_denominator_array.at(c).push_back(P_equal_denominator);
-                    P_equal_sumsq_array.at(c).push_back(P_equal_sumsq);
+void LiDARcloud::leafAreaFinish() {
+
+    LeafAreaSession &session = leafarea_session;
+    const uint Nscans = getScanCount();
+    const uint Ncells = getGridCellCount();
+    const uint Nactive = uint(session.active_cells.size());
+    const int min_voxel_hits = session.min_voxel_hits;
+    const float element_width = session.element_width;
+
+    // Deterministic reduction across threads (ascending thread id), into the first thread's sums.
+    LeafAreaSums &sums = session.thread_sums[0];
+    for (size_t t = 1; t < session.thread_sums.size(); t++) {
+        LeafAreaSums &part = session.thread_sums[t];
+        mergeLeafAreaSums(sums, part, session.cell_max_path);
+        part.release();
+    }
+
+    // Obtain G(theta) per voxel. Normally computed from triangulation; when the caller supplied G(theta) (e.g. for a
+    // moving-platform scan that cannot be triangulated, or a prescribed leaf-angle distribution) use that instead -
+    // a single supplied value is broadcast to every voxel, a per-voxel vector is used as-is. The public overloads
+    // validate the length (1 or Ncells) and range (0,1] before calling this; assert the size invariant here.
+    std::vector<float> Gtheta;
+    if (!session.supplied_Gtheta.empty()) {
+        if (session.supplied_Gtheta.size() == 1) {
+            Gtheta.assign(Ncells, session.supplied_Gtheta[0]);
+        } else {
+            assert(session.supplied_Gtheta.size() == Ncells);
+            Gtheta = session.supplied_Gtheta;
+        }
+    } else {
+        std::vector<float> Gtheta_bar;
+        computeGtheta(Ncells, Nscans, Gtheta, Gtheta_bar);
+    }
+
+    // LAD inversion with equal weighting P
+    if (printmessages) {
+        std::cout << "Inverting to find LAD..." << std::flush;
+    }
+
+    helios::WarningAggregator invertLAD_warnings;
+    invertLAD_warnings.setEnabled(printmessages);
+
+    // Only the cells being inverted are written; a block call leaves every other cell's results as they were.
+    for (uint act = 0; act < Nactive; act++) {
+        const uint v = session.active_cells[act];
+        // Calculate P using equal weighting formula
+        float P = 0.0f;
+        if (sums.P_den[act] > 0) {
+            P = float(sums.P_num[act] / sums.P_den[act]);
+        }
+
+        // The path lengths hold one positive value per beam that entered this voxel (a sample is added only for beams
+        // with a return inside or beyond the voxel and a measured path), so their total is the beam count N of the
+        // transmission-probability population.
+        const PathLengthAccumulator &path_lengths = sums.dr[act];
+
+        // Apply min_voxel_hits filtering
+        if (path_lengths.total < size_t(min_voxel_hits)) {
+            setCellLeafArea(0, v);
+            setCellGtheta(Gtheta[v], v);
+            grid_cells.at(v).beam_count = (int) path_lengths.total;
+            grid_cells.at(v).LAD_variance = -1.f;
+            grid_cells.at(v).ci_valid = false;
+            continue;
+        }
+
+        // Invert for leaf area AND its sampling variance. The point estimate is unchanged from
+        // the shared invertLAD(); the additional output quantifies statistical sampling
+        // uncertainty (Pimont et al. 2018), which is stored on the grid cell.
+        helios::vec3 gridsize = getCellSize(v);
+        LADInversionResult inv = invertLADWithVariance(v, P, Gtheta[v], path_lengths, float(sums.P_sumsq[act]), element_width, min_voxel_hits, gridsize, invertLAD_warnings);
+
+        setCellLeafArea(inv.leaf_area, v);
+        setCellGtheta(Gtheta[v], v);
+
+        GridCell &cell = grid_cells.at(v);
+        cell.beam_count = inv.beam_count;
+        cell.I_rdi = inv.I_rdi;
+        cell.zbar_e = inv.zbar_e;
+        cell.var_path = inv.var_path;
+        cell.L1_element = inv.L1_element;
+        cell.LAD_variance = inv.LAD_variance;
+
+        // Pre-evaluate CI validity at the 95% level for export / quick filtering. Per-query
+        // accessors re-check validity at the requested confidence level. L = lambda*delta is the
+        // voxel optical depth: lambda = a*Gtheta and a = leaf_area/volume, so L = a*Gtheta*zbar_e.
+        const float volume = gridsize.x * gridsize.y * gridsize.z;
+        const float a = (volume > 0.f) ? inv.leaf_area / volume : 0.f;
+        const float L = a * Gtheta[v] * inv.zbar_e;
+        cell.ci_valid = (inv.LAD_variance >= 0.f) && ciValidPimont(L, inv.L1_element, inv.beam_count, 0.95f);
+    }
+
+    invertLAD_warnings.report(std::cerr);
+
+    if (session.channels) {
+        solveLeafAreaChannels(sums);
+    }
+
+    cropped_return_stats = session.stats;
+
+    if (printmessages) {
+        std::cout << "done." << std::endl;
+        if (cropped_return_stats.beams_with_hidden_returns > 0) {
+            std::cout << "Recovered removed returns from target_count for " << cropped_return_stats.beams_with_hidden_returns << " pulses: " << cropped_return_stats.hidden_after << " beyond the grid (counted as transmitted), "
+                      << cropped_return_stats.hidden_before << " before it, " << cropped_return_stats.hidden_ambiguous << " of unknown position (not counted)." << std::endl;
+        }
+    }
+
+    session = LeafAreaSession();
+}
+
+void LiDARcloud::solveLeafAreaChannels(const LeafAreaSums &sums) {
+    const LeafAreaSession &session = leafarea_session;
+    const uint Ncells = getGridCellCount();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    helios::WarningAggregator warnings;
+    warnings.setEnabled(printmessages);
+    for (size_t ch = 0; ch < LEAFAREA_CHANNEL_COUNT; ch++) {
+        std::vector<float> &extinction = leafarea_channel_extinction[ch];
+        std::vector<int> &beams = leafarea_channel_beams[ch];
+        std::vector<float> &path = leafarea_channel_path[ch];
+        // A block call writes its own cells and leaves the rest as an earlier call left them, as the main results do.
+        if (extinction.size() != Ncells) {
+            extinction.assign(Ncells, nan);
+            beams.assign(Ncells, 0);
+            path.assign(Ncells, nan);
+        }
+        const TransmissionSums &cs = sums.channel[ch];
+        for (size_t act = 0; act < session.active_cells.size(); act++) {
+            const uint v = session.active_cells[act];
+            const PathLengthAccumulator &paths = cs.dr[act];
+            beams[v] = int(paths.total);
+            extinction[v] = nan;
+            path[v] = nan;
+            if (paths.total == 0 || paths.total < size_t(session.min_voxel_hits)) {
+                continue;
+            }
+            const float P = (cs.P_den[act] > 0) ? float(cs.P_num[act] / cs.P_den[act]) : 0.f;
+            const helios::vec3 gridsize = getCellSize(v);
+            // Solved at G = 1, so the leaf area the solver reports per unit volume is the extinction coefficient.
+            const LADInversionResult inv = invertLADWithVariance(v, P, 1.f, paths, float(cs.P_sumsq[act]), session.element_width, session.min_voxel_hits, gridsize, warnings);
+            const float volume = gridsize.x * gridsize.y * gridsize.z;
+            beams[v] = inv.beam_count;
+            if (inv.converged && volume > 0.f) {
+                extinction[v] = inv.leaf_area / volume;
+                path[v] = inv.zbar_e;
+            }
+        }
+    }
+    warnings.report(std::cerr);
+}
+
+// -------- CHUNKED LEAF-AREA INVERSION --------- //
+
+namespace {
+    //! Validate a caller-supplied G(theta) for the chunked inversion (the rule of the calculateLeafArea overloads)
+    void checkSuppliedGtheta(float Gtheta) {
+        if (!(Gtheta > 0.f) || Gtheta > 1.f) {
+            helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): The supplied G(theta) must be in the range (0,1], but " + std::to_string(Gtheta) + " was provided. Use 0.5 for a spherical (random) leaf-angle distribution.");
+        }
+    }
+    void checkSuppliedGtheta(const std::vector<float> &Gtheta_per_cell, uint Ncells) {
+        if (Gtheta_per_cell.size() != Ncells) {
+            helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): The per-voxel G(theta) vector has " + std::to_string(Gtheta_per_cell.size()) + " entries but the grid has " + std::to_string(Ncells) +
+                                 " cells. Supply exactly one G(theta) per cell, in grid-cell order.");
+        }
+        for (size_t v = 0; v < Gtheta_per_cell.size(); v++) {
+            const float g = Gtheta_per_cell[v];
+            if (!(g > 0.f) || g > 1.f) {
+                helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): Per-voxel G(theta) values must be in the range (0,1], but cell " + std::to_string(v) + " was given " + std::to_string(g) +
+                                     ". Use 0.5 for a spherical (random) leaf-angle distribution.");
+            }
+        }
+    }
+} // namespace
+
+void LiDARcloud::beginLeafArea(int min_voxel_hits, float element_width) {
+    leafAreaBeginChunked(min_voxel_hits, element_width, {}, nullptr, nullptr);
+}
+
+void LiDARcloud::beginLeafArea(float Gtheta, int min_voxel_hits, float element_width) {
+    checkSuppliedGtheta(Gtheta);
+    leafAreaBeginChunked(min_voxel_hits, element_width, std::vector<float>{Gtheta}, nullptr, nullptr);
+}
+
+void LiDARcloud::beginLeafArea(const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width) {
+    checkSuppliedGtheta(Gtheta_per_cell, getGridCellCount());
+    leafAreaBeginChunked(min_voxel_hits, element_width, Gtheta_per_cell, nullptr, nullptr);
+}
+
+void LiDARcloud::beginLeafArea(int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max) {
+    leafAreaBeginChunked(min_voxel_hits, element_width, {}, &ijk_min, &ijk_max);
+}
+
+void LiDARcloud::beginLeafArea(float Gtheta, int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max) {
+    checkSuppliedGtheta(Gtheta);
+    leafAreaBeginChunked(min_voxel_hits, element_width, std::vector<float>{Gtheta}, &ijk_min, &ijk_max);
+}
+
+void LiDARcloud::beginLeafArea(const std::vector<float> &Gtheta_per_cell, int min_voxel_hits, float element_width, const helios::int3 &ijk_min, const helios::int3 &ijk_max) {
+    checkSuppliedGtheta(Gtheta_per_cell, getGridCellCount());
+    leafAreaBeginChunked(min_voxel_hits, element_width, Gtheta_per_cell, &ijk_min, &ijk_max);
+}
+
+void LiDARcloud::leafAreaBeginChunked(int min_voxel_hits, float element_width, const std::vector<float> &supplied_Gtheta, const helios::int3 *ijk_min, const helios::int3 *ijk_max) {
+    if (leafarea_session.active) {
+        helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): a chunked leaf-area inversion is already in progress. Call finishLeafArea() to complete it or cancelLeafArea() to abandon it before beginning another.");
+    }
+    if (getGridCellCount() == 0) {
+        helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): the point cloud has no voxel grid. Add the grid (see addGrid()) before beginning the inversion.");
+    }
+    if (supplied_Gtheta.empty() && !triangulationcomputed) {
+        helios_runtime_error("ERROR (LiDARcloud::beginLeafArea): Triangulation must be performed prior to leaf area calculation when no G(theta) is supplied. See triangulateHitPoints(). For scans that cannot be triangulated (e.g. "
+                             "moving-platform scans), use the beginLeafArea overload that takes a G(theta) argument.");
+    }
+    leafAreaBegin(min_voxel_hits, element_width, supplied_Gtheta, ijk_min, ijk_max, true, "beginLeafArea");
+    leafarea_session.grid_cell_count = getGridCellCount();
+    leafarea_session.virtual_generation = virtual_miss_generation;
+}
+
+void LiDARcloud::cancelLeafArea() {
+    leafarea_session = LeafAreaSession();
+}
+
+void LiDARcloud::requireLeafAreaSession(const char *caller, uint scanID) const {
+    const LeafAreaSession &session = leafarea_session;
+    if (!session.active || !session.chunked) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): no chunked leaf-area inversion is in progress. Call beginLeafArea() first.");
+    }
+    if (scanID >= session.scan_status.size()) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): scan " + std::to_string(scanID) + " is not one of the " + std::to_string(session.scan_status.size()) +
+                             " scans the point cloud held when beginLeafArea() was called. Add every scan before beginning the inversion.");
+    }
+    if (virtual_miss_generation != session.virtual_generation) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) +
+                             "): the point cloud's gap-filled misses changed after beginLeafArea() was called. Adding, deleting or transforming hit points turns them into stored points, which the chunked inversion does not read, and "
+                             "gap-filling a scan replaces them, so the inversion would trace the wrong beams. Do these before beginLeafArea().");
+    }
+    if (getGridCellCount() != session.grid_cell_count) {
+        helios_runtime_error("ERROR (LiDARcloud::" + std::string(caller) + "): the voxel grid changed after beginLeafArea() was called (" + std::to_string(session.grid_cell_count) + " cells then, " + std::to_string(getGridCellCount()) +
+                             " now). The inversion's sums belong to the grid it began with.");
+    }
+}
+
+void LiDARcloud::leafAreaOpenScan(uint scanID, const std::vector<std::string> &labels, bool every_return_timestamped) {
+
+    LeafAreaSession &session = leafarea_session;
+    LeafAreaScanState &scan = session.scan;
+    scan = LeafAreaScanState();
+    scan.scanID = scanID;
+    scan.labels = labels;
+    scan.has_target_index = std::find(labels.begin(), labels.end(), "target_index") != labels.end();
+    scan.has_target_count = std::find(labels.begin(), labels.end(), "target_count") != labels.end();
+    // Hidden returns are inferred only where both per-pulse labels are supplied; until a return numbered 0 shows that
+    // the scan counts from 0, or the scan ends, the base of target_index is undecided.
+    scan.index_base = (scan.has_target_index && scan.has_target_count) ? -1 : 0;
+
+    // Returns are grouped into pulses by timestamp only when every return of the scan has one, virtualized misses
+    // included -- the rule of the whole-cloud inversion, applied to the scan's first chunk.
+    const VirtualMissSet *vm = (scanID < virtual_misses.size() && virtual_misses[scanID].active && virtual_misses[scanID].count() > 0) ? &virtual_misses[scanID] : nullptr;
+    scan.grouped = every_return_timestamped && (vm == nullptr || vm->emit_timestamp);
+
+    if (vm != nullptr && scan.grouped) {
+        // The misses are merged with the chunks in time order, walking the raster column by column. Their times run
+        // t0 + column*column_period + row*pulse_period, which increases along that walk for a positive pulse period and
+        // decreases along it for a negative one (a clock fitted to a raster swept the other way).
+        const double period = vm->pulse_period;
+        const double column_period = vm->line_period > 0.0 ? vm->line_period : double(vm->Ntheta) * period;
+        const double column_span = double(vm->Ntheta - 1) * period; // from a column's first row to its last
+        if (period > 0.0 && column_period > column_span) {
+            scan.virtual_ascending = true;
+        } else if (period < 0.0 && column_period < column_span) {
+            scan.virtual_ascending = false;
+        } else {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): the reconstructed times of the gap-filled misses of scan " + std::to_string(scanID) + " (pulse period " + std::to_string(period) + " s, column period " +
+                                 std::to_string(column_period) + " s over " + std::to_string(vm->Ntheta) +
+                                 " rows) neither increase nor decrease steadily through the raster, so they cannot be merged with the scan's chunks in time order. Invert this scan with calculateLeafArea() instead.");
+        }
+    }
+
+    session.saw_target_index = session.saw_target_index || scan.has_target_index;
+    session.scan_status[scanID] = 1;
+    session.scan_open = true;
+}
+
+bool LiDARcloud::leafAreaTakeVirtualMisses(ScanBeamSlice &slice, double time_limit, size_t max_count) {
+
+    LeafAreaScanState &scan = leafarea_session.scan;
+    const uint scanID = scan.scanID;
+    if (scanID >= virtual_misses.size() || !virtual_misses[scanID].active) {
+        return false;
+    }
+    const VirtualMissSet &vm = virtual_misses[scanID];
+    const size_t Ntheta = size_t(vm.Ntheta), Nphi = size_t(vm.Nphi);
+    const size_t Ncells = Ntheta * Nphi;
+    const double no_timestamp = std::numeric_limits<double>::quiet_NaN();
+
+    size_t taken = 0;
+    while (scan.virtual_cursor < Ncells) {
+        const size_t position = scan.virtual_ascending ? scan.virtual_cursor : Ncells - 1 - scan.virtual_cursor;
+        const int col = int(position / Ntheta), row = int(position % Ntheta);
+        const size_t bit = size_t(row) * Nphi + size_t(col);
+        if (((vm.vacant[bit >> 6] >> (bit & 63)) & 1ull) == 0) {
+            scan.virtual_cursor++;
+            continue;
+        }
+        const double t = vm.emit_timestamp ? virtualMissTimestamp(vm, row, col) : no_timestamp;
+        if (scan.grouped && t > time_limit) {
+            return false; // the next miss is later than the limit: nothing more to merge yet
+        }
+        if (taken == max_count) {
+            return true;
+        }
+        // The position and origin every reader of a virtualized miss reports (see getScanHitXYZColumn, getHitOrigin).
+        const helios::vec3 origin = virtualMissOrigin(vm, scanID, row, col);
+        slice.xyz.push_back(origin + helios::sphere2cart(virtualMissDirection(vm, row, col)));
+        slice.timestamp.push_back(t);
+        slice.is_miss.push_back(1);
+        slice.origin.push_back(origin);
+        scan.virtual_cursor++;
+        taken++;
+    }
+    return false;
+}
+
+void LiDARcloud::addLeafAreaChunk(uint scanID, size_t n, const double *xyz, const std::vector<std::string> &labels, const double *values) {
+
+    try {
+        requireLeafAreaSession("addLeafAreaChunk", scanID);
+        if (n == 0) {
+            return;
+        }
+        if (xyz == nullptr) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): the xyz array is null.");
+        }
+        if (!labels.empty() && values == nullptr) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): " + std::to_string(labels.size()) + " labels were given but the values array is null.");
+        }
+
+        // Locate the labels the inversion reads; any other is ignored.
+        const size_t K = labels.size();
+        int slot_timestamp = -1, slot_index = -1, slot_count = -1, slot_miss = -1, slot_origin[3] = {-1, -1, -1}, slot_subset = -1;
+        const bool channels = leafarea_session.channels;
+        const std::string &subset_label = leafarea_session.channel_label;
+        for (size_t k = 0; k < K; k++) {
+            int *slot = nullptr;
+            if (channels && !subset_label.empty() && labels[k] == subset_label) {
+                slot = &slot_subset;
+            } else if (labels[k] == "timestamp") {
+                slot = &slot_timestamp;
+            } else if (labels[k] == "target_index") {
+                slot = &slot_index;
+            } else if (labels[k] == "target_count") {
+                slot = &slot_count;
+            } else if (labels[k] == "is_miss") {
+                slot = &slot_miss;
+            } else if (labels[k] == "origin_x") {
+                slot = &slot_origin[0];
+            } else if (labels[k] == "origin_y") {
+                slot = &slot_origin[1];
+            } else if (labels[k] == "origin_z") {
+                slot = &slot_origin[2];
+            }
+            if (slot == nullptr) {
+                continue;
+            }
+            if (*slot >= 0) {
+                helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): the label '" + labels[k] + "' is listed more than once.");
+            }
+            *slot = int(k);
+        }
+        if (channels && !subset_label.empty() && slot_subset < 0) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): the leaf-area channels are enabled with the subset label '" + subset_label + "', but the chunk does not carry it. Every return must say whether its pulse is in the subset.");
+        }
+        const int origin_labels = (slot_origin[0] >= 0 ? 1 : 0) + (slot_origin[1] >= 0 ? 1 : 0) + (slot_origin[2] >= 0 ? 1 : 0);
+        if (origin_labels != 0 && origin_labels != 3) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): a pulse's emission origin needs all three of 'origin_x', 'origin_y' and 'origin_z'; only " + std::to_string(origin_labels) + " of them were given.");
+        }
+        auto value = [&](size_t i, int slot) -> double { return values[i * K + size_t(slot)]; };
+
+        // Whether every return of the chunk carries a timestamp, and the span of those it has.
+        bool every_return_timestamped = slot_timestamp >= 0;
+        double time_min = std::numeric_limits<double>::infinity(), time_max = -std::numeric_limits<double>::infinity();
+        if (slot_timestamp >= 0) {
+            for (size_t i = 0; i < n; i++) {
+                const double t = value(i, slot_timestamp);
+                if (std::isnan(t)) {
+                    every_return_timestamped = false;
+                } else {
+                    time_min = std::min(time_min, t);
+                    time_max = std::max(time_max, t);
                 }
             }
         }
 
-        // Obtain G(theta) per voxel. Normally computed from triangulation; when the caller supplied G(theta) (e.g. for a
-        // moving-platform scan that cannot be triangulated, or a prescribed leaf-angle distribution) use that instead -
-        // a single supplied value is broadcast to every voxel, a per-voxel vector is used as-is. The public overloads
-        // validate the length (1 or Ncells) and range (0,1] before calling this; assert the size invariant here.
-        std::vector<float> Gtheta;
-        if (use_supplied_Gtheta) {
-            if (supplied_Gtheta.size() == 1) {
-                Gtheta.assign(Ncells, supplied_Gtheta[0]);
+        LeafAreaSession &session = leafarea_session;
+        LeafAreaScanState &scan = session.scan;
+        if (session.scan_open && scan.scanID != scanID) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): scan " + std::to_string(scan.scanID) + " is still being received; call endLeafAreaScan(" + std::to_string(scan.scanID) + ") before supplying returns of scan " +
+                                 std::to_string(scanID) + ". The chunked inversion takes one scan at a time.");
+        }
+        if (!session.scan_open) {
+            if (session.scan_status[scanID] == 2) {
+                helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): scan " + std::to_string(scanID) +
+                                     " was already closed with endLeafAreaScan() in this inversion, so no more of its returns can be added. Supply all of a scan's chunks before closing it.");
+            }
+            leafAreaOpenScan(scanID, labels, every_return_timestamped);
+        } else if (labels != scan.labels) {
+            helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): this chunk of scan " + std::to_string(scanID) +
+                                 " does not carry the same labels, in the same order, as the scan's first chunk. Every chunk of a scan must supply the same labels.");
+        }
+        if (scan.grouped) {
+            if (!every_return_timestamped) {
+                helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): this chunk of scan " + std::to_string(scanID) +
+                                     " holds a return without a timestamp, but every return of the scan's first chunk carried one, so the scan's returns are being grouped into pulses by timestamp. Supply a timestamp for every return of the "
+                                     "scan, or for none of them (each return is then its own pulse). calculateLeafArea() treats a scan that mixes the two as having no timestamps at all.");
+            }
+            if (scan.has_chunk_time && !(time_min > scan.chunk_time_max)) {
+                std::ostringstream shown;
+                shown << std::setprecision(17) << "earliest timestamp " << time_min << " is not later than " << scan.chunk_time_max;
+                helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): this chunk of scan " + std::to_string(scanID) + " is out of time order: its " + shown.str() +
+                                     ", the latest timestamp already received for the scan. Returns are grouped into pulses by shared timestamp, so a scan's chunks must be supplied in increasing time order and cut between pulses "
+                                     "(a pulse's returns, and any recorded miss of it, all in one chunk); recorded misses must be merged into that order rather than appended after the returns.");
+            }
+            scan.has_chunk_time = true;
+            scan.chunk_time_max = time_max;
+        }
+        scan.chunks++;
+
+        const helios::vec3 scan_origin = getScanOrigin(scanID);
+        const VirtualMissSet *vm = (scanID < virtual_misses.size() && virtual_misses[scanID].active && virtual_misses[scanID].count() > 0) ? &virtual_misses[scanID] : nullptr;
+        // Origins vary from pulse to pulse when the chunk supplies them, or when the scan's virtualized misses were fired
+        // from a moving platform.
+        const bool per_pulse_origin = origin_labels == 3 || (vm != nullptr && vm->moving);
+        const double absent = std::numeric_limits<double>::quiet_NaN();
+
+        auto begin_slice = [&](ScanBeamSlice &slice) {
+            slice.scan_origin = scan_origin;
+            slice.virtual_origin = (vm != nullptr) ? vm->origin : scan_origin;
+        };
+        // Append return i of the chunk to a slice, read exactly as a stored hit carrying the same values would be.
+        auto append_return = [&](ScanBeamSlice &slice, size_t i) {
+            const helios::vec3 position = helios::make_vec3(float(xyz[3 * i]), float(xyz[3 * i + 1]), float(xyz[3 * i + 2]));
+            slice.xyz.push_back(position);
+            slice.timestamp.push_back(slot_timestamp >= 0 ? value(i, slot_timestamp) : absent);
+            if (slot_index >= 0) {
+                slice.target_index.push_back(value(i, slot_index));
+            }
+            if (slot_count >= 0) {
+                slice.target_count.push_back(value(i, slot_count));
+            }
+            if (channels) {
+                const double in_subset = slot_subset >= 0 ? value(i, slot_subset) : 0.0;
+                if (std::isnan(in_subset)) {
+                    helios_runtime_error("ERROR (LiDARcloud::addLeafAreaChunk): return " + std::to_string(i) + " of the chunk has no '" + subset_label + "' value. Every return must say whether its pulse is in the leaf-area channel subset.");
+                }
+                slice.subset.push_back(in_subset != 0.0 ? 1 : 0);
+            }
+            const double miss_flag = slot_miss >= 0 ? value(i, slot_miss) : absent;
+            if (!std::isnan(miss_flag)) {
+                slice.is_miss.push_back(miss_flag != 0.0 ? 1 : 0);
             } else {
-                assert(supplied_Gtheta.size() == Ncells);
-                Gtheta = supplied_Gtheta;
+                // Legacy data without the flag: the distance rule of isHitMiss().
+                slice.is_miss.push_back((position - scan_origin).magnitude() >= 0.98f * LIDAR_MISS_DISTANCE ? 1 : 0);
             }
-        } else {
-            computeGtheta(Ncells, Nscans, Gtheta, Gtheta_bar);
+            if (per_pulse_origin) {
+                helios::vec3 origin = scan_origin;
+                if (origin_labels == 3) {
+                    const double ox = value(i, slot_origin[0]), oy = value(i, slot_origin[1]), oz = value(i, slot_origin[2]);
+                    const float fx = std::isnan(ox) ? float(absent) : hitDataValueAs<float>(ox, "origin_x");
+                    const float fy = std::isnan(oy) ? float(absent) : hitDataValueAs<float>(oy, "origin_y");
+                    const float fz = std::isnan(oz) ? float(absent) : hitDataValueAs<float>(oz, "origin_z");
+                    if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz)) {
+                        origin = helios::make_vec3(fx, fy, fz);
+                    }
+                }
+                slice.origin.push_back(origin);
+            }
+            slice.Nreal++;
+        };
+        // Append a batch of the scan's virtualized misses after a slice's returns.
+        auto append_virtual = [&](ScanBeamSlice &slice, const ScanBeamSlice &virtual_part) {
+            const size_t Nvirtual_part = virtual_part.size();
+            slice.xyz.insert(slice.xyz.end(), virtual_part.xyz.begin(), virtual_part.xyz.end());
+            slice.timestamp.insert(slice.timestamp.end(), virtual_part.timestamp.begin(), virtual_part.timestamp.end());
+            slice.is_miss.insert(slice.is_miss.end(), virtual_part.is_miss.begin(), virtual_part.is_miss.end());
+            if (channels) {
+                slice.subset.resize(slice.subset.size() + Nvirtual_part, 0); // refused by checkChannelSubset()
+            }
+            if (slot_index >= 0) {
+                slice.target_index.resize(slice.target_index.size() + Nvirtual_part, absent);
+            }
+            if (slot_count >= 0) {
+                slice.target_count.resize(slice.target_count.size() + Nvirtual_part, absent);
+            }
+            if (per_pulse_origin) {
+                slice.origin.insert(slice.origin.end(), virtual_part.origin.begin(), virtual_part.origin.end());
+            }
+        };
+
+        if (vm == nullptr || !scan.grouped) {
+            // Nothing to merge by time: the chunk is one slice. (An ungrouped scan's virtualized misses are each their
+            // own beam whenever they are walked, which endLeafAreaScan() does.)
+            ScanBeamSlice slice;
+            begin_slice(slice);
+            for (size_t i = 0; i < n; i++) {
+                append_return(slice, i);
+            }
+            leafAreaAccumulateSlice(scanID, slice, false);
+            return;
         }
 
-        // LAD inversion with equal weighting P
-        if (printmessages) {
-            std::cout << "Inverting to find LAD..." << std::flush;
+        // The scan's virtualized misses fired up to this chunk's latest pulse join it, so that every beam holds the same
+        // returns and misses it would if the whole scan were grouped at once. Where a great many fall in the chunk's
+        // span, the span is cut at one of their times and walked in parts, each bounded in size.
+        std::vector<uint> time_order; // the chunk's returns by timestamp, built only if the span is cut
+        size_t next_return = 0;
+        while (true) {
+            ScanBeamSlice virtual_part;
+            const bool more = leafAreaTakeVirtualMisses(virtual_part, time_max, leafarea_slice_limit);
+            ScanBeamSlice slice;
+            begin_slice(slice);
+            if (!more) {
+                if (time_order.empty()) {
+                    for (size_t i = 0; i < n; i++) {
+                        append_return(slice, i);
+                    }
+                } else {
+                    for (; next_return < n; next_return++) {
+                        append_return(slice, time_order[next_return]);
+                    }
+                }
+                append_virtual(slice, virtual_part);
+                leafAreaAccumulateSlice(scanID, slice, false);
+                break;
+            }
+            if (time_order.empty()) {
+                time_order.resize(n);
+                for (size_t i = 0; i < n; i++) {
+                    time_order[i] = uint(i);
+                }
+                std::stable_sort(time_order.begin(), time_order.end(), [&](uint a, uint b) { return value(a, slot_timestamp) < value(b, slot_timestamp); });
+            }
+            const double cut_time = virtual_part.timestamp.back();
+            for (; next_return < n && value(time_order[next_return], slot_timestamp) <= cut_time; next_return++) {
+                append_return(slice, time_order[next_return]);
+            }
+            append_virtual(slice, virtual_part);
+            leafAreaAccumulateSlice(scanID, slice, false);
+        }
+    } catch (...) {
+        cancelLeafArea();
+        throw;
+    }
+}
+
+void LiDARcloud::endLeafAreaScan(uint scanID) {
+
+    try {
+        requireLeafAreaSession("endLeafAreaScan", scanID);
+        LeafAreaSession &session = leafarea_session;
+        LeafAreaScanState &scan = session.scan;
+        if (session.scan_open && scan.scanID != scanID) {
+            helios_runtime_error("ERROR (LiDARcloud::endLeafAreaScan): scan " + std::to_string(scan.scanID) + " is the scan being received, not scan " + std::to_string(scanID) + ". Close scan " + std::to_string(scan.scanID) + " first.");
+        }
+        if (!session.scan_open) {
+            if (session.scan_status[scanID] == 2) {
+                helios_runtime_error("ERROR (LiDARcloud::endLeafAreaScan): scan " + std::to_string(scanID) + " was already closed in this inversion.");
+            }
+            // A scan with no returns: only its virtualized misses, if it has any, are traced.
+            leafAreaOpenScan(scanID, {}, true);
         }
 
-        helios::WarningAggregator invertLAD_warnings;
-        invertLAD_warnings.setEnabled(printmessages);
-
-        // Only the cells being inverted are written; a block call leaves every other cell's results as they were.
-        for (uint act = 0; act < Nactive; act++) {
-            const uint v = active_cells[act];
-            // Calculate P using equal weighting formula
-            float P = 0.0f;
-            float P_num_sum = 0.0f, P_denom_sum = 0.0f, P_sumsq_sum = 0.0f;
-            for (uint s = 0; s < P_equal_numerator_array[act].size(); s++) {
-                P_num_sum += P_equal_numerator_array[act][s];
-                P_denom_sum += P_equal_denominator_array[act][s];
-                P_sumsq_sum += P_equal_sumsq_array[act][s];
-            }
-            if (P_denom_sum > 0) {
-                P = P_num_sum / P_denom_sum;
-            }
-
-            // Aggregate dr across all scans
-            // dr_array holds one positive path length per beam that entered this voxel (accumulateBeamCell
-            // adds a sample only for beams with a return inside or beyond the voxel and dr_count > 0), so its
-            // total is the beam count N of the transmission-probability population and this is a straight
-            // merge rather than a filtered copy.
-            mergePathLengths(dr_agg[act], dr_array[act], cell_max_path[act]);
-
-            // Apply min_voxel_hits filtering
-            if (dr_agg[act].total < size_t(min_voxel_hits)) {
-                setCellLeafArea(0, v);
-                setCellGtheta(Gtheta[v], v);
-                grid_cells.at(v).beam_count = (int) dr_agg[act].total;
-                grid_cells.at(v).LAD_variance = -1.f;
-                grid_cells.at(v).ci_valid = false;
-                continue;
-            }
-
-            // Invert for leaf area AND its sampling variance. The point estimate is unchanged from
-            // the shared invertLAD(); the additional output quantifies statistical sampling
-            // uncertainty (Pimont et al. 2018), which is stored on the grid cell.
-            helios::vec3 gridsize = getCellSize(v);
-            LADInversionResult inv = invertLADWithVariance(v, P, Gtheta[v], dr_agg[act], P_sumsq_sum, element_width, min_voxel_hits, gridsize, invertLAD_warnings);
-
-            setCellLeafArea(inv.leaf_area, v);
-            setCellGtheta(Gtheta[v], v);
-
-            GridCell &cell = grid_cells.at(v);
-            cell.beam_count = inv.beam_count;
-            cell.I_rdi = inv.I_rdi;
-            cell.zbar_e = inv.zbar_e;
-            cell.var_path = inv.var_path;
-            cell.L1_element = inv.L1_element;
-            cell.LAD_variance = inv.LAD_variance;
-
-            // Pre-evaluate CI validity at the 95% level for export / quick filtering. Per-query
-            // accessors re-check validity at the requested confidence level. L = lambda*delta is the
-            // voxel optical depth: lambda = a*Gtheta and a = leaf_area/volume, so L = a*Gtheta*zbar_e.
-            const float volume = gridsize.x * gridsize.y * gridsize.z;
-            const float a = (volume > 0.f) ? inv.leaf_area / volume : 0.f;
-            const float L = a * Gtheta[v] * inv.zbar_e;
-            cell.ci_valid = (inv.LAD_variance >= 0.f) && ciValidPimont(L, inv.L1_element, inv.beam_count, 0.95f);
-        }
-
-        invertLAD_warnings.report(std::cerr);
-
-        if (printmessages) {
-            std::cout << "done." << std::endl;
-            if (cropped_return_stats.beams_with_hidden_returns > 0) {
-                std::cout << "Recovered removed returns from target_count for " << cropped_return_stats.beams_with_hidden_returns << " pulses: " << cropped_return_stats.hidden_after << " beyond the grid (counted as transmitted), "
-                          << cropped_return_stats.hidden_before << " before it, " << cropped_return_stats.hidden_ambiguous << " of unknown position (not counted)." << std::endl;
+        // The virtualized misses no chunk reached (those fired after the scan's last return, or all of them for a scan
+        // whose returns are not grouped by timestamp), in bounded batches.
+        const VirtualMissSet *vm = (scanID < virtual_misses.size() && virtual_misses[scanID].active && virtual_misses[scanID].count() > 0) ? &virtual_misses[scanID] : nullptr;
+        if (vm != nullptr) {
+            const double absent = std::numeric_limits<double>::quiet_NaN();
+            bool more = true;
+            while (more) {
+                ScanBeamSlice slice;
+                slice.scan_origin = getScanOrigin(scanID);
+                slice.virtual_origin = vm->origin;
+                more = leafAreaTakeVirtualMisses(slice, std::numeric_limits<double>::infinity(), leafarea_slice_limit);
+                if (!vm->moving) {
+                    slice.origin.clear(); // every miss shares the captured origin
+                }
+                if (scan.has_target_index) {
+                    slice.target_index.assign(slice.size(), absent);
+                }
+                if (scan.has_target_count) {
+                    slice.target_count.assign(slice.size(), absent);
+                }
+                leafAreaAccumulateSlice(scanID, slice, false);
             }
         }
+
+        // The scan is complete: without a return numbered 0 its target_index counts from 1, and what its beams showed
+        // about its timestamps and return numbering can now be judged.
+        if (scan.index_base < 0) {
+            leafAreaResolveIndexBase(1);
+        }
+        raiseBeamValidationErrors(scanID, scan.tally, session.saw_target_index);
+
+        session.scan_open = false;
+        session.scan_status[scanID] = 2;
+        scan = LeafAreaScanState();
+    } catch (...) {
+        cancelLeafArea();
+        throw;
+    }
+}
+
+void LiDARcloud::finishLeafArea() {
+
+    try {
+        const LeafAreaSession &session = leafarea_session;
+        if (!session.active || !session.chunked) {
+            helios_runtime_error("ERROR (LiDARcloud::finishLeafArea): no chunked leaf-area inversion is in progress. Call beginLeafArea() first.");
+        }
+        if (virtual_miss_generation != session.virtual_generation) {
+            helios_runtime_error("ERROR (LiDARcloud::finishLeafArea): the point cloud's gap-filled misses changed after beginLeafArea() was called. Adding, deleting or transforming hit points turns them into stored points, which the "
+                                 "chunked inversion does not read, and gap-filling a scan replaces them, so the inversion would trace the wrong beams. Do these before beginLeafArea().");
+        }
+        if (getGridCellCount() != session.grid_cell_count) {
+            helios_runtime_error("ERROR (LiDARcloud::finishLeafArea): the voxel grid changed after beginLeafArea() was called (" + std::to_string(session.grid_cell_count) + " cells then, " + std::to_string(getGridCellCount()) +
+                                 " now). The inversion's sums belong to the grid it began with.");
+        }
+        if (session.scan_open) {
+            helios_runtime_error("ERROR (LiDARcloud::finishLeafArea): scan " + std::to_string(session.scan.scanID) + " is still being received. Call endLeafAreaScan(" + std::to_string(session.scan.scanID) + ") before finishing the inversion.");
+        }
+        for (size_t s = 0; s < session.scan_status.size(); s++) {
+            if (session.scan_status[s] != 2 && s < virtual_misses.size() && virtual_misses[s].active && virtual_misses[s].count() > 0) {
+                helios_runtime_error("ERROR (LiDARcloud::finishLeafArea): scan " + std::to_string(s) + " holds " + std::to_string(virtual_misses[s].count()) +
+                                     " gap-filled misses that were not traced, because the scan was never closed with endLeafAreaScan(). Its misses are transmitted beams the inversion needs; supply the scan's returns and close it "
+                                     "(or close it alone if it has no returns).");
+            }
+        }
+        if (!session.saw_miss) {
+            helios_runtime_error(
+                    "ERROR (LiDARcloud::finishLeafArea): No miss points were supplied. Leaf area inversion requires fired pulses that returned nothing (misses) in order to count transmitted beams. Supply the scans' recorded misses with their "
+                    "returns (flagged is_miss), or gap-fill each scan (see gapfillMissesStreamed() and setVirtualMisses()) before the inversion.");
+        }
+        leafarea_max_scan_scratch = session.max_slice;
+        leafAreaFinish();
+    } catch (...) {
+        cancelLeafArea();
+        throw;
     }
 }
 
@@ -8670,36 +10706,24 @@ bool LiDARcloud::isGPUAccelerationEnabled() const {
     return collision_detection != nullptr ? collision_detection->isGPUAccelerationEnabled() : CollisionDetection::isGPUAvailable();
 }
 
-void LiDARcloud::calculateHitGridCell() {
+LiDARcloud::GridCellLocator LiDARcloud::buildGridCellLocator() const {
 
-    if (printmessages) {
-        std::cout << "Grouping hit points by grid cell (CPU)..." << std::flush;
-    }
-
-    // Only stored hits need binning. A virtualized gap-filled miss sits at LIDAR_MISS_DISTANCE, outside
-    // every voxel, so its grid cell is definitionally -1 and getHitGridCell() reports that without any
-    // storage. Iterating them here would also force materialization (setHitGridCell writes a stored
-    // HitPoint), which would defeat the whole point of virtualizing them.
-    //
-    // The loop below writes hits[r].gridcell directly rather than through setHitGridCell(): that setter
-    // carries the materialization barrier every index-space write needs, and calling it from inside the
-    // parallel region would let several threads race to materialize at once. Here r is always a stored
-    // index and each iteration owns a distinct element, so the direct write is both safe and correct.
-    const size_t total_hits = hits.size();
+    GridCellLocator locator;
     const uint Ncells = getGridCellCount();
-
-    if (total_hits == 0) {
-        std::cout << "WARNING (calculateHitGridCellCD): There are no hits currently in the point cloud. Skipping grid cell binning calculation." << std::endl;
-        return;
-    }
+    std::vector<helios::vec3> &cell_min = locator.cell_min, &cell_max = locator.cell_max, &cell_anchor = locator.cell_anchor;
+    std::vector<float> &cell_rotation = locator.cell_rotation;
+    std::vector<bool> &cell_rotated = locator.cell_rotated;
+    helios::vec3 &grid_lo = locator.grid_lo, &grid_hi = locator.grid_hi;
 
     // Hoist the (constant) voxel geometry out of the per-hit loop into flat arrays. The inner loop
     // below runs up to total_hits * Ncells times (billions for a dense scan), so re-fetching each
     // cell's center/anchor/size/rotation through the bounds-checked getters every iteration dominates
     // the cost. Caching them once in contiguous vectors keeps the hot loop reading from cache instead.
-    std::vector<helios::vec3> cell_min(Ncells), cell_max(Ncells), cell_anchor(Ncells);
-    std::vector<float> cell_rotation(Ncells);
-    std::vector<bool> cell_rotated(Ncells);
+    cell_min.resize(Ncells);
+    cell_max.resize(Ncells);
+    cell_anchor.resize(Ncells);
+    cell_rotation.resize(Ncells);
+    cell_rotated.resize(Ncells);
     for (uint c = 0; c < Ncells; c++) {
         helios::vec3 center = getCellCenterUnrotated(c);
         helios::vec3 size = getCellSize(c);
@@ -8718,8 +10742,8 @@ void LiDARcloud::calculateHitGridCell() {
     // no purpose. The bound is conservative -- a rotated cell's axis-aligned extent can exceed its
     // unrotated one, so each rotated cell contributes its anchor-to-farthest-corner radius -- which
     // keeps the reject exactly equivalent to the scan it replaces rather than merely close to it.
-    helios::vec3 grid_lo = helios::make_vec3(1e30f, 1e30f, 1e30f);
-    helios::vec3 grid_hi = helios::make_vec3(-1e30f, -1e30f, -1e30f);
+    grid_lo = helios::make_vec3(1e30f, 1e30f, 1e30f);
+    grid_hi = helios::make_vec3(-1e30f, -1e30f, -1e30f);
     for (uint c = 0; c < Ncells; c++) {
         helios::vec3 lo = cell_min[c];
         helios::vec3 hi = cell_max[c];
@@ -8755,96 +10779,117 @@ void LiDARcloud::calculateHitGridCell() {
     // starting point: the assignment itself is decided by the SAME containment test against the same
     // stored cell bounds as the brute-force loop, over the candidate and its neighbours in cell-index
     // order, so a hit on a shared face lands in the same cell it always did.
-    const VoxelLattice lattice = detectVoxelLattice();
+    locator.lattice = detectVoxelLattice();
+    locator.lattice_rotated = fabs(locator.lattice.rotation) > 1e-6f;
+    return locator;
+}
+
+int LiDARcloud::GridCellLocator::locate(const helios::vec3 &hit_xyz) const {
+
+    // Written so that a position that is not a number is rejected here too, rather than reaching the arithmetic below.
+    if (!(hit_xyz.x >= grid_lo.x && hit_xyz.x <= grid_hi.x && hit_xyz.y >= grid_lo.y && hit_xyz.y <= grid_hi.y && hit_xyz.z >= grid_lo.z && hit_xyz.z <= grid_hi.z)) {
+        return -1; // outside every voxel
+    }
+
     if (lattice.valid) {
-        const bool rotated = fabs(lattice.rotation) > 1e-6f;
         const int count_arr[3] = {lattice.count.x, lattice.count.y, lattice.count.z};
-#pragma omp parallel for schedule(static)
-        for (int r = 0; r < static_cast<int>(total_hits); r++) {
-            const helios::vec3 hit_xyz = hits[r].position;
-            if (hit_xyz.x < grid_lo.x || hit_xyz.x > grid_hi.x || hit_xyz.y < grid_lo.y || hit_xyz.y > grid_hi.y || hit_xyz.z < grid_lo.z || hit_xyz.z > grid_hi.z) {
-                hits[r].gridcell = -1;
-                continue;
-            }
-            helios::vec3 p = hit_xyz;
-            if (rotated) {
-                p = rotatePointAboutLine(hit_xyz - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
-            }
-            const float p_arr[3] = {p.x, p.y, p.z};
-            const float o_arr[3] = {lattice.origin.x, lattice.origin.y, lattice.origin.z};
-            const float e_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
-            int lo_ijk[3], hi_ijk[3];
-            for (int ax = 0; ax < 3; ax++) {
-                const int idx = (int) std::floor((p_arr[ax] - o_arr[ax]) / e_arr[ax]);
-                lo_ijk[ax] = std::max(idx - 1, 0);
-                hi_ijk[ax] = std::min(idx + 1, count_arr[ax] - 1);
-            }
-            // Candidate cells in ascending cell-index order, so the first containing cell is the one the
-            // brute-force scan (which iterates cells in index order) would have picked.
-            int assigned_cell = -1;
-            for (int k = lo_ijk[2]; k <= hi_ijk[2]; k++) {
-                for (int j = lo_ijk[1]; j <= hi_ijk[1]; j++) {
-                    for (int i = lo_ijk[0]; i <= hi_ijk[0]; i++) {
-                        const size_t flat = ((size_t) k * count_arr[1] + j) * count_arr[0] + i;
-                        const int c = lattice.ijk_to_index[flat];
-                        if (c < 0) {
-                            continue;
-                        }
-                        const helios::vec3 &lo = cell_min[c];
-                        const helios::vec3 &hi = cell_max[c];
-                        if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
-                            if (assigned_cell < 0 || c < assigned_cell) {
-                                assigned_cell = c;
-                            }
+        helios::vec3 p = hit_xyz;
+        if (lattice_rotated) {
+            p = rotatePointAboutLine(hit_xyz - lattice.anchor, helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -lattice.rotation) + lattice.anchor;
+        }
+        const float p_arr[3] = {p.x, p.y, p.z};
+        const float o_arr[3] = {lattice.origin.x, lattice.origin.y, lattice.origin.z};
+        const float e_arr[3] = {lattice.cell_extent.x, lattice.cell_extent.y, lattice.cell_extent.z};
+        int lo_ijk[3], hi_ijk[3];
+        for (int ax = 0; ax < 3; ax++) {
+            const int idx = (int) std::floor((p_arr[ax] - o_arr[ax]) / e_arr[ax]);
+            lo_ijk[ax] = std::max(idx - 1, 0);
+            hi_ijk[ax] = std::min(idx + 1, count_arr[ax] - 1);
+        }
+        // Candidate cells in ascending cell-index order, so the first containing cell is the one the
+        // brute-force scan (which iterates cells in index order) would have picked.
+        int assigned_cell = -1;
+        for (int k = lo_ijk[2]; k <= hi_ijk[2]; k++) {
+            for (int j = lo_ijk[1]; j <= hi_ijk[1]; j++) {
+                for (int i = lo_ijk[0]; i <= hi_ijk[0]; i++) {
+                    const size_t flat = ((size_t) k * count_arr[1] + j) * count_arr[0] + i;
+                    const int c = lattice.ijk_to_index[flat];
+                    if (c < 0) {
+                        continue;
+                    }
+                    const helios::vec3 &lo = cell_min[c];
+                    const helios::vec3 &hi = cell_max[c];
+                    if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
+                        if (assigned_cell < 0 || c < assigned_cell) {
+                            assigned_cell = c;
                         }
                     }
                 }
             }
-            hits[r].gridcell = assigned_cell;
+        }
+        return assigned_cell;
+    }
+
+    // Test against each voxel. The original ray-from-origin slab test reduces exactly to a
+    // point-in-AABB containment test: the ray is cast from the origin through the hit point P,
+    // so it passes through P at parameter T = |P|, and "T lies within the box's [t0,t1] entry/exit
+    // interval" is true iff P lies within the box bounds. (The old t1 > 1e-6 guard only excluded a
+    // box containing the origin, which cannot happen for a hit point away from the origin.)
+    const uint Ncells = uint(cell_min.size());
+    for (uint c = 0; c < Ncells; c++) {
+
+        // Inverse rotate hit point into the voxel's local axis-aligned frame if the voxel is rotated.
+        helios::vec3 p = hit_xyz;
+        if (cell_rotated[c]) {
+            p = rotatePointAboutLine(hit_xyz - cell_anchor[c], helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -cell_rotation[c]) + cell_anchor[c];
         }
 
-        if (printmessages) {
-            std::cout << "done." << std::endl;
+        const helios::vec3 &lo = cell_min[c];
+        const helios::vec3 &hi = cell_max[c];
+        if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
+            return int(c); // Found the cell, stop searching
         }
-        hitgridcellcomputed = true;
+    }
+    return -1;
+}
+
+void LiDARcloud::calculateHitGridCell() {
+
+    if (printmessages) {
+        std::cout << "Grouping hit points by grid cell (CPU)..." << std::flush;
+    }
+
+    // Only stored hits need binning. A virtualized gap-filled miss sits at LIDAR_MISS_DISTANCE, outside
+    // every voxel, so its grid cell is definitionally -1 and getHitGridCell() reports that without any
+    // storage. Iterating them here would also force materialization (setHitGridCell writes a stored
+    // HitPoint), which would defeat the whole point of virtualizing them.
+    //
+    // The loop below writes hits[r].gridcell directly rather than through setHitGridCell(): that setter
+    // carries the materialization barrier every index-space write needs, and calling it from inside the
+    // parallel region would let several threads race to materialize at once. Here r is always a stored
+    // index and each iteration owns a distinct element, so the direct write is both safe and correct.
+    const size_t total_hits = hits.size();
+
+    if (total_hits == 0) {
+        std::cout << "WARNING (calculateHitGridCellCD): There are no hits currently in the point cloud. Skipping grid cell binning calculation." << std::endl;
         return;
     }
 
-// Process each hit point (parallelized with OpenMP)
+    // The voxel geometry is gathered once into flat arrays, and the containing cell of each hit is found by
+    // GridCellLocator::locate(): arithmetically on a regular lattice, otherwise by testing the cells in index order.
+    const GridCellLocator locator = buildGridCellLocator();
+
+    if (locator.lattice.valid) {
+#pragma omp parallel for schedule(static)
+        for (int r = 0; r < static_cast<int>(total_hits); r++) {
+            hits[r].gridcell = locator.locate(hits[r].position);
+        }
+    } else {
+        // Process each hit point (parallelized with OpenMP); thread-safe due to unique index per thread
 #pragma omp parallel for schedule(dynamic, 1000)
-    for (int r = 0; r < static_cast<int>(total_hits); r++) {
-
-        helios::vec3 hit_xyz = getHitXYZ(r);
-        int assigned_cell = -1; // Default: not in any cell
-
-        if (hit_xyz.x < grid_lo.x || hit_xyz.x > grid_hi.x || hit_xyz.y < grid_lo.y || hit_xyz.y > grid_hi.y || hit_xyz.z < grid_lo.z || hit_xyz.z > grid_hi.z) {
-            hits[r].gridcell = -1; // outside every voxel; skip the per-cell scan
-            continue;
+        for (int r = 0; r < static_cast<int>(total_hits); r++) {
+            hits[r].gridcell = locator.locate(hits[r].position);
         }
-
-        // Test against each voxel. The original ray-from-origin slab test reduces exactly to a
-        // point-in-AABB containment test: the ray is cast from the origin through the hit point P,
-        // so it passes through P at parameter T = |P|, and "T lies within the box's [t0,t1] entry/exit
-        // interval" is true iff P lies within the box bounds. (The old t1 > 1e-6 guard only excluded a
-        // box containing the origin, which cannot happen for a hit point away from the origin.)
-        for (uint c = 0; c < Ncells; c++) {
-
-            // Inverse rotate hit point into the voxel's local axis-aligned frame if the voxel is rotated.
-            helios::vec3 p = hit_xyz;
-            if (cell_rotated[c]) {
-                p = rotatePointAboutLine(hit_xyz - cell_anchor[c], helios::make_vec3(0, 0, 0), helios::make_vec3(0, 0, 1), -cell_rotation[c]) + cell_anchor[c];
-            }
-
-            const helios::vec3 &lo = cell_min[c];
-            const helios::vec3 &hi = cell_max[c];
-            if (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z) {
-                assigned_cell = c;
-                break; // Found the cell, stop searching
-            }
-        }
-
-        // Store result (thread-safe due to unique index per thread)
-        hits[r].gridcell = assigned_cell;
     }
 
     if (printmessages) {
@@ -8926,33 +10971,134 @@ bool LiDARcloud::hasMisses() const {
     return false;
 }
 
+LiDARcloud::ScanBeamSlice LiDARcloud::scanBeamSliceFromCloud(uint scanID) const {
+
+    ScanBeamSlice slice;
+    const size_t Nhits = getScanHitCount(scanID);
+    slice.Nreal = scanRealHitCount(scanID);
+    if (Nhits == 0) {
+        return slice;
+    }
+    const size_t Nreal = slice.Nreal;
+
+    getScanHitXYZColumn(scanID, slice.xyz);
+
+    // Timestamps for the whole scan in one pass through the per-scan column reader (a virtualized miss reports its
+    // reconstructed timestamp when the gap-filler emitted one). NaN marks a hit without one.
+    const double absent = std::numeric_limits<double>::quiet_NaN();
+    getScanHitDataColumn(scanID, "timestamp", slice.timestamp, absent);
+
+    // The per-pulse columns, left empty when no hit in the cloud carries them. A virtualized gap-filled miss carries
+    // neither.
+    if (getHitDataColumnIndex("target_index") >= 0) {
+        getScanHitDataColumn(scanID, "target_index", slice.target_index, absent);
+    }
+    if (getHitDataColumnIndex("target_count") >= 0) {
+        getScanHitDataColumn(scanID, "target_count", slice.target_count, absent);
+    }
+
+    // Which returns are misses: a virtualized gap-filled miss by construction, a stored return by its flag, and legacy
+    // data without the flag by isHitMiss()'s distance rule.
+    std::vector<double> miss_flag;
+    getScanHitDataColumn(scanID, "is_miss", miss_flag, absent);
+    slice.is_miss.resize(Nhits);
+    for (size_t local = 0; local < Nhits; local++) {
+        if (local >= Nreal) {
+            slice.is_miss[local] = 1;
+        } else if (!std::isnan(miss_flag[local])) {
+            slice.is_miss[local] = (miss_flag[local] != 0.0) ? 1 : 0;
+        } else {
+            slice.is_miss[local] = isHitMiss(scanRealHitIndex(scanID, local)) ? 1 : 0;
+        }
+    }
+
+    // Per-hit beam emission origin. For a moving-platform scan each pulse was fired from a different position,
+    // so the beam geometry (direction and voxel entry/exit) must be measured from that pulse's own origin,
+    // recorded on the hit as origin_x/y/z. A static scan shares one origin (a virtualized miss keeps the
+    // origin captured at gap-fill time, as getHitOrigin() reports), so no per-hit array is built for it.
+    slice.scan_origin = getScanOrigin(scanID);
+    const VirtualMissSet *scan_virtual = (scanID < virtual_misses.size() && virtual_misses[scanID].active) ? &virtual_misses[scanID] : nullptr;
+    slice.virtual_origin = (scan_virtual != nullptr) ? scan_virtual->origin : slice.scan_origin;
+    if (getHitDataColumnIndex("origin_x") < 0 && scan_virtual != nullptr && scan_virtual->moving) {
+        // No stored hit carries an origin, but a moving scan's virtualized misses were each fired from the platform
+        // pose at their pulse's time -- the origin getHitOrigin() reports for them -- so they are walked in index
+        // order (the vacancy bitset, row-major) and given it.
+        slice.origin.assign(Nhits, slice.scan_origin);
+        const VirtualMissSet &vm = *scan_virtual;
+        size_t w = Nreal;
+        for (int row = 0; row < vm.Ntheta; row++) {
+            for (int col = 0; col < vm.Nphi; col++) {
+                const size_t bit = (size_t) row * (size_t) vm.Nphi + (size_t) col;
+                if (((vm.vacant[bit >> 6] >> (bit & 63)) & 1ull) != 0) {
+                    slice.origin[w++] = virtualMissOrigin(vm, scanID, row, col);
+                }
+            }
+        }
+    } else if (getHitDataColumnIndex("origin_x") >= 0 && getHitDataColumnIndex("origin_y") >= 0 && getHitDataColumnIndex("origin_z") >= 0) {
+        const float no_origin = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> ox, oy, oz;
+        getScanHitDataColumn(scanID, "origin_x", ox, no_origin);
+        getScanHitDataColumn(scanID, "origin_y", oy, no_origin);
+        getScanHitDataColumn(scanID, "origin_z", oz, no_origin);
+        slice.origin.resize(Nhits);
+        for (size_t i = 0; i < Nhits; i++) {
+            if (std::isfinite(ox[i]) && std::isfinite(oy[i]) && std::isfinite(oz[i])) {
+                slice.origin[i] = helios::make_vec3(ox[i], oy[i], oz[i]);
+            } else {
+                slice.origin[i] = (i < Nreal) ? slice.scan_origin : slice.virtual_origin;
+            }
+        }
+    }
+    // The leaf-area channel subset, per return (see enableLeafAreaChannels()). A stored return without the label is an
+    // error rather than "not in the subset", which would drop its pulse without notice; virtualized misses carry no data
+    // and are left at 0 here, for checkChannelSubset() to refuse.
+    if (leafarea_session.active && leafarea_session.channels) {
+        slice.subset.assign(Nhits, 0);
+        if (!leafarea_session.channel_label.empty()) {
+            const std::string &label = leafarea_session.channel_label;
+            std::vector<double> flag;
+            getScanHitDataColumn(scanID, label.c_str(), flag, absent);
+            for (size_t local = 0; local < Nreal; local++) {
+                if (std::isnan(flag[local])) {
+                    helios_runtime_error("ERROR (LiDARcloud::calculateLeafArea): hit point " + std::to_string(scanRealHitIndex(scanID, local)) + " of scan " + std::to_string(scanID) + " carries no '" + label +
+                                         "' value. With the leaf-area channels enabled every stored return must carry the subset label (nonzero = in the subset).");
+                }
+                slice.subset[local] = flag[local] != 0.0 ? 1 : 0;
+            }
+        }
+    }
+    return slice;
+}
+
 LiDARcloud::BeamGrouping LiDARcloud::groupHitsByTimestamp(uint scanID) const {
+    // The grouping the leaf-area inversion applies to a scan held whole in the cloud.
+    const ScanBeamSlice slice = scanBeamSliceFromCloud(scanID);
+    bool grouped = slice.size() > 0;
+    for (size_t i = 0; i < slice.size() && grouped; i++) {
+        grouped = !std::isnan(slice.timestamp[i]);
+    }
+    BeamValidationTally tally;
+    BeamGrouping beams = groupSliceIntoBeams(scanID, slice, grouped, tally);
+    raiseBeamValidationErrors(scanID, tally, getHitDataColumnIndex("target_index") >= 0);
+    return beams;
+}
+
+LiDARcloud::BeamGrouping LiDARcloud::groupSliceIntoBeams(uint scanID, const ScanBeamSlice &slice, bool grouped, BeamValidationTally &tally) const {
 
     BeamGrouping result;
 
-    const size_t N = getScanHitCount(scanID);
+    const size_t N = slice.size();
     if (N == 0) {
         result.Nbeams = 0;
         return result;
     }
 
-    // Timestamps for the whole scan in one pass through the per-scan column reader (a virtualized miss
-    // reports its reconstructed timestamp when the gap-filler emitted one). NaN marks a hit without one.
-    const double no_timestamp = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> timestamps;
-    getScanHitDataColumn(scanID, "timestamp", timestamps, no_timestamp);
+    const std::vector<double> &timestamps = slice.timestamp;
 
     // Timestamp groups multiple returns of one pulse into a single beam. When the
     // data has no timestamp (e.g. single-return data where each pulse yields at most
     // one return), there is nothing to group: each hit is its own one-return beam.
-    bool has_timestamp = true;
-    for (size_t i = 0; i < N; i++) {
-        if (std::isnan(timestamps[i])) {
-            has_timestamp = false;
-            break;
-        }
-    }
-    if (!has_timestamp) {
+    if (!grouped) {
         // Each hit is its own beam. CSR layout: members are the local positions in order, offsets are 0,1,2,...,N.
         result.Nbeams = (uint) N;
         result.beam_members.resize(N);
@@ -8965,10 +11111,10 @@ LiDARcloud::BeamGrouping LiDARcloud::groupHitsByTimestamp(uint scanID) const {
         return result;
     }
 
-    // A scan whose returns are already in acquisition order needs no sort: returns of one pulse are
+    // Returns already in acquisition order need no sort: returns of one pulse are
     // already contiguous, so grouping is a run-length pass. This is the shape a scanner emits and a
     // LAS/LAZ file records (every return of a pulse carries that pulse's GPS time), and it is the shape
-    // a streaming source would deliver. Detecting it costs one linear comparison against an
+    // a streaming source delivers. Detecting it costs one linear comparison against an
     // O(N log N) sort that also materializes a permutation of every index.
     //
     // A gap-filled cloud is NOT in this shape: gapfillMisses_timestamp emits synthesized misses grouped
@@ -9028,139 +11174,151 @@ LiDARcloud::BeamGrouping LiDARcloud::groupHitsByTimestamp(uint scanID) const {
     // records a pulse's miss alongside its returns and counts it in target_count), and a gap-filled miss carries a
     // reconstructed time but no per-pulse columns, so misses neither count toward the group nor supply its declared
     // count. Which member of a beam happens to sort first says nothing about the others.
-    const bool has_target_count = getHitDataColumnIndex("target_count") >= 0;
-    const bool has_target_index = getHitDataColumnIndex("target_index") >= 0;
-    std::vector<int32_t> target_count, target_index;
-    if (has_target_count) {
-        getScanHitDataColumn(scanID, "target_count", target_count, int32_t(-1)); // -1: this return declares no count
-    }
-    if (has_target_index) {
-        getScanHitDataColumn(scanID, "target_index", target_index, int32_t(-1)); // -1: this return carries no index
-    }
-    const double absent = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> is_miss;
-    getScanHitDataColumn(scanID, "is_miss", is_miss, absent);
-    const size_t Nreal = scanRealHitCount(scanID);
-    auto is_miss_local = [&](uint local) -> bool {
-        if (local >= Nreal) {
-            return true; // a virtualized gap-filled miss
-        }
-        if (!std::isnan(is_miss[local])) {
-            return is_miss[local] != 0.0;
-        }
-        return isHitMiss(scanRealHitIndex(scanID, local)); // legacy data without the flag
-    };
+    //
+    // What is found is added to the tally rather than raised here: the verdict on a scan's timestamps is a ratio over
+    // all of its beams, and a scan may arrive in several slices. See raiseBeamValidationErrors().
+    const bool has_target_count = !slice.target_count.empty();
+    const bool has_target_index = !slice.target_index.empty();
+    // -1: this return declares no count / carries no index
+    auto count_of = [&](uint local) -> int32_t { return std::isnan(slice.target_count[local]) ? int32_t(-1) : hitDataValueAs<int32_t>(slice.target_count[local], "target_count"); };
+    auto index_of = [&](uint local) -> int32_t { return std::isnan(slice.target_index[local]) ? int32_t(-1) : hitDataValueAs<int32_t>(slice.target_index[local], "target_index"); };
 
-    const double tolerance = pulseCollinearityTolerance(scanID);
-    std::vector<helios::vec3> scan_xyz; // read only if some beam has several real returns
-    size_t shared_beams = 0, mixed_beams = 0, count_beams = 0, index_beams = 0, numbering_beams = 0;
-    double largest_angle = 0.0;
-    double resolution = std::numeric_limits<double>::infinity();
-    std::string first_count_offense, first_index_offense;
+    if (tally.has_last_time) {
+        // The gap between this slice's first beam and the last beam of the scan's previous slice.
+        tally.resolution = std::min(tally.resolution, timestamps[result.beam_members[0]] - tally.last_time);
+    }
     std::vector<uint> real_members;
     std::vector<int32_t> beam_indices;
     for (uint k = 0; k < result.Nbeams; k++) {
         if (k + 1 < result.Nbeams) {
-            resolution = std::min(resolution, timestamps[result.beam_members[result.beam_offsets[k + 1]]] - timestamps[result.beam_members[result.beam_offsets[k]]]);
+            tally.resolution = std::min(tally.resolution, timestamps[result.beam_members[result.beam_offsets[k + 1]]] - timestamps[result.beam_members[result.beam_offsets[k]]]);
         }
         int32_t declared = -1;
         real_members.clear();
         beam_indices.clear();
+        size_t virtual_misses_in_beam = 0;
         for (uint m = result.beam_offsets[k]; m < result.beam_offsets[k + 1]; m++) {
             const uint local = result.beam_members[m];
-            if (is_miss_local(local)) {
+            if (slice.is_miss[local] != 0) {
+                virtual_misses_in_beam += (local >= slice.Nreal) ? 1 : 0;
                 continue;
             }
             real_members.push_back(local);
             if (has_target_count) {
-                declared = std::max(declared, target_count[local]);
+                declared = std::max(declared, count_of(local));
             }
-            if (has_target_index && target_index[local] >= 0) {
-                beam_indices.push_back(target_index[local]);
+            if (has_target_index) {
+                const int32_t index = index_of(local);
+                if (index >= 0) {
+                    beam_indices.push_back(index);
+                }
             }
+        }
+        // Every virtualized miss is a pulse of its own (one empty cell of the raster), so two of them in one beam means
+        // the clock their times were reconstructed on gave two cells the same time.
+        if (virtual_misses_in_beam >= 2) {
+            if (tally.shared_miss_beams == 0) {
+                tally.first_shared_miss = std::to_string(virtual_misses_in_beam) + " of them share timestamp " + std::to_string(timestamps[result.beam_members[result.beam_offsets[k]]]);
+            }
+            tally.shared_miss_beams++;
         }
         if (real_members.size() < 2) {
             continue; // a lone return (or a beam of misses) cannot contradict itself
         }
-        shared_beams++;
+        tally.shared_beams++;
         const double t = timestamps[real_members[0]];
 
-        if (scan_xyz.empty()) {
-            getScanHitXYZColumn(scanID, scan_xyz);
-        }
-        const double spread = sharedTimestampSpread(scanID, t, scan_xyz, real_members.data(), real_members.size());
-        if (spread > tolerance) {
-            mixed_beams++;
-            largest_angle = std::max(largest_angle, spread);
+        double nearest_range = 0.0;
+        const double spread = sharedTimestampSpread(scanID, t, slice.xyz, real_members.data(), real_members.size(), nearest_range);
+        if (spread > pulseCollinearityTolerance(scanID, nearest_range)) {
+            tally.mixed_beams++;
+            tally.largest_angle = std::max(tally.largest_angle, spread);
         }
 
-        const size_t numbering_offenses_before = count_beams + index_beams;
+        const size_t numbering_offenses_before = tally.count_beams + tally.index_beams;
         if (declared > 0 && real_members.size() > size_t(declared)) {
-            if (count_beams == 0) {
-                first_count_offense = std::to_string(real_members.size()) + " returns share timestamp " + std::to_string(t) + ", but the pulse declares target_count = " + std::to_string(declared);
+            if (tally.count_beams == 0) {
+                tally.first_count_offense = std::to_string(real_members.size()) + " returns share timestamp " + std::to_string(t) + ", but the pulse declares target_count = " + std::to_string(declared);
             }
-            count_beams++;
+            tally.count_beams++;
         }
         if (beam_indices.size() > 1) {
             std::sort(beam_indices.begin(), beam_indices.end());
             for (size_t i = 0; i + 1 < beam_indices.size(); i++) {
                 if (beam_indices[i] == beam_indices[i + 1]) {
-                    if (index_beams == 0) {
+                    if (tally.index_beams == 0) {
                         const size_t repeats = size_t(std::upper_bound(beam_indices.begin(), beam_indices.end(), beam_indices[i]) - std::lower_bound(beam_indices.begin(), beam_indices.end(), beam_indices[i]));
-                        first_index_offense = std::to_string(real_members.size()) + " returns share timestamp " + std::to_string(t) + ", and target_index " + std::to_string(beam_indices[i]) + " appears " + std::to_string(repeats) +
-                                              " times among them (one pulse has only one return of each index)";
+                        tally.first_index_offense = std::to_string(real_members.size()) + " returns share timestamp " + std::to_string(t) + ", and target_index " + std::to_string(beam_indices[i]) + " appears " + std::to_string(repeats) +
+                                                    " times among them (one pulse has only one return of each index)";
                     }
-                    index_beams++;
+                    tally.index_beams++;
                     break;
                 }
             }
         }
-        if (count_beams + index_beams > numbering_offenses_before) {
-            numbering_beams++;
+        if (tally.count_beams + tally.index_beams > numbering_offenses_before) {
+            tally.numbering_beams++;
         }
     }
+    tally.beams += result.Nbeams;
+    tally.has_last_time = true;
+    tally.last_time = timestamps[result.beam_members[result.beam_offsets[result.Nbeams - 1]]];
 
+    return result;
+}
+
+void LiDARcloud::raiseBeamValidationErrors(uint scanID, const BeamValidationTally &tally, bool any_target_index) const {
+
+    const double tolerance = pulseCollinearityTolerance(scanID);
     const std::string scan_label = "scan " + std::to_string(scanID);
     // The same 1% allowance as gapfillMisses, so that a few returns displaced by noise cannot condemn a scan's clock.
-    if (mixed_beams > 0 && double(mixed_beams) > 0.01 * double(shared_beams)) {
+    if (tally.mixed_beams > 0 && double(tally.mixed_beams) > 0.01 * double(tally.shared_beams)) {
         std::string corroboration;
-        if (count_beams > 0) {
-            corroboration += " " + std::to_string(count_beams) + " of these beams also hold more returns than their pulse's target_count (for example, " + first_count_offense + ").";
+        if (tally.count_beams > 0) {
+            corroboration += " " + std::to_string(tally.count_beams) + " of these beams also hold more returns than their pulse's target_count (for example, " + tally.first_count_offense + ").";
         }
-        if (index_beams > 0) {
-            corroboration += " " + std::to_string(index_beams) + " of these beams also repeat a target_index (for example, " + first_index_offense + ").";
+        if (tally.index_beams > 0) {
+            corroboration += " " + std::to_string(tally.index_beams) + " of these beams also repeat a target_index (for example, " + tally.first_index_offense + ").";
         }
-        helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): the timestamps of " + scan_label + " do not identify its pulses: in " + std::to_string(mixed_beams) + " of the " + std::to_string(shared_beams) +
-                             " beams in which several returns share a timestamp, those returns point in different directions (up to " + std::to_string(largest_angle * 180.0 / M_PI) + " degrees apart, against a raster step of " +
-                             std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees), which the returns of one pulse cannot do." + corroboration +
+        helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): the timestamps of " + scan_label + " do not identify its pulses: in " + std::to_string(tally.mixed_beams) + " of the " + std::to_string(tally.shared_beams) +
+                             " beams in which several returns share a timestamp, those returns point in different directions (up to " + std::to_string(tally.largest_angle * 180.0 / M_PI) +
+                             " degrees apart, more than a quarter of the raster step of " + std::to_string(4.0 * tolerance * 180.0 / M_PI) + " degrees and more than the angle " + std::to_string(std::lround(pulse_emission_offset_tolerance * 1000.0)) +
+                             " mm subtends at the beam's nearest return), which the returns of one pulse cannot do." + corroboration +
                              " Returns are grouped into beams by shared timestamp, so the leaf-area inversion would treat several pulses as one beam and report a meaningless transmittance for it. The timestamps appear to have been "
                              "rounded or truncated on export (e.g. stored as 32-bit floats), or synthesized per sweep rather than per pulse: their resolution is " +
-                             std::to_string(resolution) + " s (the smallest spacing between distinct timestamps)." + roundedTimestampRemedy(scanID));
+                             std::to_string(tally.resolution) + " s (the smallest spacing between distinct timestamps)." + roundedTimestampRemedy(scanID, any_target_index));
     }
-    if (count_beams > 0 || index_beams > 0) {
+    if (tally.count_beams > 0 || tally.index_beams > 0) {
         std::string detail;
-        if (count_beams > 0) {
-            detail += " In " + std::to_string(count_beams) + " of them more returns share a timestamp than their pulse's target_count declares (for example, " + first_count_offense + ").";
+        if (tally.count_beams > 0) {
+            detail += " In " + std::to_string(tally.count_beams) + " of them more returns share a timestamp than their pulse's target_count declares (for example, " + tally.first_count_offense + ").";
         }
-        if (index_beams > 0) {
-            detail += " In " + std::to_string(index_beams) + " of them a target_index repeats (for example, " + first_index_offense + ").";
+        if (tally.index_beams > 0) {
+            detail += " In " + std::to_string(tally.index_beams) + " of them a target_index repeats (for example, " + tally.first_index_offense + ").";
         }
         std::string drop;
-        if (index_beams > 0) {
+        if (tally.index_beams > 0) {
             drop = "deleteHitData(\"target_index\")";
         }
-        if (count_beams > 0) {
+        if (tally.count_beams > 0) {
             drop += std::string(drop.empty() ? "" : " and ") + "deleteHitData(\"target_count\")";
         }
-        helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): in " + scan_label + ", " + std::to_string(numbering_beams) + " of " + std::to_string(result.Nbeams) +
+        helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): in " + scan_label + ", " + std::to_string(tally.numbering_beams) + " of " + std::to_string(tally.beams) +
                              " beams (returns grouped by shared timestamp) contradict their per-pulse return numbering." + detail +
                              " The returns of each such beam lie along one direction, so the timestamps do identify pulses; it is the return numbering that does not describe them (a return number rewritten on export, for "
                              "example every return exported as return 1). The exact fix is to re-export the scan with the scanner's original return numbers. To process this data as it is, call " +
-                             drop + " and keep 'timestamp': returns stay grouped into pulses by their timestamp, and the inversion places each return of a pulse by its range, which does not depend on its return number. Returns removed "
+                             drop +
+                             " and keep 'timestamp': returns stay grouped into pulses by their timestamp, and the inversion places each return of a pulse by its range, which does not depend on its return number. Returns removed "
                              "from a pulse (by cropping or filtering) can then no longer be accounted for.");
     }
-
-    return result;
+    if (tally.shared_miss_beams > 0) {
+        helios_runtime_error("ERROR (LiDARcloud::groupHitsByTimestamp): in " + scan_label + ", " + std::to_string(tally.shared_miss_beams) + " of " + std::to_string(tally.beams) +
+                             " beams (returns grouped by shared timestamp) hold more than one gap-filled miss (for example, " + tally.first_shared_miss +
+                             "). A gap-filled miss is one pulse that returned nothing, so each must have a time of its own; these would be counted as a single transmitted beam and the leaf area would come out too high. The pulse "
+                             "clock the misses were stamped with does not give every cell of the scan's raster its own time: it was fitted to returns whose timestamps do not advance from pulse to pulse, or it came from a saved "
+                             "record whose column period is shorter than a column of pulses. Gap-fill the scan from timestamps that identify its pulses, or call deleteHitData(\"timestamp\") and gap-fill again so that "
+                             "every return and every miss is its own beam.");
+    }
 }
 
 std::vector<float> LiDARcloud::calculateSyntheticLeafArea(helios::Context *context) {
@@ -9891,6 +12049,16 @@ void LiDARcloud::syntheticScan(helios::Context *context, int rays_per_pulse, flo
         // completed) keeps the callback firing on every code path through the loop body, including the early
         // "no rays hit the bounding box" continue below; finish() after the loop clamps the bar to 100%.
         progress_bar.update(static_cast<size_t>(s));
+
+        // RETURN_MODE_MULTI reports every detected return, so a return cap stored on a MULTI scan has no effect. Say so
+        // rather than silently producing an unlimited-return cloud for a caller who set the cap expecting an N-echo
+        // instrument (which is RETURN_MODE_SINGLE + maxReturns N + SINGLE_RETURN_FIRST). Checked here, at scan time, so it
+        // sees the effective mode (including a per-call return-mode override) whatever order the setters were called in.
+        if (Npulse > 1 && scans.at(s).returnMode == RETURN_MODE_MULTI && scans.at(s).maxReturns != 1) {
+            scan_warnings.addWarning("multi_return_cap_ignored", "Scan #" + std::to_string(s) + " has maxReturns = " + std::to_string(scans.at(s).maxReturns) +
+                                                                     ", which is ignored because its return mode is RETURN_MODE_MULTI (every detected return is reported). To model an N-echo instrument, "
+                                                                     "use setScanReturnMode(RETURN_MODE_SINGLE) with setScanMaxReturns(N) and setScanSingleReturnSelection(SINGLE_RETURN_FIRST).");
+        }
 
         helios::vec3 scan_origin = getScanOrigin(s);
 

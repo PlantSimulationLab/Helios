@@ -157,14 +157,32 @@ public:
      *
      * The above-canopy boundary condition is read from global data 'air_temperature_reference', 'air_humidity_reference', and 'wind_speed_reference' if present, and otherwise falls back to this model's default values.
      *
+     * Each canopy primitive exchanges heat and water vapor with the airspace in proportion to its one-sided leaf area, which is its surface area unless it carries the primitive data 'represented_leaf_area' (m²). That label lets one
+     * primitive stand in for many leaves, such as the sunlit and shaded proxy leaves of the simple canopy plug-in, which must then exchange with the airspace as the leaf area they represent. Either every canopy primitive or none
+     * must carry it. With representative primitives and no ground primitives, the ground height should be set with \ref setCanopyAirspaceGroundHeight(), and a single layer should be used, since their heights do not describe the
+     * vertical distribution of the leaves.
+     *
+     * All heights are measured from the ground: the canopy height, the reference height, and the heights of the primitives that set the within-canopy wind profile and the layer boundaries. The ground height is the
+     * area-weighted mean height of the ground primitives, or, without ground primitives, the height of the lowest canopy primitive unless it is set with \ref setCanopyAirspaceGroundHeight().
+     *
      * \param[in] canopy_UUIDs Universal unique identifiers for canopy (leaf) primitives that exchange heat and moisture with the canopy airspace.
      * \param[in] ground_UUIDs Universal unique identifiers for ground primitives forming the soil node beneath the canopy. May be empty, in which case there is no exchange with the soil surface.
-     * \param[in] canopy_height_m Height of the canopy in meters.
-     * \param[in] reference_height_m Height at which the above-canopy air temperature, humidity, and wind speed are measured in meters. Must be greater than the canopy height.
+     * \param[in] canopy_height_m Height of the top of the canopy above the ground in meters.
+     * \param[in] reference_height_m Height above the ground at which the above-canopy air temperature, humidity, and wind speed are measured in meters. Must be greater than the canopy height.
      * \param[in] leaf_area_index One-sided leaf area index of the canopy on a ground-area basis (m² leaf area per m² ground area).
      * \param[in] num_layers Number of vertical canopy airspace layers of equal leaf area index. A value of 1 gives a single within-canopy node.
      */
     void enableCanopyAirspaceModel(const std::vector<uint> &canopy_UUIDs, const std::vector<uint> &ground_UUIDs, float canopy_height_m, float reference_height_m, float leaf_area_index, uint num_layers);
+
+    //! Set the height of the ground used by the canopy airspace model
+    /**
+     * The canopy airspace model measures all heights from the ground. By default the ground height is the area-weighted mean height of the ground primitives given to \ref enableCanopyAirspaceModel(), or, if there are none, the
+     * height of the lowest canopy primitive, which is the ground only for foliage that reaches it. Set the ground height when there are no ground primitives and the lowest canopy primitive is above the ground, such as for a tree
+     * canopy or for primitives that represent leaves rather than resolve them. The value takes precedence over the ground primitives, and persists across calls to \ref enableCanopyAirspaceModel() until
+     * \ref disableCanopyAirspaceModel() is called.
+     * \param[in] ground_height_m Height of the ground surface in meters, in the same vertical coordinate as the primitive vertices.
+     */
+    void setCanopyAirspaceGroundHeight(float ground_height_m);
 
     //! Disable the canopy airspace model
     /**
@@ -281,9 +299,17 @@ private:
 
     //! Assign canopy primitives to vertical airspace layers containing equal leaf area
     /**
-     * Layer 0 is the bottom layer and layer (num_layers-1) is the top layer. Primitives are sorted by the height of their centroid above the base of the canopy and divided such that each layer contains an equal one-sided leaf area.
+     * Layer 0 is the bottom layer and layer (num_layers-1) is the top layer. Primitives are sorted by the height of their centroid above the ground and divided such that each layer contains an equal one-sided leaf area.
      */
     void assignCanopyAirspaceLayers();
+
+    //! Get the one-sided leaf area that each canopy airspace primitive exchanges with the airspace
+    /**
+     * This is the primitive data 'represented_leaf_area' if the canopy primitives carry it, and otherwise the primitive surface area. Throws if only some canopy primitives carry the label, if any value is negative, or if the
+     * total is not positive.
+     * \return Leaf area of each primitive in canopy_airspace_UUIDs, in m².
+     */
+    [[nodiscard]] std::vector<float> getCanopyAirspaceLeafAreas() const;
 
     //! Write the within-canopy wind speed profile to primitive data 'wind_speed'
     /**
@@ -375,13 +401,19 @@ private:
     //! Index of the airspace layer containing each primitive in canopy_airspace_UUIDs
     std::vector<uint> canopy_airspace_layer_index;
 
-    //! Height of the base of the canopy above which layers are assigned, meters
-    float canopy_airspace_base_height_m = 0.f;
+    //! Height of the ground, from which canopy heights are measured, meters
+    float canopy_airspace_ground_height_m = 0.f;
 
-    //! Height of the midpoint of each canopy airspace layer above the canopy base, meters
+    //! Flag indicating whether the ground height was set by the user rather than taken from the ground or lowest canopy primitives
+    bool canopy_airspace_ground_height_user_set = false;
+
+    //! Ground height set by the user with setCanopyAirspaceGroundHeight, meters
+    float canopy_airspace_ground_height_user_m = 0.f;
+
+    //! Height of the midpoint of each canopy airspace layer above the ground, meters
     std::vector<float> canopy_airspace_layer_midpoint_m;
 
-    //! Height of the upper boundary of each canopy airspace layer above the canopy base, meters
+    //! Height of the upper boundary of each canopy airspace layer above the ground, meters
     std::vector<float> canopy_airspace_layer_top_m;
 
     //! Flag indicating whether layer assignment is current

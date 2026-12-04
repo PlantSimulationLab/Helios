@@ -1125,6 +1125,7 @@ ShootParameters::ShootParameters(std::minstd_rand0 *generator) {
     growth_requires_dormancy = false;
 
     determinate_shoot_growth = true;
+    terminal_inflorescence_follows_phenology = false;
 }
 
 void ShootParameters::defineChildShootTypes(const std::vector<std::string> &a_child_shoot_type_labels, const std::vector<float> &a_child_shoot_type_probabilities) {
@@ -1549,6 +1550,9 @@ void Phytomer::setFloralBudState(BudState state, FloralBud &fbud) {
         fbud.time_counter = 0;
         if (fbud.state == BUD_FRUITING) {
             fbud.fruit_maturity_delay = plantarchitecture_ptr->samplePhenologicalDelay(plantarchitecture_ptr->plant_instances.at(this->plantID).fruit_maturity_duration);
+            // Taken from this phytomer at fruit set rather than when the bud was made, so that axillary and terminal buds alike follow it, and so that the phytomer creation function, which runs after
+            // the phytomer's axillary buds exist, can set it for the phytomer (the maize ear opts out of the tassel's period this way).
+            fbud.dd_to_inflorescence_maturity = phytomer_parameters.inflorescence.inflorescence_maturity_period.val();
         }
         // A maturity period of zero is an inflorescence that is already full size when it forms.
         if (fbud.state == BUD_FRUITING && fbud.dd_to_inflorescence_maturity != 0.f) {
@@ -2349,7 +2353,6 @@ void Shoot::addTerminalFloralBud() {
         //-0.25f * PI_F + bud_new.bud_index * 0.5f * PI_F / float(Nbuds);
         bud_new.base_rotation = make_AxisRotation(pitch_adjustment, yaw_adjustment, 0);
         bud_new.bending_axis = make_vec3(1, 0, 0);
-        bud_new.dd_to_inflorescence_maturity = shoot_parameters.phytomer_parameters.inflorescence.inflorescence_maturity_period.val();
 
         phytomers.back()->floral_buds.push_back({bud_new});
     }
@@ -4116,7 +4119,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
     plantarchitecture_ptr->ensureInflorescencePrototypesInitialized(phytomer_parameters, plantID);
 
     int flowers_per_peduncle = phytomer_parameters.inflorescence.flowers_per_peduncle.val();
-    float flower_offset_val = clampOffset(flowers_per_peduncle, phytomer_parameters.inflorescence.flower_offset.val());
+    float flower_offset_val = clampFlowerOffset(flowers_per_peduncle, phytomer_parameters.petiole.petioles_per_internode, phytomer_parameters.inflorescence.flower_offset.val());
     for (int fruit = 0; fruit < flowers_per_peduncle; fruit++) {
         // Determine scale factor based on bud state
         float scale_factor;
@@ -4128,7 +4131,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
             phytomer_parameters.inflorescence.flower_prototype_scale.resample();
         }
 
-        float ind_from_tip = fabs(fruit - float(flowers_per_peduncle - 1) / float(phytomer_parameters.petiole.petioles_per_internode));
+        float ind_from_tip = inflorescencePositionFromTip(fruit, flowers_per_peduncle, phytomer_parameters.petiole.petioles_per_internode);
 
         // Calculate position on peduncle
         vec3 fruit_base = peduncle_vertices.back();
@@ -5268,6 +5271,7 @@ void Phytomer::deformLeafUnderSelfWeight(uint petiole_index, uint leaf_index) {
         own_rest.appended_vertices = own_state->second.rest_appended_vertices;
         own_rest.subdivisions_x = own_state->second.shape.subdivisions_x;
         own_rest.subdivisions_y = own_state->second.shape.subdivisions_y;
+        own_rest.lattice_frame_offset = own_state->second.lattice_frame_offset;
         rest_ptr = &own_rest;
     } else {
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
@@ -5336,8 +5340,9 @@ void Phytomer::deformLeafUnderSelfWeight(uint petiole_index, uint leaf_index) {
     const vec3 world_gravity = make_vec3(0.f, 0.f, -1.f);
     const vec3 prototype_gravity = make_vec3(cross(column_y, column_z) * world_gravity, cross(column_z, column_x) * world_gravity, cross(column_x, column_y) * world_gravity) / determinant;
 
+    // The blade is held where its petiole meets it, the origin it was built about, which in the leaf object's own frame is minus the frame offset (see LeafRestGeometry::lattice_frame_offset).
     std::vector<vec3> deformed_prototype_frame =
-            deformLeafLattice(rest.vertices, rest.subdivisions_x, rest.subdivisions_y, current_scale, mature_scale, flexibility, phytomer_parameters.leaf.prototype.flexibility_taper.val(), prototype_gravity);
+            deformLeafLattice(rest.vertices, rest.subdivisions_x, rest.subdivisions_y, current_scale, mature_scale, flexibility, phytomer_parameters.leaf.prototype.flexibility_taper.val(), prototype_gravity, -rest.lattice_frame_offset);
     for (vec3 &vertex: deformed_prototype_frame) {
         vertex = vertex / current_scale;
     }
@@ -7980,6 +7985,35 @@ int PlantArchitecture::appendPhytomerToShoot(uint plantID, uint shootID, const P
     // If this shoot reached max nodes, add a terminal floral bud if max_terminal_floral_buds > 0
     if (current_shoot_ptr->current_node_number == current_shoot_ptr->getGrowthNodeCap()) {
         if (!current_shoot_ptr->shoot_parameters.flowers_require_dormancy && current_shoot_ptr->shoot_parameters.max_terminal_floral_buds.val() > 0) {
+            const PhytomerParameters::InflorescenceParameters &inflorescence_parameters = current_shoot_ptr->shoot_parameters.phytomer_parameters.inflorescence;
+
+            if (current_shoot_ptr->shoot_parameters.terminal_inflorescence_follows_phenology) {
+                // The bud is left active, so advanceTime() takes it through the enabled reproductive stages as it does an axillary bud, and the inflorescence emerges only once the first of them is reached.
+                // That has to be reachable: an active bud whose every first stage is disabled never leaves BUD_ACTIVE, and the shoot would end without an inflorescence and without any sign of why.
+                const PlantInstance &plant_instance = plant_instances.at(plantID);
+                const bool has_flower = inflorescence_parameters.flower_prototype_function != nullptr;
+                const bool has_fruit = inflorescence_parameters.fruit_prototype_function != nullptr;
+                const bool reaches_flower = has_flower && (plant_instance.dd_to_flower_initiation >= 0.f || plant_instance.dd_to_flower_opening >= 0.f);
+                const bool reaches_fruit = has_fruit && plant_instance.dd_to_flower_initiation < 0.f && (plant_instance.dd_to_flower_opening < 0.f || !has_flower) && plant_instance.dd_to_fruit_set >= 0.f;
+                if (!reaches_flower && !reaches_fruit) {
+                    helios_runtime_error("ERROR (PlantArchitecture::appendPhytomerToShoot): Shoot " + std::to_string(shootID) + " of plant " + std::to_string(plantID) +
+                                         " reached its last node, and its shoot type sets ShootParameters::terminal_inflorescence_follows_phenology, but no phenological stage that its terminal floral bud could "
+                                         "pass to is enabled, so its inflorescence would never form. Enable time_to_flower_initiation or time_to_flower_opening (shoot types with a flower prototype) or "
+                                         "time_to_fruit_set (with the earlier stages skipped) in setPlantPhenologicalThresholds() before the plant reaches its last node, or set "
+                                         "terminal_inflorescence_follows_phenology to false.");
+                }
+                current_shoot_ptr->addTerminalFloralBud();
+                for (auto &fbuds: current_shoot_ptr->phytomers.back()->floral_buds) {
+                    for (auto &fbud: fbuds) {
+                        if (fbud.isterminal) {
+                            // Through setFloralBudState() so that the bud draws its flowering delay
+                            current_shoot_ptr->phytomers.back()->setFloralBudState(BUD_ACTIVE, fbud);
+                        }
+                    }
+                }
+                return pID;
+            }
+
             current_shoot_ptr->addTerminalFloralBud();
             BudState state;
             if (current_shoot_ptr->shoot_parameters.phytomer_parameters.inflorescence.flower_prototype_function != nullptr) {
@@ -7997,6 +8031,8 @@ int PlantArchitecture::appendPhytomerToShoot(uint plantID, uint shootID, const P
                         if (state == BUD_FRUITING) {
                             // Set here directly rather than through Phytomer::setFloralBudState(), so the draw that function makes at fruit set is made here
                             fbud.fruit_maturity_delay = samplePhenologicalDelay(plant_instances.at(plantID).fruit_maturity_duration);
+                            // Likewise the bud's inflorescence maturity period, from the phytomer that carries it
+                            fbud.dd_to_inflorescence_maturity = current_shoot_ptr->phytomers.back()->phytomer_parameters.inflorescence.inflorescence_maturity_period.val();
                         }
                         if (state == BUD_FRUITING && fbud.dd_to_inflorescence_maturity != 0.f) {
                             // Initialize the fruit at 25% scale so it grows in gradually, matching the behavior of

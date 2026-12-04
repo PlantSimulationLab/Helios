@@ -640,6 +640,7 @@ set(SHADER_COMMON_INCLUDES
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/spectral_texture.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/normal_map.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/source_sampling.glsl
+	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/accumulate.glsl
 )
 
 # Shader source files
@@ -670,6 +671,29 @@ foreach(SHADER_SOURCE ${SHADER_SOURCES})
 		DEPENDS ${SHADER_SOURCE_PATH} ${SHADER_COMMON_INCLUDES}
 		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 		COMMENT "Compiling Vulkan shader ${SHADER_NAME}.comp to SPIR-V"
+		VERBATIM
+	)
+endforeach()
+
+# Shaders that accumulate energy with float atomicAdd, which needs the device feature shaderBufferFloat32AtomicAdd, are also
+# compiled with HELIOS_CAS_FLOAT_ATOMICS into a *_cas.spv variant that adds with an atomicCompSwap loop instead
+# (see shaders/common/accumulate.glsl). VulkanComputeBackend loads that variant on devices without the feature.
+set(SHADER_SOURCES_FLOAT_ATOMICS
+	shaders/direct_raygen.comp
+	shaders/diffuse_raygen.comp
+	shaders/camera_raygen.comp
+)
+foreach(SHADER_SOURCE ${SHADER_SOURCES_FLOAT_ATOMICS})
+	get_filename_component(SHADER_NAME ${SHADER_SOURCE} NAME_WE)
+	set(SPIRV_FILE "${CMAKE_BINARY_DIR}/plugins/radiation/${SHADER_NAME}_cas.spv")
+	list(APPEND SPIRV_FILES ${SPIRV_FILE})
+	set(SHADER_SOURCE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}")
+	add_custom_command(
+		OUTPUT ${SPIRV_FILE}
+		COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.1 -DHELIOS_CAS_FLOAT_ATOMICS -I${CMAKE_CURRENT_SOURCE_DIR}/shaders -o ${SPIRV_FILE} ${SHADER_SOURCE_PATH}
+		DEPENDS ${SHADER_SOURCE_PATH} ${SHADER_COMMON_INCLUDES}
+		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+		COMMENT "Compiling Vulkan shader ${SHADER_NAME}.comp to SPIR-V (compare-and-swap float atomics)"
 		VERBATIM
 	)
 endforeach()

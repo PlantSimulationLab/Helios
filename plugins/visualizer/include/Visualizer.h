@@ -133,14 +133,14 @@ struct Shader {
     //! Set the camera position in world space, used to form the view vector for the specular term
     void setCameraPositionUniform(const helios::vec3 &position) const;
 
-    //! Set the Phong material reflectance parameters
+    //! Set the global material parameters of the Phong lighting model
     /**
      * \param[in] ambient Ambient reflectance weight.
      * \param[in] diffuse Diffuse reflectance weight.
-     * \param[in] specular Specular reflectance weight.
-     * \param[in] shininess Specular exponent.
+     * \param[in] specular_roughness GGX roughness (alpha) of the specular highlight.
+     * \param[in] specular_n Refractive index of the surface, which sets its Fresnel reflectance (1 for no highlight).
      */
-    void setPhongMaterial(float ambient, float diffuse, float specular, float shininess) const;
+    void setPhongMaterial(float ambient, float diffuse, float specular_roughness, float specular_n) const;
 
     //! Set the hemispheric ambient sky and ground colors
     void setAmbientColors(const helios::RGBcolor &sky_color, const helios::RGBcolor &ground_color) const;
@@ -192,8 +192,8 @@ struct Shader {
     GLint cameraPositionUniform;
     GLint materialAmbientUniform;
     GLint materialDiffuseUniform;
-    GLint materialSpecularUniform;
-    GLint materialShininessUniform;
+    GLint materialSpecularRoughnessUniform;
+    GLint materialSpecularNUniform;
     GLint ambientSkyColorUniform;
     GLint ambientGroundColorUniform;
     GLint smoothShadingUniform;
@@ -718,10 +718,15 @@ public:
     //! Query whether the linear-light rendering pipeline is enabled
     [[nodiscard]] bool isLinearPipelineEnabled() const;
 
-    //! Phong material reflectance parameters
+    //! Material parameters of the Phong lighting model
     /**
-     * The shaded radiance is `ambient*A + diffuse*max(0,N.L) + specular*max(0,N.H)^shininess`,
-     * where `A` is the hemispheric ambient term (see \ref Visualizer::setAmbientColors()).
+     * The shaded color is `ambient*A*albedo + diffuse*max(0,N.L)*albedo + pi*f_s*max(0,N.L)`, where `A` is the hemispheric
+     * ambient term (see \ref Visualizer::setAmbientColors()) and `f_s` is a GGX microfacet specular BRDF: the GGX distribution of
+     * roughness `specular_roughness`, the height-correlated Smith masking term, and the exact Fresnel reflectance of a dielectric of
+     * refractive index `specular_n`. The highlight is the color of the light, not of the surface.
+     *
+     * `specular_roughness` and `specular_n` mean the same as the material data of the same names in the radiation plug-in's
+     * specular surface layer, and take the same ranges, so a material set up for one is shaded alike by the other.
      *
      * \sa Visualizer::setPhongMaterial()
      */
@@ -730,23 +735,23 @@ public:
         float ambient = 1.0f;
         //! Diffuse (Lambertian) reflectance weight
         float diffuse = 0.8f;
-        //! Specular reflectance weight. Zero disables the highlight entirely.
-        float specular = 0.2f;
-        //! Specular exponent. Larger values give a tighter, glossier highlight; typical range is 4 (matte sheen) to 128 (near-mirror).
-        float shininess = 32.f;
+        //! GGX roughness (alpha) of the specular highlight, from 0.05 (glossy, small bright highlight) to 1 (broad, faint sheen)
+        float specular_roughness = 0.25f;
+        //! Refractive index of the surface, from 1 to 3, which sets how much it reflects: 1.5 reflects 4% at normal incidence, rising to 100% at grazing incidence. A value of 1 removes the highlight.
+        float specular_n = 1.5f;
     };
 
-    //! Set the Phong material parameters used to shade Context primitives
+    //! Set the material parameters used to shade Context primitives
     /**
-     * Controls the relative weights of the ambient, diffuse and specular lighting terms, and the
-     * tightness of the specular highlight.
+     * Controls the weights of the ambient and diffuse lighting terms, and the width and strength of the specular highlight.
+     * A Context material can override any of the four parameters for its own primitives with material data (see the Visualizer
+     * documentation).
      *
-     * The defaults (ambient 1.0, diffuse 0.8, specular 0.2, shininess 32) approximate a matte
-     * surface with a slight sheen, which suits foliage. Raising `specular` and `shininess` gives a
-     * glossier, wetter-looking leaf; setting `specular` to zero removes the highlight and recovers
-     * a purely Lambertian appearance.
+     * The defaults (ambient 1.0, diffuse 0.8, specular_roughness 0.25, specular_n 1.5) give a matte surface with a slight sheen,
+     * which suits foliage. Lowering `specular_roughness` gives a glossier, wetter-looking leaf; setting `specular_n` to 1 removes
+     * the highlight and recovers a purely Lambertian appearance.
      *
-     * \param[in] material Phong material parameters.
+     * \param[in] material Material parameters.
      * \note Has no effect unless a lighting model other than \ref LIGHTING_NONE is active.
      * \note The specular highlight is most useful in combination with \ref enableLinearPipeline(),
      * which lets bright highlights roll off smoothly rather than clipping.
@@ -2471,7 +2476,7 @@ private:
      * entry, because a zero-size buffer is not a valid texture buffer source and would leave the
      * `phongMaterialTable` sampler incomplete on every draw call.
      *
-     * \param[in] table Packed table of (ambient, diffuse, specular, shininess) quadruples.
+     * \param[in] table Packed table of (ambient, diffuse, specular_roughness, specular_n) quadruples.
      */
     void uploadPhongMaterialTable(std::vector<GLfloat> table);
 
@@ -2690,7 +2695,7 @@ private:
     bool annotation_face_lookup_built = false;
 
     //! Buffer and texture holding the packed per-material Phong parameter table
-    /** One RGBA32F texel per material: (ambient, diffuse, specular, shininess). Primitives index
+    /** One RGBA32F texel per material: (ambient, diffuse, specular_roughness, specular_n). Primitives index
         into this by the integer in material_index_buffer, so the four Phong floats are stored once
         per material rather than once per primitive. */
     GLuint phong_material_table_buffer = 0;

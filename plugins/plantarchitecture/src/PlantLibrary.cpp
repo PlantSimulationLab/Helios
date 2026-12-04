@@ -929,7 +929,7 @@ void PlantArchitecture::initializeAlmondTreeShoots() {
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature = 0.05;
+    leaf_prototype.longitudinal_curvature = 0.25f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 1;
     leaf_prototype.unique_prototypes = 1;
@@ -1240,7 +1240,7 @@ void PlantArchitecture::initializeAlmondTreeAldrichShoots() {
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature = 0.05;
+    leaf_prototype.longitudinal_curvature = 0.25f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 1;
     leaf_prototype.unique_prototypes = 1;
@@ -1666,7 +1666,7 @@ void PlantArchitecture::initializeAlmondTreeIndependenceShoots() {
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature = 0.05;
+    leaf_prototype.longitudinal_curvature = 0.25f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 1;
     leaf_prototype.unique_prototypes = 1;
@@ -1962,7 +1962,7 @@ void PlantArchitecture::initializeAlmondTreeWoodColonyShoots() {
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature = 0.05;
+    leaf_prototype.longitudinal_curvature = 0.25f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 1;
     leaf_prototype.unique_prototypes = 1;
@@ -2149,7 +2149,7 @@ void PlantArchitecture::initializeAppleTreeShoots() {
     leaf_prototype.leaf_class_map_file[0] = "AppleLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.6f;
     leaf_prototype.midrib_fold_fraction = 0.4f;
-    leaf_prototype.longitudinal_curvature = -0.3f;
+    leaf_prototype.longitudinal_curvature = -1.5f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 6;
     leaf_prototype.unique_prototypes = 1;
@@ -2219,6 +2219,10 @@ void PlantArchitecture::initializeAppleTreeShoots() {
     shoot_parameters_trunk.vegetative_bud_break_probability_min = 0;
     shoot_parameters_trunk.vegetative_bud_break_time = 0;
     shoot_parameters_trunk.tortuosity = 20;
+    // Holds the trunk close to upright against its tortuosity, as on the olive trunk. Without it the random curvature accumulated up a tall trunk: at trunk_height 3 m the
+    // base-to-top lean reached 45 degrees and the trunk topped out below two thirds of that height. At 2000 the lean stays within about 12 degrees at 3 m over 200 trunks (orchard trunks
+    // lean about 1-15 degrees).
+    shoot_parameters_trunk.gravitropic_curvature = 2000;
     shoot_parameters_trunk.internode_length_max = 0.05;
     shoot_parameters_trunk.internode_length_decay_rate = 0;
     shoot_parameters_trunk.defineChildShootTypes({"proleptic"}, {1});
@@ -2355,7 +2359,7 @@ void PlantArchitecture::initializeAppleFruitingWallShoots() {
     leaf_prototype.leaf_class_map_file[0] = "AppleLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.6f;
     leaf_prototype.midrib_fold_fraction = 0.4f;
-    leaf_prototype.longitudinal_curvature = -0.3f;
+    leaf_prototype.longitudinal_curvature = -1.5f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.subdivisions = 6;
     leaf_prototype.unique_prototypes = 1;
@@ -2939,7 +2943,7 @@ void PlantArchitecture::initializeBeanShoots() {
     leaf_prototype_trifoliate.leaf_texture_file[1] = "BeanLeaf_left_centered.png";
     leaf_prototype_trifoliate.leaf_aspect_ratio = 1.f;
     leaf_prototype_trifoliate.midrib_fold_fraction = 0.2;
-    leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-0.3f, -0.2f);
+    leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-1.5f, -1.f);
     leaf_prototype_trifoliate.lateral_curvature = -1.f;
     leaf_prototype_trifoliate.subdivisions = 6;
     leaf_prototype_trifoliate.unique_prototypes = 5;
@@ -3096,7 +3100,7 @@ void PlantArchitecture::initializeBougainvilleaShoots() {
     leaf_prototype.leaf_texture_file[0] = "CapsicumLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.8f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.15, -0.05f);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.75f, -0.25f);
     leaf_prototype.lateral_curvature = -0.25f;
     leaf_prototype.wave_period = 0.35f;
     leaf_prototype.wave_amplitude = 0.1f;
@@ -3231,7 +3235,7 @@ void PlantArchitecture::initializeCapsicumShoots() {
     leaf_prototype.leaf_texture_file[0] = "CapsicumLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.45f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.15, -0.05f);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.75f, -0.25f);
     leaf_prototype.lateral_curvature = -0.15f;
     leaf_prototype.wave_period = 0.35f;
     leaf_prototype.wave_amplitude = 0.0f;
@@ -3437,7 +3441,7 @@ void PlantArchitecture::initializeCowpeaShoots() {
     leaf_prototype_trifoliate.leaf_texture_file[1] = "CowpeaLeaf_left_centered.png";
     leaf_prototype_trifoliate.leaf_aspect_ratio = 0.7f;
     leaf_prototype_trifoliate.midrib_fold_fraction = 0.2;
-    leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-0.3f, -0.1f);
+    leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-1.5f, -0.5f);
     leaf_prototype_trifoliate.lateral_curvature = -0.4f;
     leaf_prototype_trifoliate.subdivisions = 6;
     leaf_prototype_trifoliate.unique_prototypes = 5;
@@ -3592,7 +3596,7 @@ void PlantArchitecture::initializeGrapevineVSPShoots() {
     leaf_prototype.leaf_texture_file[0] = "GrapeLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.4, 0.4);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-2.f, 2.f);
     leaf_prototype.lateral_curvature = 0;
     leaf_prototype.wave_period = 0.3f;
     leaf_prototype.wave_amplitude = 0.1f;
@@ -4060,7 +4064,7 @@ void PlantArchitecture::initializeGrapevineWyeShoots() {
     leaf_prototype.leaf_texture_file[0] = "GrapeLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.4, 0.4);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-2.f, 2.f);
     leaf_prototype.lateral_curvature = 0;
     leaf_prototype.wave_period = 0.3f;
     leaf_prototype.wave_amplitude = 0.1f;
@@ -4489,7 +4493,7 @@ void PlantArchitecture::initializeGroundCherryWeedShoots() {
     leaf_prototype.leaf_texture_file[0] = "GroundCherryLeaf.png";
     leaf_prototype.leaf_aspect_ratio.uniformDistribution(0.3, 0.5);
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature = 0.1f;
+    leaf_prototype.longitudinal_curvature = 0.5f;
     ;
     leaf_prototype.lateral_curvature = -0.3f;
     leaf_prototype.wave_period = 0.35f;
@@ -4605,7 +4609,7 @@ void PlantArchitecture::initializeMaizeShoots() {
     leaf_prototype.leaf_class_map_file[0] = "SorghumLeaf_classes.png"; // the midrib, traced from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.15f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.07, -0.04);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.28f, -0.16f);
     leaf_prototype.longitudinal_curvature_exponent = 3.f;
     leaf_prototype.flexibility_taper = 150.f;
     leaf_prototype.flexibility_aging = 11.f;
@@ -4782,6 +4786,10 @@ void PlantArchitecture::initializeOliveTreeShoots() {
     shoot_parameters_trunk.vegetative_bud_break_probability_min = 0;
     shoot_parameters_trunk.vegetative_bud_break_time = 0;
     shoot_parameters_trunk.tortuosity = 20;
+    // Holds the trunk close to upright against its tortuosity. Without it nothing restores the trunk's inclination, so the random curvature accumulates up a tall trunk: at
+    // trunk_height 1.5 m the base-to-top lean reached 30 degrees. The gravitropic push grows only as the square of the tilt near vertical, hence the large value; at 2000 the
+    // lean stays within 12.5 degrees at 1.5 m over 200 trunks (orchard trunks lean about 1-15 degrees), while the local waviness of a default 0.6 m trunk is hardly changed.
+    shoot_parameters_trunk.gravitropic_curvature = 2000;
     shoot_parameters_trunk.internode_length_max = 0.05;
     shoot_parameters_trunk.internode_length_decay_rate = 0;
     shoot_parameters_trunk.defineChildShootTypes({"scaffold"}, {1});
@@ -4886,7 +4894,7 @@ void PlantArchitecture::initializePistachioTreeShoots() {
     // Pistachio leaflets are broadly ovate.
     leaf_prototype.leaf_aspect_ratio = 0.65f;
     leaf_prototype.midrib_fold_fraction = 0.;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.4, 0.4);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-2.f, 2.f);
     leaf_prototype.lateral_curvature = 0.;
     leaf_prototype.wave_period = 0.3f;
     leaf_prototype.wave_amplitude = 0.1f;
@@ -4959,6 +4967,9 @@ void PlantArchitecture::initializePistachioTreeShoots() {
     shoot_parameters_trunk.vegetative_bud_break_probability_min = 0;
     shoot_parameters_trunk.vegetative_bud_break_time = 0;
     shoot_parameters_trunk.tortuosity = 15;
+    // Holds the trunk close to upright against its tortuosity (see the apple trunk): without it the lean of a 3 m trunk reached 38 degrees; at 2000 it stays within about
+    // 11 degrees over 200 trunks.
+    shoot_parameters_trunk.gravitropic_curvature = 2000;
     shoot_parameters_trunk.internode_length_max = 0.05;
     shoot_parameters_trunk.internode_length_decay_rate = 0;
     shoot_parameters_trunk.defineChildShootTypes({"proleptic"}, {1});
@@ -5139,7 +5150,7 @@ void PlantArchitecture::initializePuncturevineShoots() {
     leaf_prototype.leaf_texture_file[0] = "PuncturevineLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.4f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature = -0.1f;
+    leaf_prototype.longitudinal_curvature = -0.5f;
     leaf_prototype.lateral_curvature = 0.4f;
     leaf_prototype.subdivisions = 1;
     leaf_prototype.unique_prototypes = 1;
@@ -5263,7 +5274,7 @@ void PlantArchitecture::initializeEasternRedbudShoots() {
     leaf_prototype.leaf_texture_file[0] = "RedbudLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature = -0.15f;
+    leaf_prototype.longitudinal_curvature = -0.75f;
     leaf_prototype.lateral_curvature = -0.1f;
     leaf_prototype.wave_period = 0.3f;
     leaf_prototype.wave_amplitude = 0.025f;
@@ -5401,7 +5412,7 @@ void PlantArchitecture::initializeRiceShoots() {
     // The longest blade is 1.7 cm wide on 43 cm, and the flag leaf comes out 1.3 cm by 33 cm, within the flag leaf widths of 1.24 cm in Nipponbare and 1.82 cm in 93-11 (PMC4115278).
     leaf_prototype.leaf_aspect_ratio = 0.04f;
     leaf_prototype.midrib_fold_fraction = 0.15f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.06, -0.02);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.24f, -0.08f);
     leaf_prototype.longitudinal_curvature_exponent = 3.f;
     leaf_prototype.flexibility_taper = 150.f;
     leaf_prototype.flexibility_aging = 11.f;
@@ -5540,7 +5551,7 @@ void PlantArchitecture::initializeButterLettuceShoots() {
     leaf_prototype.leaf_texture_file[0] = "RomaineLettuceLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.85f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.2, 0.05);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-1.f, 0.25f);
     leaf_prototype.lateral_curvature = -0.4f;
     leaf_prototype.wave_period.uniformDistribution(0.15, 0.25);
     leaf_prototype.wave_amplitude.uniformDistribution(0.05, 0.1);
@@ -5623,7 +5634,7 @@ void PlantArchitecture::initializeSorghumShoots() {
     leaf_prototype.leaf_class_map_file[0] = "SorghumLeaf_classes.png"; // the midrib, traced from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.15f;
     leaf_prototype.midrib_fold_fraction = 0.45f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.07, -0.04);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.28f, -0.16f);
     leaf_prototype.longitudinal_curvature_exponent = 3.f;
     leaf_prototype.flexibility_taper = 150.f;
     leaf_prototype.flexibility_aging = 11.f;
@@ -5777,7 +5788,7 @@ void PlantArchitecture::initializeSoybeanShoots() {
     leaf_prototype.leaf_texture_file[0] = "SoybeanLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(0.1, 0.2);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(0.5f, 1.f);
     leaf_prototype.lateral_curvature = 0.45;
     leaf_prototype.subdivisions = 8;
     leaf_prototype.unique_prototypes = 5;
@@ -5932,7 +5943,7 @@ void PlantArchitecture::initializeStrawberryShoots() {
     leaf_prototype.leaf_texture_file[0] = "StrawberryLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
-    leaf_prototype.longitudinal_curvature = 0.15f;
+    leaf_prototype.longitudinal_curvature = 0.75f;
     leaf_prototype.lateral_curvature = -0.35f;
     leaf_prototype.wave_period = 0.4f;
     leaf_prototype.wave_amplitude = 0.03f;
@@ -6049,7 +6060,7 @@ void PlantArchitecture::initializeSugarbeetShoots() {
     leaf_prototype.leaf_texture_file[0] = "SugarbeetLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.4f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature = -0.2f;
+    leaf_prototype.longitudinal_curvature = -1.f;
     leaf_prototype.lateral_curvature = -0.4f;
     leaf_prototype.petiole_roll = 0.75f;
     leaf_prototype.wave_period.uniformDistribution(0.08f, 0.15f);
@@ -6135,7 +6146,7 @@ void PlantArchitecture::initializeTomatoShoots() {
     leaf_prototype.leaf_texture_file[0] = "TomatoLeaf_blade.png";
     leaf_prototype.leaf_aspect_ratio = 0.5f / 0.9031f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.45, -0.2f);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-2.25f, -1.f);
     leaf_prototype.lateral_curvature = -0.3f;
     leaf_prototype.wave_period = 0.35f;
     leaf_prototype.wave_amplitude = 0.08f;
@@ -6259,7 +6270,7 @@ void PlantArchitecture::initializeCherryTomatoShoots() {
     leaf_prototype.leaf_texture_file[0] = "TomatoLeaf_blade.png";
     leaf_prototype.leaf_aspect_ratio = 0.6f / 0.9031f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.3, -0.15f);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-1.5f, -0.75f);
     leaf_prototype.lateral_curvature = -0.8f;
     leaf_prototype.wave_period = 0.35f;
     leaf_prototype.wave_amplitude = 0.08f;
@@ -6394,7 +6405,7 @@ void PlantArchitecture::initializeWalnutTreeShoots() {
     leaf_prototype.leaf_texture_file[0] = "WalnutLeaf.png";
     leaf_prototype.leaf_aspect_ratio = 0.5f;
     leaf_prototype.midrib_fold_fraction = 0.15f;
-    leaf_prototype.longitudinal_curvature = -0.2f;
+    leaf_prototype.longitudinal_curvature = -1.f;
     leaf_prototype.lateral_curvature = 0.1f;
     leaf_prototype.wave_period.uniformDistribution(0.08, 0.15);
     leaf_prototype.wave_amplitude.uniformDistribution(0.02, 0.04);
@@ -6459,6 +6470,9 @@ void PlantArchitecture::initializeWalnutTreeShoots() {
     shoot_parameters_trunk.vegetative_bud_break_probability_min = 0;
     shoot_parameters_trunk.vegetative_bud_break_time = 0;
     shoot_parameters_trunk.tortuosity = 20;
+    // Holds the trunk close to upright against its tortuosity (see the apple trunk): without it the lean of a 3 m trunk reached 47 degrees; at 2000 it stays within about
+    // 11 degrees over 200 trunks.
+    shoot_parameters_trunk.gravitropic_curvature = 2000;
     shoot_parameters_trunk.internode_length_max = 0.05;
     shoot_parameters_trunk.internode_length_decay_rate = 0;
     shoot_parameters_trunk.defineChildShootTypes({"scaffold"}, {1});
@@ -6577,7 +6591,7 @@ void PlantArchitecture::initializeWheatShoots() {
     // its nominal width.
     leaf_prototype.leaf_aspect_ratio = 0.065f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
-    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.07, -0.04);
+    leaf_prototype.longitudinal_curvature.uniformDistribution(-0.28f, -0.16f);
     leaf_prototype.longitudinal_curvature_exponent = 3.f;
     leaf_prototype.flexibility_taper = 150.f;
     leaf_prototype.flexibility_aging = 11.f;
@@ -6726,17 +6740,21 @@ void PlantArchitecture::initializeCucumberShoots() {
         leaf_prototype.flexibility_aging_max = 4.0;
         leaf_prototype.flexibility_taper = 1.0;
         leaf_prototype.lateral_curvature.uniformDistribution(-0.15, 0.05);  // set by the species, judged
-        leaf_prototype.leaf_aspect_ratio = 0.8917609;
+        leaf_prototype.leaf_aspect_ratio = 0.8916016;
         leaf_prototype.leaf_offset = make_vec3(-0.2771165, 0.0, 0.0);
+        // Four variants of one photographed leaf (Wilhelm Zimmerling, Wikimedia Commons, CC BY-SA 4.0; see doc/Helios_ThirdPartyLicenses.txt), each warped
+        // onto the blade outline in its own symmetric variation of the same area: the leaf as photographed, each half mirrored, and the halves swapped
+        // (Heliades heliades.plant.photo_blade). Each has its class map of tones and its bump map, which CucumberMainPhytomerCreationFunction() gives its leaves.
         leaf_prototype.leaf_texture_file[0] = "CucumberLeaf_0.png";
-        leaf_prototype.longitudinal_curvature.uniformDistribution(-0.25, 0.0);  // set by the species, judged
+        leaf_prototype.leaf_texture_series[0] = {{"CucumberLeaf_0.png"}, {"CucumberLeaf_1.png"}, {"CucumberLeaf_2.png"}, {"CucumberLeaf_3.png"}};
+        leaf_prototype.longitudinal_curvature.uniformDistribution(-1.25f, 0.f);  // set by the species, judged
         leaf_prototype.longitudinal_curvature_exponent = 4.0;
         leaf_prototype.midrib_fold_fraction.uniformDistribution(0.0, 0.15);  // set by the species, judged
         leaf_prototype.petiole_roll = 0.0;
         leaf_prototype.petiolule_length = {{0, 0.085}};
         leaf_prototype.roll_fraction = 0.0;
         leaf_prototype.subdivisions = 10;  // set by the species, judged
-        leaf_prototype.unique_prototypes = 10;  // set by the species, judged
+        leaf_prototype.unique_prototypes = 12;  // set by the species, judged (10), raised to a whole number of the four texture variants
         leaf_prototype.wave_amplitude.uniformDistribution(0.0, 0.04);  // set by the species, judged
         leaf_prototype.wave_period = 0.3;  // set by the species, judged
 

@@ -61,6 +61,7 @@ plugin_header() {
         projectbuilder) echo "ProjectBuilder.h" ;;
         radiation) echo "RadiationModel.h" ;;
         robotics) echo "Robot.h" ;;
+        simplecanopy) echo "SimpleCanopyModel.h" ;;
         soiltransport) echo "SoilTransportModel.h" ;;
         solarposition) echo "SolarPosition.h" ;;
         stomatalconductance) echo "StomatalConductanceModel.h" ;;

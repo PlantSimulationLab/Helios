@@ -307,16 +307,17 @@ BLConductanceModel::FaceConductances BLConductanceModel::calculateGraefeConducta
     }
 
     // Leaf shape: equivalent ellipse of the parent object (the whole leaf), or of the primitive itself if it has no parent object
+    const std::string leaf_shape_error_prefix = "ERROR (BLConductanceModel::run): Could not determine the leaf shape for the \"Graefe\" model of primitive " + std::to_string(UUID);
     LeafShape shape{};
     uint objID = context->getPrimitiveParentObjectID(UUID);
     if (objID > 0) {
         auto cached = leaf_shape_cache.find(objID);
         if (cached == leaf_shape_cache.end()) {
-            cached = leaf_shape_cache.emplace(objID, calculateLeafShape(context->getObjectPrimitiveUUIDs(objID), context->getObjectArea(objID), UUID)).first;
+            cached = leaf_shape_cache.emplace(objID, calculateLeafShape(context, context->getObjectPrimitiveUUIDs(objID), context->getObjectArea(objID), leaf_shape_error_prefix)).first;
         }
         shape = cached->second;
     } else {
-        shape = calculateLeafShape({UUID}, context->getPrimitiveArea(UUID), UUID);
+        shape = calculateLeafShape(context, {UUID}, context->getPrimitiveArea(UUID), leaf_shape_error_prefix);
     }
 
     bool length_given = context->doesPrimitiveDataExist(UUID, "leaf_length");
@@ -410,9 +411,28 @@ BLConductanceModel::FaceConductances BLConductanceModel::calculateGraefeConducta
     return faces;
 }
 
-BLConductanceModel::LeafShape BLConductanceModel::calculateLeafShape(const std::vector<uint> &UUIDs, float area, uint UUID_for_messages) const {
+BLConductanceModel::LeafEllipse BLConductanceModel::getLeafEllipse(helios::Context *context, const std::vector<uint> &leaf_UUIDs) {
 
-    const std::string error_prefix = "ERROR (BLConductanceModel::run): Could not determine the leaf shape for the \"Graefe\" model of primitive " + std::to_string(UUID_for_messages);
+    if (leaf_UUIDs.empty()) {
+        helios_runtime_error("ERROR (BLConductanceModel::getLeafEllipse): No primitives were given for the leaf.");
+    }
+    float area = 0.f;
+    for (uint UUID: leaf_UUIDs) {
+        if (!context->doesPrimitiveExist(UUID)) {
+            helios_runtime_error("ERROR (BLConductanceModel::getLeafEllipse): Primitive " + std::to_string(UUID) + " of the leaf does not exist in the Context.");
+        }
+        area += context->getPrimitiveArea(UUID);
+    }
+
+    const LeafShape shape = calculateLeafShape(context, leaf_UUIDs, area, "ERROR (BLConductanceModel::getLeafEllipse): Could not determine the leaf ellipse of the leaf containing primitive " + std::to_string(leaf_UUIDs.front()));
+    LeafEllipse ellipse{};
+    ellipse.length = float(shape.length);
+    ellipse.width = float(shape.width);
+    ellipse.long_axis = shape.long_axis;
+    return ellipse;
+}
+
+BLConductanceModel::LeafShape BLConductanceModel::calculateLeafShape(helios::Context *context, const std::vector<uint> &UUIDs, float area, const std::string &error_prefix) {
 
     if (!(area > 0.f)) {
         helios_runtime_error(error_prefix + " because its leaf area is zero.");

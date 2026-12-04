@@ -8439,3 +8439,89 @@ DOCTEST_TEST_CASE("CollisionDetection findOptimalConePath sees geometry on the f
     DOCTEST_CHECK(result.confidence == doctest::Approx(expected.confidence));
     DOCTEST_CHECK(result.collisionCount == expected.collisionCount);
 }
+
+DOCTEST_TEST_CASE("CollisionDetection rayPrismIntersect - axis-aligned hit / miss / oriented") {
+    Context context;
+    CollisionDetection cd(&context);
+    cd.disableMessages();
+
+    const vec3 center = make_vec3(0.f, 0.f, 1.f);
+    const vec3 half_extents = make_vec3(0.5f, 0.5f, 0.5f);  // unit cube centered at (0,0,1)
+
+    // Vertical ray from below straight up — should enter at z=0.5 and exit at z=1.5.
+    {
+        vec3 o = make_vec3(0.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK(cd.rayPrismIntersect(o, d, center, half_extents, 0.f, tmin, tmax));
+        DOCTEST_CHECK(doctest::Approx(tmin).epsilon(1e-5f) == 1.5f);
+        DOCTEST_CHECK(doctest::Approx(tmax).epsilon(1e-5f) == 2.5f);
+    }
+    // Ray that misses (offset in x by 1 m, then straight up).
+    {
+        vec3 o = make_vec3(2.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK_FALSE(cd.rayPrismIntersect(o, d, center, half_extents, 0.f, tmin, tmax));
+    }
+    // 45-degree rotation about +z: a ray offset in x and going +z should still hit
+    // since the rotated prism's silhouette is still a square covering the y=0 axis.
+    {
+        vec3 o = make_vec3(0.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK(cd.rayPrismIntersect(o, d, center, half_extents,
+                                           float(0.25 * M_PI), tmin, tmax));
+        // Vertical chord through center is unaffected by rotation about +z.
+        DOCTEST_CHECK(doctest::Approx(tmin).epsilon(1e-5f) == 1.5f);
+        DOCTEST_CHECK(doctest::Approx(tmax).epsilon(1e-5f) == 2.5f);
+    }
+}
+
+DOCTEST_TEST_CASE("CollisionDetection rayEllipsoidIntersect - sphere hit / miss / chord lengths") {
+    Context context;
+    CollisionDetection cd(&context);
+    cd.disableMessages();
+
+    const vec3 center = make_vec3(0.f, 0.f, 2.f);
+    const vec3 radii = make_vec3(1.f, 1.f, 1.f);  // unit sphere centered at (0,0,2)
+
+    // Vertical ray from below — chord = diameter = 2.
+    {
+        vec3 o = make_vec3(0.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK(cd.rayEllipsoidIntersect(o, d, center, radii, 0.f, tmin, tmax));
+        DOCTEST_CHECK(doctest::Approx(tmin).epsilon(1e-5f) == 2.f);
+        DOCTEST_CHECK(doctest::Approx(tmax).epsilon(1e-5f) == 4.f);
+        DOCTEST_CHECK(doctest::Approx(tmax - tmin).epsilon(1e-5f) == 2.f);
+    }
+    // Offset vertical ray — chord = 2 * sqrt(1 - 0.6^2) = 2 * 0.8 = 1.6.
+    {
+        vec3 o = make_vec3(0.6f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK(cd.rayEllipsoidIntersect(o, d, center, radii, 0.f, tmin, tmax));
+        DOCTEST_CHECK(doctest::Approx(tmax - tmin).epsilon(1e-4f) == 1.6f);
+    }
+    // Miss case (offset 2 m, well outside the unit sphere).
+    {
+        vec3 o = make_vec3(2.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK_FALSE(cd.rayEllipsoidIntersect(o, d, center, radii, 0.f, tmin, tmax));
+    }
+    // Anisotropic ellipsoid (R_x=2, R_y=1, R_z=0.5) with rotation_phi=pi/2:
+    //   rotation swaps local x and y, so vertical chord at world x=0, y=0 = 2 * R_z = 1.
+    {
+        vec3 center2 = make_vec3(0.f, 0.f, 1.f);
+        vec3 radii2 = make_vec3(2.f, 1.f, 0.5f);
+        vec3 o = make_vec3(0.f, 0.f, -1.f);
+        vec3 d = make_vec3(0.f, 0.f, 1.f);
+        float tmin = 0.f, tmax = 0.f;
+        DOCTEST_CHECK(cd.rayEllipsoidIntersect(o, d, center2, radii2,
+                                               float(0.5 * M_PI), tmin, tmax));
+        DOCTEST_CHECK(doctest::Approx(tmax - tmin).epsilon(1e-4f) == 1.f);
+    }
+}
+

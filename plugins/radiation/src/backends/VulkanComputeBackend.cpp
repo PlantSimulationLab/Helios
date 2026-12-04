@@ -72,6 +72,13 @@ namespace helios {
         }
     }
 
+    void VulkanComputeBackend::forceCompareAndSwapFloatAtomics() {
+        if (pipeline_direct != VK_NULL_HANDLE) {
+            helios_runtime_error("ERROR (VulkanComputeBackend::forceCompareAndSwapFloatAtomics): the pipelines have already been created. Call this before initialize().");
+        }
+        force_cas_float_atomics = true;
+    }
+
     void VulkanComputeBackend::initialize() {
         // Determine whether to enable validation layers
         // Default: disabled for tests (20-30% faster), enabled in debug builds
@@ -3463,6 +3470,18 @@ namespace helios {
         // One descriptor for each binding of each set
         const uint32_t storage_buffer_count = uint32_t(geometry_bindings.size() + material_bindings.size() + result_bindings.size() + sky_bindings.size() + debug_bindings.size());
 
+        // Every pipeline binds all five sets. Vulkan only guarantees 4, and a device with fewer does not fail cleanly: pipelines are created
+        // anyway and the shaders crash or read garbage (SwiftShader, which offers 4, drops set 4 and segfaults in the first launch).
+        // The layout also exceeds the maxPerStageDescriptorStorageBuffers that some working drivers report (MoltenVK reports 31), so
+        // that limit is not checked here.
+        constexpr uint32_t descriptor_set_count = 5;
+        const VkPhysicalDeviceProperties &device_properties = device->getDeviceProperties();
+        if (device_properties.limits.maxBoundDescriptorSets < descriptor_set_count) {
+            helios_runtime_error("ERROR (VulkanComputeBackend::createDescriptorSets): the Vulkan device '" + std::string(device_properties.deviceName) + "' supports " + std::to_string(device_properties.limits.maxBoundDescriptorSets) +
+                                 " bound descriptor sets (maxBoundDescriptorSets), but the radiation compute shaders require " + std::to_string(descriptor_set_count) +
+                                 ". Use a different GPU or driver, or build with an OptiX backend on an NVIDIA GPU.");
+        }
+
         std::vector<VkDescriptorPoolSize> pool_sizes = {
                 {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_buffer_count},
         };
@@ -3881,9 +3900,14 @@ namespace helios {
         // ========== Load Shaders ==========
 
         // Shaders are compiled into plugins/radiation/ of the build directory, located through helios::resolvePluginAsset()
-        VkShaderModule shader_direct = loadShader(helios::resolvePluginAsset("radiation", "direct_raygen.spv").string());
-        VkShaderModule shader_diffuse = loadShader(helios::resolvePluginAsset("radiation", "diffuse_raygen.spv").string());
-        VkShaderModule shader_camera = loadShader(helios::resolvePluginAsset("radiation", "camera_raygen.spv").string());
+        // The direct, diffuse and camera shaders accumulate energy with float atomicAdd. Pipelines built from them on a device without
+        // shaderBufferFloat32AtomicAdd do not fail: they silently accumulate wrong energy or crash in the driver. Such devices get the
+        // variants that add with an atomicCompSwap loop instead (see shaders/common/accumulate.glsl).
+        use_cas_float_atomics = force_cas_float_atomics || !device->supportsAtomicFloat();
+        const std::string accumulating_shader_suffix = use_cas_float_atomics ? "_cas.spv" : ".spv";
+        VkShaderModule shader_direct = loadShader(helios::resolvePluginAsset("radiation", "direct_raygen" + accumulating_shader_suffix).string());
+        VkShaderModule shader_diffuse = loadShader(helios::resolvePluginAsset("radiation", "diffuse_raygen" + accumulating_shader_suffix).string());
+        VkShaderModule shader_camera = loadShader(helios::resolvePluginAsset("radiation", "camera_raygen" + accumulating_shader_suffix).string());
         VkShaderModule shader_pixel_label = loadShader(helios::resolvePluginAsset("radiation", "pixel_label_raygen.spv").string());
 
         // ========== Create Compute Pipelines ==========
