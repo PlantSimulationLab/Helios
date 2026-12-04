@@ -1159,7 +1159,7 @@ void FruitHarvestTask::enableRadiationMovieCameras(uint width, uint height, uint
     for (const std::unique_ptr<Tree> &tree: trees) {
         Context &context = tree->context;
         // The robot and the scenery: color references and soil, chosen to look like the colors the visualizer draws them in
-        context.loadXML("plugins/radiation/spectral_data/color_board/Calibrite_ColorChecker_Classic_colorboard.xml", true);
+        context.loadXML(helios::resolvePluginAsset("radiation", "spectral_data/color_board/Calibrite_ColorChecker_Classic_colorboard.xml").string().c_str(), true);
         for (const auto &[objID, spectrum]: tree->painted_objects) {
             context.setPrimitiveData(context.getObjectPrimitiveUUIDs(objID), "reflectivity_spectrum", spectrum);
         }
