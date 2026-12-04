@@ -11644,8 +11644,21 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hit
     context.setPrimitiveNormalMap(backward_patch, relief_file);
     const uint mirrored_triangle = context.addTriangle(make_vec3(-4, 1, 0.3f), make_vec3(-2, 1.5f, 0.5f), make_vec3(-3, 3.5f, 1.4f), gradient_file.c_str(), make_vec2(1, 0), make_vec2(0, 0.2f), make_vec2(0.6f, 1));
     context.setPrimitiveNormalMap(mirrored_triangle, relief_file);
+    // A bump map (heights, which the Context decodes to normals) on an upright patch facing the camera
+    std::vector<uint16_t> heights(12 * 10);
+    for (uint row = 0; row < 10; row++) {
+        for (uint column = 0; column < 12; column++) {
+            heights[row * 12 + column] = uint16_t(30000.f + 25000.f * std::sin(0.9f * float(column)) * std::cos(0.7f * float(row)));
+        }
+    }
+    const std::string bump_file = (directory / "bumps.png").string();
+    writePNGSingleChannel(bump_file, 12, 10, heights, 16);
+    const uint bumped_patch = context.addPatch(make_vec3(2.5f, 2.5f, 1.2f), make_vec2(2.5f, 1.8f), make_SphericalCoord(0.4f * PI_F, 0.85f * PI_F));
+    context.setPrimitiveBumpMap(bumped_patch, bump_file, 6.f);
     UUIDs.push_back(backward_patch);
     UUIDs.push_back(mirrored_triangle);
+    UUIDs.push_back(bumped_patch);
+    const vec3 bumped_facet = context.getPrimitiveNormal(bumped_patch);
     std::vector<PathTracerPrimitive> primitives;
     for (const uint UUID: UUIDs) {
         const bool textured = !context.getPrimitiveTextureFile(UUID).empty();
@@ -11670,7 +11683,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hit
 
         // Interior pixels: the CPU sees one primitive (or none) in all of their 3 x 3 neighbourhood, so no edge passes through them
         const int width = int(resolution.x), height = int(resolution.y);
-        size_t interior = 0, wrong_UUID = 0, wrong_albedo = 0, wrong_normal = 0, wrong_depth = 0, hits = 0, back_faces = 0;
+        size_t interior = 0, wrong_UUID = 0, wrong_albedo = 0, wrong_normal = 0, wrong_depth = 0, hits = 0, back_faces = 0, bumped = 0, bump_tilted = 0;
         float worst_albedo = 0.f, worst_normal_cosine = 1.f, worst_depth = 0.f;
         for (int row = 1; row + 1 < height; row++) {
             for (int column = 1; column + 1 < width; column++) {
@@ -11695,6 +11708,10 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hit
                 }
                 hits++;
                 back_faces += (cpu_hits.pixel_UUIDs[pixel] == backward_patch + 1) ? 1 : 0;
+                if (cpu_hits.pixel_UUIDs[pixel] == bumped_patch + 1) {
+                    bumped++;
+                    bump_tilted += std::fabs(gpu_hits.normal[pixel] * bumped_facet) < 0.99f ? 1 : 0; // the bump map tilts the shading normal
+                }
                 const RGBcolor &a = cpu_hits.albedo[pixel];
                 const RGBcolor &b = gpu_hits.albedo[pixel];
                 const float albedo_difference = std::max(std::fabs(a.r - b.r), std::max(std::fabs(a.g - b.g), std::fabs(a.b - b.b)));
@@ -11712,6 +11729,8 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hit
                                    << ", worst normal cosine " << worst_normal_cosine << ", worst relative depth difference " << worst_depth);
         DOCTEST_CHECK(hits > interior / 3);
         DOCTEST_CHECK(back_faces > 0);
+        DOCTEST_CHECK(bumped > 0);
+        DOCTEST_CHECK(bump_tilted > bumped / 4);
         DOCTEST_CHECK(wrong_UUID == 0);
         DOCTEST_CHECK(wrong_albedo == 0);
         DOCTEST_CHECK(wrong_normal == 0);
