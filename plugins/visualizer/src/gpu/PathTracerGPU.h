@@ -19,7 +19,7 @@
 #ifndef HELIOS_VISUALIZER_PATHTRACERGPU_H
 #define HELIOS_VISUALIZER_PATHTRACERGPU_H
 
-#include "../PathTracerRayBackend.h"
+#include "../PathTracer.h"
 
 //! GPU (Vulkan) implementation of the Visualizer's path tracer
 /**
@@ -70,6 +70,14 @@ namespace helios::pathtracer_gpu {
 
     //! Loader libraries tried, in order, on this platform
     [[nodiscard]] std::vector<std::string> defaultVulkanLoaderCandidates();
+
+    //! Render backend of the path tracer on the Vulkan device (PathTracerBackend::create() with PathTracerDevice::VULKAN)
+    /**
+     * Renders first hits; rendering radiance is not implemented yet and raises an error.
+     * \param[in] context Context holding the primitives.
+     * \note An error is raised, giving the reason, if no Vulkan device is available (see probeVulkan()).
+     */
+    [[nodiscard]] std::unique_ptr<PathTracerBackend> createVulkanBackend(Context *context);
 
     //! Ray-tracing backend that answers the path tracer's ray queries on the Vulkan device
     /**

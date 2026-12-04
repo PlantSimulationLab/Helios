@@ -8158,6 +8158,40 @@ namespace PathTracerTests {
         tracer.renderFirstHit(camera, result);
     }
 
+    //! Devices whose backends the radiance conformance tests run on: those that render radiance (the CPU until the Vulkan backend does)
+    std::vector<PathTracerDevice> conformanceDevices() {
+        return {PathTracerDevice::CPU};
+    }
+
+    //! Devices whose backends the first-hit conformance tests run on: the CPU, and the Vulkan device where one is usable
+    std::vector<PathTracerDevice> firstHitDevices() {
+        std::vector<PathTracerDevice> devices = {PathTracerDevice::CPU};
+        const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
+        if (vulkan.available) {
+            devices.push_back(PathTracerDevice::VULKAN);
+        } else {
+            helios::requireGPUOrFail("The first-hit conformance tests would leave out the Vulkan backend: " + vulkan.reason);
+        }
+        return devices;
+    }
+
+    std::string deviceName(PathTracerDevice device) {
+        return device == PathTracerDevice::CPU ? "cpu" : (device == PathTracerDevice::VULKAN ? "vulkan" : "auto");
+    }
+
+    //! Give a backend the scene of these primitives (built afresh, as PathTracer::setScene() does)
+    void setBackendScene(PathTracerBackend &backend, Context &context, const std::vector<PathTracerPrimitive> &primitives) {
+        PathTracerSceneBuilder builder(&context);
+        backend.setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    }
+
+    //! A backend of a device, given the scene of these primitives
+    std::unique_ptr<PathTracerBackend> backendWithScene(Context &context, PathTracerDevice device, const std::vector<PathTracerPrimitive> &primitives) {
+        std::unique_ptr<PathTracerBackend> backend = PathTracerBackend::create(&context, device);
+        setBackendScene(*backend, context, primitives);
+        return backend;
+    }
+
 } // namespace PathTracerTests
 
 DOCTEST_TEST_CASE("PathTracer sRGB decoding matches the IEC 61966-2-1 transfer function" * doctest::test_suite("no_opengl")) {
@@ -8175,42 +8209,48 @@ DOCTEST_TEST_CASE("PathTracer first hit of a patch at a known distance" * doctes
     const uint right_marker = context.addPatch(make_vec3(3, 0, 0), make_vec2(0.5f, 0.5f));
     const uint top_marker = context.addPatch(make_vec3(0, 3, 0), make_vec2(0.5f, 0.5f));
 
-    PathTracer tracer(&context);
-    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1.f), false}, {right_marker, make_RGBAcolor(1, 0, 0, 1), false}, {top_marker, make_RGBAcolor(0, 1, 0, 1), false}});
-    DOCTEST_CHECK(tracer.getScenePrimitiveCount() == 3);
-    PathTracerFirstHit result;
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_REQUIRE(result.pixel_UUIDs.size() == 64 * 48);
+    // A first-hit conformance test: it runs on every backend that renders first hits
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{patch, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1.f), false}, {right_marker, make_RGBAcolor(1, 0, 0, 1), false}, {top_marker, make_RGBAcolor(0, 1, 0, 1), false}});
+        if (const auto *cpu_tracer = dynamic_cast<const PathTracer *>(tracer.get())) {
+            DOCTEST_CHECK(cpu_tracer->getScenePrimitiveCount() == 3);
+        }
+        PathTracerFirstHit result;
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_REQUIRE(result.pixel_UUIDs.size() == 64 * 48);
 
-    // Every pixel whose centre ray meets the plane inside the 2 x 2 patch sees it at depth 5 with the decoded color, and no other pixel near it does
-    size_t covered = 0, mismatched = 0, wrong_depth = 0, wrong_albedo = 0;
-    for (uint row = 0; row < 48; row++) {
-        for (uint column = 0; column < 64; column++) {
-            const vec2 ground = PathTracerTests::overheadPixelGround(column, row, 0.f);
-            const size_t pixel = row * 64 + column;
-            const bool inside = std::fabs(ground.x) < 1.f && std::fabs(ground.y) < 1.f;
-            if (inside) {
-                covered++;
-                mismatched += (result.pixel_UUIDs[pixel] != patch + 1) ? 1 : 0;
-                wrong_depth += (std::fabs(result.depth[pixel] - 5.f) > 1e-4f) ? 1 : 0;
-                wrong_albedo += (std::fabs(result.albedo[pixel].r - srgbToLinear(0.5f)) > 1e-5f) ? 1 : 0;
-            } else if (std::fabs(ground.x) < 2.f && std::fabs(ground.y) < 2.f) {
-                mismatched += (result.pixel_UUIDs[pixel] != 0) ? 1 : 0;
+        // Every pixel whose centre ray meets the plane inside the 2 x 2 patch sees it at depth 5 with the decoded color, and no other pixel near it does
+        size_t covered = 0, mismatched = 0, wrong_depth = 0, wrong_albedo = 0;
+        for (uint row = 0; row < 48; row++) {
+            for (uint column = 0; column < 64; column++) {
+                const vec2 ground = PathTracerTests::overheadPixelGround(column, row, 0.f);
+                const size_t pixel = row * 64 + column;
+                const bool inside = std::fabs(ground.x) < 1.f && std::fabs(ground.y) < 1.f;
+                if (inside) {
+                    covered++;
+                    mismatched += (result.pixel_UUIDs[pixel] != patch + 1) ? 1 : 0;
+                    wrong_depth += (std::fabs(result.depth[pixel] - 5.f) > 1e-4f) ? 1 : 0;
+                    wrong_albedo += (std::fabs(result.albedo[pixel].r - srgbToLinear(0.5f)) > 1e-5f) ? 1 : 0;
+                } else if (std::fabs(ground.x) < 2.f && std::fabs(ground.y) < 2.f) {
+                    mismatched += (result.pixel_UUIDs[pixel] != 0) ? 1 : 0;
+                }
             }
         }
-    }
-    DOCTEST_CHECK(covered > 0);
-    DOCTEST_CHECK(mismatched == 0);
-    DOCTEST_CHECK(wrong_depth == 0);
-    DOCTEST_CHECK(wrong_albedo == 0);
+        DOCTEST_CHECK(covered > 0);
+        DOCTEST_CHECK(mismatched == 0);
+        DOCTEST_CHECK(wrong_depth == 0);
+        DOCTEST_CHECK(wrong_albedo == 0);
 
-    // World +x is to the right of the image and +y at the top
-    DOCTEST_CHECK(result.pixel_UUIDs[24 * 64 + 46] == right_marker + 1);
-    DOCTEST_CHECK(result.pixel_UUIDs[9 * 64 + 32] == top_marker + 1);
-    // A pixel that sees nothing
-    DOCTEST_CHECK(result.pixel_UUIDs[0] == 0);
-    DOCTEST_CHECK(result.depth[0] == -1.f);
-    DOCTEST_CHECK(result.albedo[0].r == 0.f);
+        // World +x is to the right of the image and +y at the top
+        DOCTEST_CHECK(result.pixel_UUIDs[24 * 64 + 46] == right_marker + 1);
+        DOCTEST_CHECK(result.pixel_UUIDs[9 * 64 + 32] == top_marker + 1);
+        // A pixel that sees nothing
+        DOCTEST_CHECK(result.pixel_UUIDs[0] == 0);
+        DOCTEST_CHECK(result.depth[0] == -1.f);
+        DOCTEST_CHECK(result.albedo[0].r == 0.f);
+    }
 }
 
 DOCTEST_TEST_CASE("PathTracer places the optical axis on the principal point" * doctest::test_suite("no_opengl")) {
@@ -8218,16 +8258,20 @@ DOCTEST_TEST_CASE("PathTracer places the optical axis on the principal point" * 
     // look-at point, small enough to cover only the pixel whose centre the axis passes through, must appear in that pixel alone.
     Context context;
     const uint marker = context.addPatch(make_vec3(0, 0, 0), make_vec2(0.05f, 0.05f));
-    PathTracer tracer(&context);
-    tracer.setScene({{marker, make_RGBAcolor(1, 1, 1, 1), false}});
+    // A first-hit conformance test: it runs on every backend that renders first hits
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{marker, make_RGBAcolor(1, 1, 1, 1), false}});
 
-    PathTracerCamera camera = PathTracerTests::overheadCamera();
-    camera.principal_point_set = true;
-    camera.principal_point = make_vec2(42.5f, 18.5f); // the centre of the pixel in column 42, row 18
-    PathTracerFirstHit result;
-    tracer.renderFirstHit(camera, result);
-    DOCTEST_CHECK(result.pixel_UUIDs[18 * 64 + 42] == marker + 1);
-    DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), marker + 1) == 1);
+        PathTracerCamera camera = PathTracerTests::overheadCamera();
+        camera.principal_point_set = true;
+        camera.principal_point = make_vec2(42.5f, 18.5f); // the centre of the pixel in column 42, row 18
+        PathTracerFirstHit result;
+        tracer->renderFirstHit(camera, result);
+        DOCTEST_CHECK(result.pixel_UUIDs[18 * 64 + 42] == marker + 1);
+        DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), marker + 1) == 1);
+    }
 }
 
 DOCTEST_TEST_CASE("PathTracer colors a primitive by its texture or by its color" * doctest::test_suite("no_opengl")) {
@@ -8239,21 +8283,25 @@ DOCTEST_TEST_CASE("PathTracer colors a primitive by its texture or by its color"
     const size_t top_left_pixel = 21 * 64 + 29;
     const size_t bottom_right_pixel = 26 * 64 + 34;
 
-    PathTracer tracer(&context);
-    PathTracerFirstHit result;
-    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), true}});
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(1.f).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(0.f).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(0.f).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[bottom_right_pixel].g == doctest::Approx(1.f).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[bottom_right_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
+    // A first-hit conformance test: it runs on every backend that renders first hits
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerFirstHit result;
+        PathTracerTests::setBackendScene(*tracer, context, {{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), true}});
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(1.f).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(0.f).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(0.f).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[bottom_right_pixel].g == doctest::Approx(1.f).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[bottom_right_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
 
-    tracer.setScene({{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), false}});
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(srgbToLinear(0.25f)).epsilon(1e-5));
-    DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
+        PathTracerTests::setBackendScene(*tracer, context, {{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), false}});
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_CHECK(result.albedo[top_left_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[top_left_pixel].g == doctest::Approx(srgbToLinear(0.25f)).epsilon(1e-5));
+        DOCTEST_CHECK(result.albedo[top_left_pixel].b == doctest::Approx(1.f).epsilon(1e-5));
+    }
     std::filesystem::remove_all(directory);
 }
 
@@ -8269,39 +8317,49 @@ DOCTEST_TEST_CASE("PathTracer sees through transparent texels and ignores primit
     const size_t left_pixel = 24 * 64 + 29;
     const size_t right_pixel = 24 * 64 + 34;
 
-    PathTracer tracer(&context);
-    PathTracerFirstHit result;
-    tracer.setScene({{cutout, make_RGBAcolor(1, 1, 1, 1), true}, {backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_CHECK(result.pixel_UUIDs[left_pixel] == backdrop + 1);
-    DOCTEST_CHECK(result.depth[left_pixel] == doctest::Approx(5.f).epsilon(1e-5));
-    DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == cutout + 1);
-    DOCTEST_CHECK(result.depth[right_pixel] == doctest::Approx(4.f).epsilon(1e-5));
+    // A first-hit conformance test: it runs on every backend that renders first hits
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerFirstHit result;
+        PathTracerTests::setBackendScene(*tracer, context, {{cutout, make_RGBAcolor(1, 1, 1, 1), true}, {backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_CHECK(result.pixel_UUIDs[left_pixel] == backdrop + 1);
+        DOCTEST_CHECK(result.depth[left_pixel] == doctest::Approx(5.f).epsilon(1e-5));
+        DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == cutout + 1);
+        DOCTEST_CHECK(result.depth[right_pixel] == doctest::Approx(4.f).epsilon(1e-5));
 
-    // A primitive not given to setScene() is invisible to the tracer
-    tracer.setScene({{backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == backdrop + 1);
+        // A primitive not given to setScene() is invisible to the tracer
+        PathTracerTests::setBackendScene(*tracer, context, {{backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_CHECK(result.pixel_UUIDs[right_pixel] == backdrop + 1);
 
-    // An empty scene shows nothing
-    tracer.setScene({});
-    DOCTEST_CHECK(tracer.getScenePrimitiveCount() == 0);
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), 0u) == 64 * 48);
+        // An empty scene shows nothing
+        PathTracerTests::setBackendScene(*tracer, context, {});
+        if (const auto *cpu_tracer = dynamic_cast<const PathTracer *>(tracer.get())) {
+            DOCTEST_CHECK(cpu_tracer->getScenePrimitiveCount() == 0);
+        }
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        DOCTEST_CHECK(std::count(result.pixel_UUIDs.begin(), result.pixel_UUIDs.end(), 0u) == 64 * 48);
+    }
     std::filesystem::remove_all(directory);
 }
 
 DOCTEST_TEST_CASE("PathTracer traces voxels" * doctest::test_suite("no_opengl")) {
     Context context;
     const uint voxel = context.addVoxel(make_vec3(0, 0, 0), make_vec3(2, 2, 2), 0.f, make_RGBcolor(0.5f, 0.5f, 0.5f));
-    PathTracer tracer(&context);
-    tracer.setScene({{voxel, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1), false}});
-    PathTracerFirstHit result;
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), result);
-    const size_t centre_pixel = 24 * 64 + 32;
-    DOCTEST_CHECK(result.pixel_UUIDs[centre_pixel] == voxel + 1);
-    DOCTEST_CHECK(result.depth[centre_pixel] == doctest::Approx(4.f).epsilon(1e-5)); // the top face is at z = 1
-    DOCTEST_CHECK(result.albedo[centre_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
+    // A first-hit conformance test: it runs on every backend that renders first hits
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{voxel, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1), false}});
+        PathTracerFirstHit result;
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
+        const size_t centre_pixel = 24 * 64 + 32;
+        DOCTEST_CHECK(result.pixel_UUIDs[centre_pixel] == voxel + 1);
+        DOCTEST_CHECK(result.depth[centre_pixel] == doctest::Approx(4.f).epsilon(1e-5)); // the top face is at z = 1
+        DOCTEST_CHECK(result.albedo[centre_pixel].r == doctest::Approx(srgbToLinear(0.5f)).epsilon(1e-5));
+    }
 }
 
 DOCTEST_TEST_CASE("PathTracer rejects invalid cameras and scenes" * doctest::test_suite("no_opengl")) {
@@ -8774,23 +8832,6 @@ namespace PathTracerTests {
 
     std::string samplingName(PathTracerSampling sampling) {
         return sampling == PathTracerSampling::MULTIPLE_IMPORTANCE ? "multiple importance" : (sampling == PathTracerSampling::LIGHT_ONLY ? "light only" : "reflection only");
-    }
-
-    //! Devices whose backends the conformance tests run on: every device available on this machine (the CPU until a GPU backend exists)
-    std::vector<PathTracerDevice> conformanceDevices() {
-        return {PathTracerDevice::CPU};
-    }
-
-    std::string deviceName(PathTracerDevice device) {
-        return device == PathTracerDevice::CPU ? "cpu" : (device == PathTracerDevice::VULKAN ? "vulkan" : "auto");
-    }
-
-    //! A backend of a device, given the scene of these primitives
-    std::unique_ptr<PathTracerBackend> backendWithScene(Context &context, PathTracerDevice device, const std::vector<PathTracerPrimitive> &primitives) {
-        std::unique_ptr<PathTracerBackend> backend = PathTracerBackend::create(&context, device);
-        PathTracerSceneBuilder builder(&context);
-        backend->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
-        return backend;
     }
 
 } // namespace PathTracerTests
@@ -11033,10 +11074,20 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     const uint blocker = context.addPatch(make_vec3(0, 0, 1), make_vec2(1, 1));
     const std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(0.8f), false}};
 
-    // The factory: AUTO and CPU give the CPU backend; the Vulkan backend does not exist yet
+    // The factory: AUTO and CPU give the CPU backend (AUTO until the Vulkan backend renders radiance); VULKAN gives the Vulkan backend, or
+    // raises the reason no Vulkan device is usable
     DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "cpu");
     DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::CPU)->name() == "cpu");
-    DOCTEST_CHECK_THROWS_WITH_AS(static_cast<void>(PathTracerBackend::create(&context, PathTracerDevice::VULKAN)), doctest::Contains("not implemented"), std::runtime_error);
+    const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
+    if (vulkan.available) {
+        const std::unique_ptr<PathTracerBackend> vulkan_backend = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+        DOCTEST_CHECK(vulkan_backend->name() == "vulkan");
+        // Radiance is not rendered on the Vulkan device yet
+        std::vector<vec3> radiance;
+        DOCTEST_CHECK_THROWS_WITH_AS(vulkan_backend->renderRadiance(PathTracerTests::overheadCamera(), PathTracerLighting(), PathTracerRenderSettings(), radiance), doctest::Contains("not implemented"), std::runtime_error);
+    } else {
+        DOCTEST_CHECK_THROWS_AS(static_cast<void>(PathTracerBackend::create(&context, PathTracerDevice::VULKAN)), std::runtime_error);
+    }
 
     // The builder: one record per primitive, materials shared by value, and a geometry generation that changes only with the geometry
     PathTracerSceneBuilder builder(&context);
@@ -11073,6 +11124,42 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     broken = builder.build(primitives);
     broken.records[1].material = 7;
     DOCTEST_CHECK_THROWS_WITH_AS(tracer.setSceneData(std::make_shared<const PathTracerSceneData>(broken)), doctest::Contains("refers outside"), std::runtime_error);
+    broken = builder.build(primitives);
+    broken.records[1].mask = 0; // the scene has no masks
+    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setSceneData(std::make_shared<const PathTracerSceneData>(broken)), doctest::Contains("refers outside"), std::runtime_error);
+
+    // Texture masks: shared by the primitives whose textures have the same transparency, packed bit for bit from the Context's data, and
+    // given texture coordinates whether or not the texture colors the primitive (voxels are never cut)
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("scene_masks");
+    const RGBAcolor clear = make_RGBAcolor(0, 0, 0, 0);
+    const RGBAcolor solid = make_RGBAcolor(0, 1, 0, 1);
+    const std::string mask_texture = PathTracerTests::writeQuadrantTexture(directory, "mask.png", {clear, solid, solid, solid});
+    const uint colored_leaf = context.addPatch(make_vec3(0, 0, 2), make_vec2(1, 1), make_SphericalCoord(0, 0), mask_texture.c_str());
+    const uint cut_leaf = context.addTriangle(make_vec3(0, 0, 3), make_vec3(1, 0, 3), make_vec3(0, 1, 3), mask_texture.c_str(), make_vec2(0, 0), make_vec2(1, 0), make_vec2(0, 1));
+    const PathTracerSceneData masked = builder.build({{colored_leaf, make_RGBAcolor(1, 1, 1, 1), true}, {cut_leaf, make_RGBAcolor(1, 1, 1, 1), false}, {ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+    DOCTEST_REQUIRE(masked.masks.size() == 1);
+    DOCTEST_CHECK(masked.records[0].mask == 0);
+    DOCTEST_CHECK(masked.records[1].mask == 0);
+    DOCTEST_CHECK(masked.records[2].mask == -1);
+    DOCTEST_CHECK(masked.records[1].color_texture == -1); // its texture only cuts it
+    DOCTEST_CHECK(masked.records[1].uv_count == 3);
+    const PathTracerSceneMask &mask = *masked.masks[0];
+    const std::vector<std::vector<bool>> *transparency = context.getPrimitiveTextureTransparencyData(colored_leaf);
+    DOCTEST_REQUIRE(mask.width == 4);
+    DOCTEST_REQUIRE(mask.height == 4);
+    size_t mismatched_bits = 0;
+    for (uint row = 0; row < 4; row++) {
+        for (uint column = 0; column < 4; column++) {
+            const size_t bit = size_t(row) * 4 + column;
+            const bool packed_opaque = ((mask.bits[bit / 32] >> (bit % 32)) & 1u) != 0;
+            mismatched_bits += (packed_opaque != (*transparency)[row][column]) ? 1 : 0;
+        }
+    }
+    DOCTEST_CHECK(mismatched_bits == 0);
+    // The top-left quadrant (rows 0 and 1 from the top, columns 0 and 1) is transparent
+    DOCTEST_CHECK((mask.bits[0] & 1u) == 0u);
+    DOCTEST_CHECK(((mask.bits[0] >> 15) & 1u) == 1u);
+    std::filesystem::remove_all(directory);
 }
 
 DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on") {
@@ -11106,16 +11193,19 @@ namespace PathTracerTests {
     }
 
     //! A scene of every kind of primitive the tracer can hit: a ground patch, voxels (one rotated about z, one flat), tilted patches and
-    //! triangles, and leaves cut out by a checkerboard texture mask (patches with default and custom texture coordinates, and a triangle)
+    //! triangles, and leaves cut out by an irregular texture mask (patches with default and custom texture coordinates, and a triangle)
     std::vector<uint> buildRayQueryScene(Context &context, const std::filesystem::path &directory) {
-        std::vector<RGBAcolor> checkerboard(16 * 16);
-        for (uint row = 0; row < 16; row++) {
-            for (uint column = 0; column < 16; column++) {
-                checkerboard[row * 16 + column] = ((row / 2 + column / 2) % 2 == 0) ? make_RGBAcolor(0.2f, 0.6f, 0.1f, 1.f) : make_RGBAcolor(0, 0, 0, 0);
+        // 13 x 11 texels in an irregular pattern, so that no row repeats another or lines up with the words a backend packs mask bits in
+        const uint mask_width = 13, mask_height = 11;
+        std::vector<RGBAcolor> mask_texels(mask_width * mask_height);
+        for (uint row = 0; row < mask_height; row++) {
+            for (uint column = 0; column < mask_width; column++) {
+                const bool opaque = (row * row + 3 * column + row * column) % 4 != 0;
+                mask_texels[row * mask_width + column] = opaque ? make_RGBAcolor(0.2f, 0.6f, 0.1f, 1.f) : make_RGBAcolor(0, 0, 0, 0);
             }
         }
-        const std::string mask_texture = (directory / "checkerboard.png").string();
-        writePNG(mask_texture, 16, 16, checkerboard);
+        const std::string mask_texture = (directory / "irregular_mask.png").string();
+        writePNG(mask_texture, mask_width, mask_height, mask_texels);
 
         std::vector<uint> UUIDs;
         UUIDs.push_back(context.addPatch(make_vec3(0, 0, 0), make_vec2(10, 10)));
@@ -11462,4 +11552,195 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
         differing += (whole_UUID[ray] != part_UUID[ray] || (whole_UUID[ray] != PATH_TRACER_NO_HIT && whole_distance[ray] != part_distance[ray])) ? 1 : 0;
     }
     DOCTEST_CHECK(differing == 0);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hits" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend renders the CPU backend's first hits")) {
+        return;
+    }
+    // Every texel convention and orientation rule of the first hit: a non-square gradient texture with (u,v) beyond [0,1] (repeated, bilinear
+    // between texel centres), a varying normal map (bilinear, clamped, its own texel centres) on a tilted patch seen from behind and on a
+    // triangle with mirrored (u,v), leaves cut out by a mask (nearest texel), voxels, and a camera whose principal point is off centre
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_first_hit");
+    std::vector<RGBAcolor> gradient(7 * 5);
+    for (uint row = 0; row < 5; row++) {
+        for (uint column = 0; column < 7; column++) {
+            gradient[row * 7 + column] = make_RGBAcolor(float(column) / 6.f, float(row) / 4.f, 0.5f + 0.5f * std::sin(float(row * 7 + column)), 1.f);
+        }
+    }
+    const std::string gradient_file = (directory / "gradient.png").string();
+    writePNG(gradient_file, 7, 5, gradient);
+    std::vector<RGBAcolor> relief(8 * 6);
+    for (uint row = 0; row < 6; row++) {
+        for (uint column = 0; column < 8; column++) {
+            const float x = 0.45f * std::sin(1.3f * float(column));
+            const float y = 0.35f * std::cos(0.9f * float(row));
+            const float z = std::sqrt(1.f - x * x - y * y);
+            relief[row * 8 + column] = make_RGBAcolor(0.5f * (x + 1.f), 0.5f * (y + 1.f), 0.5f * (z + 1.f), 1.f);
+        }
+    }
+    const std::string relief_file = (directory / "relief.png").string();
+    writePNG(relief_file, 8, 6, relief);
+
+    Context context;
+    std::vector<uint> UUIDs = PathTracerTests::buildRayQueryScene(context, directory);
+    const uint ground = UUIDs[0];
+    // The ground is two textured triangles with (u,v) running past [0,1] on both sides (the Context allows that only for triangles), and the
+    // tilted patch and the triangle are normal mapped
+    const vec3 corners[4] = {make_vec3(-7, -7, -0.5f), make_vec3(7, -7, -0.5f), make_vec3(7, 7, -0.5f), make_vec3(-7, 7, -0.5f)};
+    const vec2 corner_uvs[4] = {make_vec2(-0.6f, -0.4f), make_vec2(1.9f, -0.4f), make_vec2(1.9f, 1.3f), make_vec2(-0.6f, 1.3f)};
+    context.deletePrimitive(ground);
+    UUIDs[0] = context.addTriangle(corners[0], corners[1], corners[2], gradient_file.c_str(), corner_uvs[0], corner_uvs[1], corner_uvs[2]);
+    UUIDs.push_back(context.addTriangle(corners[0], corners[2], corners[3], gradient_file.c_str(), corner_uvs[0], corner_uvs[2], corner_uvs[3]));
+    const uint backward_patch = context.addPatch(make_vec3(1, 4, 1.5f), make_vec2(2.5f, 1.5f), make_SphericalCoord(0.5f * PI_F, 0.2f * PI_F), gradient_file.c_str());
+    context.setPrimitiveNormalMap(backward_patch, relief_file);
+    const uint mirrored_triangle = context.addTriangle(make_vec3(-4, 1, 0.3f), make_vec3(-2, 1.5f, 0.5f), make_vec3(-3, 3.5f, 1.4f), gradient_file.c_str(), make_vec2(1, 0), make_vec2(0, 0.2f), make_vec2(0.6f, 1));
+    context.setPrimitiveNormalMap(mirrored_triangle, relief_file);
+    UUIDs.push_back(backward_patch);
+    UUIDs.push_back(mirrored_triangle);
+    std::vector<PathTracerPrimitive> primitives;
+    for (const uint UUID: UUIDs) {
+        const bool textured = !context.getPrimitiveTextureFile(UUID).empty();
+        primitives.push_back({UUID, PathTracerTests::encodedAlbedo(0.3f + 0.05f * float(UUID % 7)), textured});
+    }
+    const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, primitives);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, primitives);
+
+    // A small image with the principal point off centre, and one of more pixels than one dispatch takes (the backend splits it)
+    for (const uint2 resolution: {make_uint2(160, 120), make_uint2(1100, 1000)}) {
+        PathTracerCamera camera;
+        camera.position = make_vec3(5, -9, 7);
+        camera.lookat = make_vec3(0, 1.f, -0.2f);
+        camera.vertical_fov_degrees = 50.f;
+        camera.resolution = resolution;
+        camera.principal_point_set = resolution.x == 160;
+        camera.principal_point = make_vec2(70.f, 66.f);
+        PathTracerFirstHit cpu_hits, gpu_hits;
+        cpu->renderFirstHit(camera, cpu_hits);
+        gpu->renderFirstHit(camera, gpu_hits);
+        DOCTEST_REQUIRE(gpu_hits.pixel_UUIDs.size() == cpu_hits.pixel_UUIDs.size());
+
+        // Interior pixels: the CPU sees one primitive (or none) in all of their 3 x 3 neighbourhood, so no edge passes through them
+        const int width = int(resolution.x), height = int(resolution.y);
+        size_t interior = 0, wrong_UUID = 0, wrong_albedo = 0, wrong_normal = 0, wrong_depth = 0, hits = 0, back_faces = 0;
+        float worst_albedo = 0.f, worst_normal_cosine = 1.f, worst_depth = 0.f;
+        for (int row = 1; row + 1 < height; row++) {
+            for (int column = 1; column + 1 < width; column++) {
+                const size_t pixel = size_t(row) * width + column;
+                bool uniform = true;
+                for (int dy = -1; dy <= 1 && uniform; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        uniform = uniform && cpu_hits.pixel_UUIDs[size_t(row + dy) * width + column + dx] == cpu_hits.pixel_UUIDs[pixel];
+                    }
+                }
+                if (!uniform) {
+                    continue;
+                }
+                interior++;
+                if (gpu_hits.pixel_UUIDs[pixel] != cpu_hits.pixel_UUIDs[pixel]) {
+                    wrong_UUID++;
+                    continue;
+                }
+                if (cpu_hits.pixel_UUIDs[pixel] == 0) {
+                    wrong_depth += gpu_hits.depth[pixel] != -1.f ? 1 : 0;
+                    continue;
+                }
+                hits++;
+                back_faces += (cpu_hits.pixel_UUIDs[pixel] == backward_patch + 1) ? 1 : 0;
+                const RGBcolor &a = cpu_hits.albedo[pixel];
+                const RGBcolor &b = gpu_hits.albedo[pixel];
+                const float albedo_difference = std::max(std::fabs(a.r - b.r), std::max(std::fabs(a.g - b.g), std::fabs(a.b - b.b)));
+                worst_albedo = std::max(worst_albedo, albedo_difference);
+                wrong_albedo += albedo_difference > 1e-4f ? 1 : 0;
+                const float normal_cosine = cpu_hits.normal[pixel] * gpu_hits.normal[pixel];
+                const float depth_difference = std::fabs(cpu_hits.depth[pixel] - gpu_hits.depth[pixel]) / cpu_hits.depth[pixel];
+                worst_normal_cosine = std::min(worst_normal_cosine, normal_cosine);
+                worst_depth = std::max(worst_depth, depth_difference);
+                wrong_normal += normal_cosine < 0.99999f ? 1 : 0;
+                wrong_depth += depth_difference > 1e-5f ? 1 : 0;
+            }
+        }
+        DOCTEST_INFO("resolution " << width << " x " << height << ": " << interior << " interior pixels, " << hits << " seeing a surface, " << back_faces << " on the back-facing patch; worst albedo difference " << worst_albedo
+                                   << ", worst normal cosine " << worst_normal_cosine << ", worst relative depth difference " << worst_depth);
+        DOCTEST_CHECK(hits > interior / 3);
+        DOCTEST_CHECK(back_faces > 0);
+        DOCTEST_CHECK(wrong_UUID == 0);
+        DOCTEST_CHECK(wrong_albedo == 0);
+        DOCTEST_CHECK(wrong_normal == 0);
+        DOCTEST_CHECK(wrong_depth == 0);
+    }
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refuses what it cannot render" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend keeps its scene up to date and refuses what it cannot render")) {
+        return;
+    }
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
+    const uint marker = context.addPatch(make_vec3(0, 0, 1), make_vec2(1, 1));
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    PathTracerSceneBuilder builder(&context);
+    const size_t centre = 24 * 64 + 32;
+    PathTracerFirstHit hits;
+
+    // An empty scene shows nothing
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build({})));
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(std::count(hits.pixel_UUIDs.begin(), hits.pixel_UUIDs.end(), 0u) == 64 * 48);
+
+    // A new color shows without a new geometry generation; a moved primitive shows with one; a new order of the same primitives too
+    std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {marker, PathTracerTests::encodedAlbedo(0.8f), false}};
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(hits.pixel_UUIDs[centre] == marker + 1);
+    DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(0.8f).epsilon(1e-6));
+    primitives[1].color = PathTracerTests::encodedAlbedo(0.2f);
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(0.2f).epsilon(1e-6));
+    std::swap(primitives[0], primitives[1]);
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(hits.pixel_UUIDs[centre] == marker + 1);
+    DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(0.2f).epsilon(1e-6));
+    context.translatePrimitive(marker, make_vec3(10, 0, 0));
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(hits.pixel_UUIDs[centre] == ground + 1);
+
+    // Invalid cameras and scene data are refused as on the CPU
+    PathTracerCamera camera = PathTracerTests::overheadCamera();
+    camera.lookat = camera.position;
+    DOCTEST_CHECK_THROWS_AS(gpu->renderFirstHit(camera, hits), std::runtime_error);
+    DOCTEST_CHECK_THROWS_WITH_AS(gpu->setSceneData(nullptr), doctest::Contains("null"), std::runtime_error);
+    PathTracerSceneData broken = builder.build(primitives);
+    broken.records[0].mask = 3;
+    DOCTEST_CHECK_THROWS_WITH_AS(gpu->setSceneData(std::make_shared<const PathTracerSceneData>(broken)), doctest::Contains("refers outside"), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend shows a new texture even where the old one's memory was reused" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend shows a new texture even where the old one's memory was reused")) {
+        return;
+    }
+    // Each scene comes from a builder that is then destroyed, so its decoded texture is freed after the upload, and the next builder's texture
+    // (the same size) is likely to be allocated at the same address. The backend must still upload the new image.
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_texture_reuse");
+    const std::string red = PathTracerTests::writeQuadrantTexture(directory, "red.png", {make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(1, 0, 0, 1)});
+    const std::string green = PathTracerTests::writeQuadrantTexture(directory, "green.png", {make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1)});
+    Context context;
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), red.c_str());
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    const size_t centre = 24 * 64 + 32;
+    PathTracerFirstHit hits;
+    for (int round = 0; round < 8; round++) {
+        const bool use_green = round % 2 == 1;
+        context.setPrimitiveTextureFile(patch, use_green ? green : red);
+        PathTracerTests::setBackendScene(*gpu, context, {{patch, make_RGBAcolor(1, 1, 1, 1), true}});
+        gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+        DOCTEST_INFO("round " << round);
+        DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(use_green ? 0.f : 1.f));
+        DOCTEST_CHECK(hits.albedo[centre].g == doctest::Approx(use_green ? 1.f : 0.f));
+    }
+    std::filesystem::remove_all(directory);
 }

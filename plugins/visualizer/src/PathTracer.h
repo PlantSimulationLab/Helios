@@ -335,13 +335,16 @@ namespace helios {
          */
         void renderRadiance(const PathTracerCamera &camera, const PathTracerLighting &lighting, const PathTracerRenderSettings &settings, std::vector<vec3> &radiance, PathTracerFeatures *features = nullptr) override;
 
-    private:
-        //! Validate a camera and compute its basis; raises an error naming what is wrong
+        //! Validate a camera and compute its basis; raises an error naming what is wrong (every backend validates cameras with it)
         static void cameraBasis(const PathTracerCamera &camera, vec3 &forward, vec3 &right, vec3 &up);
 
         //! Direction of the ray through a point of the image plane, in continuous pixel coordinates ((0,0) is the top-left corner), scaled so that its component along the viewing direction is 1
+        /**
+         * A GPU backend computes the same expression in its shaders (see shaders/common/camera.glsl).
+         */
         [[nodiscard]] static vec3 cameraRayDirection(const PathTracerCamera &camera, const vec3 &forward, const vec3 &right, const vec3 &up, float column, float row);
 
+    private:
         //! Vertex k of a primitive of the scene
         [[nodiscard]] vec3 sceneVertex(const PathTracerSceneRecord &record, uint32_t k) const;
 

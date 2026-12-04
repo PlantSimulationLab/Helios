@@ -68,10 +68,16 @@ namespace helios {
         float dPdu[3] = {0, 0, 0};
         //! Derivative of position with respect to the texture coordinate v (valid only when \ref has_tangent_frame is 1)
         float dPdv[3] = {0, 0, 0};
+        //! Index into \ref PathTracerSceneData::masks of the texture's transparency mask, which cuts the primitive's shape, or -1 for none
+        int32_t mask = -1;
         //! Unused, so that the record is a multiple of 16 bytes
-        float padding[2] = {0, 0};
+        uint32_t padding = 0;
     };
     static_assert(sizeof(PathTracerSceneRecord) == 96, "PathTracerSceneRecord must be 96 bytes, the layout a GPU backend reads");
+    // The word offsets a GPU backend reads the record by (shaders/common/scene.glsl): the float[3] fields are packed, not aligned to 16 bytes
+    static_assert(offsetof(PathTracerSceneRecord, color_texture) == 7 * 4 && offsetof(PathTracerSceneRecord, color) == 10 * 4 && offsetof(PathTracerSceneRecord, facet_normal) == 13 * 4 && offsetof(PathTracerSceneRecord, dPdu) == 16 * 4 &&
+                          offsetof(PathTracerSceneRecord, dPdv) == 19 * 4 && offsetof(PathTracerSceneRecord, mask) == 22 * 4,
+                  "PathTracerSceneRecord fields must lie at the word offsets the GPU backend reads");
 
     //! A material of the scene: the parameters of \ref PathTracerMaterial in the layout a GPU backend reads
     struct PathTracerSceneMaterial {
@@ -85,6 +91,14 @@ namespace helios {
         float padding = 0.f;
     };
     static_assert(sizeof(PathTracerSceneMaterial) == 32, "PathTracerSceneMaterial must be 32 bytes, the layout a GPU backend reads");
+
+    //! The transparency mask of a texture: which texels are opaque (the Context's transparency data)
+    struct PathTracerSceneMask {
+        uint width = 0;
+        uint height = 0;
+        //! One bit per texel, 1 = opaque: texel (column, row from the top) is bit k = row * width + column, at position k % 32 of word k / 32
+        std::vector<uint32_t> bits;
+    };
 
     //! A color texture, decoded to linear color, row 0 at the top
     struct PathTracerSceneTexture {
@@ -111,6 +125,9 @@ namespace helios {
         std::vector<std::shared_ptr<const PathTracerSceneTexture>> textures;
         //! Decoded normal and bump maps of the Context materials
         std::vector<std::shared_ptr<const NormalMapTexels>> normal_maps;
+        //! Transparency masks of textures, shared by the primitives that use the same image (the CPU backend reads masks through the
+        //! collision detection plug-in instead, from the same Context data)
+        std::vector<std::shared_ptr<const PathTracerSceneMask>> masks;
         //! Changes whenever the primitives listed or the geometry of one of them changed since the previous build, never otherwise; a
         //! backend whose acceleration structure was built for another generation must rebuild it
         uint64_t geometry_generation = 0;
@@ -137,8 +154,13 @@ namespace helios {
         int textureIndex(const std::string &texture_file, PathTracerSceneData &scene, std::map<std::string, int> &index_of_file);
 
         Context *context;
+        //! Index into masks of the transparency mask of a primitive's texture, packing it on first use (masks stay cached between builds)
+        int maskIndex(uint UUID, PathTracerSceneData &scene, std::map<std::string, int> &index_of_file);
+
         //! Images decoded so far, by file name
         std::map<std::string, std::shared_ptr<const PathTracerSceneTexture>> decoded_textures;
+        //! Transparency masks packed so far, by texture file name
+        std::map<std::string, std::shared_ptr<const PathTracerSceneMask>> packed_masks;
         //! This builder's mark for Context::getModifiedUUIDs()
         uint64_t context_modification_mark = 0;
         //! The primitives of the previous build, sorted
@@ -148,6 +170,14 @@ namespace helios {
         //! Whether a build has been made
         bool built = false;
     };
+
+    //! Check that every reference in the records of scene data lies inside the arrays it indexes, as backends read them unchecked
+    /**
+     * \param[in] data Scene data.
+     * \param[in] caller Name of the calling function, for the error message.
+     * \note An error is raised for a reference outside its array.
+     */
+    void validatePathTracerSceneData(const PathTracerSceneData &data, const std::string &caller);
 
     //! Material parameters of a scene material, as the shading code takes them
     [[nodiscard]] PathTracerMaterial pathTracerMaterialOf(const PathTracerSceneMaterial &material);

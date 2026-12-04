@@ -22,6 +22,8 @@ set( VISUALIZER_SOURCES
 	"src/gpu/PathTracerVulkan.cpp"
 	"src/gpu/PathTracerBVHBuilder.cpp"
 	"src/gpu/PathTracerVulkanRayBackend.cpp"
+	"src/gpu/PathTracerVulkanScene.cpp"
+	"src/gpu/PathTracerVulkanBackend.cpp"
 	"tests/selfTest.cpp"
 )
 

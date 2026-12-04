@@ -1,9 +1,10 @@
 // Ray traversal of the path tracer's scene on the GPU: nearest hit or any hit, with the CPU tracer's (the collision detection plug-in's)
 // primitives, hit tolerances and texture-mask texels (see PathTracerRayBackend.h).
 //
-// The scene occupies storage buffers 0 to 5 of set 0, and the stack-overflow counter buffer TRAVERSAL_STATUS_BINDING, which the including
-// shader must define. The compressed 8-wide BVH node layout and its decoding are those of the radiation plug-in's Vulkan backend
-// (plugins/radiation/shaders/common/bvh_traversal.glsl at commit 98f421392), built by PathTracerBVHBuilder.
+// The scene occupies storage buffers 0 to 5 of set 0 (see VulkanScene), and the stack-overflow counter buffer TRAVERSAL_STATUS_BINDING, which
+// the including shader must define. The compressed 8-wide BVH node layout and its decoding are those of the radiation plug-in's Vulkan
+// backend (plugins/radiation/shaders/common/bvh_traversal.glsl at commit 98f421392), built by PathTracerBVHBuilder. Primitive index i is
+// record i of the scene data (PathTracerSceneRecord, read word by word: its float[3] fields are packed, not aligned to 16 bytes).
 //
 // Leaf records, 4 vec4 per primitive slot (in BVH leaf order):
 //   patch / triangle: (v0, primitive index bits) (dual basis u, flags bits) (dual basis v, |e1|^2) (unit normal, |e2|^2)
@@ -17,18 +18,18 @@ layout(std430, set = 0, binding = 0) readonly buffer TraversalNodes {
 layout(std430, set = 0, binding = 1) readonly buffer TraversalLeafRecords {
     vec4 records[];
 } leaf_records_buf;
-layout(std430, set = 0, binding = 2) readonly buffer TraversalMaskTexels {
-    uint data[];
-} mask_texels_buf; // one uint per texel, 1 = opaque, rows from the top
-layout(std430, set = 0, binding = 3) readonly buffer TraversalMaskInfo {
+layout(std430, set = 0, binding = 2) readonly buffer SceneRecords {
+    uint words[];
+} records_buf; // 24 words per primitive (PathTracerSceneRecord)
+layout(std430, set = 0, binding = 3) readonly buffer SceneUVs {
+    float data[];
+} uvs_buf; // 2 per texture coordinate
+layout(std430, set = 0, binding = 4) readonly buffer TraversalMaskBits {
+    uint words[];
+} mask_bits_buf; // 1 = opaque, rows from the top; bit k at position k % 32 of word k / 32
+layout(std430, set = 0, binding = 5) readonly buffer TraversalMaskInfo {
     uvec4 data[];
-} mask_info_buf; // per mask: width, height, offset of its first texel, 0
-layout(std430, set = 0, binding = 4) readonly buffer TraversalPrimitiveInfo {
-    ivec4 data[];
-} primitive_info_buf; // per primitive: mask index (-1 for none), number of texture coordinates, 0, 0
-layout(std430, set = 0, binding = 5) readonly buffer TraversalPrimitiveUV {
-    vec2 data[];
-} primitive_uv_buf; // 4 per primitive
+} mask_info_buf; // per mask: width, height, first bit, 0
 layout(std430, set = 0, binding = TRAVERSAL_STATUS_BINDING) buffer TraversalStatus {
     uint stack_overflows; // rays whose traversal stack overflowed (their result would be wrong; the host raises an error)
 } traversal_status_buf;
@@ -44,6 +45,47 @@ const uint TRAVERSAL_SLOT_MASKS[8] = uint[8](0x00u, 0x01u, 0x03u, 0x07u, 0x0Fu, 
 const float TRAVERSAL_MIN_DISTANCE = 1e-6;
 const float TRAVERSAL_EDGE_EPSILON = 1e-5;
 const float TRAVERSAL_FLOAT_MAX = 3.402823466e+38;
+
+// Word offsets of the fields of a scene record (PathTracerSceneRecord; checked by static_assert in PathTracerScene.h)
+const uint RECORD_WORDS = 24u;
+const uint RECORD_UUID = 0u;
+const uint RECORD_TYPE = 1u;
+const uint RECORD_VERTEX_OFFSET = 2u;
+const uint RECORD_VERTEX_COUNT = 3u;
+const uint RECORD_UV_OFFSET = 4u;
+const uint RECORD_UV_COUNT = 5u;
+const uint RECORD_MATERIAL = 6u;
+const uint RECORD_COLOR_TEXTURE = 7u;
+const uint RECORD_NORMAL_MAP = 8u;
+const uint RECORD_HAS_TANGENT_FRAME = 9u;
+const uint RECORD_COLOR = 10u;
+const uint RECORD_FACET_NORMAL = 13u;
+const uint RECORD_DPDU = 16u;
+const uint RECORD_DPDV = 19u;
+const uint RECORD_MASK = 22u;
+// Context primitive types
+const uint PRIMITIVE_PATCH = 0u;
+const uint PRIMITIVE_TRIANGLE = 1u;
+const uint PRIMITIVE_VOXEL = 2u;
+
+uint recordWord(uint record, uint field) {
+    return records_buf.words[record * RECORD_WORDS + field];
+}
+
+int recordInt(uint record, uint field) {
+    return int(records_buf.words[record * RECORD_WORDS + field]);
+}
+
+vec3 recordVector(uint record, uint field) {
+    uint base = record * RECORD_WORDS + field;
+    return vec3(uintBitsToFloat(records_buf.words[base]), uintBitsToFloat(records_buf.words[base + 1u]), uintBitsToFloat(records_buf.words[base + 2u]));
+}
+
+// Texture coordinate k of a record
+vec2 sceneUV(uint record, uint k) {
+    uint base = 2u * (recordWord(record, RECORD_UV_OFFSET) + k);
+    return vec2(uvs_buf.data[base], uvs_buf.data[base + 1u]);
+}
 
 vec3 traversalInverseDirection(vec3 direction) {
     const float LARGE = 1e30;
@@ -156,27 +198,27 @@ vec3 traversalVoxelNormal(uint slot, vec3 point) {
 // Whether the texture mask of a primitive is opaque at a hit (CollisionDetection::isHitTexelOpaque): (u,v) wrapped into [0,1), column
 // int(u * width), row int((1 - v) * height) from the top
 bool traversalHitIsOpaque(uint primitive, vec2 parameters, bool is_triangle) {
-    ivec4 info = primitive_info_buf.data[primitive];
-    if (info.x < 0) {
+    int mask_index = recordInt(primitive, RECORD_MASK);
+    if (mask_index < 0) {
         return true;
     }
-    uvec4 mask = mask_info_buf.data[uint(info.x)];
+    uvec4 mask = mask_info_buf.data[uint(mask_index)];
     if (mask.x == 0u || mask.y == 0u) {
         return true;
     }
-    uint uv_base = primitive * 4u;
+    uint uv_count = recordWord(primitive, RECORD_UV_COUNT);
     vec2 uv;
     if (is_triangle) {
-        if (info.y != 3) {
+        if (uv_count != 3u) {
             return true;
         }
-        vec2 uv0 = primitive_uv_buf.data[uv_base];
-        uv = uv0 + parameters.x * (primitive_uv_buf.data[uv_base + 1u] - uv0) + parameters.y * (primitive_uv_buf.data[uv_base + 2u] - uv0);
+        vec2 uv0 = sceneUV(primitive, 0u);
+        uv = uv0 + parameters.x * (sceneUV(primitive, 1u) - uv0) + parameters.y * (sceneUV(primitive, 2u) - uv0);
     } else {
         float s = clamp(parameters.x, 0.0, 1.0);
         float t = clamp(parameters.y, 0.0, 1.0);
-        if (info.y == 4) {
-            uv = (1.0 - s) * (1.0 - t) * primitive_uv_buf.data[uv_base] + s * (1.0 - t) * primitive_uv_buf.data[uv_base + 1u] + s * t * primitive_uv_buf.data[uv_base + 2u] + (1.0 - s) * t * primitive_uv_buf.data[uv_base + 3u];
+        if (uv_count == 4u) {
+            uv = (1.0 - s) * (1.0 - t) * sceneUV(primitive, 0u) + s * (1.0 - t) * sceneUV(primitive, 1u) + s * t * sceneUV(primitive, 2u) + (1.0 - s) * t * sceneUV(primitive, 3u);
         } else {
             uv = vec2(s, t);
         }
@@ -184,7 +226,8 @@ bool traversalHitIsOpaque(uint primitive, vec2 parameters, bool is_triangle) {
     uv -= floor(uv);
     int column = clamp(int(uv.x * float(mask.x)), 0, int(mask.x) - 1);
     int row = clamp(int((1.0 - uv.y) * float(mask.y)), 0, int(mask.y) - 1);
-    return mask_texels_buf.data[mask.z + uint(row) * mask.x + uint(column)] != 0u;
+    uint bit = mask.z + uint(row) * mask.x + uint(column);
+    return ((mask_bits_buf.words[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
 }
 
 // Trace a ray (unit direction). Returns the leaf slot hit, or TRAVERSAL_MISS; distance is set for a hit. With any_hit, stops at the first

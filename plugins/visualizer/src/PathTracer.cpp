@@ -520,16 +520,7 @@ void PathTracer::setSceneData(std::shared_ptr<const PathTracerSceneData> scene_d
     }
     const PathTracerSceneData &data = *scene_data;
     // The references in the records must lie inside the arrays they index, since the shading code reads through them unchecked
-    for (const PathTracerSceneRecord &record: data.records) {
-        const bool vertices_ok = size_t(record.vertex_offset) + record.vertex_count <= data.vertices.size() / 3;
-        const bool uvs_ok = size_t(record.uv_offset) + record.uv_count <= data.uvs.size() / 2;
-        const bool material_ok = record.material < data.materials.size();
-        const bool texture_ok = record.color_texture < 0 || size_t(record.color_texture) < data.textures.size();
-        const bool normal_map_ok = record.normal_map < 0 || size_t(record.normal_map) < data.normal_maps.size();
-        if (!vertices_ok || !uvs_ok || !material_ok || !texture_ok || !normal_map_ok) {
-            helios_runtime_error("ERROR (PathTracer::setSceneData): The record of primitive " + std::to_string(record.UUID) + " refers outside the scene data's arrays. Build scene data with PathTracerSceneBuilder.");
-        }
-    }
+    validatePathTracerSceneData(data, "PathTracer::setSceneData");
     std::vector<uint> record_index(0);
     for (size_t i = 0; i < data.records.size(); i++) {
         const uint UUID = data.records[i].UUID;

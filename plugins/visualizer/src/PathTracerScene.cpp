@@ -93,6 +93,55 @@ int PathTracerSceneBuilder::textureIndex(const std::string &texture_file, PathTr
     return index;
 }
 
+int PathTracerSceneBuilder::maskIndex(uint UUID, PathTracerSceneData &scene, std::map<std::string, int> &index_of_file) {
+    const std::string texture_file = context->getPrimitiveTextureFile(UUID);
+    const auto listed = index_of_file.find(texture_file);
+    if (listed != index_of_file.end()) {
+        return listed->second;
+    }
+    auto packed = packed_masks.find(texture_file);
+    if (packed == packed_masks.end()) {
+        // The Context's transparency data, which the collision detection plug-in cuts primitives with, row 0 at the top of the image
+        const std::vector<std::vector<bool>> *transparency = context->getPrimitiveTextureTransparencyData(UUID);
+        const int2 size = context->getPrimitiveTextureSize(UUID);
+        if (transparency == nullptr || size.x <= 0 || size.y <= 0) {
+            helios_runtime_error("ERROR (PathTracer::setScene): The transparency mask of texture '" + texture_file + "' of primitive " + std::to_string(UUID) + " holds no data.");
+        }
+        auto mask = std::make_shared<PathTracerSceneMask>();
+        mask->width = uint(size.x);
+        mask->height = uint(size.y);
+        mask->bits.assign((size_t(mask->width) * mask->height + 31) / 32, 0u);
+        for (uint row = 0; row < mask->height; row++) {
+            for (uint column = 0; column < mask->width; column++) {
+                const bool opaque = row < transparency->size() && column < (*transparency)[row].size() && (*transparency)[row][column];
+                if (opaque) {
+                    const size_t bit = size_t(row) * mask->width + column;
+                    mask->bits[bit / 32] |= 1u << (bit % 32);
+                }
+            }
+        }
+        packed = packed_masks.emplace(texture_file, std::move(mask)).first;
+    }
+    scene.masks.push_back(packed->second);
+    const int index = static_cast<int>(scene.masks.size()) - 1;
+    index_of_file[texture_file] = index;
+    return index;
+}
+
+void helios::validatePathTracerSceneData(const PathTracerSceneData &data, const std::string &caller) {
+    for (const PathTracerSceneRecord &record: data.records) {
+        const bool vertices_ok = size_t(record.vertex_offset) + record.vertex_count <= data.vertices.size() / 3;
+        const bool uvs_ok = size_t(record.uv_offset) + record.uv_count <= data.uvs.size() / 2;
+        const bool material_ok = record.material < data.materials.size();
+        const bool texture_ok = record.color_texture < 0 || size_t(record.color_texture) < data.textures.size();
+        const bool normal_map_ok = record.normal_map < 0 || size_t(record.normal_map) < data.normal_maps.size();
+        const bool mask_ok = record.mask < 0 || size_t(record.mask) < data.masks.size();
+        if (!vertices_ok || !uvs_ok || !material_ok || !texture_ok || !normal_map_ok || !mask_ok) {
+            helios_runtime_error("ERROR (" + caller + "): The record of primitive " + std::to_string(record.UUID) + " refers outside the scene data's arrays. Build scene data with PathTracerSceneBuilder.");
+        }
+    }
+}
+
 PathTracerSceneData PathTracerSceneBuilder::build(const std::vector<PathTracerPrimitive> &primitives) {
     PathTracerSceneData scene;
     scene.records.reserve(primitives.size());
@@ -100,6 +149,7 @@ PathTracerSceneData PathTracerSceneBuilder::build(const std::vector<PathTracerPr
     std::vector<uint> scene_UUIDs;
     scene_UUIDs.reserve(primitives.size());
     std::map<std::string, int> texture_of_file;
+    std::map<std::string, int> mask_of_file;
     std::map<const NormalMapTexels *, int> index_of_normal_map;
     std::map<std::array<uint32_t, 8>, uint32_t> index_of_material;
 
@@ -164,9 +214,12 @@ PathTracerSceneData PathTracerSceneBuilder::build(const std::vector<PathTracerPr
         if (normal_map != nullptr && type == PRIMITIVE_TYPE_VOXEL) {
             helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is a voxel with a normal map, which the path tracer does not support. Clear the voxel's normal map.");
         }
+        // A texture's transparency mask cuts the primitive's shape whether or not the texture colors it (voxels are not cut, as in the
+        // collision detection plug-in)
+        const bool has_mask = type != PRIMITIVE_TYPE_VOXEL && context->primitiveTextureHasTransparencyChannel(UUID);
         std::vector<vec2> uvs;
-        if (primitive.use_texture_color || normal_map != nullptr) {
-            const std::string what = primitive.use_texture_color ? "to be colored by its texture" : "normal mapped";
+        if (primitive.use_texture_color || normal_map != nullptr || has_mask) {
+            const std::string what = primitive.use_texture_color ? "to be colored by its texture" : (normal_map != nullptr ? "normal mapped" : "cut out by its texture's transparency");
             if (primitive.use_texture_color && context->getPrimitiveColorTextureFile(UUID).empty()) {
                 helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " is to be colored by its texture, but it has none. Set use_texture_color to false for it.");
             }
@@ -189,6 +242,9 @@ PathTracerSceneData PathTracerSceneBuilder::build(const std::vector<PathTracerPr
             }
             if (primitive.use_texture_color) {
                 record.color_texture = textureIndex(context->getPrimitiveColorTextureFile(UUID), scene, texture_of_file);
+            }
+            if (has_mask) {
+                record.mask = maskIndex(UUID, scene, mask_of_file);
             }
         }
         if (normal_map != nullptr) {

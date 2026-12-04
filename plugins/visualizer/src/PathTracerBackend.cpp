@@ -17,18 +17,19 @@
 */
 
 #include "PathTracer.h"
+#include "gpu/PathTracerGPU.h"
 
 using namespace helios;
 
 std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, PathTracerDevice device) {
     switch (device) {
         case PathTracerDevice::AUTO:
-            // No GPU backend exists yet, so the best device available is the CPU
+            // The Vulkan backend does not render radiance yet, so the best device for a render is still the CPU
             return std::make_unique<PathTracer>(context);
         case PathTracerDevice::CPU:
             return std::make_unique<PathTracer>(context);
         case PathTracerDevice::VULKAN:
-            helios_runtime_error("ERROR (PathTracerBackend::create): The Vulkan backend of the path tracer is not implemented yet. Render on the CPU device.");
+            return pathtracer_gpu::createVulkanBackend(context);
     }
     helios_runtime_error("ERROR (PathTracerBackend::create): Unknown path tracer device " + std::to_string(int(device)) + ".");
     return nullptr;
