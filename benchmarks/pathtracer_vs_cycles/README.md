@@ -218,6 +218,31 @@ large scene and about 0.3 s for later renders of the same scene, whose BVH and s
 The stage-6 numbers come from a `git archive` export of that commit with its own build of this harness, run in turn with the
 current build and Blender, using the options above.
 
+## Render time on NVIDIA GPUs
+
+Measured 2026-12-04 on two nodes of a shared cluster (Linux, driver 580.167, Blender 4.0.2), with the settings of the table above (960 x 540,
+Nishita sky, `--sun-intensity 0.8`, 4 bounces; Cycles with `--match-helios-pathtracer --principled --leaf-translucency 0.4`). Helios renders
+with `--device vulkan`, and `--software-traversal` to keep a GPU that has ray-tracing hardware tracing in software; the timing line names
+the device that rendered. Seconds per sample exclude set-up: for Helios `(T_144 - T_48) / 96` from the second (cached) render of a run
+(`(T_48 - T_16) / 32` on the V100; on a fast GPU that pair is dominated by the run-to-run noise of the fixed cost), for Cycles
+`(T_N - T_1) / (N - 1)` with N = 256 on the RTX 6000 Ada and 32 on the V100. Two rounds, alternating; values are milliseconds per sample.
+
+| | Tesla V100 (no ray-tracing hardware) | | RTX 6000 Ada | |
+|---|---|---|---|---|
+| | bean_canopy | almond_tree | bean_canopy | almond_tree |
+| Helios GPU, hardware ray queries | not offered | not offered | 4.9 | 4.4 |
+| Helios GPU, software traversal | 28-33 | 23-24 | 7.7-8.6 | 7.1 |
+| Cycles OptiX | 17 | 8.5-9.5 | 2.9 | 1.6 |
+| Cycles CUDA | 16-17 | 7-9 | 5.2 | 2.3 |
+| Helios CPU / Cycles CPU | 1430-1470 / 720 (6 threads) | 700 / 395 | 520 / 215 (8 threads) | 245 / 118 |
+
+With ray queries the tracing itself (the time of the compute dispatches) is 4 to 5 times faster than in software on the RTX 6000 Ada: 1.1
+against 4.2 ms per sample for bean_canopy and 0.6 against 3.4 ms for almond_tree. The whole sample gains less, because every sample's
+results (80 bytes per pixel, 41 MB at this resolution) are read back and accumulated on the host: `sky_view`, with nothing to trace, takes
+3.5 ms per sample with either traversal, which estimates that cost. The V100 has no ray-tracing hardware, so there Cycles OptiX also
+traverses in software and is no faster than Cycles CUDA. The CPU rows come from 6 threads of a Xeon Silver 4114 and 8 threads of an
+EPYC 9354P on nodes that other jobs were using.
+
 ## The AgX view transform
 
 The Visualizer's AgX view transform is our own approximation of Blender's, fitted to Blender's output rather than taken

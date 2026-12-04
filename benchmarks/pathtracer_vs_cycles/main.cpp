@@ -98,6 +98,7 @@ namespace {
         bool standard_view = false; //!< Standard view transform for PNG/JPEG renders instead of AgX
         bool denoise = false; //!< Denoise the Helios render (--denoise); off by default, so that comparisons with Cycles see the raw estimate
         std::string device = "cpu"; //!< Device of the Helios render (--device cpu|vulkan|auto); the CPU by default, so that numbers never change backend silently
+        bool software_traversal = false; //!< Trace rays in software on a GPU that has ray-tracing hardware (--software-traversal)
         float leaf_transmission = -1.f; //!< render_transmission of textured materials (--leaf-transmission); not set when negative
         float leaf_roughness = -1.f; //!< render_roughness of textured materials (--leaf-roughness); not set when negative
         float leaf_specular = -1.f; //!< render_specular of textured materials (--leaf-specular); not set when negative
@@ -114,7 +115,7 @@ namespace {
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--denoise] [--device cpu|vulkan|auto] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--seed S] [--aovs] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--denoise] [--device cpu|vulkan|auto] [--software-traversal] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--seed S] [--aovs] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -179,6 +180,8 @@ namespace {
                 if (options.device != "cpu" && options.device != "auto" && options.device != "vulkan") {
                     usageError("--device must be cpu, vulkan or auto.");
                 }
+            } else if (argument == "--software-traversal") {
+                options.software_traversal = true;
             } else if (argument == "--denoise") {
                 options.denoise = true;
             } else if (argument == "--matte") {
@@ -603,6 +606,7 @@ namespace {
         settings.view_transform = options.standard_view ? Visualizer::PathTraceViewTransform::STANDARD : Visualizer::PathTraceViewTransform::AGX;
         settings.denoise = options.denoise;
         settings.device = (options.device == "auto") ? Visualizer::PathTraceDevice::AUTO : (options.device == "vulkan" ? Visualizer::PathTraceDevice::VULKAN : Visualizer::PathTraceDevice::CPU);
+        settings.hardware_ray_tracing = !options.software_traversal;
         settings.seed = options.render_seed;
         settings.write_aovs = options.write_aovs;
         settings.max_bounces = options.bounces;
@@ -618,7 +622,7 @@ namespace {
         const double render_seconds = timer.toc("mute");
         std::cout << "HELIOS_RENDER_TIMING {\"scene\": \"" << options.scene << "\", \"samples\": " << options.render_samples << ", \"bounces\": " << options.bounces << ", \"render_seconds_1spp\": " << one_sample_seconds
                   << ", \"render_seconds\": " << render_seconds << ", \"seconds_per_sample\": " << (options.render_samples > 1 ? (render_seconds - one_sample_seconds) / double(options.render_samples - 1) : render_seconds)
-                  << ", \"threads\": " << omp_get_max_threads() << "}" << std::endl;
+                  << ", \"threads\": " << omp_get_max_threads() << ", \"device\": \"" << visualizer.getLastPathTraceDevice() << "\"}" << std::endl;
     }
 
     void writeSceneJSON(const std::string &path, const std::string &scene, const SceneView &view, uint width, uint height, size_t primitive_count, bool sun_disc) {
