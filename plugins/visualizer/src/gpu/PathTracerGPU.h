@@ -105,6 +105,24 @@ namespace helios::pathtracer_gpu {
      */
     [[nodiscard]] std::vector<float> evaluateRandomNumbersOnDevice(const std::vector<RandomNumberQuery> &queries, bool device_only_memory = false);
 
+    //! What reading a buffer back from the device gave, measured by measureDeviceReadback()
+    struct DeviceReadback {
+        //! Whether every read returned the bytes that had been uploaded
+        bool contents_match = false;
+        //! Megabytes per second of the fastest of the timed reads of the whole buffer
+        double megabytes_per_second = 0;
+    };
+
+    //! Upload a pattern to a buffer on the device and read it back (for testing that results come back intact and at a usable rate)
+    /**
+     * The buffer is read in part, in full and as a few bytes before the timed reads, so that the reads cover every route a download takes
+     * and any staging memory is already in place when the time is taken.
+     * \param[in] bytes Size of the buffer (at least 64).
+     * \param[in] device_only_memory If true, the buffer is in device memory the host cannot see, as in evaluateRandomNumbersOnDevice().
+     * \note An error is raised if no Vulkan device is available.
+     */
+    [[nodiscard]] DeviceReadback measureDeviceReadback(size_t bytes, bool device_only_memory = false);
+
 } // namespace helios::pathtracer_gpu
 
 #endif

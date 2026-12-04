@@ -68,6 +68,16 @@ const uint PRIMITIVE_PATCH = 0u;
 const uint PRIMITIVE_TRIANGLE = 1u;
 const uint PRIMITIVE_VOXEL = 2u;
 
+// Index into [0, size) of a texel coordinate that may be negative, repeating every size texels. GLSL leaves % undefined for a negative
+// operand (NVIDIA's -1 % 5 is not -1), so the coordinate is first moved up by whole periods and % sees only non-negative numbers.
+int wrapIndex(int coordinate, uint size) {
+    int period = int(size);
+    if (coordinate < 0) {
+        coordinate += period * ((period - 1 - coordinate) / period);
+    }
+    return coordinate % period;
+}
+
 uint recordWord(uint record, uint field) {
     return records_buf.words[record * RECORD_WORDS + field];
 }

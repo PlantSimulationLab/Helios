@@ -11277,6 +11277,45 @@ namespace PathTracerTests {
     }
 } // namespace PathTracerTests
 
+DOCTEST_TEST_CASE("Visualizer keeps drawing after the path tracer releases its Vulkan device") {
+    if (PathTracerTests::skipWithoutVulkan("Visualizer keeps drawing after the path tracer releases its Vulkan device")) {
+        return;
+    }
+    // Some drivers (NVIDIA's on Linux) tear down a headless Visualizer's OpenGL context when the last Vulkan instance of the process is
+    // destroyed, after which it can never be made current again. A Visualizer must keep drawing whenever the Vulkan device a render used is
+    // released: when the next render switches to the CPU, and when another Visualizer that rendered on the GPU is destroyed.
+    Context context;
+    context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("release_vulkan_device");
+    Visualizer::PathTraceSettings on_gpu;
+    on_gpu.samples_per_pixel = 2;
+    on_gpu.device = Visualizer::PathTraceDevice::VULKAN;
+    Visualizer::PathTraceSettings on_cpu = on_gpu;
+    on_cpu.device = Visualizer::PathTraceDevice::CPU;
+
+    DOCTEST_SUBCASE("switching from the GPU to the CPU") {
+        Visualizer visualizer(64, 48, 0, false, true);
+        visualizer.disableMessages();
+        visualizer.buildContextGeometry(&context);
+        visualizer.renderPathTraced((directory / "gpu.exr").string(), on_gpu);
+        DOCTEST_CHECK_NOTHROW(visualizer.renderPathTraced((directory / "cpu.exr").string(), on_cpu));
+        DOCTEST_CHECK_NOTHROW(visualizer.renderPathTraced((directory / "cpu_again.exr").string(), on_cpu));
+    }
+    DOCTEST_SUBCASE("destroying another Visualizer that rendered on the GPU") {
+        Visualizer remaining(64, 48, 0, false, true);
+        remaining.disableMessages();
+        remaining.buildContextGeometry(&context);
+        {
+            Visualizer destroyed(64, 48, 0, false, true);
+            destroyed.disableMessages();
+            destroyed.buildContextGeometry(&context);
+            destroyed.renderPathTraced((directory / "gpu.exr").string(), on_gpu);
+        }
+        DOCTEST_CHECK_NOTHROW(remaining.renderPathTraced((directory / "cpu.exr").string(), on_cpu));
+    }
+    std::filesystem::remove_all(directory);
+}
+
 DOCTEST_TEST_CASE("PathTracer Vulkan probe says why no device is usable" * doctest::test_suite("no_opengl")) {
     DOCTEST_CHECK_FALSE(pathtracer_gpu::defaultVulkanLoaderCandidates().empty());
     const pathtracer_gpu::VulkanAvailability missing = pathtracer_gpu::probeVulkanWithLoaders({"helios_no_such_vulkan_loader_library"});
@@ -11337,6 +11376,23 @@ DOCTEST_TEST_CASE("PathTracer Vulkan device draws the CPU's random numbers bit f
             }
         }
         DOCTEST_CHECK_MESSAGE(mismatches == 0, mismatches << " of " << queries.size() << " numbers differ; the first: " << first_mismatch);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan device reads buffers back intact and without crawling" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan device reads buffers back intact and without crawling")) {
+        return;
+    }
+    // A render reads back megabytes per sample. A discrete GPU can offer device memory that the host can map but reads at tens of megabytes
+    // per second (uncached reads across the bus), which made reading the samples take twenty times as long as tracing them; a read through
+    // cached host memory runs at a gigabyte per second or more. The limit lies between the two, far from both.
+    const size_t megabytes = 32;
+    for (const bool device_only_memory: {false, true}) {
+        const pathtracer_gpu::DeviceReadback readback = pathtracer_gpu::measureDeviceReadback(megabytes * 1048576, device_only_memory);
+        const std::string memory_name = device_only_memory ? "device-only memory" : "the memory the device chooses";
+        DOCTEST_MESSAGE("reading " << megabytes << " MB back from " << memory_name << ": " << readback.megabytes_per_second << " MB/s");
+        DOCTEST_CHECK(readback.contents_match);
+        DOCTEST_CHECK(readback.megabytes_per_second > 200.0);
     }
 }
 
@@ -11958,6 +12014,51 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance"
     DOCTEST_INFO("features differ in " << guides_differ << " of " << compared << " pixels");
     DOCTEST_CHECK(double(guides_differ) / double(compared) < 0.01);
     std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend draws a sky map across its azimuth seam as the CPU does" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend draws a sky map across its azimuth seam as the CPU does")) {
+        return;
+    }
+    // A camera looking along +x, where the sky map's azimuth wraps from its last column to its first. In the half column just past the
+    // seam the bilinear lookup wraps texel column -1 to the last one; the map is 24 columns wide, not a power of two, so a remainder of a
+    // negative number done in unsigned arithmetic picks the wrong column there. Below the horizon the camera sees the horizon row
+    // blended in, which wraps the same way.
+    const uint sky_width = 24, sky_height = 12;
+    std::vector<vec3> sky(sky_width * sky_height);
+    for (uint row = 0; row < sky_height; row++) {
+        for (uint column = 0; column < sky_width; column++) {
+            const float brightness = 0.2f + 0.8f * float(column) / float(sky_width - 1); // dark at the first column, bright at the last
+            sky[row * sky_width + column] = make_vec3(brightness, 0.5f + 0.02f * float(row), 1.f - brightness);
+        }
+    }
+    PathTracerLighting lighting;
+    lighting.sky_map = std::make_shared<const PathTracerEnvironment>(sky_width, sky_height, sky);
+    lighting.fade_below_horizon_for_camera = true;
+    PathTracerCamera camera;
+    camera.position = make_vec3(0, 0, 1);
+    camera.lookat = make_vec3(10, 0, 1);
+    camera.vertical_fov_degrees = 30.f;
+    camera.resolution = make_uint2(96, 48);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 4;
+
+    Context context;
+    const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, {});
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, {});
+    std::vector<vec3> cpu_image, gpu_image;
+    cpu->renderRadiance(camera, lighting, settings, cpu_image);
+    gpu->renderRadiance(camera, lighting, settings, gpu_image);
+    DOCTEST_REQUIRE(gpu_image.size() == cpu_image.size());
+    size_t differing = 0;
+    float worst = 0.f;
+    for (size_t pixel = 0; pixel < cpu_image.size(); pixel++) {
+        const float difference = (cpu_image[pixel] - gpu_image[pixel]).magnitude() / std::max(1e-3f, cpu_image[pixel].magnitude());
+        worst = std::max(worst, difference);
+        differing += difference > 1e-4f ? 1 : 0;
+    }
+    DOCTEST_INFO("worst relative difference " << worst << ", " << differing << " of " << cpu_image.size() << " pixels beyond 1e-4");
+    DOCTEST_CHECK(differing == 0);
 }
 
 DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps textures as 8-bit values and refuses others" * doctest::test_suite("no_opengl")) {

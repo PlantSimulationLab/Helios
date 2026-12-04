@@ -1,7 +1,8 @@
 // Camera, lights and pixel filter of a radiance render on the GPU: line-by-line ports of PathTracerEnvironment (radiance, sample, pdf,
 // horizonRadiance), PathTracerSunDisc (contains, sample) and PathTracerPixelFilter::sampleOffset() in plugins/visualizer/src/PathTracer.cpp
 // and PathTracerFilm.cpp. Any change there must be made here too. Needs material.glsl (constants and the tables buffer, which holds the
-// filter table) and the bindings RENDER_PARAMETERS_BINDING and ENVIRONMENT_BINDING, which the including shader defines.
+// filter table), traversal.glsl (wrapIndex) and the bindings RENDER_PARAMETERS_BINDING and ENVIRONMENT_BINDING, which the including shader
+// defines.
 
 // vec4 and uvec4 members only, so that the layout is that of the host struct (RenderParameters in PathTracerVulkanBackend.cpp)
 layout(std430, set = 0, binding = RENDER_PARAMETERS_BINDING) readonly buffer RenderParameters {
@@ -86,7 +87,7 @@ vec3 environmentRadiance(vec3 direction) {
     float v_floor = floor(v);
     float fu = u - u_floor;
     float fv = v - v_floor;
-    uint column0 = uint((int(u_floor) % int(width) + int(width)) % int(width));
+    uint column0 = uint(wrapIndex(int(u_floor), width));
     uint column1 = (column0 + 1u) % width;
     int first_row = 0;
     int last_row = int(height) - 1;
@@ -165,7 +166,7 @@ vec3 environmentHorizonRadiance(vec3 direction) {
     float u = phi / (2.0 * PI) * float(width) - 0.5;
     float u_floor = floor(u);
     float fu = u - u_floor;
-    uint column0 = uint((int(u_floor) % int(width) + int(width)) % int(width));
+    uint column0 = uint(wrapIndex(int(u_floor), width));
     uint column1 = (column0 + 1u) % width;
     return (1.0 - fu) * environmentTexel(row, column0) + fu * environmentTexel(row, column1);
 }

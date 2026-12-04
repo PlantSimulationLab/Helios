@@ -65,10 +65,6 @@ vec2 surfaceUV(uint record, vec3 point) {
     return uv0 + beta * (uv1 - uv0) + gamma * (uv2 - uv0);
 }
 
-int wrapTexel(int coordinate, uint size) {
-    return ((coordinate % int(size)) + int(size)) % int(size);
-}
-
 // The linear color of a texel: its 8-bit sRGB values decoded through the table, which holds the CPU's decoded values exactly
 vec3 textureTexel(uvec4 info, int column, int row) {
     uint encoded = texture_texels_buf.data[info.z + uint(row) * info.x + uint(column)];
@@ -92,10 +88,10 @@ vec3 surfaceAlbedo(uint record, vec3 point) {
     float y_floor = floor(y);
     float fx = x - x_floor;
     float fy = y - y_floor;
-    int x0 = wrapTexel(int(x_floor), info.x);
-    int x1 = wrapTexel(int(x_floor) + 1, info.x);
-    int y0 = wrapTexel(int(y_floor), info.y);
-    int y1 = wrapTexel(int(y_floor) + 1, info.y);
+    int x0 = wrapIndex(int(x_floor), info.x);
+    int x1 = wrapIndex(int(x_floor) + 1, info.x);
+    int y0 = wrapIndex(int(y_floor), info.y);
+    int y1 = wrapIndex(int(y_floor) + 1, info.y);
     vec3 c00 = textureTexel(info, x0, y0);
     vec3 c10 = textureTexel(info, x1, y0);
     vec3 c01 = textureTexel(info, x0, y1);

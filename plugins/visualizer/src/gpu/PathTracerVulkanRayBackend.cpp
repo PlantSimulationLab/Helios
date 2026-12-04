@@ -175,3 +175,38 @@ std::vector<float> helios::pathtracer_gpu::evaluateRandomNumbersOnDevice(const s
     device->download(value_buffer, values.data(), values.size() * sizeof(float));
     return values;
 }
+
+DeviceReadback helios::pathtracer_gpu::measureDeviceReadback(size_t bytes, bool device_only_memory) {
+    if (bytes < 64) {
+        helios_runtime_error("ERROR (pathtracer_gpu::measureDeviceReadback): The buffer must hold at least 64 bytes, but " + std::to_string(bytes) + " were asked for.");
+    }
+    const std::shared_ptr<VulkanDevice> device = VulkanDevice::acquire();
+    std::vector<uint8_t> pattern(bytes);
+    uint32_t state = 0x9E3779B9u;
+    for (uint8_t &value: pattern) {
+        state = state * 1664525u + 1013904223u;
+        value = uint8_t(state >> 24);
+    }
+    VulkanBuffer buffer = device->createBuffer(bytes, device_only_memory);
+    device->upload(buffer, pattern.data(), bytes);
+
+    DeviceReadback result;
+    result.contents_match = true;
+    std::vector<uint8_t> read_back(bytes);
+    // A third of the buffer, then all of it (a larger read after a smaller one), then a few bytes
+    for (const size_t read_bytes: {bytes / 3, bytes, size_t(16)}) {
+        std::fill(read_back.begin(), read_back.end(), uint8_t(0));
+        device->download(buffer, read_back.data(), read_bytes);
+        result.contents_match = result.contents_match && std::equal(read_back.begin(), read_back.begin() + std::ptrdiff_t(read_bytes), pattern.begin());
+    }
+    double fastest_seconds = std::numeric_limits<double>::max();
+    for (int repeat = 0; repeat < 3; repeat++) {
+        std::fill(read_back.begin(), read_back.end(), uint8_t(0));
+        const auto start = std::chrono::steady_clock::now();
+        device->download(buffer, read_back.data(), bytes);
+        fastest_seconds = std::min(fastest_seconds, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        result.contents_match = result.contents_match && read_back == pattern;
+    }
+    result.megabytes_per_second = double(bytes) / 1048576.0 / std::max(fastest_seconds, 1e-9);
+    return result;
+}

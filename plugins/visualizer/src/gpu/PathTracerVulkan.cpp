@@ -112,6 +112,22 @@ namespace {
         void *handle = nullptr;
     };
 
+    //! memcpy, split across threads when large: a render reads tens of megabytes back per sample, and one thread copies only a few
+    //! gigabytes per second
+    void copyBytes(void *target, const void *source, size_t bytes) {
+        constexpr size_t CHUNK_BYTES = size_t(1) << 20;
+        if (bytes <= CHUNK_BYTES) {
+            std::memcpy(target, source, bytes);
+            return;
+        }
+        const long long chunk_count = static_cast<long long>((bytes + CHUNK_BYTES - 1) / CHUNK_BYTES);
+#pragma omp parallel for
+        for (long long chunk = 0; chunk < chunk_count; chunk++) {
+            const size_t offset = size_t(chunk) * CHUNK_BYTES;
+            std::memcpy(static_cast<char *>(target) + offset, static_cast<const char *>(source) + offset, std::min(CHUNK_BYTES, bytes - offset));
+        }
+    }
+
     bool noGPURequested() {
         const char *no_gpu = std::getenv("HELIOS_NO_GPU");
         return no_gpu != nullptr && std::string(no_gpu) != "0";
@@ -120,6 +136,60 @@ namespace {
     bool hasExtension(const std::vector<VkExtensionProperties> &extensions, const char *name) {
         return std::any_of(extensions.begin(), extensions.end(), [&](const VkExtensionProperties &extension) { return std::strcmp(extension.extensionName, name) == 0; });
     }
+
+    //! A bare Vulkan instance (no device, so no GPU memory) kept from the first time the path tracer creates an instance until the process
+    //! exits. NVIDIA's driver (580 on Linux, at least) tears down its EGL state when the last Vulkan instance of a process is destroyed: every
+    //! headless Visualizer's OpenGL context is lost for good, and the next draw or path-traced render fails. While this instance lives, the
+    //! instances of devices and probes are destroyed safely. A static destructor destroys it at exit (in a standalone test with the same
+    //! driver, an instance left alive at exit after a device had been created on it aborted the process in the driver's own teardown).
+    class InstanceAnchor {
+    public:
+        //! Create the anchor with the loader library \p loader_name the first time, and do nothing on later calls
+        static void ensure(const std::string &loader_name) {
+            static const InstanceAnchor anchor(loader_name);
+        }
+
+        InstanceAnchor(const InstanceAnchor &) = delete;
+        InstanceAnchor &operator=(const InstanceAnchor &) = delete;
+
+        ~InstanceAnchor() {
+            destroy_instance(instance, nullptr);
+        }
+
+    private:
+        explicit InstanceAnchor(const std::string &loader_name) : library(loader_name) {
+            if (!library.loaded()) {
+                helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice): The Vulkan loader library '" + loader_name + "' could not be opened a second time to keep a Vulkan instance for the rest of the process.");
+            }
+            const auto get_instance_proc_address = reinterpret_cast<PFN_vkGetInstanceProcAddr>(library.symbol("vkGetInstanceProcAddr"));
+            const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get_instance_proc_address(VK_NULL_HANDLE, "vkCreateInstance"));
+            const auto enumerate_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(get_instance_proc_address(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+            // With portability enumeration where offered, as for the device's own instance: the loader refuses an instance whose only drivers
+            // are portability drivers (MoltenVK) without it
+            uint32_t extension_count = 0;
+            check(enumerate_extensions(nullptr, &extension_count, nullptr), "vkEnumerateInstanceExtensionProperties (the instance kept until exit)");
+            std::vector<VkExtensionProperties> extensions(extension_count);
+            check(enumerate_extensions(nullptr, &extension_count, extensions.data()), "vkEnumerateInstanceExtensionProperties (the instance kept until exit)");
+            const char *portability_enumeration = "VK_KHR_portability_enumeration";
+            const bool has_portability_enumeration = hasExtension(extensions, portability_enumeration);
+            VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+            application.pApplicationName = "Helios Visualizer path tracer (instance kept until exit)";
+            application.apiVersion = VK_API_VERSION_1_1;
+            VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+            instance_info.pApplicationInfo = &application;
+            if (has_portability_enumeration) {
+                instance_info.enabledExtensionCount = 1;
+                instance_info.ppEnabledExtensionNames = &portability_enumeration;
+                instance_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            }
+            check(create_instance(&instance_info, nullptr, &instance), "vkCreateInstance (the instance kept until exit)");
+            destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get_instance_proc_address(instance, "vkDestroyInstance"));
+        }
+
+        SharedLibrary library; // declared first, so that it is closed after the instance is destroyed
+        VkInstance instance = VK_NULL_HANDLE;
+        PFN_vkDestroyInstance destroy_instance = nullptr;
+    };
 
 } // namespace
 
@@ -186,6 +256,9 @@ struct VulkanDevice::Impl {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     VkPhysicalDeviceMemoryProperties memory_properties{};
+    //! Staging buffer of download(), kept between downloads at the size of the largest so far (a render downloads megabytes per sample, and
+    //! allocating host memory for each would cost more than the copy)
+    VulkanBuffer download_staging;
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -230,11 +303,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
     std::unique_ptr<VulkanDevice> created(new VulkanDevice());
     Impl &v = *created->impl;
 
-    std::string tried;
+    std::string tried, loaded_loader_name;
     for (const std::string &candidate: loader_candidates) {
         auto library = std::make_unique<SharedLibrary>(candidate);
         if (library->loaded()) {
             v.library = std::move(library);
+            loaded_loader_name = candidate;
             break;
         }
         tried += (tried.empty() ? "" : ", ") + candidate;
@@ -282,6 +356,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
         helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice): The Vulkan loader found no driver for Vulkan 1.1 (VK_ERROR_INCOMPATIBLE_DRIVER). Install a Vulkan driver for the GPU (on macOS: brew install molten-vk) to render on it.");
     }
     check(instance_result, "vkCreateInstance");
+    // Before this instance (or any later one) can be destroyed: see InstanceAnchor
+    InstanceAnchor::ensure(loaded_loader_name);
 
 #define HELIOS_VK_INSTANCE(name) v.name = reinterpret_cast<PFN_##name>(v.vkGetInstanceProcAddr(v.instance, #name))
     HELIOS_VK_INSTANCE(vkDestroyInstance);
@@ -467,6 +543,7 @@ VulkanDevice::~VulkanDevice() {
     Impl &v = *impl;
     if (v.device != VK_NULL_HANDLE) {
         v.vkDeviceWaitIdle(v.device);
+        v.download_staging.release(); // while the device it belongs to still exists
         if (v.fence != VK_NULL_HANDLE) {
             v.vkDestroyFence(v.device, v.fence, nullptr);
         }
@@ -540,11 +617,13 @@ VulkanBuffer &VulkanBuffer::operator=(VulkanBuffer &&other) noexcept {
         buffer = other.buffer;
         memory = other.memory;
         mapped = other.mapped;
+        mapped_is_host_cached = other.mapped_is_host_cached;
         byte_size = other.byte_size;
         other.device = nullptr;
         other.buffer = VK_NULL_HANDLE;
         other.memory = VK_NULL_HANDLE;
         other.mapped = nullptr;
+        other.mapped_is_host_cached = false;
         other.byte_size = 0;
     }
     return *this;
@@ -568,6 +647,7 @@ void VulkanDevice::destroyBuffer(VulkanBuffer &buffer) {
     buffer.buffer = VK_NULL_HANDLE;
     buffer.memory = VK_NULL_HANDLE;
     buffer.mapped = nullptr;
+    buffer.mapped_is_host_cached = false;
     buffer.byte_size = 0;
 }
 
@@ -609,8 +689,9 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
         return result;
     }
 
-    // Device-local memory the host can also see (all memory on unified-memory GPUs) avoids staging copies; otherwise device-local memory,
-    // filled and read through staging buffers; host memory only if the device has nothing else (it is then slow but correct)
+    // Device-local memory the host can also see (all memory on unified-memory GPUs) is written directly, and read directly where the host
+    // reads it through its cache (see download()); otherwise device-local memory, filled and read through staging buffers; host memory only
+    // if the device has nothing else (it is then slow but correct)
     const VkMemoryPropertyFlags preferences[] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
     VkResult allocation_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -626,8 +707,10 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
         allocation_result = v.vkAllocateMemory(v.device, &allocate_info, nullptr, &result.memory);
         if (allocation_result == VK_SUCCESS) {
             check(v.vkBindBufferMemory(v.device, result.buffer, result.memory, 0), "vkBindBufferMemory");
-            if ((v.memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+            const VkMemoryPropertyFlags flags = v.memory_properties.memoryTypes[type].propertyFlags;
+            if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
                 check(v.vkMapMemory(v.device, result.memory, 0, VK_WHOLE_SIZE, 0, &result.mapped), "vkMapMemory");
+                result.mapped_is_host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
             }
             return result;
         }
@@ -709,35 +792,49 @@ void VulkanDevice::download(const VulkanBuffer &buffer, void *data, size_t bytes
     if (bytes == 0) {
         return;
     }
-    if (buffer.mapped != nullptr) {
-        std::memcpy(data, buffer.mapped, bytes);
+    // Mapped memory is read directly if the host reads it through its cache (all memory of a unified-memory GPU). A discrete GPU can offer
+    // device memory that the host maps but reads uncached across the bus, at tens of megabytes per second: only a read too small to be
+    // worth a submission is made from that.
+    constexpr size_t LARGEST_UNCACHED_READ_BYTES = 4096;
+    if (buffer.mapped != nullptr && (buffer.mapped_is_host_cached || bytes <= LARGEST_UNCACHED_READ_BYTES)) {
+        copyBytes(data, buffer.mapped, bytes);
         return;
     }
+    // Otherwise the device copies the bytes to a staging buffer in cached host memory, kept for later downloads
     Impl &v = *impl;
-    VulkanBuffer staging;
-    staging.device = this;
-    staging.byte_size = bytes;
-    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer_info.size = bytes;
-    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    check(v.vkCreateBuffer(v.device, &buffer_info, nullptr, &staging.buffer), "vkCreateBuffer (staging)");
-    VkMemoryRequirements requirements;
-    v.vkGetBufferMemoryRequirements(v.device, staging.buffer, &requirements);
-    const uint32_t type = v.memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX) {
-        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::download): The GPU has no host-visible memory for staging copies.");
+    VulkanBuffer &staging = v.download_staging;
+    if (staging.byte_size < bytes) {
+        staging.release();
+        staging.device = this;
+        VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer_info.size = bytes;
+        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(v.vkCreateBuffer(v.device, &buffer_info, nullptr, &staging.buffer), "vkCreateBuffer (download staging)");
+        VkMemoryRequirements requirements;
+        v.vkGetBufferMemoryRequirements(v.device, staging.buffer, &requirements);
+        // Coherent memory needs no invalidation before it is read; cached where the device offers that, since uncached host memory is
+        // several times slower to read
+        uint32_t type = v.memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type == UINT32_MAX) {
+            type = v.memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+        if (type == UINT32_MAX) {
+            helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::download): The GPU '" + v.info.name + "' has no host-visible memory for staging copies.");
+        }
+        VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate_info.allocationSize = requirements.size;
+        allocate_info.memoryTypeIndex = type;
+        check(v.vkAllocateMemory(v.device, &allocate_info, nullptr, &staging.memory), ("vkAllocateMemory of " + std::to_string(bytes) + " bytes (download staging)").c_str());
+        check(v.vkBindBufferMemory(v.device, staging.buffer, staging.memory, 0), "vkBindBufferMemory (download staging)");
+        check(v.vkMapMemory(v.device, staging.memory, 0, VK_WHOLE_SIZE, 0, &staging.mapped), "vkMapMemory (download staging)");
+        staging.byte_size = bytes; // last, so that a failure above leaves a staging buffer that the next download replaces
     }
-    VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocate_info.allocationSize = requirements.size;
-    allocate_info.memoryTypeIndex = type;
-    check(v.vkAllocateMemory(v.device, &allocate_info, nullptr, &staging.memory), "vkAllocateMemory (staging)");
-    check(v.vkBindBufferMemory(v.device, staging.buffer, staging.memory, 0), "vkBindBufferMemory (staging)");
-    check(v.vkMapMemory(v.device, staging.memory, 0, VK_WHOLE_SIZE, 0, &staging.mapped), "vkMapMemory (staging)");
     submitAndWait([&](VkCommandBuffer command_buffer) {
         const VkBufferCopy region{0, 0, bytes};
         v.vkCmdCopyBuffer(command_buffer, buffer.buffer, staging.buffer, 1, &region);
     });
-    std::memcpy(data, staging.mapped, bytes);
+    copyBytes(data, staging.mapped, bytes);
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------------

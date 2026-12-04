@@ -58,6 +58,9 @@ namespace helios::pathtracer_gpu {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         //! Host address of the memory, or null if the host cannot see it (copies then go through a staging buffer)
         void *mapped = nullptr;
+        //! Whether the host reads \ref mapped through its cache. Reads of mapped memory that is not cached (device memory of a discrete GPU)
+        //! cross the bus a few bytes at a time, so all but the smallest downloads of it go through a staging buffer too.
+        bool mapped_is_host_cached = false;
         size_t byte_size = 0;
     };
 
@@ -122,6 +125,10 @@ namespace helios::pathtracer_gpu {
         void upload(VulkanBuffer &buffer, const void *data, size_t bytes);
 
         //! Copy \p bytes bytes from the start of a buffer to the host
+        /**
+         * Memory the host maps and reads through its cache is read directly. Any other buffer is first copied by the device to a staging
+         * buffer in cached host memory, which the device keeps (at the size of the largest download so far) for later downloads.
+         */
         void download(const VulkanBuffer &buffer, void *data, size_t bytes);
 
         //! A compute pipeline for an embedded shader
