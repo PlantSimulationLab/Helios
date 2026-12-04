@@ -11940,3 +11940,24 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance"
     DOCTEST_CHECK(double(guides_differ) / double(compared) < 0.01);
     std::filesystem::remove_all(directory);
 }
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps textures as 8-bit values and refuses others" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend keeps textures as 8-bit values and refuses others")) {
+        return;
+    }
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_texture_bytes");
+    const std::string texture = PathTracerTests::writeQuadrantTexture(directory, "quadrants.png", {make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(0, 0.5f, 0, 1), make_RGBAcolor(0.2f, 0.4f, 0.6f, 1), make_RGBAcolor(1, 1, 1, 1)});
+    Context context;
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), texture.c_str());
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    PathTracerSceneBuilder builder(&context);
+    PathTracerSceneData data = builder.build({{patch, make_RGBAcolor(1, 1, 1, 1), true}});
+    // Textures read from images are 8-bit, and are uploaded
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(data));
+    // A linear value that no 8-bit sRGB value decodes to is refused
+    auto altered = std::make_shared<PathTracerSceneTexture>(*data.textures[0]);
+    altered->texels[0].r = 0.123456f;
+    data.textures[0] = altered;
+    DOCTEST_CHECK_THROWS_WITH_AS(gpu->setSceneData(std::make_shared<const PathTracerSceneData>(data)), doctest::Contains("8-bit"), std::runtime_error);
+    std::filesystem::remove_all(directory);
+}

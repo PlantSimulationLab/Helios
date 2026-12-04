@@ -18,6 +18,7 @@
 
 #include "PathTracerVulkanScene.h"
 #include "PathTracerBVHBuilder.h"
+#include "../PathTracer.h"
 
 using namespace helios;
 using namespace helios::pathtracer_gpu;
@@ -32,6 +33,8 @@ namespace {
     constexpr uint32_t BVH_TYPE_PATCH = 0u;
     constexpr uint32_t BVH_TYPE_TRIANGLE = 1u;
     constexpr uint32_t BVH_TYPE_VOXEL = 2u;
+    //! Entries of the table that decodes a texture's 8-bit sRGB values to linear values (shaders/common/scene.glsl)
+    constexpr uint32_t TEXTURE_DECODE_TABLE_SIZE = 256;
 
     vec3 recordVertex(const PathTracerSceneData &data, const PathTracerSceneRecord &record, uint32_t k) {
         const float *p = &data.vertices[3 * (size_t(record.vertex_offset) + k)];
@@ -202,19 +205,35 @@ void VulkanScene::update(const PathTracerSceneData &data) {
 
     // Images, when their tables changed (the tables hold the images, so equal pointers are the same images)
     if (!images_uploaded || data.textures != uploaded_textures) {
-        // Linear RGB, 3 floats per texel, row 0 at the top; information per texture: width, height, first float, 0
-        std::vector<float> texels;
+        // Textures are read from 8-bit images, so each linear value is the decoding of one of 256 sRGB-encoded values: the device keeps that
+        // byte (red, green and blue in one word, row 0 at the top) and a table of the 256 decoded values, computed as the CPU decodes them,
+        // so that it reads exactly the CPU's texels in a third of the memory. Words 0 to 255 hold the table; information per texture:
+        // width, height, first word, 0.
+        std::vector<uint32_t> words(TEXTURE_DECODE_TABLE_SIZE);
+        std::array<float, TEXTURE_DECODE_TABLE_SIZE> decoded{};
+        for (uint32_t code = 0; code < TEXTURE_DECODE_TABLE_SIZE; code++) {
+            decoded[code] = srgbToLinear(float(code) / 255.f);
+            std::memcpy(&words[code], &decoded[code], sizeof(float));
+        }
+        auto encodedByte = [&](float linear) {
+            const auto found = std::lower_bound(decoded.begin(), decoded.end(), linear);
+            if (found == decoded.end() || *found != linear) {
+                helios_runtime_error("ERROR (PathTracerVulkanBackend::setSceneData): A texture holds the linear value " + std::to_string(linear) +
+                                     ", which is not the decoding of an 8-bit sRGB value. The Vulkan backend keeps textures as 8-bit values; render on the CPU device.");
+            }
+            return uint32_t(found - decoded.begin());
+        };
         std::vector<uint32_t> info;
         for (const auto &texture: data.textures) {
-            if (uint64_t(texels.size()) + 3 * uint64_t(texture->texels.size()) > UINT32_MAX) {
+            if (uint64_t(words.size()) + uint64_t(texture->texels.size()) > UINT32_MAX) {
                 helios_runtime_error("ERROR (PathTracerVulkanBackend::setSceneData): The scene's textures hold more texels than the Vulkan backend can address.");
             }
-            info.insert(info.end(), {texture->width, texture->height, uint32_t(texels.size()), 0u});
+            info.insert(info.end(), {texture->width, texture->height, uint32_t(words.size()), 0u});
             for (const RGBcolor &texel: texture->texels) {
-                texels.insert(texels.end(), {texel.r, texel.g, texel.b});
+                words.push_back(encodedByte(texel.r) | (encodedByte(texel.g) << 8) | (encodedByte(texel.b) << 16));
             }
         }
-        uploadVector(*device, texture_texels, texels);
+        uploadVector(*device, texture_texels, words);
         uploadVector(*device, texture_info, info);
         uploaded_textures = data.textures;
     }

@@ -7,11 +7,12 @@ layout(std430, set = 0, binding = 6) readonly buffer SceneVertices {
     float data[];
 } vertices_buf; // 3 per vertex
 layout(std430, set = 0, binding = 7) readonly buffer TextureTexels {
-    float data[];
-} texture_texels_buf; // linear RGB, 3 per texel, row 0 at the top
+    uint data[];
+} texture_texels_buf; // words 0-255: the linear value of each 8-bit sRGB value (float bits); then one word per texel, sRGB red, green and blue in
+                      // bytes 0, 1 and 2, row 0 at the top
 layout(std430, set = 0, binding = 8) readonly buffer TextureInfo {
     uvec4 data[];
-} texture_info_buf; // per texture: width, height, first float, 0
+} texture_info_buf; // per texture: width, height, first word, 0
 layout(std430, set = 0, binding = 9) readonly buffer NormalMapTexels {
     uint data[];
 } normal_texels_buf; // signed 16-bit x (low half) and y (high half) of each texel's tangent-space normal, row 0 at the top
@@ -68,9 +69,10 @@ int wrapTexel(int coordinate, uint size) {
     return ((coordinate % int(size)) + int(size)) % int(size);
 }
 
+// The linear color of a texel: its 8-bit sRGB values decoded through the table, which holds the CPU's decoded values exactly
 vec3 textureTexel(uvec4 info, int column, int row) {
-    uint base = info.z + 3u * (uint(row) * info.x + uint(column));
-    return vec3(texture_texels_buf.data[base], texture_texels_buf.data[base + 1u], texture_texels_buf.data[base + 2u]);
+    uint encoded = texture_texels_buf.data[info.z + uint(row) * info.x + uint(column)];
+    return vec3(uintBitsToFloat(texture_texels_buf.data[encoded & 0xFFu]), uintBitsToFloat(texture_texels_buf.data[(encoded >> 8u) & 0xFFu]), uintBitsToFloat(texture_texels_buf.data[(encoded >> 16u) & 0xFFu]));
 }
 
 // Linear color of a point: the record's color, or its texture interpolated bilinearly between texel centres, repeated outside [0,1)
