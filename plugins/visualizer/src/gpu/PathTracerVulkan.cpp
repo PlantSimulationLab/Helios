@@ -249,6 +249,15 @@ struct VulkanDevice::Impl {
     HELIOS_VK_FUNCTION(vkWaitForFences);
     HELIOS_VK_FUNCTION(vkResetFences);
     HELIOS_VK_FUNCTION(vkDeviceWaitIdle);
+    // Hardware ray queries (null unless info.ray_query)
+    HELIOS_VK_FUNCTION(vkGetBufferDeviceAddressKHR);
+    HELIOS_VK_FUNCTION(vkCreateAccelerationStructureKHR);
+    HELIOS_VK_FUNCTION(vkDestroyAccelerationStructureKHR);
+    HELIOS_VK_FUNCTION(vkGetAccelerationStructureBuildSizesKHR);
+    HELIOS_VK_FUNCTION(vkGetAccelerationStructureDeviceAddressKHR);
+    HELIOS_VK_FUNCTION(vkCmdBuildAccelerationStructuresKHR);
+    //! Alignment the device asks of the address of an acceleration structure build's scratch memory
+    VkDeviceSize scratch_alignment = 1;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
@@ -461,7 +470,54 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
     if (hasExtension(device_extensions, "VK_KHR_portability_subset")) {
         enabled_device_extensions.push_back("VK_KHR_portability_subset");
     }
-    v.info.ray_query = hasExtension(device_extensions, "VK_KHR_ray_query");
+
+    // Hardware ray queries, when the device has everything they need: the extensions (ray queries, the acceleration structures they
+    // traverse, and what those two depend on in Vulkan 1.1) and the three features. All or nothing: the reason is kept for whoever asks
+    // for hardware traversal on a device without it.
+    const char *const ray_query_extensions[] = {"VK_KHR_ray_query", "VK_KHR_acceleration_structure", "VK_KHR_deferred_host_operations", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing", "VK_KHR_spirv_1_4", "VK_KHR_shader_float_controls"};
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structure_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceBufferDeviceAddressFeatures address_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    for (const char *extension: ray_query_extensions) {
+        if (!hasExtension(device_extensions, extension)) {
+            v.info.ray_query_unavailable_reason += (v.info.ray_query_unavailable_reason.empty() ? "the GPU '" + v.info.name + "' does not offer " : ", ") + std::string(extension);
+        }
+    }
+    if (v.info.ray_query_unavailable_reason.empty()) {
+        const auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(v.vkGetInstanceProcAddr(v.instance, "vkGetPhysicalDeviceFeatures2"));
+        const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(v.vkGetInstanceProcAddr(v.instance, "vkGetPhysicalDeviceProperties2"));
+        if (get_features == nullptr || get_properties == nullptr) {
+            v.info.ray_query_unavailable_reason = "the Vulkan loader does not provide vkGetPhysicalDeviceFeatures2 (Vulkan 1.1)";
+        } else {
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            features.pNext = &ray_query_features;
+            ray_query_features.pNext = &structure_features;
+            structure_features.pNext = &address_features;
+            get_features(v.physical_device, &features);
+            if (ray_query_features.rayQuery != VK_TRUE || structure_features.accelerationStructure != VK_TRUE || address_features.bufferDeviceAddress != VK_TRUE) {
+                v.info.ray_query_unavailable_reason = "the GPU '" + v.info.name + "' lists the ray query extensions but not their features (rayQuery, accelerationStructure, bufferDeviceAddress)";
+            } else {
+                VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+                VkPhysicalDeviceProperties2 device_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                device_properties.pNext = &structure_properties;
+                get_properties(v.physical_device, &device_properties);
+                v.scratch_alignment = std::max<VkDeviceSize>(1, structure_properties.minAccelerationStructureScratchOffsetAlignment);
+            }
+        }
+    }
+    v.info.ray_query = v.info.ray_query_unavailable_reason.empty();
+    if (v.info.ray_query) {
+        enabled_device_extensions.insert(enabled_device_extensions.end(), std::begin(ray_query_extensions), std::end(ray_query_extensions));
+        // Only what is used: the features were filled in whole by the query
+        ray_query_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+        ray_query_features.rayQuery = VK_TRUE;
+        structure_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+        structure_features.accelerationStructure = VK_TRUE;
+        address_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        address_features.bufferDeviceAddress = VK_TRUE;
+        ray_query_features.pNext = &structure_features;
+        structure_features.pNext = &address_features;
+    }
 
     const float queue_priority = 1.f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -476,6 +532,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
     device_info.enabledExtensionCount = uint32_t(enabled_device_extensions.size());
     device_info.ppEnabledExtensionNames = enabled_device_extensions.data();
     device_info.pEnabledFeatures = &enabled_features;
+    if (v.info.ray_query) {
+        device_info.pNext = &ray_query_features;
+    }
     check(v.vkCreateDevice(v.physical_device, &device_info, nullptr, &v.device), "vkCreateDevice");
 
 #define HELIOS_VK_DEVICE(name)                                                                                                                                                                                                                           \
@@ -522,6 +581,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
     HELIOS_VK_DEVICE(vkWaitForFences);
     HELIOS_VK_DEVICE(vkResetFences);
     HELIOS_VK_DEVICE(vkDeviceWaitIdle);
+    if (v.info.ray_query) {
+        HELIOS_VK_DEVICE(vkGetBufferDeviceAddressKHR);
+        HELIOS_VK_DEVICE(vkCreateAccelerationStructureKHR);
+        HELIOS_VK_DEVICE(vkDestroyAccelerationStructureKHR);
+        HELIOS_VK_DEVICE(vkGetAccelerationStructureBuildSizesKHR);
+        HELIOS_VK_DEVICE(vkGetAccelerationStructureDeviceAddressKHR);
+        HELIOS_VK_DEVICE(vkCmdBuildAccelerationStructuresKHR);
+    }
 #undef HELIOS_VK_DEVICE
     v.vkGetDeviceQueue(v.device, v.queue_family, 0, &v.queue);
 
@@ -652,6 +719,17 @@ void VulkanDevice::destroyBuffer(VulkanBuffer &buffer) {
 }
 
 VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
+    return allocateBuffer(bytes, device_only_memory ? BufferMemory::DEVICE_ONLY : BufferMemory::HOST_ACCESS_PREFERRED, 0);
+}
+
+VulkanBuffer VulkanDevice::createGeometryBuffer(size_t bytes) {
+    if (!impl->info.ray_query) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createGeometryBuffer): Hardware ray queries cannot be used: " + impl->info.ray_query_unavailable_reason + ".");
+    }
+    return allocateBuffer(bytes, BufferMemory::HOST_ACCESS_PREFERRED, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+}
+
+VulkanBuffer VulkanDevice::allocateBuffer(size_t bytes, BufferMemory memory, uint32_t extra_usage) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     Impl &v = *impl;
     if (bytes > v.info.max_storage_buffer_range) {
@@ -663,13 +741,17 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
     result.byte_size = std::max<size_t>(bytes, 16);
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     buffer_info.size = result.byte_size;
-    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VkBufferUsageFlags(extra_usage);
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     check(v.vkCreateBuffer(v.device, &buffer_info, nullptr, &result.buffer), "vkCreateBuffer");
     VkMemoryRequirements requirements;
     v.vkGetBufferMemoryRequirements(v.device, result.buffer, &requirements);
+    // Memory of a buffer whose device address is taken must be allocated for that
+    VkMemoryAllocateFlagsInfo address_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    address_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    const void *const allocation_extension = ((extra_usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0) ? &address_flags : nullptr;
 
-    if (device_only_memory) {
+    if (memory != BufferMemory::HOST_ACCESS_PREFERRED) {
         uint32_t device_only_type = UINT32_MAX;
         for (uint32_t index = 0; index < v.memory_properties.memoryTypeCount; index++) {
             const VkMemoryPropertyFlags flags = v.memory_properties.memoryTypes[index].propertyFlags;
@@ -678,15 +760,18 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
                 break;
             }
         }
-        if (device_only_type == UINT32_MAX) {
+        if (device_only_type != UINT32_MAX) {
+            VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate_info.pNext = allocation_extension;
+            allocate_info.allocationSize = requirements.size;
+            allocate_info.memoryTypeIndex = device_only_type;
+            check(v.vkAllocateMemory(v.device, &allocate_info, nullptr, &result.memory), ("vkAllocateMemory of " + std::to_string(bytes) + " bytes").c_str());
+            check(v.vkBindBufferMemory(v.device, result.buffer, result.memory, 0), "vkBindBufferMemory");
+            return result;
+        }
+        if (memory == BufferMemory::DEVICE_ONLY) {
             helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createBuffer): The GPU '" + v.info.name + "' has no device-local memory that the host cannot see.");
         }
-        VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocate_info.allocationSize = requirements.size;
-        allocate_info.memoryTypeIndex = device_only_type;
-        check(v.vkAllocateMemory(v.device, &allocate_info, nullptr, &result.memory), ("vkAllocateMemory of " + std::to_string(bytes) + " bytes").c_str());
-        check(v.vkBindBufferMemory(v.device, result.buffer, result.memory, 0), "vkBindBufferMemory");
-        return result;
     }
 
     // Device-local memory the host can also see (all memory on unified-memory GPUs) is written directly, and read directly where the host
@@ -701,6 +786,7 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
             continue;
         }
         VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate_info.pNext = allocation_extension;
         allocate_info.allocationSize = requirements.size;
         allocate_info.memoryTypeIndex = type;
         // A small host-visible device-local heap (no resizable BAR) can refuse a large buffer that plain device-local memory takes
@@ -720,6 +806,135 @@ VulkanBuffer VulkanDevice::createBuffer(size_t bytes, bool device_only_memory) {
     }
     check(allocation_result, ("vkAllocateMemory of " + std::to_string(bytes) + " bytes").c_str());
     return result;
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------------
+// Acceleration structures (hardware ray queries)
+
+VulkanAccelerationStructure::~VulkanAccelerationStructure() {
+    if (device != nullptr) {
+        device->destroyAccelerationStructure(*this);
+    }
+}
+
+void VulkanDevice::destroyAccelerationStructure(VulkanAccelerationStructure &structure) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    Impl &v = *impl;
+    if (structure.top != VK_NULL_HANDLE) {
+        v.vkDestroyAccelerationStructureKHR(v.device, structure.top, nullptr);
+    }
+    if (structure.bottom != VK_NULL_HANDLE) {
+        v.vkDestroyAccelerationStructureKHR(v.device, structure.bottom, nullptr);
+    }
+    structure.top = VK_NULL_HANDLE;
+    structure.bottom = VK_NULL_HANDLE;
+    structure.top_storage.release();
+    structure.bottom_storage.release();
+    structure.device = nullptr;
+}
+
+std::unique_ptr<VulkanAccelerationStructure> VulkanDevice::createAccelerationStructure(const VulkanBuffer &vertices, size_t vertex_count, const VulkanBuffer &indices, size_t opaque_triangle_count, size_t candidate_triangle_count) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    Impl &v = *impl;
+    if (!v.info.ray_query) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createAccelerationStructure): Hardware ray queries cannot be used: " + v.info.ray_query_unavailable_reason + ".");
+    }
+    const size_t triangle_count = opaque_triangle_count + candidate_triangle_count;
+    if (vertices.device != this || indices.device != this) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createAccelerationStructure): The vertex or index buffer belongs to another device.");
+    }
+    if (triangle_count > 0 && (vertex_count == 0 || vertices.byte_size < vertex_count * 3 * sizeof(float) || indices.byte_size < triangle_count * 3 * sizeof(uint32_t))) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createAccelerationStructure): The buffers do not hold " + std::to_string(vertex_count) + " vertices and " + std::to_string(triangle_count) + " triangles.");
+    }
+    if (triangle_count > UINT32_MAX / 3 || vertex_count > UINT32_MAX) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createAccelerationStructure): " + std::to_string(triangle_count) + " triangles are more than an acceleration structure can index. Render the scene on the CPU.");
+    }
+    auto bufferAddress = [&](const VulkanBuffer &buffer) {
+        VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        address_info.buffer = buffer.buffer;
+        return v.vkGetBufferDeviceAddressKHR(v.device, &address_info);
+    };
+    // Build one structure from its geometries: size it, give it storage and scratch memory, and build it on the device
+    auto build = [&](VkAccelerationStructureTypeKHR type, const std::vector<VkAccelerationStructureGeometryKHR> &geometries, const std::vector<uint32_t> &primitive_counts, const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges,
+                     VulkanBuffer &storage, VkAccelerationStructureKHR &structure) {
+        VkAccelerationStructureBuildGeometryInfoKHR build_info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        build_info.type = type;
+        build_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        build_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        build_info.geometryCount = uint32_t(geometries.size());
+        build_info.pGeometries = geometries.data();
+        VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        v.vkGetAccelerationStructureBuildSizesKHR(v.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build_info, primitive_counts.data(), &sizes);
+        storage = allocateBuffer(sizes.accelerationStructureSize, BufferMemory::DEVICE_PREFERRED, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        VkAccelerationStructureCreateInfoKHR create_info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        create_info.buffer = storage.buffer;
+        create_info.size = sizes.accelerationStructureSize;
+        create_info.type = type;
+        check(v.vkCreateAccelerationStructureKHR(v.device, &create_info, nullptr, &structure), "vkCreateAccelerationStructureKHR");
+        // The scratch address must be aligned as the device asks; the buffer is made larger by the alignment so that it can be
+        const VulkanBuffer scratch = allocateBuffer(sizes.buildScratchSize + v.scratch_alignment, BufferMemory::DEVICE_PREFERRED, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        const VkDeviceAddress scratch_address = bufferAddress(scratch);
+        build_info.dstAccelerationStructure = structure;
+        build_info.scratchData.deviceAddress = (scratch_address + v.scratch_alignment - 1) / v.scratch_alignment * v.scratch_alignment;
+        const VkAccelerationStructureBuildRangeInfoKHR *const range_list = ranges.data();
+        submitAndWait([&](VkCommandBuffer command_buffer) { v.vkCmdBuildAccelerationStructuresKHR(command_buffer, 1, &build_info, &range_list); });
+    };
+
+    auto structure = std::make_unique<VulkanAccelerationStructure>();
+    structure->device = this;
+
+    // Bottom level: the opaque triangles and the candidate triangles as two geometries (whichever of them exist), so that the device knows
+    // from the geometry which hits to commit itself
+    uint32_t instance_count = 0;
+    VkAccelerationStructureInstanceKHR instance{};
+    if (triangle_count > 0) {
+        std::vector<VkAccelerationStructureGeometryKHR> geometries;
+        std::vector<uint32_t> primitive_counts;
+        std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+        const VkDeviceAddress vertex_address = bufferAddress(vertices);
+        const VkDeviceAddress index_address = bufferAddress(indices);
+        auto addGeometry = [&](size_t first_triangle, size_t count, bool opaque) {
+            if (count == 0) {
+                return;
+            }
+            VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geometry.flags = opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : VkGeometryFlagsKHR(0);
+            geometry.geometry.triangles = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+            geometry.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            geometry.geometry.triangles.vertexData.deviceAddress = vertex_address;
+            geometry.geometry.triangles.vertexStride = 3 * sizeof(float);
+            geometry.geometry.triangles.maxVertex = uint32_t(vertex_count - 1);
+            geometry.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+            geometry.geometry.triangles.indexData.deviceAddress = index_address;
+            geometries.push_back(geometry);
+            primitive_counts.push_back(uint32_t(count));
+            // The offset of the geometry's first index, in bytes
+            ranges.push_back({uint32_t(count), uint32_t(first_triangle * 3 * sizeof(uint32_t)), 0, 0});
+        };
+        addGeometry(0, opaque_triangle_count, true);
+        addGeometry(opaque_triangle_count, candidate_triangle_count, false);
+        build(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, geometries, primitive_counts, ranges, structure->bottom_storage, structure->bottom);
+
+        VkAccelerationStructureDeviceAddressInfoKHR bottom_info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        bottom_info.accelerationStructure = structure->bottom;
+        instance.transform.matrix[0][0] = 1.f;
+        instance.transform.matrix[1][1] = 1.f;
+        instance.transform.matrix[2][2] = 1.f;
+        instance.mask = 0xFF;
+        instance.accelerationStructureReference = v.vkGetAccelerationStructureDeviceAddressKHR(v.device, &bottom_info);
+        instance_count = 1;
+    }
+
+    // Top level: the one instance of the bottom level, or none
+    VulkanBuffer instances = allocateBuffer(sizeof(instance), BufferMemory::HOST_ACCESS_PREFERRED, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    upload(instances, &instance, sizeof(instance));
+    VkAccelerationStructureGeometryKHR instance_geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    instance_geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    instance_geometry.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+    instance_geometry.geometry.instances.data.deviceAddress = bufferAddress(instances);
+    build(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, {instance_geometry}, {instance_count}, {{instance_count, 0, 0, 0}}, structure->top_storage, structure->top);
+    return structure;
 }
 
 void VulkanDevice::submitAndWait(const std::function<void(VkCommandBuffer)> &record) {
@@ -864,9 +1079,12 @@ void VulkanDevice::destroyPipeline(VulkanComputePipeline &pipeline) {
     pipeline.device = nullptr;
 }
 
-std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::string &shader_name, uint32_t storage_buffer_count, uint32_t push_constant_bytes, uint32_t local_size_x) {
+std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::string &shader_name, uint32_t storage_buffer_count, uint32_t push_constant_bytes, uint32_t local_size_x, bool binds_acceleration_structure) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     Impl &v = *impl;
+    if (binds_acceleration_structure && !v.info.ray_query) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createPipeline): Shader '" + shader_name + "' traces rays with the device's ray-tracing hardware, which cannot be used: " + v.info.ray_query_unavailable_reason + ".");
+    }
     if (storage_buffer_count == 0 || storage_buffer_count > v.info.max_storage_buffers_per_stage) {
         helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::createPipeline): Shader '" + shader_name + "' binds " + std::to_string(storage_buffer_count) + " storage buffers; the GPU '" + v.info.name + "' allows 1 to " +
                              std::to_string(v.info.max_storage_buffers_per_stage) + ".");
@@ -876,6 +1094,7 @@ std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::s
     auto pipeline = std::make_unique<VulkanComputePipeline>();
     pipeline->device = this;
     pipeline->storage_buffer_count = storage_buffer_count;
+    pipeline->binds_acceleration_structure = binds_acceleration_structure;
     pipeline->push_constant_bytes = push_constant_bytes;
     pipeline->local_size_x = local_size_x;
 
@@ -883,8 +1102,11 @@ std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::s
     for (uint32_t binding = 0; binding < storage_buffer_count; binding++) {
         bindings[binding] = {binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
+    if (binds_acceleration_structure) {
+        bindings.push_back({storage_buffer_count, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    }
     VkDescriptorSetLayoutCreateInfo set_layout_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    set_layout_info.bindingCount = storage_buffer_count;
+    set_layout_info.bindingCount = uint32_t(bindings.size());
     set_layout_info.pBindings = bindings.data();
     check(v.vkCreateDescriptorSetLayout(v.device, &set_layout_info, nullptr, &pipeline->set_layout), "vkCreateDescriptorSetLayout");
 
@@ -911,11 +1133,11 @@ std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::s
     v.vkDestroyShaderModule(v.device, shader_module, nullptr);
     check(pipeline_result, ("vkCreateComputePipelines for '" + shader_name + "'").c_str());
 
-    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_buffer_count};
+    const VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_buffer_count}, {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1}};
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.maxSets = 1;
-    pool_info.poolSizeCount = 1;
-    pool_info.pPoolSizes = &pool_size;
+    pool_info.poolSizeCount = binds_acceleration_structure ? 2 : 1;
+    pool_info.pPoolSizes = pool_sizes;
     check(v.vkCreateDescriptorPool(v.device, &pool_info, nullptr, &pipeline->descriptor_pool), "vkCreateDescriptorPool");
     VkDescriptorSetAllocateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     set_info.descriptorPool = pipeline->descriptor_pool;
@@ -925,7 +1147,7 @@ std::unique_ptr<VulkanComputePipeline> VulkanDevice::createPipeline(const std::s
     return pipeline;
 }
 
-double VulkanDevice::dispatch(VulkanComputePipeline &pipeline, const std::vector<const VulkanBuffer *> &buffers, const void *push_constants, size_t invocation_count) {
+double VulkanDevice::dispatch(VulkanComputePipeline &pipeline, const std::vector<const VulkanBuffer *> &buffers, const void *push_constants, size_t invocation_count, const VulkanAccelerationStructure *acceleration_structure) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     Impl &v = *impl;
     if (pipeline.device != this) {
@@ -936,6 +1158,13 @@ double VulkanDevice::dispatch(VulkanComputePipeline &pipeline, const std::vector
     }
     if (pipeline.push_constant_bytes > 0 && push_constants == nullptr) {
         helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::dispatch): The pipeline has push constants, but none were given.");
+    }
+    if (pipeline.binds_acceleration_structure != (acceleration_structure != nullptr)) {
+        helios_runtime_error(std::string("ERROR (pathtracer_gpu::VulkanDevice::dispatch): The pipeline ") +
+                             (pipeline.binds_acceleration_structure ? "binds an acceleration structure, but none was given." : "binds no acceleration structure, but one was given."));
+    }
+    if (acceleration_structure != nullptr && (acceleration_structure->device != this || acceleration_structure->top == VK_NULL_HANDLE)) {
+        helios_runtime_error("ERROR (pathtracer_gpu::VulkanDevice::dispatch): The acceleration structure was not built, or belongs to another device.");
     }
     if (invocation_count == 0) {
         return 0.0;
@@ -961,6 +1190,18 @@ double VulkanDevice::dispatch(VulkanComputePipeline &pipeline, const std::vector
         writes[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[binding].pBufferInfo = &buffer_infos[binding];
     }
+    VkWriteDescriptorSetAccelerationStructureKHR structure_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    if (acceleration_structure != nullptr) {
+        structure_write.accelerationStructureCount = 1;
+        structure_write.pAccelerationStructures = &acceleration_structure->top;
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.pNext = &structure_write;
+        write.dstSet = pipeline.descriptor_set;
+        write.dstBinding = pipeline.storage_buffer_count;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        writes.push_back(write);
+    }
     v.vkUpdateDescriptorSets(v.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
 
     const auto start = std::chrono::steady_clock::now();
@@ -973,6 +1214,16 @@ double VulkanDevice::dispatch(VulkanComputePipeline &pipeline, const std::vector
         v.vkCmdDispatch(command_buffer, uint32_t(group_count), 1, 1);
     });
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+bool helios::pathtracer_gpu::useHardwareTraversal(PathTracerTraversal traversal, const VulkanDeviceInfo &info) {
+    if (traversal == PathTracerTraversal::SOFTWARE) {
+        return false;
+    }
+    if (traversal == PathTracerTraversal::HARDWARE && !info.ray_query) {
+        helios_runtime_error("ERROR (pathtracer_gpu): Tracing rays with the GPU's ray-tracing hardware was asked for, but it cannot be used: " + info.ray_query_unavailable_reason + ".");
+    }
+    return info.ray_query;
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------------

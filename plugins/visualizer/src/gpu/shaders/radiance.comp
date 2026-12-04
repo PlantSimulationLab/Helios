@@ -6,10 +6,14 @@
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
 
 layout(local_size_x = 64) in;
 
 #define TRAVERSAL_STATUS_BINDING 12
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 17
 #define MATERIAL_TABLES_BINDING 13
 #define ENVIRONMENT_BINDING 14
 #define RENDER_PARAMETERS_BINDING 15

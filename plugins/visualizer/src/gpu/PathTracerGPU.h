@@ -35,8 +35,11 @@ namespace helios::pathtracer_gpu {
         std::string name;
         //! Vulkan version supported by the device (VK_MAKE_API_VERSION encoding)
         uint32_t api_version = 0;
-        //! Whether the device offers hardware ray queries (VK_KHR_ray_query)
+        //! Whether the path tracer can trace its rays with the device's ray-tracing hardware: the device offers ray queries
+        //! (VK_KHR_ray_query) with the extensions and features they need, and they are enabled
         bool ray_query = false;
+        //! Why hardware ray queries cannot be used (empty when \ref ray_query is true)
+        std::string ray_query_unavailable_reason;
         //! Largest storage buffer a shader can address, in bytes
         uint64_t max_storage_buffer_range = 0;
         //! Most storage buffers one compute shader can bind
@@ -75,18 +78,22 @@ namespace helios::pathtracer_gpu {
     /**
      * Renders the same images as the CPU backend (PathTracer) from the same scene data, up to rounding.
      * \param[in] context Context holding the primitives.
-     * \note An error is raised, giving the reason, if no Vulkan device is available (see probeVulkan()).
+     * \param[in] traversal How rays are traced on the device.
+     * \note An error is raised, giving the reason, if no Vulkan device is available (see probeVulkan()), or if hardware traversal is asked
+     *       of a device that cannot do it.
      */
-    [[nodiscard]] std::unique_ptr<PathTracerBackend> createVulkanBackend(Context *context);
+    [[nodiscard]] std::unique_ptr<PathTracerBackend> createVulkanBackend(Context *context, PathTracerTraversal traversal = PathTracerTraversal::AUTO);
 
     //! Ray-tracing backend that answers the path tracer's ray queries on the Vulkan device
     /**
      * Follows the rules of PathTracerRayBackend: the same primitives, hit tolerances and texture-mask texels as the collision detection
      * backend, so that the CPU path tracer renders the same image with either (up to the rounding of hits on primitive edges).
      * \param[in] context Context holding the primitives.
-     * \note An error is raised if no Vulkan device is available (see probeVulkan()).
+     * \param[in] traversal How rays are traced on the device.
+     * \note An error is raised if no Vulkan device is available (see probeVulkan()), or if hardware traversal is asked of a device that
+     *       cannot do it.
      */
-    [[nodiscard]] std::unique_ptr<PathTracerRayBackend> createVulkanRayBackend(Context *context);
+    [[nodiscard]] std::unique_ptr<PathTracerRayBackend> createVulkanRayBackend(Context *context, PathTracerTraversal traversal = PathTracerTraversal::AUTO);
 
     //! A query of the path tracer's random numbers, evaluated on the device by evaluateRandomNumbersOnDevice()
     struct RandomNumberQuery {

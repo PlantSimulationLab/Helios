@@ -64,7 +64,26 @@ namespace helios::pathtracer_gpu {
         size_t byte_size = 0;
     };
 
-    //! A compute shader with its bindings: storage buffers at bindings 0, 1, ... of set 0, and a push constant block
+    //! The scene's triangles in the form the device's ray-tracing hardware traverses (a bottom-level acceleration structure of the
+    //! triangles in one top-level instance), released when destroyed (it must not outlive its device)
+    class VulkanAccelerationStructure {
+    public:
+        VulkanAccelerationStructure() = default;
+        ~VulkanAccelerationStructure();
+        VulkanAccelerationStructure(const VulkanAccelerationStructure &) = delete;
+        VulkanAccelerationStructure &operator=(const VulkanAccelerationStructure &) = delete;
+
+    private:
+        friend class VulkanDevice;
+
+        VulkanDevice *device = nullptr;
+        VkAccelerationStructureKHR bottom = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR top = VK_NULL_HANDLE;
+        VulkanBuffer bottom_storage, top_storage;
+    };
+
+    //! A compute shader with its bindings: storage buffers at bindings 0, 1, ... of set 0, optionally an acceleration structure at the
+    //! binding after them, and a push constant block
     class VulkanComputePipeline {
     public:
         VulkanComputePipeline() = default;
@@ -82,6 +101,7 @@ namespace helios::pathtracer_gpu {
         VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
         VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
         uint32_t storage_buffer_count = 0;
+        bool binds_acceleration_structure = false;
         uint32_t push_constant_bytes = 0;
         uint32_t local_size_x = 0;
     };
@@ -121,6 +141,28 @@ namespace helios::pathtracer_gpu {
          */
         [[nodiscard]] VulkanBuffer createBuffer(size_t bytes, bool device_only_memory = false);
 
+        //! A storage buffer, as createBuffer() gives, whose contents can also be the vertices or the indices an acceleration structure is
+        //! built from
+        /**
+         * \note An error is raised if the device cannot trace rays with its hardware (info().ray_query).
+         */
+        [[nodiscard]] VulkanBuffer createGeometryBuffer(size_t bytes);
+
+        //! Build the acceleration structure of indexed triangles for the device's ray-tracing hardware
+        /**
+         * The device commits the hits of the first \p opaque_triangle_count triangles itself; the triangles after them are reported to the
+         * shader as candidates, which accepts or rejects each (the triangles of primitives cut by a texture mask).
+         * \param[in] vertices Vertex positions, 3 floats each, in a buffer from createGeometryBuffer().
+         * \param[in] vertex_count Number of vertices.
+         * \param[in] indices Vertex indices, 3 32-bit integers per triangle, in a buffer from createGeometryBuffer(): the opaque triangles,
+         *            then the others.
+         * \param[in] opaque_triangle_count Number of triangles whose hits the device commits.
+         * \param[in] candidate_triangle_count Number of triangles reported as candidates.
+         * \note The structure holds no reference to the buffers once built. With no triangles at all it is empty: every ray misses.
+         * \note An error is raised if the device cannot trace rays with its hardware (info().ray_query).
+         */
+        [[nodiscard]] std::unique_ptr<VulkanAccelerationStructure> createAccelerationStructure(const VulkanBuffer &vertices, size_t vertex_count, const VulkanBuffer &indices, size_t opaque_triangle_count, size_t candidate_triangle_count);
+
         //! Copy \p bytes bytes from the host into the start of a buffer
         void upload(VulkanBuffer &buffer, const void *data, size_t bytes);
 
@@ -137,8 +179,10 @@ namespace helios::pathtracer_gpu {
          * \param[in] storage_buffer_count Number of storage buffers the shader declares, at bindings 0 to storage_buffer_count - 1.
          * \param[in] push_constant_bytes Size of the shader's push constant block (0 if it has none).
          * \param[in] local_size_x The shader's workgroup size in x (one-dimensional workgroups only).
+         * \param[in] binds_acceleration_structure Whether the shader also declares an acceleration structure, at binding
+         *            storage_buffer_count.
          */
-        [[nodiscard]] std::unique_ptr<VulkanComputePipeline> createPipeline(const std::string &shader_name, uint32_t storage_buffer_count, uint32_t push_constant_bytes, uint32_t local_size_x);
+        [[nodiscard]] std::unique_ptr<VulkanComputePipeline> createPipeline(const std::string &shader_name, uint32_t storage_buffer_count, uint32_t push_constant_bytes, uint32_t local_size_x, bool binds_acceleration_structure = false);
 
         //! Run a compute pipeline over \p invocation_count invocations and wait for it to finish
         /**
@@ -147,10 +191,11 @@ namespace helios::pathtracer_gpu {
          * \param[in] push_constants The push constant block (the pipeline's push_constant_bytes bytes), or null if it has none.
          * \param[in] invocation_count Number of invocations. Whole workgroups are launched to cover them, so the shader must ignore the
          *            invocations beyond its own count.
+         * \param[in] acceleration_structure The acceleration structure of a pipeline that binds one, otherwise null.
          * \return Seconds from submission until the device finished.
          * \note An error is raised if the invocations need more workgroups than one dispatch allows (info().max_workgroup_count_x).
          */
-        double dispatch(VulkanComputePipeline &pipeline, const std::vector<const VulkanBuffer *> &buffers, const void *push_constants, size_t invocation_count);
+        double dispatch(VulkanComputePipeline &pipeline, const std::vector<const VulkanBuffer *> &buffers, const void *push_constants, size_t invocation_count, const VulkanAccelerationStructure *acceleration_structure = nullptr);
 
     private:
         VulkanDevice();
@@ -160,11 +205,33 @@ namespace helios::pathtracer_gpu {
 
         friend class VulkanBuffer;
         friend class VulkanComputePipeline;
+        friend class VulkanAccelerationStructure;
+        //! Where a buffer's memory is taken from
+        enum class BufferMemory {
+            //! Device memory the host can also see where there is some (see createBuffer())
+            HOST_ACCESS_PREFERRED,
+            //! Device memory the host cannot see, or an error
+            DEVICE_ONLY,
+            //! Device memory the host cannot see where there is some, otherwise as HOST_ACCESS_PREFERRED: for what the host never touches
+            DEVICE_PREFERRED
+        };
+        //! A buffer with the storage and transfer usages and \p extra_usage (VkBufferUsageFlags)
+        VulkanBuffer allocateBuffer(size_t bytes, BufferMemory memory, uint32_t extra_usage);
         void destroyBuffer(VulkanBuffer &buffer);
         void destroyPipeline(VulkanComputePipeline &pipeline);
+        void destroyAccelerationStructure(VulkanAccelerationStructure &structure);
         //! Record and submit a one-off command buffer, and wait for it
         void submitAndWait(const std::function<void(VkCommandBuffer)> &record);
     };
+
+    //! Whether a traversal choice means hardware traversal on a device
+    /**
+     * \param[in] traversal The choice.
+     * \param[in] info The device.
+     * \return True for hardware traversal: asked for, or chosen automatically because the device can use it.
+     * \note An error is raised, giving the reason, if hardware traversal is asked of a device that cannot use it.
+     */
+    [[nodiscard]] bool useHardwareTraversal(PathTracerTraversal traversal, const VulkanDeviceInfo &info);
 
     //! SPIR-V of a shader embedded in the library, by name (its .comp file name without the extension)
     /**

@@ -2618,16 +2618,18 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
         path_tracer_cache->scene_builder = std::make_unique<PathTracerSceneBuilder>(context);
         path_tracer_cache->tracer_context = context;
     }
-    if (path_tracer_cache->backend == nullptr || path_tracer_cache->backend_device != device) {
-        path_tracer_cache->backend = PathTracerBackend::create(context, device);
+    const PathTracerTraversal traversal = settings.hardware_ray_tracing ? PathTracerTraversal::AUTO : PathTracerTraversal::SOFTWARE;
+    if (path_tracer_cache->backend == nullptr || path_tracer_cache->backend_device != device || path_tracer_cache->backend_traversal != traversal) {
+        path_tracer_cache->backend = PathTracerBackend::create(context, device, traversal);
         path_tracer_cache->backend_device = device;
+        path_tracer_cache->backend_traversal = traversal;
         if (message_flag && device == PathTracerDevice::AUTO && path_tracer_cache->backend->name() == "cpu") {
             std::cout << "No usable GPU was found for path tracing, so it runs on the CPU (" << pathtracer_gpu::probeVulkan().reason << ")" << std::endl;
         }
     }
     if (message_flag) {
-        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the " << (path_tracer_cache->backend->name() == "vulkan" ? "GPU (Vulkan)" : "CPU")
-                  << "..." << std::flush;
+        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the "
+                  << (path_tracer_cache->backend->name() == "cpu" ? "CPU" : (path_tracer_cache->backend->name() == "vulkan" ? "GPU (Vulkan)" : "GPU (Vulkan, hardware ray tracing)")) << "..." << std::flush;
     }
     Timer timer;
     timer.tic();

@@ -1498,6 +1498,11 @@ public:
         uint seed = 0;
         //! Device to render on (see getLastPathTraceDevice() for the one a render used)
         PathTraceDevice device = PathTraceDevice::AUTO;
+        //! Whether a GPU that has ray-tracing hardware (Vulkan ray queries, as on NVIDIA RTX cards) traces its rays with it, which makes the tracing
+        //! several times faster and a whole render up to about twice as fast. If false, or on a GPU without it, the rays are traced in software on
+        //! the GPU. The two find the same surfaces except where rounding decides: at the edge of a primitive, and between surfaces within
+        //! micrometres of each other. See getLastPathTraceDevice() for what a render used.
+        bool hardware_ray_tracing = true;
         //! View transform of a PNG or JPEG image (an EXR image holds the radiance itself)
         PathTraceViewTransform view_transform = PathTraceViewTransform::AGX;
         //! Distribution of the samples of each pixel
@@ -1625,11 +1630,13 @@ public:
      * and composited into PNG and JPEG images; the navigation gizmo is left out, as in \ref printWindow().
      * \note Colors are used as reflectances. The OpenGL view brightens untextured colors and applies a tone curve, so a path-traced image
      * does not match it pixel for pixel even where lighting is flat.
-     * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). Rendering is done on the CPU.
+     * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). It is rendered on the device that
+     * \ref PathTraceSettings::device chooses, a GPU where one is usable.
      */
     void renderPathTraced(const std::string &output_file, const PathTraceSettings &settings);
 
-    //! Name of the device the last path-traced render ran on ("cpu"), or an empty string before the first render
+    //! Name of the device the last path-traced render ran on, or an empty string before the first render: "cpu", "vulkan" (a GPU, rays traced
+    //! in software) or "vulkan (hardware ray tracing)" (a GPU, rays traced with its ray-tracing hardware)
     [[nodiscard]] std::string getLastPathTraceDevice() const;
 
     /**

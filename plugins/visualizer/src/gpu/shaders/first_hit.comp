@@ -3,10 +3,14 @@
 // its UUID, depth along the viewing direction, linear albedo and shading normal on the side facing the camera.
 
 #extension GL_GOOGLE_include_directive : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
 
 layout(local_size_x = 64) in;
 
 #define TRAVERSAL_STATUS_BINDING 12
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 14
 #include "common/traversal.glsl"
 #include "common/scene.glsl"
 

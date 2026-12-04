@@ -2,10 +2,14 @@
 // Batch ray queries of the path tracer's scene (the Vulkan ray backend, PathTracerVulkanRayBackend.cpp): the nearest hit of each ray, or whether it meets anything.
 
 #extension GL_GOOGLE_include_directive : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
 
 layout(local_size_x = 64) in;
 
 #define TRAVERSAL_STATUS_BINDING 8
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 9
 #include "common/traversal.glsl"
 
 layout(std430, set = 0, binding = 6) readonly buffer Rays {

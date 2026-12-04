@@ -35,6 +35,16 @@ foreach(shader ${compute_shaders})
 		message(FATAL_ERROR "Compiling ${shader_name}.comp failed:\n${output_text}${error_text}")
 	endif()
 	message(STATUS "Compiled ${shader_name}.comp")
+	if(shader_name IN_LIST HELIOS_PATH_TRACER_HARDWARE_SHADERS)
+		set(hardware_output "${spirv_directory}/${shader_name}${HELIOS_PATH_TRACER_HARDWARE_SUFFIX}.spv")
+		list(APPEND expected_spirv "${hardware_output}")
+		execute_process(COMMAND "${GLSLANG_VALIDATOR}" ${HELIOS_PATH_TRACER_HARDWARE_GLSLANG_FLAGS} -I${shader_directory} -o "${hardware_output}" "${shader}"
+			RESULT_VARIABLE result OUTPUT_VARIABLE output_text ERROR_VARIABLE error_text)
+		if(NOT result EQUAL 0)
+			message(FATAL_ERROR "Compiling ${shader_name}.comp for hardware traversal failed:\n${output_text}${error_text}")
+		endif()
+		message(STATUS "Compiled ${shader_name}.comp for hardware traversal")
+	endif()
 endforeach()
 
 # SPIR-V of shaders that no longer exist would otherwise stay embedded

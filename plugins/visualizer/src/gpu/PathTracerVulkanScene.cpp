@@ -127,7 +127,10 @@ namespace {
 
 } // namespace
 
-VulkanScene::VulkanScene(std::shared_ptr<VulkanDevice> device_ptr) : device(std::move(device_ptr)) {
+VulkanScene::VulkanScene(std::shared_ptr<VulkanDevice> device_ptr, bool hardware) : device(std::move(device_ptr)), hardware_traversal(hardware) {
+    if (hardware_traversal && !device->info().ray_query) {
+        helios_runtime_error("ERROR (PathTracerVulkanBackend): Rays cannot be traced with the GPU's ray-tracing hardware: " + device->info().ray_query_unavailable_reason + ". Use software traversal on this device.");
+    }
 }
 
 void VulkanScene::update(const PathTracerSceneData &data) {
@@ -139,6 +142,12 @@ void VulkanScene::update(const PathTracerSceneData &data) {
             if (buffer->size() == 0) {
                 *buffer = device->createBuffer(16);
             }
+        }
+        if (hardware_traversal) {
+            // A structure with nothing in it, which every ray misses (a structure of other primitives must not be left bound)
+            const VulkanBuffer no_vertices = device->createGeometryBuffer(16);
+            acceleration_structure = device->createAccelerationStructure(no_vertices, 0, no_vertices, 0, 0);
+            geometry_uploaded = false;
         }
         return;
     }
@@ -156,7 +165,75 @@ void VulkanScene::update(const PathTracerSceneData &data) {
     for (size_t index = 0; index < record_count; index++) {
         record_UUIDs[index] = data.records[index].UUID;
     }
-    if (!geometry_uploaded || data.geometry_generation != uploaded_generation || record_UUIDs != uploaded_record_UUIDs) {
+    std::vector<uint8_t> masked(record_count);
+    for (size_t index = 0; index < record_count; index++) {
+        masked[index] = data.records[index].mask >= 0 ? 1 : 0;
+    }
+    if (hardware_traversal) {
+        if (!geometry_uploaded || data.geometry_generation != uploaded_generation || record_UUIDs != uploaded_record_UUIDs || masked != uploaded_masked) {
+            // Leaf records in primitive order (slot i is primitive i), and the triangles the device traverses: those of primitives without
+            // a texture mask first, whose hits the device commits itself, then those of masked primitives, which the shader tests against
+            // the mask. A primitive that cannot be hit (zero area, or a voxel with an edge of zero length) has no triangles.
+            std::vector<float> leaves(record_count * 16, 0.f);
+            std::vector<uint32_t> opaque_indices, candidate_indices, opaque_slots, candidate_slots;
+            static const uint32_t PATCH_TRIANGLES[2][3] = {{0, 1, 2}, {0, 2, 3}};
+            // The faces of a voxel, whose vertices 0 to 3 ring one face and 4 to 7 the opposite one (4 across the edge from 0)
+            static const uint32_t VOXEL_TRIANGLES[12][3] = {{0, 1, 2}, {0, 2, 3}, {4, 5, 6}, {4, 6, 7}, {0, 1, 5}, {0, 5, 4}, {1, 2, 6}, {1, 6, 5}, {2, 3, 7}, {2, 7, 6}, {3, 0, 4}, {3, 4, 7}};
+            static const uint32_t ONE_TRIANGLE[1][3] = {{0, 1, 2}};
+            for (size_t index = 0; index < record_count; index++) {
+                const PathTracerSceneRecord &record = data.records[index];
+                float *leaf = &leaves[16 * index];
+                const uint32_t(*triangles)[3] = ONE_TRIANGLE;
+                uint32_t triangle_count = 1;
+                if (record.type == uint32_t(PRIMITIVE_TYPE_VOXEL)) {
+                    setVoxelRecord(leaf, data, record, uint32_t(index));
+                    triangles = VOXEL_TRIANGLES;
+                    triangle_count = 12;
+                } else {
+                    const bool is_triangle = record.type == uint32_t(PRIMITIVE_TYPE_TRIANGLE);
+                    setFacetRecord(leaf, data, record, is_triangle, uint32_t(index));
+                    if (!is_triangle) {
+                        triangles = PATCH_TRIANGLES;
+                        triangle_count = 2;
+                    }
+                }
+                uint32_t flags;
+                std::memcpy(&flags, &leaf[7], 4);
+                if ((flags & LEAF_FLAG_NEVER_HIT) != 0u) {
+                    continue;
+                }
+                std::vector<uint32_t> &indices = masked[index] ? candidate_indices : opaque_indices;
+                std::vector<uint32_t> &slots = masked[index] ? candidate_slots : opaque_slots;
+                for (uint32_t triangle = 0; triangle < triangle_count; triangle++) {
+                    for (int corner = 0; corner < 3; corner++) {
+                        indices.push_back(record.vertex_offset + triangles[triangle][corner]);
+                    }
+                    slots.push_back(uint32_t(index));
+                }
+            }
+            // Binding 0: the number of triangles in the structure's first geometry, then the leaf slot of each triangle. The first geometry
+            // is the opaque one unless there are no opaque triangles.
+            std::vector<uint32_t> triangle_slots;
+            triangle_slots.reserve(1 + opaque_slots.size() + candidate_slots.size());
+            triangle_slots.push_back(uint32_t(opaque_slots.empty() ? candidate_slots.size() : opaque_slots.size()));
+            triangle_slots.insert(triangle_slots.end(), opaque_slots.begin(), opaque_slots.end());
+            triangle_slots.insert(triangle_slots.end(), candidate_slots.begin(), candidate_slots.end());
+            uploadVector(*device, nodes, triangle_slots);
+            uploadVector(*device, leaf_records, leaves);
+            vertices = device->createGeometryBuffer(data.vertices.size() * sizeof(float));
+            device->upload(vertices, data.vertices.data(), data.vertices.size() * sizeof(float));
+            std::vector<uint32_t> all_indices = opaque_indices;
+            all_indices.insert(all_indices.end(), candidate_indices.begin(), candidate_indices.end());
+            VulkanBuffer index_buffer = device->createGeometryBuffer(all_indices.size() * sizeof(uint32_t));
+            device->upload(index_buffer, all_indices.data(), all_indices.size() * sizeof(uint32_t));
+            acceleration_structure.reset(); // before its successor is built, so that the two are not in memory at once
+            acceleration_structure = device->createAccelerationStructure(vertices, data.vertices.size() / 3, index_buffer, opaque_slots.size(), candidate_slots.size());
+            uploaded_generation = data.geometry_generation;
+            uploaded_record_UUIDs = std::move(record_UUIDs);
+            uploaded_masked = std::move(masked);
+            geometry_uploaded = true;
+        }
+    } else if (!geometry_uploaded || data.geometry_generation != uploaded_generation || record_UUIDs != uploaded_record_UUIDs) {
         BVHGeometry geometry;
         geometry.primitive_count = record_count;
         geometry.primitive_types.resize(record_count);
@@ -273,6 +350,15 @@ void VulkanScene::update(const PathTracerSceneData &data) {
         uploaded_masks = data.masks;
     }
     images_uploaded = true;
+}
+
+std::string VulkanScene::unfinishedTraversalMessage(uint32_t ray_count) const {
+    if (hardware_traversal) {
+        // TRAVERSAL_PASSED_OVER_HITS of shaders/common/traversal.glsl
+        return std::to_string(ray_count) + " rays met more than 16 surfaces within micrometres of where they started, more than tracing with the GPU's ray-tracing hardware passes over, so what they meet is not known. Render with software traversal "
+                                           "(Visualizer::PathTraceSettings::hardware_ray_tracing = false) or on the CPU.";
+    }
+    return "The BVH traversal stack overflowed for " + std::to_string(ray_count) + " rays, whose results would be wrong. The scene's BVH is unusually deep; render it on the CPU.";
 }
 
 std::vector<const VulkanBuffer *> VulkanScene::traversalBindings() const {

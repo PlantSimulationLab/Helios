@@ -29,6 +29,11 @@ namespace helios::pathtracer_gpu {
      * Primitive index i in the shaders is record i of the scene data. update() uploads only what changed: the BVH and leaf records when the
      * geometry generation or the order of the records changed, the textures, normal maps and masks when their tables changed, and the
      * records, texture coordinates and materials (which carry the appearance) every time.
+     *
+     * With hardware traversal the device's ray-tracing hardware finds the hits: in place of the BVH the scene holds an acceleration
+     * structure of triangles (two per patch, one per triangle, twelve per voxel), and binding 0 holds the leaf slot of each of them. The
+     * structure is also rebuilt when the set of primitives cut by a texture mask changes, since the device is told which triangles those
+     * are.
      */
     class VulkanScene {
     public:
@@ -37,7 +42,9 @@ namespace helios::pathtracer_gpu {
         //! Number of shading bindings, which follow the traversal bindings
         static constexpr uint32_t SHADING_BINDING_COUNT = 6;
 
-        explicit VulkanScene(std::shared_ptr<VulkanDevice> device);
+        //! \param[in] device The device. \param[in] hardware_traversal Whether rays are traced with the device's ray-tracing hardware
+        //! (which it must be able to use: VulkanDeviceInfo::ray_query).
+        explicit VulkanScene(std::shared_ptr<VulkanDevice> device, bool hardware_traversal = false);
 
         //! Upload scene data (see the class description for what is uploaded)
         /**
@@ -55,6 +62,24 @@ namespace helios::pathtracer_gpu {
             return record_count;
         }
 
+        //! Whether rays are traced with the device's ray-tracing hardware
+        [[nodiscard]] bool hardwareTraversal() const {
+            return hardware_traversal;
+        }
+
+        //! The acceleration structure to give VulkanDevice::dispatch(): that of the scene with hardware traversal, otherwise null
+        [[nodiscard]] const VulkanAccelerationStructure *accelerationStructure() const {
+            return acceleration_structure.get();
+        }
+
+        //! What went wrong for the rays a shader counted in the traversal status buffer, whose traversal could not finish: the stack of the
+        //! software traversal overflowed, or a ray of the hardware traversal met more near hits than it passes over
+        /**
+         * \param[in] ray_count Number of such rays.
+         * \return The sentences of an error message after its "ERROR (caller): " prefix.
+         */
+        [[nodiscard]] std::string unfinishedTraversalMessage(uint32_t ray_count) const;
+
         //! The traversal buffers, in binding order
         [[nodiscard]] std::vector<const VulkanBuffer *> traversalBindings() const;
 
@@ -63,8 +88,14 @@ namespace helios::pathtracer_gpu {
 
     private:
         std::shared_ptr<VulkanDevice> device;
-        // Traversal: compressed BVH nodes, leaf records, scene records, texture coordinates, mask bits, mask information
+        bool hardware_traversal = false;
+        // Traversal: compressed BVH nodes (with hardware traversal: the leaf slot of each triangle of the acceleration structure), leaf
+        // records, scene records, texture coordinates, mask bits, mask information
         VulkanBuffer nodes, leaf_records, records, uvs, mask_bits, mask_info;
+        //! The triangles the device traverses (hardware traversal only)
+        std::unique_ptr<VulkanAccelerationStructure> acceleration_structure;
+        //! Whether each record was cut by a texture mask when the acceleration structure was built
+        std::vector<uint8_t> uploaded_masked;
         // Shading: vertices, texture texels, texture information, normal-map texels, normal-map information, materials
         VulkanBuffer vertices, texture_texels, texture_info, normal_texels, normal_info, materials;
 

@@ -8158,25 +8158,64 @@ namespace PathTracerTests {
         tracer.renderFirstHit(camera, result);
     }
 
-    //! Devices whose backends the first-hit conformance tests run on: the CPU, and the Vulkan device where one is usable
-    std::vector<PathTracerDevice> firstHitDevices() {
-        std::vector<PathTracerDevice> devices = {PathTracerDevice::CPU};
+    //! A backend the conformance tests run on: a device and, for a GPU, how it traces rays
+    struct TestDevice {
+        PathTracerDevice device;
+        PathTracerTraversal traversal;
+    };
+
+    //! Whether the Vulkan device can trace rays with its ray-tracing hardware, so that the tests of hardware traversal run. Where it cannot,
+    //! a message gives the reason (lacking that hardware is no fault of a GPU, so this is not a failure on a machine that must test its GPU).
+    bool hardwareTraversalTestable() {
+        const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
+        if (vulkan.available && !vulkan.info.ray_query) {
+            DOCTEST_MESSAGE("hardware traversal is not tested here: " << vulkan.info.ray_query_unavailable_reason);
+        }
+        return vulkan.available && vulkan.info.ray_query;
+    }
+
+    //! Backends the first-hit conformance tests run on: the CPU and, where a Vulkan device is usable, that device tracing its rays in
+    //! software and, where it can, with its ray-tracing hardware (asked for explicitly, so that it cannot pass by falling back to software)
+    std::vector<TestDevice> firstHitDevices() {
+        std::vector<TestDevice> devices = {{PathTracerDevice::CPU, PathTracerTraversal::AUTO}};
         const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
         if (vulkan.available) {
-            devices.push_back(PathTracerDevice::VULKAN);
+            devices.push_back({PathTracerDevice::VULKAN, PathTracerTraversal::SOFTWARE});
+            if (hardwareTraversalTestable()) {
+                devices.push_back({PathTracerDevice::VULKAN, PathTracerTraversal::HARDWARE});
+            }
         } else {
             helios::requireGPUOrFail("The conformance tests would leave out the Vulkan backend: " + vulkan.reason);
         }
         return devices;
     }
 
-    //! Devices whose backends the radiance conformance tests run on: every backend renders radiance
-    std::vector<PathTracerDevice> conformanceDevices() {
+    //! Backends the radiance conformance tests run on: every backend renders radiance
+    std::vector<TestDevice> conformanceDevices() {
         return firstHitDevices();
     }
 
     std::string deviceName(PathTracerDevice device) {
         return device == PathTracerDevice::CPU ? "cpu" : (device == PathTracerDevice::VULKAN ? "vulkan" : "auto");
+    }
+
+    std::string traversalName(PathTracerTraversal traversal) {
+        return traversal == PathTracerTraversal::HARDWARE ? "hardware" : (traversal == PathTracerTraversal::SOFTWARE ? "software" : "automatic");
+    }
+
+    std::string deviceName(const TestDevice &device) {
+        return device.device == PathTracerDevice::CPU ? "cpu" : deviceName(device.device) + ", " + traversalName(device.traversal) + " traversal";
+    }
+
+    //! The backend of a test device
+    std::unique_ptr<PathTracerBackend> createBackend(Context &context, const TestDevice &device) {
+        return PathTracerBackend::create(&context, device.device, device.traversal);
+    }
+
+    //! Name a Vulkan backend reports for the traversal it was asked for on this machine
+    std::string vulkanBackendName(PathTracerTraversal traversal) {
+        const bool hardware = traversal == PathTracerTraversal::HARDWARE || (traversal == PathTracerTraversal::AUTO && pathtracer_gpu::probeVulkan().info.ray_query);
+        return hardware ? "vulkan (hardware ray tracing)" : "vulkan";
     }
 
     //! Give a backend the scene of these primitives (built afresh, as PathTracer::setScene() does)
@@ -8188,6 +8227,13 @@ namespace PathTracerTests {
     //! A backend of a device, given the scene of these primitives
     std::unique_ptr<PathTracerBackend> backendWithScene(Context &context, PathTracerDevice device, const std::vector<PathTracerPrimitive> &primitives) {
         std::unique_ptr<PathTracerBackend> backend = PathTracerBackend::create(&context, device);
+        setBackendScene(*backend, context, primitives);
+        return backend;
+    }
+
+    //! The backend of a test device, given the scene of these primitives
+    std::unique_ptr<PathTracerBackend> backendWithScene(Context &context, const TestDevice &device, const std::vector<PathTracerPrimitive> &primitives) {
+        std::unique_ptr<PathTracerBackend> backend = createBackend(context, device);
         setBackendScene(*backend, context, primitives);
         return backend;
     }
@@ -8210,9 +8256,9 @@ DOCTEST_TEST_CASE("PathTracer first hit of a patch at a known distance" * doctes
     const uint top_marker = context.addPatch(make_vec3(0, 3, 0), make_vec2(0.5f, 0.5f));
 
     // A first-hit conformance test: it runs on every backend that renders first hits
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{patch, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1.f), false}, {right_marker, make_RGBAcolor(1, 0, 0, 1), false}, {top_marker, make_RGBAcolor(0, 1, 0, 1), false}});
         if (const auto *cpu_tracer = dynamic_cast<const PathTracer *>(tracer.get())) {
             DOCTEST_CHECK(cpu_tracer->getScenePrimitiveCount() == 3);
@@ -8259,9 +8305,9 @@ DOCTEST_TEST_CASE("PathTracer places the optical axis on the principal point" * 
     Context context;
     const uint marker = context.addPatch(make_vec3(0, 0, 0), make_vec2(0.05f, 0.05f));
     // A first-hit conformance test: it runs on every backend that renders first hits
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{marker, make_RGBAcolor(1, 1, 1, 1), false}});
 
         PathTracerCamera camera = PathTracerTests::overheadCamera();
@@ -8284,9 +8330,9 @@ DOCTEST_TEST_CASE("PathTracer colors a primitive by its texture or by its color"
     const size_t bottom_right_pixel = 26 * 64 + 34;
 
     // A first-hit conformance test: it runs on every backend that renders first hits
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerFirstHit result;
         PathTracerTests::setBackendScene(*tracer, context, {{patch, make_RGBAcolor(0.5f, 0.25f, 1.f, 1.f), true}});
         tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
@@ -8318,9 +8364,9 @@ DOCTEST_TEST_CASE("PathTracer sees through transparent texels and ignores primit
     const size_t right_pixel = 24 * 64 + 34;
 
     // A first-hit conformance test: it runs on every backend that renders first hits
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerFirstHit result;
         PathTracerTests::setBackendScene(*tracer, context, {{cutout, make_RGBAcolor(1, 1, 1, 1), true}, {backdrop, make_RGBAcolor(0.2f, 0.2f, 0.2f, 1), false}});
         tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
@@ -8349,9 +8395,9 @@ DOCTEST_TEST_CASE("PathTracer traces voxels" * doctest::test_suite("no_opengl"))
     Context context;
     const uint voxel = context.addVoxel(make_vec3(0, 0, 0), make_vec3(2, 2, 2), 0.f, make_RGBcolor(0.5f, 0.5f, 0.5f));
     // A first-hit conformance test: it runs on every backend that renders first hits
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{voxel, make_RGBAcolor(0.5f, 0.5f, 0.5f, 1), false}});
         PathTracerFirstHit result;
         tracer->renderFirstHit(PathTracerTests::overheadCamera(), result);
@@ -8861,7 +8907,7 @@ DOCTEST_TEST_CASE("PathTracer convex box under a uniform sky reflects albedo tim
     const float albedo = 0.6f;
     const uint box = context.addVoxel(make_vec3(0, 0, 0), make_vec3(2, 2, 2));
     // A conformance test: it runs on every available backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
         std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{box, PathTracerTests::encodedAlbedo(albedo), false}});
         PathTracerLighting lighting;
@@ -8902,7 +8948,7 @@ DOCTEST_TEST_CASE("PathTracer sun-lit plane reflects albedo x irradiance x cosin
     const float albedo = 0.5f;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every available backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
         std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
 
@@ -8945,7 +8991,7 @@ DOCTEST_TEST_CASE("PathTracer casts the sun's shadow away from the sun" * doctes
     const float height = 1.f;
     const uint blocker = context.addPatch(make_vec3(0, 0, height), make_vec2(0.6f, 0.6f));
     // A conformance test: it runs on every available backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
         std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(0.5f), false}});
         PathTracerLighting lighting;
@@ -8982,7 +9028,7 @@ DOCTEST_TEST_CASE("PathTracer white furnace: an albedo-1 corner under a uniform 
     const uint floor = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
     const uint wall = context.addPatch(make_vec3(0, 2, 2), make_vec2(4, 4), make_SphericalCoord(0.5f * PI_F, PI_F));
     // A conformance test: it runs on every available backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
         std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{floor, make_RGBAcolor(1, 1, 1, 1), false}, {wall, make_RGBAcolor(1, 1, 1, 1), false}});
         PathTracerLighting lighting;
@@ -9435,9 +9481,9 @@ DOCTEST_TEST_CASE("PathTracer sun and sky together light a plane exactly and wit
     const float albedo = 0.5f;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
         const float elevation = deg2rad(50.f);
         PathTracerLighting lighting;
@@ -9534,9 +9580,9 @@ DOCTEST_TEST_CASE("PathTracer environment map lights a plane as the sky above it
     const float albedo = 0.5f;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
         const vec3 sky = make_vec3(2.f, 1.f, 0.5f);
         PathTracerLighting lighting;
@@ -9575,9 +9621,9 @@ DOCTEST_TEST_CASE("PathTracer environment map with a bright spot gives the same 
     Context context;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
         const uint width = 64, height = 32;
         std::vector<vec3> texels(size_t(width) * height, make_vec3(0.2f, 0.3f, 0.5f));
@@ -9625,9 +9671,9 @@ DOCTEST_TEST_CASE("PathTracer environment map rejects invalid maps" * doctest::t
 DOCTEST_TEST_CASE("PathTracer draws the sun disc for camera rays only when asked" * doctest::test_suite("no_opengl")) {
     Context context;
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {}); // nothing in view: the camera looks straight up at the sun
         PathTracerCamera camera;
         camera.position = make_vec3(0, 0, 0);
@@ -9656,9 +9702,9 @@ DOCTEST_TEST_CASE("PathTracer draws the sun disc for camera rays only when asked
 DOCTEST_TEST_CASE("PathTracer fades the environment below the horizon for camera rays only" * doctest::test_suite("no_opengl")) {
     Context context;
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {});
         PathTracerCamera camera;
         camera.position = make_vec3(0, 0, 0);
@@ -10087,9 +10133,9 @@ DOCTEST_TEST_CASE("PathTracer glossy translucent sheet in a uniform sky has the 
     Context context;
     const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.5f), false};
         primitive.material = MaterialTests::material(0.25f, 1.f, 0.4f);
         PathTracerTests::setBackendScene(*tracer, context, {primitive});
@@ -10128,9 +10174,9 @@ DOCTEST_TEST_CASE("PathTracer back-lit leaf transmits sunlight only when its mat
     Context context;
     const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.8f), false};
         primitive.material = MaterialTests::material(0.5f, 0.f, 0.5f);
         PathTracerLighting lighting;
@@ -10365,9 +10411,9 @@ DOCTEST_TEST_CASE("PathTracer depth of field keeps the plane in focus sharp and 
     Context context;
     const uint patch = context.addPatch(make_vec3(50, 0, 0), make_vec2(100, 100));
     // A conformance test: it runs on every backend
-    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
         DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
-        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::createBackend(context, device);
         PathTracerTests::setBackendScene(*tracer, context, {{patch, PathTracerTests::encodedAlbedo(1.f), false}});
         PathTracerLighting lighting;
         lighting.sun_enabled = true;
@@ -11110,14 +11156,34 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     // Vulkan backend where a device is usable, otherwise the CPU backend
     const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
     if (vulkan.available) {
-        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "vulkan");
+        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == PathTracerTests::vulkanBackendName(PathTracerTraversal::AUTO));
     } else if (!gpuRequiredByEnvironment()) {
         DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "cpu");
     }
     DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::CPU)->name() == "cpu");
     if (vulkan.available) {
         const std::unique_ptr<PathTracerBackend> vulkan_backend = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
-        DOCTEST_CHECK(vulkan_backend->name() == "vulkan");
+        DOCTEST_CHECK(vulkan_backend->name() == PathTracerTests::vulkanBackendName(PathTracerTraversal::AUTO));
+        // How the GPU traces rays: in software on every device; with its ray-tracing hardware where it can, which is also the automatic
+        // choice there, and otherwise an error that gives the reason (never a silent fall back to software)
+        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::VULKAN, PathTracerTraversal::SOFTWARE)->name() == "vulkan");
+        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO, PathTracerTraversal::SOFTWARE)->name() == "vulkan");
+        if (vulkan.info.ray_query) {
+            DOCTEST_CHECK(vulkan.info.ray_query_unavailable_reason.empty());
+            DOCTEST_CHECK(vulkan_backend->name() == "vulkan (hardware ray tracing)");
+            DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::VULKAN, PathTracerTraversal::HARDWARE)->name() == "vulkan (hardware ray tracing)");
+        } else {
+            DOCTEST_CHECK(!vulkan.info.ray_query_unavailable_reason.empty());
+            DOCTEST_CHECK(vulkan_backend->name() == "vulkan");
+            std::string refusal;
+            try {
+                static_cast<void>(PathTracerBackend::create(&context, PathTracerDevice::VULKAN, PathTracerTraversal::HARDWARE));
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            DOCTEST_CHECK(refusal.find(vulkan.info.ray_query_unavailable_reason) != std::string::npos);
+            DOCTEST_CHECK_THROWS_AS(static_cast<void>(pathtracer_gpu::createVulkanRayBackend(&context, PathTracerTraversal::HARDWARE)), std::runtime_error);
+        }
     } else {
         DOCTEST_CHECK_THROWS_AS(static_cast<void>(PathTracerBackend::create(&context, PathTracerDevice::VULKAN)), std::runtime_error);
     }
@@ -11212,7 +11278,9 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on
         helios::requireGPUOrFail("Visualizer renderPathTraced reports the device it rendered on: AUTO would render on the CPU.");
     }
     visualizer.renderPathTraced((directory / "auto.exr").string(), settings);
-    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == (vulkan_available ? "vulkan" : "cpu"));
+    // On a GPU, the name says whether its ray-tracing hardware traced the rays, which it does wherever the GPU can
+    const std::string vulkan_name = PathTracerTests::vulkanBackendName(PathTracerTraversal::AUTO);
+    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == (vulkan_available ? vulkan_name : "cpu"));
     settings.device = Visualizer::PathTraceDevice::CPU;
     visualizer.renderPathTraced((directory / "cpu.exr").string(), settings);
     DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");
@@ -11220,6 +11288,11 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on
     settings.device = Visualizer::PathTraceDevice::VULKAN;
     if (vulkan_available) {
         visualizer.renderPathTraced((directory / "vulkan.exr").string(), settings);
+        DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == vulkan_name);
+        // Without hardware ray tracing the GPU traces in software, whatever it could do
+        DOCTEST_CHECK(settings.hardware_ray_tracing);
+        settings.hardware_ray_tracing = false;
+        visualizer.renderPathTraced((directory / "vulkan_software.exr").string(), settings);
         DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "vulkan");
         DOCTEST_CHECK(std::filesystem::exists(directory / "vulkan.exr"));
     } else {
@@ -11238,6 +11311,16 @@ namespace PathTracerTests {
         helios::requireGPUOrFail("Test case '" + test_name + "' needs a Vulkan device and would have skipped: " + availability.reason);
         DOCTEST_MESSAGE("SKIPPED: no usable Vulkan device (" << availability.reason << ")");
         return true;
+    }
+
+    //! The ways the Vulkan backends trace rays that this machine can test: in software, and with the device's ray-tracing hardware where
+    //! it can be used (asked for explicitly, so that a device that should have it cannot pass by falling back to software)
+    std::vector<PathTracerTraversal> vulkanTraversals() {
+        std::vector<PathTracerTraversal> traversals = {PathTracerTraversal::SOFTWARE};
+        if (hardwareTraversalTestable()) {
+            traversals.push_back(PathTracerTraversal::HARDWARE);
+        }
+        return traversals;
     }
 
     //! A scene of every kind of primitive the tracer can hit: a ground patch, voxels (one rotated about z, one flat), tilted patches and
@@ -11404,108 +11487,122 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend answers ray queries as the coll
     Context context;
     const std::vector<uint> UUIDs = PathTracerTests::buildRayQueryScene(context, directory);
     const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
-    const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
     cpu->build(UUIDs);
-    gpu->build(UUIDs);
+    // Software traversal, and the device's ray-tracing hardware where it has it
+    for (const PathTracerTraversal traversal: PathTracerTests::vulkanTraversals()) {
+        DOCTEST_INFO("traversal: " << PathTracerTests::traversalName(traversal));
+        const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context, traversal);
+        gpu->build(UUIDs);
 
-    // Rays from a box around the scene toward random points in it, rays starting inside the large voxel (which meet it where they leave), and
-    // directions of any length
-    std::minstd_rand0 generator(17);
-    helios::uniform_real_distribution<float> unit(0.f, 1.f);
-    const size_t count = 200000;
-    std::vector<vec3> origins(count), directions(count);
-    for (size_t ray = 0; ray < count; ray++) {
-        if (ray % 10 == 0) {
-            origins[ray] = make_vec3(-2.f + 0.8f * (unit(generator) - 0.5f), -2.f + 0.8f * (unit(generator) - 0.5f), 0.75f + 1.2f * (unit(generator) - 0.5f));
-        } else {
-            origins[ray] = make_vec3(12.f * (unit(generator) - 0.5f), 12.f * (unit(generator) - 0.5f), 0.5f + 5.f * unit(generator));
+        // Rays from a box around the scene toward random points in it, rays starting inside the large voxel (which meet it where they leave),
+        // and directions of any length
+        std::minstd_rand0 generator(17);
+        helios::uniform_real_distribution<float> unit(0.f, 1.f);
+        const size_t count = 200000;
+        std::vector<vec3> origins(count), directions(count);
+        for (size_t ray = 0; ray < count; ray++) {
+            if (ray % 10 == 0) {
+                origins[ray] = make_vec3(-2.f + 0.8f * (unit(generator) - 0.5f), -2.f + 0.8f * (unit(generator) - 0.5f), 0.75f + 1.2f * (unit(generator) - 0.5f));
+            } else {
+                origins[ray] = make_vec3(12.f * (unit(generator) - 0.5f), 12.f * (unit(generator) - 0.5f), 0.5f + 5.f * unit(generator));
+            }
+            const vec3 target = make_vec3(8.f * (unit(generator) - 0.5f), 8.f * (unit(generator) - 0.5f), 3.f * unit(generator) - 0.2f);
+            directions[ray] = (target - origins[ray]) * (0.5f + 3.f * unit(generator));
         }
-        const vec3 target = make_vec3(8.f * (unit(generator) - 0.5f), 8.f * (unit(generator) - 0.5f), 3.f * unit(generator) - 0.2f);
-        directions[ray] = (target - origins[ray]) * (0.5f + 3.f * unit(generator));
-    }
 
-    std::vector<float> cpu_distance(count), gpu_distance(count);
-    std::vector<vec3> cpu_normal(count), gpu_normal(count);
-    std::vector<uint> cpu_UUID(count), gpu_UUID(count);
-    cpu->traceNearest(origins.data(), directions.data(), count, cpu_distance.data(), cpu_normal.data(), cpu_UUID.data());
-    gpu->traceNearest(origins.data(), directions.data(), count, gpu_distance.data(), gpu_normal.data(), gpu_UUID.data());
-    size_t agree = 0, hits = 0, worst_distance_count = 0, worst_normal_count = 0;
-    std::map<uint, size_t> hits_of_UUID;
-    for (size_t ray = 0; ray < count; ray++) {
-        if (cpu_UUID[ray] != gpu_UUID[ray]) {
-            continue;
+        std::vector<float> cpu_distance(count), gpu_distance(count);
+        std::vector<vec3> cpu_normal(count), gpu_normal(count);
+        std::vector<uint> cpu_UUID(count), gpu_UUID(count);
+        cpu->traceNearest(origins.data(), directions.data(), count, cpu_distance.data(), cpu_normal.data(), cpu_UUID.data());
+        gpu->traceNearest(origins.data(), directions.data(), count, gpu_distance.data(), gpu_normal.data(), gpu_UUID.data());
+        size_t agree = 0, hits = 0, worst_distance_count = 0, worst_normal_count = 0;
+        std::map<uint, size_t> hits_of_UUID;
+        for (size_t ray = 0; ray < count; ray++) {
+            if (cpu_UUID[ray] != gpu_UUID[ray]) {
+                continue;
+            }
+            agree++;
+            if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
+                continue;
+            }
+            hits++;
+            hits_of_UUID[cpu_UUID[ray]]++;
+            if (std::fabs(cpu_distance[ray] - gpu_distance[ray]) > 1e-4f * std::max(1.f, cpu_distance[ray])) {
+                worst_distance_count++;
+            }
+            if (std::fabs(cpu_normal[ray] * gpu_normal[ray]) < 0.9999f) {
+                worst_normal_count++;
+            }
         }
-        agree++;
-        if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
-            continue;
+        DOCTEST_INFO("agreement " << double(agree) / count << ", hits " << hits);
+        DOCTEST_CHECK(double(agree) / count > 0.9995);
+        DOCTEST_CHECK(worst_distance_count == 0);
+        DOCTEST_CHECK(worst_normal_count == 0);
+        // Every primitive is met by many rays, so the comparison covers each kind of primitive
+        for (const uint UUID: UUIDs) {
+            DOCTEST_CHECK_MESSAGE(hits_of_UUID[UUID] > 100, "primitive " << UUID << " was hit " << hits_of_UUID[UUID] << " times");
         }
-        hits++;
-        hits_of_UUID[cpu_UUID[ray]]++;
-        if (std::fabs(cpu_distance[ray] - gpu_distance[ray]) > 1e-4f * std::max(1.f, cpu_distance[ray])) {
-            worst_distance_count++;
-        }
-        if (std::fabs(cpu_normal[ray] * gpu_normal[ray]) < 0.9999f) {
-            worst_normal_count++;
-        }
-    }
-    DOCTEST_INFO("agreement " << double(agree) / count << ", hits " << hits);
-    DOCTEST_CHECK(double(agree) / count > 0.9995);
-    DOCTEST_CHECK(worst_distance_count == 0);
-    DOCTEST_CHECK(worst_normal_count == 0);
-    // Every primitive is met by many rays, so the comparison covers each kind of primitive
-    for (const uint UUID: UUIDs) {
-        DOCTEST_CHECK_MESSAGE(hits_of_UUID[UUID] > 100, "primitive " << UUID << " was hit " << hits_of_UUID[UUID] << " times");
-    }
 
-    std::vector<uint8_t> cpu_occluded(count), gpu_occluded(count);
-    cpu->traceOccluded(origins.data(), directions.data(), count, cpu_occluded.data());
-    gpu->traceOccluded(origins.data(), directions.data(), count, gpu_occluded.data());
-    size_t occluded_agree = 0, any_hit_differs_from_nearest = 0;
-    for (size_t ray = 0; ray < count; ray++) {
-        occluded_agree += (cpu_occluded[ray] == gpu_occluded[ray]) ? 1 : 0;
-        // Any hit agrees with the nearest hit of the same backend
-        any_hit_differs_from_nearest += ((gpu_occluded[ray] != 0) != (gpu_UUID[ray] != PATH_TRACER_NO_HIT)) ? 1 : 0;
-    }
-    DOCTEST_CHECK(double(occluded_agree) / count > 0.9995);
-    DOCTEST_CHECK(any_hit_differs_from_nearest == 0);
-
-    // Bounce rays leaving the surfaces hit, in any direction, from where the path tracer starts them (offset along the normal to the side
-    // they leave by 1e-5 x (1 + the largest coordinate)): the backends must treat the near surface alike. The collision detection plug-in
-    // ignores triangle hits nearer than 10 micrometres but patch hits only nearer than 1, so a GPU that used one limit for both re-hits
-    // the triangle a bounce ray leaves.
-    std::vector<vec3> bounce_origins, bounce_directions;
-    for (size_t ray = 0; ray < count; ray++) {
-        if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
-            continue;
+        std::vector<uint8_t> cpu_occluded(count), gpu_occluded(count);
+        cpu->traceOccluded(origins.data(), directions.data(), count, cpu_occluded.data());
+        gpu->traceOccluded(origins.data(), directions.data(), count, gpu_occluded.data());
+        size_t occluded_agree = 0, any_hit_differs_from_nearest = 0;
+        for (size_t ray = 0; ray < count; ray++) {
+            occluded_agree += (cpu_occluded[ray] == gpu_occluded[ray]) ? 1 : 0;
+            // Any hit agrees with the nearest hit of the same backend
+            any_hit_differs_from_nearest += ((gpu_occluded[ray] != 0) != (gpu_UUID[ray] != PATH_TRACER_NO_HIT)) ? 1 : 0;
         }
-        vec3 unit_direction = directions[ray];
-        unit_direction.normalize();
-        const vec3 point = origins[ray] + unit_direction * cpu_distance[ray];
-        vec3 bounce = make_vec3(unit(generator) - 0.5f, unit(generator) - 0.5f, unit(generator) - 0.5f);
-        bounce.normalize();
-        const float offset = 1e-5f * (1.f + std::max(std::fabs(point.x), std::max(std::fabs(point.y), std::fabs(point.z))));
-        const vec3 &normal = cpu_normal[ray];
-        bounce_origins.push_back(point + ((bounce * normal >= 0.f) ? offset : -offset) * normal);
-        bounce_directions.push_back(bounce);
+        DOCTEST_CHECK(double(occluded_agree) / count > 0.9995);
+        DOCTEST_CHECK(any_hit_differs_from_nearest == 0);
+
+        // Bounce rays leaving the surfaces hit, in any direction, from where the path tracer starts them (offset along the normal to the side
+        // they leave by 1e-5 x (1 + the largest coordinate)): the backends must treat the near surface alike. The collision detection plug-in
+        // ignores triangle hits nearer than 10 micrometres but patch hits only nearer than 1, so a GPU that used one limit for both re-hits
+        // the triangle a bounce ray leaves.
+        std::vector<vec3> bounce_origins, bounce_directions;
+        for (size_t ray = 0; ray < count; ray++) {
+            if (cpu_UUID[ray] == PATH_TRACER_NO_HIT) {
+                continue;
+            }
+            vec3 unit_direction = directions[ray];
+            unit_direction.normalize();
+            const vec3 point = origins[ray] + unit_direction * cpu_distance[ray];
+            vec3 bounce = make_vec3(unit(generator) - 0.5f, unit(generator) - 0.5f, unit(generator) - 0.5f);
+            bounce.normalize();
+            const float offset = 1e-5f * (1.f + std::max(std::fabs(point.x), std::max(std::fabs(point.y), std::fabs(point.z))));
+            const vec3 &normal = cpu_normal[ray];
+            bounce_origins.push_back(point + ((bounce * normal >= 0.f) ? offset : -offset) * normal);
+            bounce_directions.push_back(bounce);
+        }
+        const size_t bounce_count = bounce_origins.size();
+        std::vector<float> cpu_bounce_distance(bounce_count), gpu_bounce_distance(bounce_count);
+        std::vector<vec3> cpu_bounce_normal(bounce_count), gpu_bounce_normal(bounce_count);
+        std::vector<uint> cpu_bounce_UUID(bounce_count), gpu_bounce_UUID(bounce_count);
+        cpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, cpu_bounce_distance.data(), cpu_bounce_normal.data(), cpu_bounce_UUID.data());
+        gpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, gpu_bounce_distance.data(), gpu_bounce_normal.data(), gpu_bounce_UUID.data());
+        size_t bounce_agree = 0;
+        for (size_t ray = 0; ray < bounce_count; ray++) {
+            bounce_agree += (cpu_bounce_UUID[ray] == gpu_bounce_UUID[ray]) ? 1 : 0;
+        }
+        DOCTEST_INFO("bounce rays: " << bounce_count << ", agreement " << double(bounce_agree) / double(bounce_count));
+        DOCTEST_CHECK(double(bounce_agree) / double(bounce_count) > 0.9995);
     }
-    const size_t bounce_count = bounce_origins.size();
-    std::vector<float> cpu_bounce_distance(bounce_count), gpu_bounce_distance(bounce_count);
-    std::vector<vec3> cpu_bounce_normal(bounce_count), gpu_bounce_normal(bounce_count);
-    std::vector<uint> cpu_bounce_UUID(bounce_count), gpu_bounce_UUID(bounce_count);
-    cpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, cpu_bounce_distance.data(), cpu_bounce_normal.data(), cpu_bounce_UUID.data());
-    gpu->traceNearest(bounce_origins.data(), bounce_directions.data(), bounce_count, gpu_bounce_distance.data(), gpu_bounce_normal.data(), gpu_bounce_UUID.data());
-    size_t bounce_agree = 0;
-    for (size_t ray = 0; ray < bounce_count; ray++) {
-        bounce_agree += (cpu_bounce_UUID[ray] == gpu_bounce_UUID[ray]) ? 1 : 0;
-    }
-    DOCTEST_INFO("bounce rays: " << bounce_count << ", agreement " << double(bounce_agree) / double(bounce_count));
-    DOCTEST_CHECK(double(bounce_agree) / double(bounce_count) > 0.9995);
     std::filesystem::remove_all(directory);
 }
 
 DOCTEST_TEST_CASE("PathTracer renders the same image with Vulkan ray queries as with the CPU's" * doctest::test_suite("no_opengl")) {
     if (PathTracerTests::skipWithoutVulkan("PathTracer renders the same image with Vulkan ray queries as with the CPU's")) {
         return;
+    }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
     }
     // The shading is the CPU tracer's in both renders, so the images differ only where a ray meets a primitive edge differently
     const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_ray_image");
@@ -11516,7 +11613,7 @@ DOCTEST_TEST_CASE("PathTracer renders the same image with Vulkan ray queries as 
         primitives.push_back({UUID, PathTracerTests::encodedAlbedo(0.5f), context.primitiveTextureHasTransparencyChannel(UUID)});
     }
     PathTracer cpu_tracer(&context);
-    PathTracer gpu_tracer(&context, pathtracer_gpu::createVulkanRayBackend(&context));
+    PathTracer gpu_tracer(&context, pathtracer_gpu::createVulkanRayBackend(&context, traversal));
     cpu_tracer.setScene(primitives);
     gpu_tracer.setScene(primitives);
     PathTracerCamera camera;
@@ -11555,6 +11652,16 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan ray backend handles one-primitive scenes, large scenes and batches larger than one dispatch")) {
         return;
     }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
+    }
     std::minstd_rand0 generator(29);
     helios::uniform_real_distribution<float> unit(0.f, 1.f);
     // Fraction of rays whose nearest primitive the two backends agree on
@@ -11584,7 +11691,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
         }
         for (const std::vector<uint> &UUIDs: {std::vector<uint>{voxel}, std::vector<uint>{patch}, std::vector<uint>{voxel, patch}}) {
             const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
-            const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
+            const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context, traversal);
             cpu->build(UUIDs);
             gpu->build(UUIDs);
             DOCTEST_INFO("scene of " << UUIDs.size() << " primitives, the first " << UUIDs.front());
@@ -11600,7 +11707,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
         const uint patch = near_context.addPatch(make_vec3(2, 0, 0), make_vec2(2, 2));
         const std::vector<uint> near_UUIDs = {triangle, patch};
         const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&near_context);
-        const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&near_context);
+        const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&near_context, traversal);
         cpu->build(near_UUIDs);
         gpu->build(near_UUIDs);
         const std::vector<vec3> near_origins = {make_vec3(-2, -0.5f, 5e-6f), make_vec3(-2.2f, 0, 5e-6f), make_vec3(2, 0, 5e-6f), make_vec3(1.5f, 0.5f, 5e-6f)};
@@ -11618,6 +11725,35 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
         }
     }
 
+    // A ray that starts a tenth of a micrometre above a stack of triangles half a micrometre apart meets twenty of them nearer than their
+    // 10 micrometre limit. Software traversal ignores them all in one pass, as the collision detection plug-in does; hardware traversal
+    // passes over them one query at a time, up to a limit, beyond which it must raise an error and not answer that the ray met nothing.
+    {
+        Context stack_context;
+        std::vector<uint> stack_UUIDs;
+        for (int layer = 0; layer < 30; layer++) {
+            const float z = -5e-7f * float(layer);
+            stack_UUIDs.push_back(stack_context.addTriangle(make_vec3(-1, -1, z), make_vec3(1, -1, z), make_vec3(0, 1, z)));
+        }
+        const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&stack_context);
+        const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&stack_context, traversal);
+        cpu->build(stack_UUIDs);
+        gpu->build(stack_UUIDs);
+        const vec3 stack_origin = make_vec3(0, 0, 1e-7f);
+        const vec3 stack_direction = make_vec3(0, 0, -1);
+        float cpu_distance = 0.f, gpu_distance = 0.f;
+        vec3 cpu_normal, gpu_normal;
+        uint cpu_UUID = PATH_TRACER_NO_HIT, gpu_UUID = PATH_TRACER_NO_HIT;
+        cpu->traceNearest(&stack_origin, &stack_direction, 1, &cpu_distance, &cpu_normal, &cpu_UUID);
+        DOCTEST_CHECK(cpu_UUID == stack_UUIDs[20]); // the first triangle beyond 10 micrometres
+        if (traversal == PathTracerTraversal::HARDWARE) {
+            DOCTEST_CHECK_THROWS_WITH_AS(gpu->traceNearest(&stack_origin, &stack_direction, 1, &gpu_distance, &gpu_normal, &gpu_UUID), doctest::Contains("ray-tracing hardware"), std::runtime_error);
+        } else {
+            gpu->traceNearest(&stack_origin, &stack_direction, 1, &gpu_distance, &gpu_normal, &gpu_UUID);
+            DOCTEST_CHECK(gpu_UUID == cpu_UUID);
+        }
+    }
+
     // 50,000 small primitives (patches, triangles and voxels, in a canopy-like layer), and more rays in one call than one dispatch takes
     Context context;
     std::vector<uint> UUIDs;
@@ -11632,7 +11768,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
         }
     }
     const std::unique_ptr<PathTracerRayBackend> cpu = createCollisionDetectionRayBackend(&context);
-    const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context);
+    const std::unique_ptr<PathTracerRayBackend> gpu = pathtracer_gpu::createVulkanRayBackend(&context, traversal);
     cpu->build(UUIDs);
     gpu->build(UUIDs);
     const size_t count = (size_t(1) << 20) + 150000;
@@ -11661,6 +11797,16 @@ DOCTEST_TEST_CASE("PathTracer Vulkan ray backend handles one-primitive scenes, l
 DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hits" * doctest::test_suite("no_opengl")) {
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend renders the CPU backend's first hits")) {
         return;
+    }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
     }
     // Every texel convention and orientation rule of the first hit: a non-square gradient texture with (u,v) beyond [0,1] (repeated, bilinear
     // between texel centres), a varying normal map (bilinear, clamped, its own texel centres) on a tilted patch seen from behind and on a
@@ -11721,7 +11867,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's first hit
         primitives.push_back({UUID, PathTracerTests::encodedAlbedo(0.3f + 0.05f * float(UUID % 7)), textured});
     }
     const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, primitives);
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, primitives);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerTests::TestDevice{PathTracerDevice::VULKAN, traversal}, primitives);
 
     // A small image with the principal point off centre, and one of more pixels than one dispatch takes (the backend splits it)
     for (const uint2 resolution: {make_uint2(160, 120), make_uint2(1100, 1000)}) {
@@ -11799,10 +11945,20 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refu
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend keeps its scene up to date and refuses what it cannot render")) {
         return;
     }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
+    }
     Context context;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(4, 4));
     const uint marker = context.addPatch(make_vec3(0, 0, 1), make_vec2(1, 1));
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN, traversal);
     PathTracerSceneBuilder builder(&context);
     const size_t centre = 24 * 64 + 32;
     PathTracerFirstHit hits;
@@ -11869,6 +12025,16 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend shows a new texture even where the 
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend shows a new texture even where the old one's memory was reused")) {
         return;
     }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
+    }
     // Each scene comes from a builder that is then destroyed, so its decoded texture is freed after the upload, and the next builder's texture
     // (the same size) is likely to be allocated at the same address. The backend must still upload the new image.
     const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_texture_reuse");
@@ -11876,7 +12042,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend shows a new texture even where the 
     const std::string green = PathTracerTests::writeQuadrantTexture(directory, "green.png", {make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1)});
     Context context;
     const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), red.c_str());
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN, traversal);
     const size_t centre = 24 * 64 + 32;
     PathTracerFirstHit hits;
     for (int round = 0; round < 8; round++) {
@@ -11894,6 +12060,16 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend shows a new texture even where the 
 DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance" * doctest::test_suite("no_opengl")) {
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend renders the CPU backend's radiance")) {
         return;
+    }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
     }
     // Every part of the integrator at once: textured and cut-out leaves, a normal map, glossy, rough and transmitting materials, voxels, a
     // sky map with the sun disc seen by the camera and faded below the horizon, a thin lens and the Blackman-Harris filter. The two backends
@@ -11954,7 +12130,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance"
     settings.pixel_filter = PathTracerPixelFilterType::BLACKMAN_HARRIS;
 
     const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, primitives);
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, primitives);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerTests::TestDevice{PathTracerDevice::VULKAN, traversal}, primitives);
     std::vector<vec3> cpu_image, gpu_image, other_seed_image;
     PathTracerFeatures cpu_features, gpu_features;
     cpu->renderRadiance(camera, lighting, settings, cpu_image, &cpu_features);
@@ -12020,6 +12196,16 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend draws a sky map across its azimuth 
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend draws a sky map across its azimuth seam as the CPU does")) {
         return;
     }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
+    }
     // A camera looking along +x, where the sky map's azimuth wraps from its last column to its first. In the half column just past the
     // seam the bilinear lookup wraps texel column -1 to the last one; the map is 24 columns wide, not a power of two, so a remainder of a
     // negative number done in unsigned arithmetic picks the wrong column there. Below the horizon the camera sees the horizon row
@@ -12045,7 +12231,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend draws a sky map across its azimuth 
 
     Context context;
     const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, {});
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, {});
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerTests::TestDevice{PathTracerDevice::VULKAN, traversal}, {});
     std::vector<vec3> cpu_image, gpu_image;
     cpu->renderRadiance(camera, lighting, settings, cpu_image);
     gpu->renderRadiance(camera, lighting, settings, gpu_image);
@@ -12061,15 +12247,82 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend draws a sky map across its azimuth 
     DOCTEST_CHECK(differing == 0);
 }
 
+DOCTEST_TEST_CASE("PathTracer Vulkan backend follows a texture mask that changes without the geometry" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend follows a texture mask that changes without the geometry")) {
+        return;
+    }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
+    }
+    // Whether a primitive is cut by a mask is part of its appearance, which scene data can change while keeping its geometry generation.
+    // Software traversal reads the mask at every hit; hardware traversal tells the device which triangles are masked when it builds its
+    // acceleration structure, so it must rebuild the structure when that set changes.
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_mask_change");
+    const uint mask_width = 13, mask_height = 11;
+    std::vector<RGBAcolor> mask_texels(mask_width * mask_height);
+    for (uint row = 0; row < mask_height; row++) {
+        for (uint column = 0; column < mask_width; column++) {
+            const bool opaque = (row * row + 3 * column + row * column) % 4 != 0;
+            mask_texels[row * mask_width + column] = opaque ? make_RGBAcolor(0.2f, 0.6f, 0.1f, 1.f) : make_RGBAcolor(0, 0, 0, 0);
+        }
+    }
+    const std::string mask_texture = (directory / "irregular_mask.png").string();
+    writePNG(mask_texture, mask_width, mask_height, mask_texels);
+
+    Context context;
+    const uint leaf = context.addPatch(make_vec3(0, 0, 1), make_vec2(3, 3), nullrotation, mask_texture.c_str());
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN, traversal);
+    PathTracerSceneBuilder builder(&context);
+    const PathTracerSceneData cut = builder.build({{leaf, PathTracerTests::encodedAlbedo(0.5f), false}});
+    DOCTEST_REQUIRE(cut.records.size() == 1);
+    DOCTEST_REQUIRE(cut.records[0].mask >= 0);
+    PathTracerSceneData whole = cut; // the same geometry generation
+    whole.records[0].mask = -1;
+    auto pixelsOnLeaf = [&](const PathTracerSceneData &data) {
+        gpu->setSceneData(std::make_shared<const PathTracerSceneData>(data));
+        PathTracerFirstHit hits;
+        gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+        return size_t(std::count(hits.pixel_UUIDs.begin(), hits.pixel_UUIDs.end(), leaf + 1));
+    };
+    // Whole first: a structure built for an unmasked leaf has the device commit its hits, so the mask that follows cuts nothing unless
+    // the structure is rebuilt
+    const size_t whole_pixels = pixelsOnLeaf(whole);
+    const size_t cut_pixels = pixelsOnLeaf(cut);
+    DOCTEST_INFO("pixels on the leaf: " << whole_pixels << " whole, " << cut_pixels << " cut by its mask");
+    DOCTEST_CHECK(cut_pixels > 0);
+    // About an eighth of the mask's texels are transparent
+    DOCTEST_CHECK(cut_pixels + whole_pixels / 20 < whole_pixels);
+    DOCTEST_CHECK(pixelsOnLeaf(whole) == whole_pixels);
+    DOCTEST_CHECK(pixelsOnLeaf(cut) == cut_pixels);
+    std::filesystem::remove_all(directory);
+}
+
 DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps textures as 8-bit values and refuses others" * doctest::test_suite("no_opengl")) {
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend keeps textures as 8-bit values and refuses others")) {
         return;
+    }
+    // Once for each way the device traces rays
+    PathTracerTraversal traversal = PathTracerTraversal::SOFTWARE;
+    DOCTEST_SUBCASE("software traversal") {
+    }
+    DOCTEST_SUBCASE("hardware traversal") {
+        if (!PathTracerTests::hardwareTraversalTestable()) {
+            return;
+        }
+        traversal = PathTracerTraversal::HARDWARE;
     }
     const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_texture_bytes");
     const std::string texture = PathTracerTests::writeQuadrantTexture(directory, "quadrants.png", {make_RGBAcolor(1, 0, 0, 1), make_RGBAcolor(0, 0.5f, 0, 1), make_RGBAcolor(0.2f, 0.4f, 0.6f, 1), make_RGBAcolor(1, 1, 1, 1)});
     Context context;
     const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(2, 2), make_SphericalCoord(0, 0), texture.c_str());
-    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerBackend::create(&context, PathTracerDevice::VULKAN, traversal);
     PathTracerSceneBuilder builder(&context);
     PathTracerSceneData data = builder.build({{patch, make_RGBAcolor(1, 1, 1, 1), true}});
     // Textures read from images are 8-bit, and are uploaded
@@ -12108,10 +12361,11 @@ DOCTEST_TEST_CASE("Visualizer labels a path-traced image with boxes, masks and d
     const std::string image_path = directory.string() + "/";
     const std::string image_file = image_path + "render.exr";
 
-    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::firstHitDevices()) {
         DOCTEST_INFO("device " << PathTracerTests::deviceName(device));
         Visualizer::PathTraceSettings settings;
-        settings.device = (device == PathTracerDevice::VULKAN) ? Visualizer::PathTraceDevice::VULKAN : Visualizer::PathTraceDevice::CPU;
+        settings.device = (device.device == PathTracerDevice::VULKAN) ? Visualizer::PathTraceDevice::VULKAN : Visualizer::PathTraceDevice::CPU;
+        settings.hardware_ray_tracing = device.traversal != PathTracerTraversal::SOFTWARE;
         settings.samples_per_pixel = 2;
         settings.write_aovs = true;
         visualizer.renderPathTraced(image_file, settings);

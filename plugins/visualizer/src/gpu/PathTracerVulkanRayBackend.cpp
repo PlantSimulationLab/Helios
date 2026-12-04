@@ -36,8 +36,8 @@ namespace {
 
     class VulkanRayBackend final : public PathTracerRayBackend {
     public:
-        explicit VulkanRayBackend(Context *context) : device(VulkanDevice::acquire()), scene_builder(context), scene(device) {
-            pipeline = device->createPipeline("ray_query", VulkanScene::TRAVERSAL_BINDING_COUNT + 3, sizeof(RayQueryParameters), RAY_QUERY_WORKGROUP_SIZE);
+        VulkanRayBackend(Context *context, PathTracerTraversal traversal) : device(VulkanDevice::acquire()), scene_builder(context), scene(device, useHardwareTraversal(traversal, device->info())) {
+            pipeline = device->createPipeline(scene.hardwareTraversal() ? "ray_query_hardware" : "ray_query", VulkanScene::TRAVERSAL_BINDING_COUNT + 3, sizeof(RayQueryParameters), RAY_QUERY_WORKGROUP_SIZE, scene.hardwareTraversal());
             status = device->createBuffer(sizeof(uint32_t));
         }
 
@@ -124,11 +124,11 @@ namespace {
                 const RayQueryParameters parameters{uint32_t(chunk), any_hit ? 1u : 0u};
                 std::vector<const VulkanBuffer *> dispatch_bindings = bindings;
                 dispatch_bindings.insert(dispatch_bindings.end(), {&rays, &results, &status});
-                device->dispatch(*pipeline, dispatch_bindings, &parameters, chunk);
+                device->dispatch(*pipeline, dispatch_bindings, &parameters, chunk, scene.accelerationStructure());
                 uint32_t overflows = 0;
                 device->download(status, &overflows, sizeof(overflows));
                 if (overflows > 0) {
-                    helios_runtime_error("ERROR (PathTracerVulkanRayBackend): The BVH traversal stack overflowed for " + std::to_string(overflows) + " rays, whose hits would be wrong. The scene's BVH is unusually deep; render it on the CPU.");
+                    helios_runtime_error("ERROR (PathTracerVulkanRayBackend): " + scene.unfinishedTraversalMessage(overflows));
                 }
                 results_host.resize(result_floats_per_ray * chunk);
                 device->download(results, results_host.data(), results_host.size() * sizeof(float));
@@ -149,8 +149,8 @@ namespace {
 
 } // namespace
 
-std::unique_ptr<PathTracerRayBackend> helios::pathtracer_gpu::createVulkanRayBackend(Context *context) {
-    return std::make_unique<VulkanRayBackend>(context);
+std::unique_ptr<PathTracerRayBackend> helios::pathtracer_gpu::createVulkanRayBackend(Context *context, PathTracerTraversal traversal) {
+    return std::make_unique<VulkanRayBackend>(context, traversal);
 }
 
 std::vector<float> helios::pathtracer_gpu::evaluateRandomNumbersOnDevice(const std::vector<RandomNumberQuery> &queries, bool device_only_memory) {

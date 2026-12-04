@@ -21,13 +21,13 @@
 
 using namespace helios;
 
-std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, PathTracerDevice device) {
+std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, PathTracerDevice device, PathTracerTraversal traversal) {
     switch (device) {
         case PathTracerDevice::AUTO: {
             // A usable Vulkan GPU, otherwise the CPU (on a machine that must test its GPU, falling back is a failure)
             const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
             if (vulkan.available) {
-                return pathtracer_gpu::createVulkanBackend(context);
+                return pathtracer_gpu::createVulkanBackend(context, traversal);
             }
             helios::requireGPUOrFail("The path tracer's automatic device choice found no usable Vulkan GPU and would render on the CPU: " + vulkan.reason);
             return std::make_unique<PathTracer>(context);
@@ -35,7 +35,7 @@ std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, P
         case PathTracerDevice::CPU:
             return std::make_unique<PathTracer>(context);
         case PathTracerDevice::VULKAN:
-            return pathtracer_gpu::createVulkanBackend(context);
+            return pathtracer_gpu::createVulkanBackend(context, traversal);
     }
     helios_runtime_error("ERROR (PathTracerBackend::create): Unknown path tracer device " + std::to_string(int(device)) + ".");
     return nullptr;

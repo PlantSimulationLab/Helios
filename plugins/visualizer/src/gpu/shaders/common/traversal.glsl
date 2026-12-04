@@ -11,10 +11,27 @@
 //   voxel:            (lower corner = vertex 0, primitive index bits) (unit x axis, flags bits) (unit y axis, 0) (upper corner = vertex 6, 0)
 // Patch parameters (s, t) along the edges v0->v1 and v0->v3, or triangle barycentrics along v0->v1 and v0->v2, are dot products of the
 // offset from v0 with the dual basis.
+//
+// With TRAVERSAL_HARDWARE defined (the "_hardware" variant of each shader, see ShaderSources.cmake) the device's ray-tracing hardware finds
+// the hits (GL_EXT_ray_query, which the including shader must enable) in an acceleration structure of triangles: two per patch, one per
+// triangle and twelve per voxel. Binding 0 then holds the leaf slot of each of those triangles instead of the BVH nodes, the leaf records
+// are in primitive order (slot i is primitive i), and the including shader defines TRAVERSAL_ACCELERATION_STRUCTURE_BINDING. The device's
+// triangle test is exact where the software test has tolerances: a ray must meet the triangle itself (no overshoot of the edges, and
+// rays nearly parallel to it are not turned away), which matters to rays that graze an edge. The device also chooses the nearest hit by
+// its own distances, which are off by micrometres where vertices are far from the ray, so of two surfaces closer together than that it
+// can choose the other one. The nearest distance a primitive is hit from is the software test's, as are the distance, the edge parameters
+// and so the texture-mask texel of a hit, which are computed from the leaf record.
 
+#ifdef TRAVERSAL_HARDWARE
+layout(std430, set = 0, binding = 0) readonly buffer TraversalTriangleSlots {
+    uint words[];
+} triangle_slots_buf; // word 0: the number of triangles in the structure's first geometry; then the leaf slot of each triangle, geometry by geometry
+layout(set = 0, binding = TRAVERSAL_ACCELERATION_STRUCTURE_BINDING) uniform accelerationStructureEXT scene_structure;
+#else
 layout(std430, set = 0, binding = 0) readonly buffer TraversalNodes {
     float data[];
 } bvh_buf;
+#endif
 layout(std430, set = 0, binding = 1) readonly buffer TraversalLeafRecords {
     vec4 records[];
 } leaf_records_buf;
@@ -31,7 +48,8 @@ layout(std430, set = 0, binding = 5) readonly buffer TraversalMaskInfo {
     uvec4 data[];
 } mask_info_buf; // per mask: width, height, first bit, 0
 layout(std430, set = 0, binding = TRAVERSAL_STATUS_BINDING) buffer TraversalStatus {
-    uint stack_overflows; // rays whose traversal stack overflowed (their result would be wrong; the host raises an error)
+    uint stack_overflows; // rays whose traversal could not finish: its stack overflowed or, with hardware traversal, the ray met more near
+                          // hits than it passes over (their result would be wrong; the host raises an error)
 } traversal_status_buf;
 
 const uint TRAVERSAL_MISS = 0xFFFFFFFFu;
@@ -240,6 +258,108 @@ bool traversalHitIsOpaque(uint primitive, vec2 parameters, bool is_triangle) {
     return ((mask_bits_buf.words[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
 }
 
+#ifdef TRAVERSAL_HARDWARE
+
+// Distance and edge parameters of the point where a ray meets the plane of a patch or triangle that the device found it to hit at
+// device_distance: the plane distance of traversalIntersectFacet() where that test would compute it (the ray not nearly parallel to the
+// plane), so that hits have the software traversal's distances; otherwise the device's distance, which stays accurate at grazing angles.
+void traversalFacetHit(uint slot, vec3 origin, vec3 direction, float device_distance, out float distance, out vec2 parameters) {
+    uint base = slot * 4u;
+    vec4 anchor = leaf_records_buf.records[base];
+    vec4 dual_u = leaf_records_buf.records[base + 1u];
+    vec4 dual_v = leaf_records_buf.records[base + 2u];
+    vec4 normal = leaf_records_buf.records[base + 3u];
+    bool is_triangle = (floatBitsToUint(dual_u.w) & LEAF_FLAG_TRIANGLE) != 0u;
+    float denominator = dot(direction, normal.xyz);
+    distance = device_distance;
+    if (abs(denominator) > (is_triangle ? 1e-5 : 1e-8)) {
+        distance = dot(anchor.xyz - origin, normal.xyz) / denominator;
+    }
+    vec3 offset = origin + direction * distance - anchor.xyz;
+    parameters = vec2(dot(offset, dual_u.xyz), dot(offset, dual_v.xyz));
+}
+
+// Leaf slot of a triangle of the acceleration structure
+uint traversalTriangleSlot(int geometry, int triangle) {
+    uint first = (geometry == 0) ? 0u : triangle_slots_buf.words[0];
+    return triangle_slots_buf.words[1u + first + uint(triangle)];
+}
+
+// The software test's nearest distance of a triangle (see traversalIntersectFacet()); everything else is hit from TRAVERSAL_MIN_DISTANCE
+const float TRAVERSAL_TRIANGLE_MIN_DISTANCE = 1e-5;
+// Hits the software test would not make that a ray may pass over, one query each (they are rare, and seldom more than two to a ray). A ray
+// that meets more is counted in the status buffer, for the host to raise an error (VulkanScene::unfinishedTraversalMessage()).
+const int TRAVERSAL_PASSED_OVER_HITS = 16;
+
+// Trace a ray (unit direction) with the device's ray-tracing hardware. Returns the leaf slot hit, or TRAVERSAL_MISS; distance is set for a
+// hit. With any_hit, stops at the first hit found (not necessarily the nearest).
+//
+// A patch or triangle is hit only where the software test would hit it by distance: beyond the nearest distance of its kind, measured to
+// its plane. That differs from the device's own answer in two cases, both for a ray that leaves a surface from a few micrometres off it:
+// - the device has one nearest distance for a ray, the software test one per kind of primitive. A triangle is not hit nearer than
+//   TRAVERSAL_TRIANGLE_MIN_DISTANCE (the ray can start on its wrong side by rounding), a patch from TRAVERSAL_MIN_DISTANCE;
+// - the device finds the distance to a triangle from vertices relative to the ray, which loses the micrometres when the vertices are
+//   hundreds of units away: a ray leaving a large patch is then found to meet it just ahead, where its plane is in fact behind.
+// So the ray is traced from the smaller distance, and where it meets a hit the software test would not make, it is traced again from just
+// beyond that hit (for the nearest hit, since a first hit found beyond it could hide a nearer one).
+uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance) {
+    float min_distance = TRAVERSAL_MIN_DISTANCE;
+    bool first_hit_suffices = any_hit;
+    distance = TRAVERSAL_FLOAT_MAX;
+    for (int passed_over = 0; passed_over <= TRAVERSAL_PASSED_OVER_HITS; passed_over++) {
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, scene_structure, first_hit_suffices ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT, 0xFFu, origin, min_distance, direction, TRAVERSAL_FLOAT_MAX);
+        // The device commits the hits of primitives without a texture mask itself; the triangles of masked primitives come here as candidates
+        while (rayQueryProceedEXT(query)) {
+            if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+                continue;
+            }
+            uint candidate_slot = traversalTriangleSlot(rayQueryGetIntersectionGeometryIndexEXT(query, false), rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+            bool candidate_is_triangle = (traversalSlotFlags(candidate_slot) & LEAF_FLAG_TRIANGLE) != 0u;
+            float candidate_distance;
+            vec2 parameters;
+            traversalFacetHit(candidate_slot, origin, direction, rayQueryGetIntersectionTEXT(query, false), candidate_distance, parameters);
+            if (candidate_distance <= (candidate_is_triangle ? TRAVERSAL_TRIANGLE_MIN_DISTANCE : TRAVERSAL_MIN_DISTANCE)) {
+                continue;
+            }
+            if (traversalHitIsOpaque(traversalSlotPrimitive(candidate_slot), parameters, candidate_is_triangle)) {
+                rayQueryConfirmIntersectionEXT(query);
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            return TRAVERSAL_MISS;
+        }
+        uint slot = traversalTriangleSlot(rayQueryGetIntersectionGeometryIndexEXT(query, true), rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+        uint flags = traversalSlotFlags(slot);
+        float device_distance = rayQueryGetIntersectionTEXT(query, true);
+        if ((flags & LEAF_FLAG_VOXEL) != 0u) {
+            // The slab test's distance where it finds the hit too (a ray along an edge of the box can meet a face the slab test rejects)
+            if (!traversalIntersectVoxel(slot, origin, direction, TRAVERSAL_FLOAT_MAX, distance)) {
+                distance = device_distance;
+            }
+            return slot;
+        }
+        vec2 unused_parameters;
+        traversalFacetHit(slot, origin, direction, device_distance, distance, unused_parameters);
+        if (distance > (((flags & LEAF_FLAG_TRIANGLE) != 0u) ? TRAVERSAL_TRIANGLE_MIN_DISTANCE : TRAVERSAL_MIN_DISTANCE)) {
+            return slot;
+        }
+        // Not a hit of the software test: pass over it. The nearest hit is wanted from here on, from the same distance if this hit was
+        // only the first one found, otherwise from the next distance the device can tell from this one.
+        if (first_hit_suffices) {
+            first_hit_suffices = false;
+        } else {
+            min_distance = uintBitsToFloat(floatBitsToUint(device_distance) + 2u);
+        }
+    }
+    // More such hits than a ray passes over: what it meets is not known, which the host must not take for a miss
+    atomicAdd(traversal_status_buf.stack_overflows, 1u);
+    distance = TRAVERSAL_FLOAT_MAX;
+    return TRAVERSAL_MISS;
+}
+
+#else
+
 // Trace a ray (unit direction). Returns the leaf slot hit, or TRAVERSAL_MISS; distance is set for a hit. With any_hit, stops at the first
 // hit found (not necessarily the nearest).
 uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance) {
@@ -334,6 +454,8 @@ uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance
     distance = closest;
     return closest_slot;
 }
+
+#endif
 
 // Unit normal of the face hit at a point (its sign is not specified for patches and triangles)
 vec3 traversalHitNormal(uint slot, vec3 point) {

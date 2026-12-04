@@ -318,6 +318,16 @@ namespace helios {
         VULKAN
     };
 
+    //! How a GPU backend finds the surfaces rays meet (the CPU backend has one way)
+    enum class PathTracerTraversal {
+        //! With the GPU's ray-tracing hardware where it can be used, otherwise in software
+        AUTO,
+        //! In software, through a bounding volume hierarchy built on the host: every GPU
+        SOFTWARE,
+        //! With the GPU's ray-tracing hardware (an error is raised, giving the reason, where it cannot be used)
+        HARDWARE
+    };
+
     //! A device that renders the path tracer's images: every backend renders the same scene data with the same model
     /**
      * A backend is given the scene (\ref setSceneData()) and renders from a camera. Backends are made by \ref create(); the CPU backend
@@ -358,11 +368,12 @@ namespace helios {
         //! Make a backend for a device
         /**
          * \param[in] context Context holding the scene's primitives, which must outlive the backend.
-         * \param[in] device Device to render on. AUTO gives the best device available (the CPU until a GPU backend exists).
+         * \param[in] device Device to render on. AUTO gives a usable Vulkan GPU, otherwise the CPU.
+         * \param[in] traversal How a GPU backend traces rays (ignored by the CPU backend).
          * \return The backend.
-         * \note Asking for a device whose backend is not available raises an error.
+         * \note Asking for a device whose backend is not available, or for hardware traversal on a GPU that cannot do it, raises an error.
          */
-        [[nodiscard]] static std::unique_ptr<PathTracerBackend> create(Context *context, PathTracerDevice device);
+        [[nodiscard]] static std::unique_ptr<PathTracerBackend> create(Context *context, PathTracerDevice device, PathTracerTraversal traversal = PathTracerTraversal::AUTO);
     };
 
     //! The CPU backend: a ray tracer of the Context primitives the Visualizer draws

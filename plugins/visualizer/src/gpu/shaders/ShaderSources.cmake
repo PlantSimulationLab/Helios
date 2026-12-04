@@ -25,3 +25,10 @@ endfunction()
 
 # Flags the shaders are compiled with (compile_shaders.cmake); changing them requires recompiling
 set(HELIOS_PATH_TRACER_GLSLANG_FLAGS -V --target-env vulkan1.1)
+
+# The shaders that trace rays are compiled a second time, to spirv/<name>_hardware.spv, with the scene traversed by the device's
+# ray-tracing hardware (TRAVERSAL_HARDWARE in common/traversal.glsl). Ray queries need GLSL 4.60 (given here, so that the #version line
+# and with it the SPIR-V of the software variants stays as it is) and SPIR-V 1.4, which a Vulkan 1.1 device takes with VK_KHR_spirv_1_4.
+set(HELIOS_PATH_TRACER_HARDWARE_SHADERS first_hit radiance ray_query)
+set(HELIOS_PATH_TRACER_HARDWARE_SUFFIX "_hardware")
+set(HELIOS_PATH_TRACER_HARDWARE_GLSLANG_FLAGS -V --target-env vulkan1.1 --target-env spirv1.4 --glsl-version 460 -DTRAVERSAL_HARDWARE=1)

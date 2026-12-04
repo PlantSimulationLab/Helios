@@ -81,15 +81,16 @@ namespace {
 
     class VulkanPathTracerBackend final : public PathTracerBackend {
     public:
-        explicit VulkanPathTracerBackend(Context * /*context*/) : device(VulkanDevice::acquire()), scene(device) {
-            pipeline = device->createPipeline("first_hit", VulkanScene::TRAVERSAL_BINDING_COUNT + VulkanScene::SHADING_BINDING_COUNT + 2, sizeof(CameraConstants), FIRST_HIT_WORKGROUP_SIZE);
-            radiance_pipeline = device->createPipeline("radiance", VulkanScene::TRAVERSAL_BINDING_COUNT + VulkanScene::SHADING_BINDING_COUNT + 5, 0, RADIANCE_WORKGROUP_SIZE);
+        VulkanPathTracerBackend(Context * /*context*/, PathTracerTraversal traversal) : device(VulkanDevice::acquire()), scene(device, useHardwareTraversal(traversal, device->info())) {
+            const bool hardware = scene.hardwareTraversal();
+            pipeline = device->createPipeline(hardware ? "first_hit_hardware" : "first_hit", VulkanScene::TRAVERSAL_BINDING_COUNT + VulkanScene::SHADING_BINDING_COUNT + 2, sizeof(CameraConstants), FIRST_HIT_WORKGROUP_SIZE, hardware);
+            radiance_pipeline = device->createPipeline(hardware ? "radiance_hardware" : "radiance", VulkanScene::TRAVERSAL_BINDING_COUNT + VulkanScene::SHADING_BINDING_COUNT + 5, 0, RADIANCE_WORKGROUP_SIZE, hardware);
             status = device->createBuffer(sizeof(uint32_t));
             parameters_buffer = device->createBuffer(sizeof(RenderParameters));
         }
 
         [[nodiscard]] std::string name() const override {
-            return "vulkan";
+            return scene.hardwareTraversal() ? "vulkan (hardware ray tracing)" : "vulkan";
         }
 
         void setSceneData(std::shared_ptr<const PathTracerSceneData> scene_data) override {
@@ -141,12 +142,11 @@ namespace {
                 constants.image[3] = uint32_t(batch);
                 const uint32_t no_overflows = 0;
                 device->upload(status, &no_overflows, sizeof(no_overflows));
-                device->dispatch(*pipeline, bindings, &constants, batch);
+                device->dispatch(*pipeline, bindings, &constants, batch, scene.accelerationStructure());
                 uint32_t overflows = 0;
                 device->download(status, &overflows, sizeof(overflows));
                 if (overflows > 0) {
-                    helios_runtime_error("ERROR (PathTracerVulkanBackend::renderFirstHit): The BVH traversal stack overflowed for " + std::to_string(overflows) +
-                                         " rays, whose hits would be wrong. The scene's BVH is unusually deep; render it on the CPU.");
+                    helios_runtime_error("ERROR (PathTracerVulkanBackend::renderFirstHit): " + scene.unfinishedTraversalMessage(overflows));
                 }
                 device->download(output, host.data(), batch * 8 * sizeof(float));
                 for (size_t k = 0; k < batch; k++) {
@@ -265,15 +265,14 @@ namespace {
                     device->upload(parameters_buffer, &parameters, sizeof(parameters));
                     const uint32_t no_overflows = 0;
                     device->upload(status, &no_overflows, sizeof(no_overflows));
-                    const double dispatch_seconds = device->dispatch(*radiance_pipeline, bindings, nullptr, batch);
+                    const double dispatch_seconds = device->dispatch(*radiance_pipeline, bindings, nullptr, batch, scene.accelerationStructure());
                     if (dispatch_seconds > MAX_DISPATCH_SECONDS && pixels_per_dispatch > MIN_RADIANCE_PIXELS_PER_DISPATCH) {
                         pixels_per_dispatch = std::max(MIN_RADIANCE_PIXELS_PER_DISPATCH, pixels_per_dispatch / 2);
                     }
                     uint32_t overflows = 0;
                     device->download(status, &overflows, sizeof(overflows));
                     if (overflows > 0) {
-                        helios_runtime_error("ERROR (PathTracerVulkanBackend::renderRadiance): The BVH traversal stack overflowed for " + std::to_string(overflows) +
-                                             " rays, whose results would be wrong. The scene's BVH is unusually deep; render it on the CPU.");
+                        helios_runtime_error("ERROR (PathTracerVulkanBackend::renderRadiance): " + scene.unfinishedTraversalMessage(overflows));
                     }
                     device->download(samples_buffer, host.data(), batch * RADIANCE_FLOATS_PER_PIXEL * sizeof(float));
                     // The pixels' sums, in sample order, as on the CPU
@@ -307,6 +306,6 @@ namespace {
 
 } // namespace
 
-std::unique_ptr<PathTracerBackend> helios::pathtracer_gpu::createVulkanBackend(Context *context) {
-    return std::make_unique<VulkanPathTracerBackend>(context);
+std::unique_ptr<PathTracerBackend> helios::pathtracer_gpu::createVulkanBackend(Context *context, PathTracerTraversal traversal) {
+    return std::make_unique<VulkanPathTracerBackend>(context, traversal);
 }

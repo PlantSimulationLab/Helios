@@ -30,6 +30,8 @@ namespace helios {
         std::unique_ptr<PathTracerBackend> backend;
         //! Device the backend was made for
         PathTracerDevice backend_device = PathTracerDevice::AUTO;
+        //! How the backend was asked to trace rays
+        PathTracerTraversal backend_traversal = PathTracerTraversal::AUTO;
         //! Builder of the scene data, which keeps the decoded textures and the geometry generation between renders
         std::unique_ptr<PathTracerSceneBuilder> scene_builder;
         //! Context the backend and builder were made for
