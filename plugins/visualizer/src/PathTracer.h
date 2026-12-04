@@ -310,7 +310,7 @@ namespace helios {
 
     //! Device a path-traced render runs on
     enum class PathTracerDevice {
-        //! The best device available: the CPU, until the Vulkan backend becomes the automatic choice
+        //! The best device available: a usable Vulkan GPU, otherwise the CPU
         AUTO,
         //! The CPU
         CPU,

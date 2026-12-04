@@ -28,6 +28,7 @@
 #include "NishitaSky.h"
 #include "PathTracerCache.h"
 #include "PathTracerDenoiser.h"
+#include "gpu/PathTracerGPU.h"
 
 #include <algorithm>
 #include <array>
@@ -2620,6 +2621,9 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
     if (path_tracer_cache->backend == nullptr || path_tracer_cache->backend_device != device) {
         path_tracer_cache->backend = PathTracerBackend::create(context, device);
         path_tracer_cache->backend_device = device;
+        if (message_flag && device == PathTracerDevice::AUTO && path_tracer_cache->backend->name() == "cpu") {
+            std::cout << "No usable GPU was found for path tracing, so it runs on the CPU (" << pathtracer_gpu::probeVulkan().reason << ")" << std::endl;
+        }
     }
     if (message_flag) {
         std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the " << (path_tracer_cache->backend->name() == "vulkan" ? "GPU (Vulkan)" : "CPU")

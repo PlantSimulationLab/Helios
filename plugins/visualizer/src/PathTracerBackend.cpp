@@ -23,9 +23,15 @@ using namespace helios;
 
 std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, PathTracerDevice device) {
     switch (device) {
-        case PathTracerDevice::AUTO:
-            // The CPU, until the Vulkan backend becomes the automatic choice
+        case PathTracerDevice::AUTO: {
+            // A usable Vulkan GPU, otherwise the CPU (on a machine that must test its GPU, falling back is a failure)
+            const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
+            if (vulkan.available) {
+                return pathtracer_gpu::createVulkanBackend(context);
+            }
+            helios::requireGPUOrFail("The path tracer's automatic device choice found no usable Vulkan GPU and would render on the CPU: " + vulkan.reason);
             return std::make_unique<PathTracer>(context);
+        }
         case PathTracerDevice::CPU:
             return std::make_unique<PathTracer>(context);
         case PathTracerDevice::VULKAN:

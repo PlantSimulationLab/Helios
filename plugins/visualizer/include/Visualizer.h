@@ -1477,7 +1477,7 @@ public:
 
     //! Device a path-traced render runs on
     enum class PathTraceDevice {
-        //! The CPU, on all its cores, until the GPU becomes the automatic choice
+        //! A GPU when a usable one is found (through Vulkan), otherwise the CPU, saying why when messages are enabled
         AUTO,
         //! The CPU, on all its cores
         CPU,

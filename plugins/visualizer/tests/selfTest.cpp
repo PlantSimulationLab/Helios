@@ -11106,11 +11106,15 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     const uint blocker = context.addPatch(make_vec3(0, 0, 1), make_vec2(1, 1));
     const std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(0.8f), false}};
 
-    // The factory: AUTO and CPU give the CPU backend (AUTO until the Vulkan backend is chosen automatically); VULKAN gives the Vulkan backend,
-    // or raises the reason no Vulkan device is usable
-    DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "cpu");
-    DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::CPU)->name() == "cpu");
+    // The factory: CPU gives the CPU backend; VULKAN gives the Vulkan backend, or raises the reason no Vulkan device is usable; AUTO gives the
+    // Vulkan backend where a device is usable, otherwise the CPU backend
     const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
+    if (vulkan.available) {
+        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "vulkan");
+    } else if (!gpuRequiredByEnvironment()) {
+        DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "cpu");
+    }
+    DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::CPU)->name() == "cpu");
     if (vulkan.available) {
         const std::unique_ptr<PathTracerBackend> vulkan_backend = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
         DOCTEST_CHECK(vulkan_backend->name() == "vulkan");
@@ -11202,10 +11206,13 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on
     Visualizer::PathTraceSettings settings;
     settings.samples_per_pixel = 2;
     DOCTEST_CHECK(settings.device == Visualizer::PathTraceDevice::AUTO);
-    // AUTO renders on the CPU, until the GPU becomes the automatic choice
+    // AUTO renders on a usable Vulkan GPU, otherwise on the CPU
     const bool vulkan_available = pathtracer_gpu::probeVulkan().available;
+    if (!vulkan_available) {
+        helios::requireGPUOrFail("Visualizer renderPathTraced reports the device it rendered on: AUTO would render on the CPU.");
+    }
     visualizer.renderPathTraced((directory / "auto.exr").string(), settings);
-    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");
+    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == (vulkan_available ? "vulkan" : "cpu"));
     settings.device = Visualizer::PathTraceDevice::CPU;
     visualizer.renderPathTraced((directory / "cpu.exr").string(), settings);
     DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");

@@ -1415,7 +1415,7 @@
 
   \subsection PathTracePerformance Performance
 
-  The path tracer renders on a GPU through Vulkan compute, or on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses: AUTO (the default) renders on the CPU for now; VULKAN asks for the GPU, and raises an error giving the reason if none is usable; CPU asks for the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used ("vulkan" or "cpu").
+  The path tracer renders on a GPU through Vulkan compute, or on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses: AUTO (the default) renders on a usable GPU and otherwise on the CPU, printing why no GPU was used when messages are enabled; VULKAN asks for the GPU, and raises an error giving the reason if none is usable; CPU asks for the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used ("vulkan" or "cpu").
 
   The GPU needs a Vulkan driver and the Vulkan loader, which the Visualizer opens when it first renders (it does not link them, so it builds and runs without them, rendering on the CPU): on Windows both come with the GPU's driver; on Linux install the loader package (<tt>libvulkan1</tt> on Debian and Ubuntu) with the driver; on macOS install them with <tt>brew install vulkan-loader molten-vk</tt>. The GPU must support 64-bit integers in shaders, which current GPUs do; software (CPU) Vulkan drivers are not used. The two devices render the same image from the same settings and seed, up to rounding, which changes a path where it flips a discrete choice (a hit on a primitive's edge, the lobe of a reflection) and so gives a few pixels a different sample.
 
