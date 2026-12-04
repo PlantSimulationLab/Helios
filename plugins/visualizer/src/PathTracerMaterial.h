@@ -139,6 +139,18 @@ namespace helios {
         [[nodiscard]] float coatAlbedoReference(float mu, float alpha, float f0, uint samples_per_axis);
         //! GGX width for a roughness, with the lower limit applied
         [[nodiscard]] float alphaOfRoughness(float roughness);
+
+        //! Number of cosine, roughness and specular nodes of the coat albedo table
+        constexpr int COAT_TABLE_MU_COUNT = 64;
+        constexpr int COAT_TABLE_ROUGHNESS_COUNT = 32;
+        constexpr int COAT_TABLE_SPECULAR_COUNT = 9;
+
+        //! The coat albedo table, for a GPU backend, which interpolates the same values
+        /**
+         * \param[out] values Directional reflectance at node (m, r, s), at index (s * COAT_TABLE_ROUGHNESS_COUNT + r) * COAT_TABLE_MU_COUNT + m.
+         * \param[out] averages Cosine-weighted mean at node (r, s), at index s * COAT_TABLE_ROUGHNESS_COUNT + r.
+         */
+        void coatAlbedoTables(std::vector<float> &values, std::vector<float> &averages);
     } // namespace pathtracer_material
 
 } // namespace helios

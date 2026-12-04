@@ -24,18 +24,18 @@
 
 namespace helios::pathtracer_gpu {
 
-    //! Scene data on the device, in the layout of shaders/common/traversal.glsl (bindings 0 to 5) and shaders/common/scene.glsl (6 to 10)
+    //! Scene data on the device, in the layout of shaders/common/traversal.glsl (bindings 0 to 5) and shaders/common/scene.glsl (6 to 11)
     /**
      * Primitive index i in the shaders is record i of the scene data. update() uploads only what changed: the BVH and leaf records when the
      * geometry generation or the order of the records changed, the textures, normal maps and masks when their tables changed, and the
-     * records and texture coordinates (which carry the appearance) every time.
+     * records, texture coordinates and materials (which carry the appearance) every time.
      */
     class VulkanScene {
     public:
         //! Number of traversal bindings (0 to TRAVERSAL_BINDING_COUNT - 1)
         static constexpr uint32_t TRAVERSAL_BINDING_COUNT = 6;
         //! Number of shading bindings, which follow the traversal bindings
-        static constexpr uint32_t SHADING_BINDING_COUNT = 5;
+        static constexpr uint32_t SHADING_BINDING_COUNT = 6;
 
         explicit VulkanScene(std::shared_ptr<VulkanDevice> device);
 
@@ -65,8 +65,8 @@ namespace helios::pathtracer_gpu {
         std::shared_ptr<VulkanDevice> device;
         // Traversal: compressed BVH nodes, leaf records, scene records, texture coordinates, mask bits, mask information
         VulkanBuffer nodes, leaf_records, records, uvs, mask_bits, mask_info;
-        // Shading: vertices, texture texels, texture information, normal-map texels, normal-map information
-        VulkanBuffer vertices, texture_texels, texture_info, normal_texels, normal_info;
+        // Shading: vertices, texture texels, texture information, normal-map texels, normal-map information, materials
+        VulkanBuffer vertices, texture_texels, texture_info, normal_texels, normal_info, materials;
 
         size_t record_count = 0;
         bool geometry_uploaded = false;

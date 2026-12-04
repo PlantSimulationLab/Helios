@@ -1,4 +1,4 @@
-// Shading data of the path tracer's scene on the GPU (bindings 6 to 10 of set 0, see VulkanScene): vertices, color textures and normal maps,
+// Shading data of the path tracer's scene on the GPU (bindings 6 to 11 of set 0, see VulkanScene): vertices, color textures, normal maps and materials,
 // with line-by-line ports of the CPU tracer's surface functions (PathTracer::surfaceUV(), surfaceAlbedo() and surfaceShadingNormal() in
 // plugins/visualizer/src/PathTracer.cpp, and NormalMapTexels::sampleBilinear() and applyTangentSpaceNormal() in core/src/global.cpp).
 // Any change there must be made here too; the first-hit conformance test compares them. Include after traversal.glsl.
@@ -18,6 +18,9 @@ layout(std430, set = 0, binding = 9) readonly buffer NormalMapTexels {
 layout(std430, set = 0, binding = 10) readonly buffer NormalMapInfo {
     uvec4 data[];
 } normal_info_buf; // per map: width, height, first texel, 0
+layout(std430, set = 0, binding = 11) readonly buffer SceneMaterials {
+    float data[];
+} materials_buf; // 8 per material (PathTracerSceneMaterial): roughness, specular, transmission, transmission color set (bits), transmission color, 0
 
 vec3 sceneVertex(uint record, uint k) {
     uint base = 3u * (recordWord(record, RECORD_VERTEX_OFFSET) + k);

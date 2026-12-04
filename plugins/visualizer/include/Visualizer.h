@@ -1477,10 +1477,12 @@ public:
 
     //! Device a path-traced render runs on
     enum class PathTraceDevice {
-        //! The best device available. Path tracing currently runs on the CPU only, so this is the CPU.
+        //! The CPU, on all its cores, until the GPU becomes the automatic choice
         AUTO,
         //! The CPU, on all its cores
-        CPU
+        CPU,
+        //! A GPU, through Vulkan compute (an error is raised, giving the reason, if no usable Vulkan GPU is found)
+        VULKAN
     };
 
     //! Settings of a path-traced render, for renderPathTraced

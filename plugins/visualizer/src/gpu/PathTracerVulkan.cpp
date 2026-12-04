@@ -332,6 +332,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create(const std::vector<std::string
             rejected += " '" + name + "' has no 64-bit integers in shaders (shaderInt64);";
             continue;
         }
+        if (properties.limits.maxPerStageDescriptorStorageBuffers < PATH_TRACER_STORAGE_BUFFERS_NEEDED) {
+            rejected +=
+                    " '" + name + "' allows only " + std::to_string(properties.limits.maxPerStageDescriptorStorageBuffers) + " storage buffers per shader stage, and the path tracer needs " + std::to_string(PATH_TRACER_STORAGE_BUFFERS_NEEDED) + ";";
+            continue;
+        }
         uint32_t family_count = 0;
         v.vkGetPhysicalDeviceQueueFamilyProperties(candidate, &family_count, nullptr);
         std::vector<VkQueueFamilyProperties> families(family_count);

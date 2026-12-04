@@ -108,6 +108,42 @@ namespace helios {
         //! Radiance just above the horizon at the azimuth of a direction: for a map, its last row of texels wholly above the horizon, interpolated in azimuth
         [[nodiscard]] vec3 horizonRadiance(const vec3 &direction) const;
 
+        //! \name The environment's tables, for a GPU backend, which samples and interpolates the same values
+        //!@{
+        //! True for a map, false for a uniform environment
+        [[nodiscard]] bool isMap() const {
+            return is_map;
+        }
+        //! Radiance of a uniform environment
+        [[nodiscard]] vec3 uniformRadiance() const {
+            return uniform_radiance;
+        }
+        //! Columns of a map
+        [[nodiscard]] uint mapWidth() const {
+            return width;
+        }
+        //! Rows of a map
+        [[nodiscard]] uint mapHeight() const {
+            return height;
+        }
+        //! Texels of a map, row-major from the zenith
+        [[nodiscard]] const std::vector<vec3> &mapTexels() const {
+            return texels;
+        }
+        //! Cumulative sampling probability of the rows (height + 1 values)
+        [[nodiscard]] const std::vector<float> &rowCDF() const {
+            return row_cdf;
+        }
+        //! Cumulative sampling probability of the columns within each row (height * (width + 1) values)
+        [[nodiscard]] const std::vector<float> &columnCDF() const {
+            return column_cdf;
+        }
+        //! Probability of sampling each texel, row-major
+        [[nodiscard]] const std::vector<float> &texelProbabilities() const {
+            return texel_probability;
+        }
+        //!@}
+
     private:
         bool is_map = false;
         vec3 uniform_radiance;
@@ -207,13 +243,78 @@ namespace helios {
     //! Lowest albedo per channel by which surface radiance is divided before denoising and multiplied afterward, so that black texels do not divide by zero
     constexpr float PATH_TRACER_ALBEDO_FLOOR = 0.01f;
 
+    //! The sun as the integrator sees it: a cone of uniform radiance about a direction (every backend sets it up from the lighting with this)
+    struct PathTracerSunDisc {
+        bool enabled = false;
+        vec3 direction;
+        vec3 tangent, bitangent;
+        //! Half-angle of the disc in radians. The real sun's half-angle is 0.0048 rad, for which 1 - cos is 1.1e-5: computed as such in single
+        //! precision it would be off by a few tenths of a percent, so it is kept as 2 sin^2(a/2), and directions are tested against the disc
+        //! through their sine.
+        float half_angle = 0.f;
+        float one_minus_cos_half_angle = 0.f;
+        float sin_half_angle_squared = 0.f;
+        float cos_half_angle = 1.f;
+        float solid_angle = 0.f;
+        vec3 radiance;
+        //! Luminance of the sun's irradiance, zero when it gives no light and is then not sampled
+        float sampling_weight = 0.f;
+
+        //! Set up the sun of the lighting
+        /**
+         * \note An error is raised for a sun direction that is zero or not finite, an angular diameter outside (0, 180) degrees, or an irradiance that is not finite and non-negative.
+         */
+        explicit PathTracerSunDisc(const PathTracerLighting &lighting);
+
+        //! Whether a unit direction lies in the disc
+        [[nodiscard]] bool contains(const vec3 &unit_direction) const;
+
+        //! Direction uniform in solid angle within the disc
+        [[nodiscard]] vec3 sample(float u1, float u2) const;
+    };
+
+    //! Per-pixel sums of the samples of a radiance render, and the radiance and features they give (every backend accumulates with this)
+    /**
+     * Sums are kept in double precision and each pixel's samples are added in sample order, so that the result does not depend on how the
+     * work is divided.
+     */
+    class PathTracerAccumulator {
+    public:
+        //! \param[in] pixel_count Number of pixels. \param[in] keep_features Whether to keep the sums the features need.
+        PathTracerAccumulator(size_t pixel_count, bool keep_features);
+
+        //! Add one sample of a pixel (each pixel's samples in sample order; different pixels may be added from different threads)
+        /**
+         * \param[in] pixel Pixel index.
+         * \param[in] hit Whether the camera ray met a surface.
+         * \param[in] surface Radiance of the sample when it met a surface.
+         * \param[in] sky Radiance of the sample when it left the scene.
+         * \param[in] sun Direct sunlight of the surface met (features only).
+         * \param[in] albedo Albedo of the surface met (features only).
+         * \param[in] normal Shading normal facing the camera of the surface met (features only).
+         * \param[in] depth Depth along the view of the surface met (features only).
+         * \return False if the sample's radiance is not finite (it is added nonetheless; the caller raises the error).
+         */
+        bool addSample(size_t pixel, bool hit, const vec3 &surface, const vec3 &sky, const vec3 &sun, const vec3 &albedo, const vec3 &normal, float depth);
+
+        //! The mean radiance of each pixel over \p samples_per_pixel samples, and the features if kept and asked for
+        void finish(uint samples_per_pixel, std::vector<vec3> &radiance, PathTracerFeatures *features) const;
+
+    private:
+        size_t pixel_count;
+        bool keep_features;
+        std::vector<double> surface_r, surface_g, surface_b, sky_r, sky_g, sky_b;
+        std::vector<uint> hit_samples;
+        std::vector<double> albedo_r, albedo_g, albedo_b, normal_x, normal_y, normal_z, depth_sum, sun_r, sun_g, sun_b, luminance_sum, luminance_square_sum;
+    };
+
     //! Device a path-traced render runs on
     enum class PathTracerDevice {
-        //! The best device available: a GPU backend when one is available, otherwise the CPU
+        //! The best device available: the CPU, until the Vulkan backend becomes the automatic choice
         AUTO,
         //! The CPU
         CPU,
-        //! A GPU through Vulkan compute (not yet implemented)
+        //! A GPU through Vulkan compute
         VULKAN
     };
 

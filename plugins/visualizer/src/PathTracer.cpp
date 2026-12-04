@@ -201,72 +201,6 @@ namespace {
         return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && value.x >= 0.f && value.y >= 0.f && value.z >= 0.f;
     }
 
-    //! The sun as the integrator sees it: a cone of uniform radiance about a direction
-    struct SunDisc {
-        bool enabled = false;
-        vec3 direction;
-        vec3 tangent, bitangent;
-        // The real sun's half-angle is 0.0048 rad, for which 1 - cos is 1.1e-5: computed as such in single precision it would be off by
-        // a few tenths of a percent, so it is kept as 2 sin^2(a/2), and directions are tested against the disc through their sine.
-        float half_angle = 0.f;
-        float one_minus_cos_half_angle = 0.f;
-        float sin_half_angle_squared = 0.f;
-        float cos_half_angle = 1.f;
-        float solid_angle = 0.f;
-        vec3 radiance;
-        float sampling_weight = 0.f;
-
-        explicit SunDisc(const PathTracerLighting &lighting) {
-            if (!lighting.sun_enabled) {
-                return;
-            }
-            const float length = lighting.sun_direction.magnitude();
-            if (!(length > 0.f) || !std::isfinite(length)) {
-                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun direction is zero or not finite. Give a direction toward the sun.");
-            }
-            if (!(lighting.sun_angular_diameter_degrees > 0.f && lighting.sun_angular_diameter_degrees < 180.f)) {
-                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun's angular diameter is " + std::to_string(lighting.sun_angular_diameter_degrees) + " degrees; it must lie strictly between 0 and 180.");
-            }
-            if (!isFiniteNonNegative(lighting.sun_irradiance)) {
-                helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun irradiance must be finite and not negative.");
-            }
-            enabled = true;
-            direction = lighting.sun_direction / length;
-            orthonormalBasis(direction, tangent, bitangent);
-            half_angle = 0.5f * deg2rad(lighting.sun_angular_diameter_degrees);
-            const float sin_quarter_angle = std::sin(0.5f * half_angle);
-            one_minus_cos_half_angle = 2.f * sin_quarter_angle * sin_quarter_angle;
-            cos_half_angle = std::cos(half_angle);
-            solid_angle = 2.f * PI_F * one_minus_cos_half_angle;
-            // A disc of uniform radiance L and half-angle a gives irradiance L pi sin^2(a) on a surface facing it
-            const float sin_half_angle = std::sin(half_angle);
-            sin_half_angle_squared = sin_half_angle * sin_half_angle;
-            radiance = lighting.sun_irradiance / (PI_F * sin_half_angle_squared);
-            sampling_weight = luminance(lighting.sun_irradiance);
-        }
-
-        [[nodiscard]] bool contains(const vec3 &unit_direction) const {
-            if (!enabled) {
-                return false;
-            }
-            const float cosine = unit_direction * direction;
-            if (half_angle < 0.5f * PI_F) {
-                const vec3 perpendicular = cross(unit_direction, direction);
-                return cosine > 0.f && perpendicular * perpendicular <= sin_half_angle_squared;
-            }
-            return cosine >= cos_half_angle;
-        }
-
-        //! Direction uniform in solid angle within the disc
-        [[nodiscard]] vec3 sample(float u1, float u2) const {
-            const float one_minus_cos_theta = u1 * one_minus_cos_half_angle;
-            const float cos_theta = 1.f - one_minus_cos_theta;
-            const float sin_theta = std::sqrt(std::max(0.f, one_minus_cos_theta * (2.f - one_minus_cos_theta)));
-            const float phi = 2.f * PI_F * u2;
-            return sin_theta * std::cos(phi) * tangent + sin_theta * std::sin(phi) * bitangent + cos_theta * direction;
-        }
-    };
-
     //! Random-number dimensions of a path: CAMERA_DIMENSIONS for the camera ray (the position in the pixel, then on the lens), then
     //! DIMENSIONS_PER_VERTEX for each surface the path meets
     constexpr uint CAMERA_DIMENSIONS = 4;
@@ -279,6 +213,146 @@ namespace {
         return CAMERA_DIMENSIONS + (vertex - 1) * DIMENSIONS_PER_VERTEX + uint(which);
     }
 } // namespace
+
+PathTracerSunDisc::PathTracerSunDisc(const PathTracerLighting &lighting) {
+    if (!lighting.sun_enabled) {
+        return;
+    }
+    const float length = lighting.sun_direction.magnitude();
+    if (!(length > 0.f) || !std::isfinite(length)) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun direction is zero or not finite. Give a direction toward the sun.");
+    }
+    if (!(lighting.sun_angular_diameter_degrees > 0.f && lighting.sun_angular_diameter_degrees < 180.f)) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun's angular diameter is " + std::to_string(lighting.sun_angular_diameter_degrees) + " degrees; it must lie strictly between 0 and 180.");
+    }
+    if (!isFiniteNonNegative(lighting.sun_irradiance)) {
+        helios_runtime_error("ERROR (PathTracer::renderRadiance): The sun irradiance must be finite and not negative.");
+    }
+    enabled = true;
+    direction = lighting.sun_direction / length;
+    orthonormalBasis(direction, tangent, bitangent);
+    half_angle = 0.5f * deg2rad(lighting.sun_angular_diameter_degrees);
+    const float sin_quarter_angle = std::sin(0.5f * half_angle);
+    one_minus_cos_half_angle = 2.f * sin_quarter_angle * sin_quarter_angle;
+    cos_half_angle = std::cos(half_angle);
+    solid_angle = 2.f * PI_F * one_minus_cos_half_angle;
+    // A disc of uniform radiance L and half-angle a gives irradiance L pi sin^2(a) on a surface facing it
+    const float sin_half_angle = std::sin(half_angle);
+    sin_half_angle_squared = sin_half_angle * sin_half_angle;
+    radiance = lighting.sun_irradiance / (PI_F * sin_half_angle_squared);
+    sampling_weight = luminance(lighting.sun_irradiance);
+}
+
+bool PathTracerSunDisc::contains(const vec3 &unit_direction) const {
+    if (!enabled) {
+        return false;
+    }
+    const float cosine = unit_direction * direction;
+    if (half_angle < 0.5f * PI_F) {
+        const vec3 perpendicular = cross(unit_direction, direction);
+        return cosine > 0.f && perpendicular * perpendicular <= sin_half_angle_squared;
+    }
+    return cosine >= cos_half_angle;
+}
+
+vec3 PathTracerSunDisc::sample(float u1, float u2) const {
+    const float one_minus_cos_theta = u1 * one_minus_cos_half_angle;
+    const float cos_theta = 1.f - one_minus_cos_theta;
+    const float sin_theta = std::sqrt(std::max(0.f, one_minus_cos_theta * (2.f - one_minus_cos_theta)));
+    const float phi = 2.f * PI_F * u2;
+    return sin_theta * std::cos(phi) * tangent + sin_theta * std::sin(phi) * bitangent + cos_theta * direction;
+}
+
+PathTracerAccumulator::PathTracerAccumulator(size_t pixels, bool features) : pixel_count(pixels), keep_features(features) {
+    surface_r.assign(pixel_count, 0.0);
+    surface_g.assign(pixel_count, 0.0);
+    surface_b.assign(pixel_count, 0.0);
+    sky_r.assign(pixel_count, 0.0);
+    sky_g.assign(pixel_count, 0.0);
+    sky_b.assign(pixel_count, 0.0);
+    hit_samples.assign(pixel_count, 0);
+    // The guides, the direct sunlight and the noise sums are kept only when the features are asked for (they take about 100 bytes per pixel)
+    const size_t feature_count = keep_features ? pixel_count : 0;
+    for (std::vector<double> *sums: {&albedo_r, &albedo_g, &albedo_b, &normal_x, &normal_y, &normal_z, &depth_sum, &sun_r, &sun_g, &sun_b, &luminance_sum, &luminance_square_sum}) {
+        sums->assign(feature_count, 0.0);
+    }
+}
+
+bool PathTracerAccumulator::addSample(size_t pixel, bool hit, const vec3 &surface, const vec3 &sky, const vec3 &sun, const vec3 &albedo, const vec3 &normal, float depth) {
+    if (!hit) {
+        sky_r[pixel] += double(sky.x);
+        sky_g[pixel] += double(sky.y);
+        sky_b[pixel] += double(sky.z);
+        return std::isfinite(sky.x) && std::isfinite(sky.y) && std::isfinite(sky.z);
+    }
+    surface_r[pixel] += double(surface.x);
+    surface_g[pixel] += double(surface.y);
+    surface_b[pixel] += double(surface.z);
+    hit_samples[pixel]++;
+    const bool finite = std::isfinite(surface.x) && std::isfinite(surface.y) && std::isfinite(surface.z);
+    if (!keep_features) {
+        return finite;
+    }
+    sun_r[pixel] += double(sun.x);
+    sun_g[pixel] += double(sun.y);
+    sun_b[pixel] += double(sun.z);
+    albedo_r[pixel] += double(albedo.x);
+    albedo_g[pixel] += double(albedo.y);
+    albedo_b[pixel] += double(albedo.z);
+    normal_x[pixel] += double(normal.x);
+    normal_y[pixel] += double(normal.y);
+    normal_z[pixel] += double(normal.z);
+    depth_sum[pixel] += double(depth);
+    // Each sample is divided by its own albedo, whereas the denoiser divides the pixel's mean radiance by its mean albedo; the two differ
+    // only where a pixel spans surfaces of different color, which makes the noise estimate there approximate
+    const vec3 indirect = surface - sun;
+    const double demodulated = 0.2126 * indirect.x / std::max(albedo.x, PATH_TRACER_ALBEDO_FLOOR) + 0.7152 * indirect.y / std::max(albedo.y, PATH_TRACER_ALBEDO_FLOOR) + 0.0722 * indirect.z / std::max(albedo.z, PATH_TRACER_ALBEDO_FLOOR);
+    luminance_sum[pixel] += demodulated;
+    luminance_square_sum[pixel] += demodulated * demodulated;
+    return finite;
+}
+
+void PathTracerAccumulator::finish(uint samples_per_pixel, std::vector<vec3> &radiance, PathTracerFeatures *features) const {
+    radiance.resize(pixel_count);
+    const double inverse_samples = 1.0 / double(samples_per_pixel);
+    for (size_t pixel = 0; pixel < pixel_count; pixel++) {
+        radiance[pixel] = make_vec3(float((surface_r[pixel] + sky_r[pixel]) * inverse_samples), float((surface_g[pixel] + sky_g[pixel]) * inverse_samples), float((surface_b[pixel] + sky_b[pixel]) * inverse_samples));
+    }
+    if (features == nullptr) {
+        return;
+    }
+    if (!keep_features) {
+        helios_runtime_error("ERROR (PathTracerAccumulator::finish): Features were asked for, but their sums were not kept. This is a bug in the path tracer.");
+    }
+    PathTracerFeatures &out = *features;
+    out.samples_per_pixel = samples_per_pixel;
+    out.surface_samples = hit_samples;
+    out.surface.assign(pixel_count, make_vec3(0, 0, 0));
+    out.direct_sun.assign(pixel_count, make_vec3(0, 0, 0));
+    out.sky.assign(pixel_count, make_vec3(0, 0, 0));
+    out.albedo.assign(pixel_count, make_vec3(0, 0, 0));
+    out.normal.assign(pixel_count, make_vec3(0, 0, 0));
+    out.depth.assign(pixel_count, 0.f);
+    out.demodulated_luminance_sum = luminance_sum;
+    out.demodulated_luminance_square_sum = luminance_square_sum;
+    for (size_t pixel = 0; pixel < pixel_count; pixel++) {
+        const uint hits = hit_samples[pixel];
+        const uint misses = samples_per_pixel - hits;
+        if (misses > 0) {
+            out.sky[pixel] = make_vec3(float(sky_r[pixel] / misses), float(sky_g[pixel] / misses), float(sky_b[pixel] / misses));
+        }
+        if (hits > 0) {
+            out.surface[pixel] = make_vec3(float(surface_r[pixel] / hits), float(surface_g[pixel] / hits), float(surface_b[pixel] / hits));
+            out.direct_sun[pixel] = make_vec3(float(sun_r[pixel] / hits), float(sun_g[pixel] / hits), float(sun_b[pixel] / hits));
+            out.albedo[pixel] = make_vec3(float(albedo_r[pixel] / hits), float(albedo_g[pixel] / hits), float(albedo_b[pixel] / hits));
+            const vec3 normal = make_vec3(float(normal_x[pixel]), float(normal_y[pixel]), float(normal_z[pixel]));
+            const float length = normal.magnitude();
+            // Zero (which turns the normal stop off for the pixel) when its samples saw opposite faces in equal measure
+            out.normal[pixel] = (length > 0.f) ? normal / length : make_vec3(0, 0, 0);
+            out.depth[pixel] = float(depth_sum[pixel] / hits);
+        }
+    }
+}
 
 PathTracerEnvironment::PathTracerEnvironment(const vec3 &radiance) : uniform_radiance(radiance) {
     if (!isFiniteNonNegative(radiance)) {
@@ -778,7 +852,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     const PathTracerPixelFilter pixel_filter(settings.pixel_filter, settings.filter_width);
     const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
     const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
-    const SunDisc sun(lighting);
+    const PathTracerSunDisc sun(lighting);
     // Build the material tables now, outside the parallel shading loops
     static_cast<void>(pathtracer_material::coatAlbedo(1.f, 0.25f, 0.04f));
 
@@ -789,16 +863,12 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     // that left the scene), then added to the sums, so that the variance of each pixel's samples can be estimated
     std::vector<vec3> sample_surface(pixel_count), sample_sky(pixel_count);
     std::vector<char> sample_hit(pixel_count);
-    std::vector<double> surface_r(pixel_count, 0.0), surface_g(pixel_count, 0.0), surface_b(pixel_count, 0.0), sky_r(pixel_count, 0.0), sky_g(pixel_count, 0.0), sky_b(pixel_count, 0.0);
-    std::vector<uint> hit_samples(pixel_count, 0);
-    // The guides, the direct sunlight and the noise sums are kept only when the features are asked for (they take about 150 bytes per pixel)
+    // The guides and the direct sunlight are kept only when the features are asked for
     const bool keep_features = features != nullptr;
     const size_t feature_count = keep_features ? pixel_count : 0;
     std::vector<vec3> sample_sun(feature_count), sample_albedo(feature_count), sample_normal(feature_count);
     std::vector<float> sample_depth(feature_count);
-    std::vector<double> albedo_r(feature_count, 0.0), albedo_g(feature_count, 0.0), albedo_b(feature_count, 0.0), normal_x(feature_count, 0.0), normal_y(feature_count, 0.0), normal_z(feature_count, 0.0), depth_sum(feature_count, 0.0);
-    std::vector<double> sun_r(feature_count, 0.0), sun_g(feature_count, 0.0), sun_b(feature_count, 0.0);
-    std::vector<double> luminance_sum(feature_count, 0.0), luminance_square_sum(feature_count, 0.0);
+    PathTracerAccumulator accumulator(pixel_count, keep_features);
 
     // Every surface point samples each light that shines -- one direction in the sun disc and one in the sky -- and continues the path by
     // sampling its scattering (reflection or transmission). The three estimates of the direct light are combined by multiple importance sampling (power heuristic, one
@@ -1101,45 +1171,14 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
         // Add this sample to the sums. A radiance that is not finite would spoil its pixel (and, through the denoiser, its neighbourhood),
         // so it stops the render.
         long long non_finite = 0;
+        const vec3 zero = make_vec3(0, 0, 0);
 #pragma omp parallel for reduction(+ : non_finite)
         for (long long pixel = 0; pixel < static_cast<long long>(pixel_count); pixel++) {
-            if (!sample_hit[pixel]) {
-                if (!std::isfinite(sample_sky[pixel].x) || !std::isfinite(sample_sky[pixel].y) || !std::isfinite(sample_sky[pixel].z)) {
-                    non_finite++;
-                }
-                sky_r[pixel] += double(sample_sky[pixel].x);
-                sky_g[pixel] += double(sample_sky[pixel].y);
-                sky_b[pixel] += double(sample_sky[pixel].z);
-                continue;
-            }
-            const vec3 &value = sample_surface[pixel];
-            if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+            const bool finite = keep_features ? accumulator.addSample(size_t(pixel), sample_hit[pixel] != 0, sample_surface[pixel], sample_sky[pixel], sample_sun[pixel], sample_albedo[pixel], sample_normal[pixel], sample_depth[pixel])
+                                              : accumulator.addSample(size_t(pixel), sample_hit[pixel] != 0, sample_surface[pixel], sample_sky[pixel], zero, zero, zero, 0.f);
+            if (!finite) {
                 non_finite++;
             }
-            surface_r[pixel] += double(value.x);
-            surface_g[pixel] += double(value.y);
-            surface_b[pixel] += double(value.z);
-            hit_samples[pixel]++;
-            if (!keep_features) {
-                continue;
-            }
-            const vec3 &albedo = sample_albedo[pixel];
-            sun_r[pixel] += double(sample_sun[pixel].x);
-            sun_g[pixel] += double(sample_sun[pixel].y);
-            sun_b[pixel] += double(sample_sun[pixel].z);
-            albedo_r[pixel] += double(albedo.x);
-            albedo_g[pixel] += double(albedo.y);
-            albedo_b[pixel] += double(albedo.z);
-            normal_x[pixel] += double(sample_normal[pixel].x);
-            normal_y[pixel] += double(sample_normal[pixel].y);
-            normal_z[pixel] += double(sample_normal[pixel].z);
-            depth_sum[pixel] += double(sample_depth[pixel]);
-            // Each sample is divided by its own albedo, whereas the denoiser divides the pixel's mean radiance by its mean albedo; the two differ
-            // only where a pixel spans surfaces of different color, which makes the noise estimate there approximate
-            const vec3 indirect = value - sample_sun[pixel];
-            const double demodulated = 0.2126 * indirect.x / std::max(albedo.x, PATH_TRACER_ALBEDO_FLOOR) + 0.7152 * indirect.y / std::max(albedo.y, PATH_TRACER_ALBEDO_FLOOR) + 0.0722 * indirect.z / std::max(albedo.z, PATH_TRACER_ALBEDO_FLOOR);
-            luminance_sum[pixel] += demodulated;
-            luminance_square_sum[pixel] += demodulated * demodulated;
         }
         if (non_finite > 0) {
             helios_runtime_error("ERROR (PathTracer::renderRadiance): Sample " + std::to_string(sample) + " gave a radiance that is not finite in " + std::to_string(non_finite) +
@@ -1147,39 +1186,5 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
         }
     }
 
-    radiance.resize(pixel_count);
-    const double inverse_samples = 1.0 / double(settings.samples_per_pixel);
-    for (size_t pixel = 0; pixel < pixel_count; pixel++) {
-        radiance[pixel] = make_vec3(float((surface_r[pixel] + sky_r[pixel]) * inverse_samples), float((surface_g[pixel] + sky_g[pixel]) * inverse_samples), float((surface_b[pixel] + sky_b[pixel]) * inverse_samples));
-    }
-    if (features != nullptr) {
-        PathTracerFeatures &out = *features;
-        out.samples_per_pixel = settings.samples_per_pixel;
-        out.surface_samples = hit_samples;
-        out.surface.assign(pixel_count, make_vec3(0, 0, 0));
-        out.direct_sun.assign(pixel_count, make_vec3(0, 0, 0));
-        out.sky.assign(pixel_count, make_vec3(0, 0, 0));
-        out.albedo.assign(pixel_count, make_vec3(0, 0, 0));
-        out.normal.assign(pixel_count, make_vec3(0, 0, 0));
-        out.depth.assign(pixel_count, 0.f);
-        out.demodulated_luminance_sum = luminance_sum;
-        out.demodulated_luminance_square_sum = luminance_square_sum;
-        for (size_t pixel = 0; pixel < pixel_count; pixel++) {
-            const uint hits = hit_samples[pixel];
-            const uint misses = settings.samples_per_pixel - hits;
-            if (misses > 0) {
-                out.sky[pixel] = make_vec3(float(sky_r[pixel] / misses), float(sky_g[pixel] / misses), float(sky_b[pixel] / misses));
-            }
-            if (hits > 0) {
-                out.surface[pixel] = make_vec3(float(surface_r[pixel] / hits), float(surface_g[pixel] / hits), float(surface_b[pixel] / hits));
-                out.direct_sun[pixel] = make_vec3(float(sun_r[pixel] / hits), float(sun_g[pixel] / hits), float(sun_b[pixel] / hits));
-                out.albedo[pixel] = make_vec3(float(albedo_r[pixel] / hits), float(albedo_g[pixel] / hits), float(albedo_b[pixel] / hits));
-                const vec3 normal = make_vec3(float(normal_x[pixel]), float(normal_y[pixel]), float(normal_z[pixel]));
-                const float length = normal.magnitude();
-                // Zero (which turns the normal stop off for the pixel) when its samples saw opposite faces in equal measure
-                out.normal[pixel] = (length > 0.f) ? normal / length : make_vec3(0, 0, 0);
-                out.depth[pixel] = float(depth_sum[pixel] / hits);
-            }
-        }
-    }
+    accumulator.finish(settings.samples_per_pixel, radiance, features);
 }

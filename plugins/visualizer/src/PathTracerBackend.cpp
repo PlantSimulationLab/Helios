@@ -24,7 +24,7 @@ using namespace helios;
 std::unique_ptr<PathTracerBackend> PathTracerBackend::create(Context *context, PathTracerDevice device) {
     switch (device) {
         case PathTracerDevice::AUTO:
-            // The Vulkan backend does not render radiance yet, so the best device for a render is still the CPU
+            // The CPU, until the Vulkan backend becomes the automatic choice
             return std::make_unique<PathTracer>(context);
         case PathTracerDevice::CPU:
             return std::make_unique<PathTracer>(context);

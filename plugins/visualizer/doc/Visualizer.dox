@@ -1415,7 +1415,11 @@
 
   \subsection PathTracePerformance Performance
 
-  The path tracer runs on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses the device a render runs on: AUTO (the default) picks the best one available, and CPU asks for the CPU explicitly; at present both render on the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in 20 to 30 seconds on a 10-core Apple M1 Max. Per sample, the path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU (measured in <tt>benchmarks/pathtracer_vs_cycles</tt>), most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
+  The path tracer renders on a GPU through Vulkan compute, or on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses: AUTO (the default) renders on the CPU for now; VULKAN asks for the GPU, and raises an error giving the reason if none is usable; CPU asks for the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used ("vulkan" or "cpu").
+
+  The GPU needs a Vulkan driver and the Vulkan loader, which the Visualizer opens when it first renders (it does not link them, so it builds and runs without them, rendering on the CPU): on Windows both come with the GPU's driver; on Linux install the loader package (<tt>libvulkan1</tt> on Debian and Ubuntu) with the driver; on macOS install them with <tt>brew install vulkan-loader molten-vk</tt>. The GPU must support 64-bit integers in shaders, which current GPUs do; software (CPU) Vulkan drivers are not used. The two devices render the same image from the same settings and seed, up to rounding, which changes a path where it flips a discrete choice (a hit on a primitive's edge, the lobe of a reflection) and so gives a few pixels a different sample.
+
+  On a 10-core Apple M1 Max, a sample of the bean canopy of <tt>benchmarks/pathtracer_vs_cycles</tt> (670,000 primitives, 960 x 540 pixels, 4 bounces) takes about 0.06 seconds on the GPU and 0.33 seconds on the CPU, and a sample of the almond tree about 0.034 and 0.13 seconds. On the GPU this is about as fast as Blender Cycles on the same GPU (Metal) for the bean canopy, and 1.7 times slower for the almond tree. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in about 5 seconds on the GPU and 20 to 30 seconds on the CPU. Per sample, the CPU path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU, most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
 
   The first render of a scene also builds its acceleration structure, a few seconds for a million primitives. Later renders from the same %Visualizer reuse it, and the physical sky, until the scene's geometry, the light direction or the sky settings change, so rendering several views or sample counts of one scene pays this once.
 
@@ -1423,7 +1427,7 @@
 
   \subsection PathTraceLimitations Limitations
 
-  - Rendering runs on the CPU only.
+  - The GPU renders through Vulkan compute only, tracing its rays in software: hardware ray tracing (RT cores) is not used yet.
   - Only Context primitives are path traced. Geometry added directly to the %Visualizer in 3D (rectangles, triangles, points and lines) does not appear, and a warning reports how many such elements were skipped.
   - A path-traced image does not match the OpenGL view pixel for pixel, even under flat lighting: the OpenGL view brightens untextured colors by a factor of 1.5 and applies a tone curve, whereas the path tracer uses colors as reflectances.
   - The sun of \ref Visualizer::setPathTraceSun() "setPathTraceSun()" lights the scene but is not drawn where the camera sees the sky; the sun of the physical sky is drawn.

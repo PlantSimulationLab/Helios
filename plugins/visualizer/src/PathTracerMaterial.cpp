@@ -108,9 +108,9 @@ namespace {
      */
     class CoatAlbedoTable {
     public:
-        static constexpr int mu_count = 64;
-        static constexpr int roughness_count = 32;
-        static constexpr int specular_count = 9;
+        static constexpr int mu_count = pathtracer_material::COAT_TABLE_MU_COUNT;
+        static constexpr int roughness_count = pathtracer_material::COAT_TABLE_ROUGHNESS_COUNT;
+        static constexpr int specular_count = pathtracer_material::COAT_TABLE_SPECULAR_COUNT;
 
         CoatAlbedoTable() : values(size_t(mu_count) * roughness_count * specular_count), averages(size_t(roughness_count) * specular_count) {
 #pragma omp parallel for
@@ -162,6 +162,13 @@ namespace {
                 }
             }
             return result;
+        }
+
+        [[nodiscard]] const std::vector<float> &allValues() const {
+            return values;
+        }
+        [[nodiscard]] const std::vector<float> &allAverages() const {
+            return averages;
         }
 
     private:
@@ -268,6 +275,11 @@ float pathtracer_material::coatAlbedo(float mu, float alpha, float f0) {
         return 0.f;
     }
     return coatTable().albedo(mu, alpha, f0);
+}
+
+void pathtracer_material::coatAlbedoTables(std::vector<float> &values, std::vector<float> &averages) {
+    values = coatTable().allValues();
+    averages = coatTable().allAverages();
 }
 
 float pathtracer_material::coatAlbedoAverage(float alpha, float f0) {

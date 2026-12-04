@@ -131,6 +131,12 @@ void VulkanScene::update(const PathTracerSceneData &data) {
     validatePathTracerSceneData(data, "PathTracerVulkanBackend::setSceneData");
     record_count = data.records.size();
     if (record_count == 0) {
+        // Nothing is traced, but a shader still binds every buffer: placeholders where nothing was uploaded yet
+        for (VulkanBuffer *buffer: {&nodes, &leaf_records, &records, &uvs, &mask_bits, &mask_info, &vertices, &texture_texels, &texture_info, &normal_texels, &normal_info, &materials}) {
+            if (buffer->size() == 0) {
+                *buffer = device->createBuffer(16);
+            }
+        }
         return;
     }
     for (const PathTracerSceneRecord &record: data.records) {
@@ -192,6 +198,7 @@ void VulkanScene::update(const PathTracerSceneData &data) {
     // Appearance, every time
     uploadVector(*device, records, data.records);
     uploadVector(*device, uvs, data.uvs);
+    uploadVector(*device, materials, data.materials);
 
     // Images, when their tables changed (the tables hold the images, so equal pointers are the same images)
     if (!images_uploaded || data.textures != uploaded_textures) {
@@ -254,5 +261,5 @@ std::vector<const VulkanBuffer *> VulkanScene::traversalBindings() const {
 }
 
 std::vector<const VulkanBuffer *> VulkanScene::allBindings() const {
-    return {&nodes, &leaf_records, &records, &uvs, &mask_bits, &mask_info, &vertices, &texture_texels, &texture_info, &normal_texels, &normal_info};
+    return {&nodes, &leaf_records, &records, &uvs, &mask_bits, &mask_info, &vertices, &texture_texels, &texture_info, &normal_texels, &normal_info, &materials};
 }

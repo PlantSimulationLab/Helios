@@ -1,3 +1,3 @@
-3b830e42283d19d1c51e6c8ca98a0e4c6d4aedeb0908bea85ee805c881faa5d8
+18751e5f41a68d28d7ee1b5fc3597bab8e1d9af85d2536d165e4faad9a9ca938
 # SHA-256 of the GLSL sources in plugins/visualizer/src/gpu/shaders that the .spv files here were compiled from
 # (written by compile_shaders.cmake with Glslang Version: 11:16.2.0). Do not edit; recompile the shaders instead.

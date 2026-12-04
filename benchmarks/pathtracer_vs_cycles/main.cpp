@@ -97,7 +97,7 @@ namespace {
         bool blackman_harris = false; //!< Blackman-Harris pixel filter of width 1.5 (Cycles' default) instead of the 1-pixel box filter of blender_render.py --match-helios-pathtracer
         bool standard_view = false; //!< Standard view transform for PNG/JPEG renders instead of AgX
         bool denoise = false; //!< Denoise the Helios render (--denoise); off by default, so that comparisons with Cycles see the raw estimate
-        std::string device = "cpu"; //!< Device of the Helios render (--device cpu|auto); the CPU by default, so that numbers never change backend silently
+        std::string device = "cpu"; //!< Device of the Helios render (--device cpu|vulkan|auto); the CPU by default, so that numbers never change backend silently
         float leaf_transmission = -1.f; //!< render_transmission of textured materials (--leaf-transmission); not set when negative
         float leaf_roughness = -1.f; //!< render_roughness of textured materials (--leaf-roughness); not set when negative
         float leaf_specular = -1.f; //!< render_specular of textured materials (--leaf-specular); not set when negative
@@ -114,7 +114,7 @@ namespace {
     void usageError(const std::string &message) {
         helios_runtime_error(
                 "ERROR (pathtracer_vs_cycles): " + message +
-                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--denoise] [--device cpu|auto] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--seed S] [--aovs] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
+                "\nUsage: pathtracer_vs_cycles <bean_canopy|almond_tree|leaf_field|leaf_field_nomask|flat_ground|sky_view> [--throughput] [--export <directory>] [--coverage <png>] [--coverage-samples N] [--render <file>] [--nishita] [--blackman-harris] [--standard-view] [--denoise] [--device cpu|vulkan|auto] [--matte] [--leaf-transmission T] [--leaf-roughness R] [--leaf-specular S] [--flat-albedo A] [--no-sun-disc] [--sun-intensity I] [--nishita-strength S] [--sun-elevation D] [--ground-color R G B] [--no-ground-fade] [--samples N] [--seed S] [--aovs] [--sky-strength L] [--sun-irradiance E] [--sun-diameter D] [--exposure EV] [--no-ground] [--bounces N] [--width W] [--height H] [--repeats N] [--results <csv file>]");
     }
 
     BenchmarkOptions parseArguments(int argc, char **argv) {
@@ -176,8 +176,8 @@ namespace {
                 options.standard_view = true;
             } else if (argument == "--device") {
                 options.device = nextValue();
-                if (options.device != "cpu" && options.device != "auto") {
-                    usageError("--device must be cpu or auto.");
+                if (options.device != "cpu" && options.device != "auto" && options.device != "vulkan") {
+                    usageError("--device must be cpu, vulkan or auto.");
                 }
             } else if (argument == "--denoise") {
                 options.denoise = true;
@@ -602,7 +602,7 @@ namespace {
         settings.pixel_filter = options.blackman_harris ? Visualizer::PathTracePixelFilter::BLACKMAN_HARRIS : Visualizer::PathTracePixelFilter::BOX;
         settings.view_transform = options.standard_view ? Visualizer::PathTraceViewTransform::STANDARD : Visualizer::PathTraceViewTransform::AGX;
         settings.denoise = options.denoise;
-        settings.device = (options.device == "auto") ? Visualizer::PathTraceDevice::AUTO : Visualizer::PathTraceDevice::CPU;
+        settings.device = (options.device == "auto") ? Visualizer::PathTraceDevice::AUTO : (options.device == "vulkan" ? Visualizer::PathTraceDevice::VULKAN : Visualizer::PathTraceDevice::CPU);
         settings.seed = options.render_seed;
         settings.write_aovs = options.write_aovs;
         settings.max_bounces = options.bounces;

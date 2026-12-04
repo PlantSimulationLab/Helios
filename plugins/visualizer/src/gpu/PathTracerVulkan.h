@@ -29,6 +29,9 @@
 
 namespace helios::pathtracer_gpu {
 
+    //! Storage buffers the path tracer's largest shader (radiance.comp) binds; a device that allows fewer per shader stage is not used
+    constexpr uint32_t PATH_TRACER_STORAGE_BUFFERS_NEEDED = 17;
+
     class VulkanDevice;
 
     //! A storage buffer on the device, released when destroyed (it must not outlive its device)

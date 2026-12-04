@@ -68,6 +68,16 @@ namespace helios {
         //! Offset in pixels from the pixel centre along one axis, from a uniform random number in [0,1)
         [[nodiscard]] float sampleOffset(float u) const;
 
+        //! The filter's shape
+        [[nodiscard]] PathTracerPixelFilterType filterType() const {
+            return type;
+        }
+
+        //! Offsets at evenly spaced values of the cumulative distribution, between which sampleOffset() interpolates (empty for the box filter); for a GPU backend, which samples the same table
+        [[nodiscard]] const std::vector<float> &inverseCDF() const {
+            return inverse_cdf;
+        }
+
     private:
         PathTracerPixelFilterType type;
         //! Offsets at evenly spaced values of the cumulative distribution (Blackman-Harris only)

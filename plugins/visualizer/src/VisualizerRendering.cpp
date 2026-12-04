@@ -2611,7 +2611,7 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
 
     // The backend and the scene builder are kept between renders, so that the acceleration structure is rebuilt only when the scene's
     // geometry changed; a new device or Context gets a new backend
-    const PathTracerDevice device = (settings.device == PathTraceDevice::CPU) ? PathTracerDevice::CPU : PathTracerDevice::AUTO;
+    const PathTracerDevice device = (settings.device == PathTraceDevice::CPU) ? PathTracerDevice::CPU : (settings.device == PathTraceDevice::VULKAN ? PathTracerDevice::VULKAN : PathTracerDevice::AUTO);
     if (path_tracer_cache->tracer_context != context) {
         path_tracer_cache->backend.reset();
         path_tracer_cache->scene_builder = std::make_unique<PathTracerSceneBuilder>(context);
@@ -2622,7 +2622,8 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
         path_tracer_cache->backend_device = device;
     }
     if (message_flag) {
-        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the " << path_tracer_cache->backend->name() << "..." << std::flush;
+        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the " << (path_tracer_cache->backend->name() == "vulkan" ? "GPU (Vulkan)" : "CPU")
+                  << "..." << std::flush;
     }
     Timer timer;
     timer.tic();

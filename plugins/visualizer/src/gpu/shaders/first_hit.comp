@@ -6,11 +6,11 @@
 
 layout(local_size_x = 64) in;
 
-#define TRAVERSAL_STATUS_BINDING 11
+#define TRAVERSAL_STATUS_BINDING 12
 #include "common/traversal.glsl"
 #include "common/scene.glsl"
 
-layout(std430, set = 0, binding = 12) writeonly buffer FirstHits {
+layout(std430, set = 0, binding = 13) writeonly buffer FirstHits {
     vec4 data[];
 } first_hits_buf; // 2 per pixel of the batch: (albedo, depth or -1), (normal, UUID + 1 bits or 0)
 

@@ -8158,11 +8158,6 @@ namespace PathTracerTests {
         tracer.renderFirstHit(camera, result);
     }
 
-    //! Devices whose backends the radiance conformance tests run on: those that render radiance (the CPU until the Vulkan backend does)
-    std::vector<PathTracerDevice> conformanceDevices() {
-        return {PathTracerDevice::CPU};
-    }
-
     //! Devices whose backends the first-hit conformance tests run on: the CPU, and the Vulkan device where one is usable
     std::vector<PathTracerDevice> firstHitDevices() {
         std::vector<PathTracerDevice> devices = {PathTracerDevice::CPU};
@@ -8170,9 +8165,14 @@ namespace PathTracerTests {
         if (vulkan.available) {
             devices.push_back(PathTracerDevice::VULKAN);
         } else {
-            helios::requireGPUOrFail("The first-hit conformance tests would leave out the Vulkan backend: " + vulkan.reason);
+            helios::requireGPUOrFail("The conformance tests would leave out the Vulkan backend: " + vulkan.reason);
         }
         return devices;
+    }
+
+    //! Devices whose backends the radiance conformance tests run on: every backend renders radiance
+    std::vector<PathTracerDevice> conformanceDevices() {
+        return firstHitDevices();
     }
 
     std::string deviceName(PathTracerDevice device) {
@@ -9434,33 +9434,37 @@ DOCTEST_TEST_CASE("PathTracer sun and sky together light a plane exactly and wit
     Context context;
     const float albedo = 0.5f;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
-    PathTracer tracer(&context);
-    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(albedo), false}});
-    const float elevation = deg2rad(50.f);
-    PathTracerLighting lighting;
-    lighting.sky_radiance = make_vec3(1.f, 1.f, 1.f);
-    lighting.sun_enabled = true;
-    lighting.sun_direction = make_vec3(0.f, std::cos(elevation), std::sin(elevation));
-    lighting.sun_irradiance = make_vec3(800.f, 800.f, 800.f);
-    const double expected_value = albedo * (800.0 * std::sin(elevation) / 3.14159265358979323846 + 1.0);
-    const std::array<double, 3> expected = {expected_value, expected_value, expected_value};
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
+        const float elevation = deg2rad(50.f);
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(1.f, 1.f, 1.f);
+        lighting.sun_enabled = true;
+        lighting.sun_direction = make_vec3(0.f, std::cos(elevation), std::sin(elevation));
+        lighting.sun_irradiance = make_vec3(800.f, 800.f, 800.f);
+        const double expected_value = albedo * (800.0 * std::sin(elevation) / 3.14159265358979323846 + 1.0);
+        const std::array<double, 3> expected = {expected_value, expected_value, expected_value};
 
-    for (const PathTracerSampling sampling: {PathTracerSampling::MULTIPLE_IMPORTANCE, PathTracerSampling::LIGHT_ONLY}) {
-        PathTracerRenderSettings settings;
-        settings.samples_per_pixel = 64;
-        settings.sampling = sampling;
-        std::vector<vec3> image;
-        tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-        const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
-        std::string report;
-        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), PathTracerTests::samplingName(sampling) << ": " << report);
-        float darkest = std::numeric_limits<float>::max();
-        for (uint row = 8; row <= 39; row++) {
-            for (uint column = 8; column <= 55; column++) {
-                darkest = std::min(darkest, image[row * 64 + column].x);
+        for (const PathTracerSampling sampling: {PathTracerSampling::MULTIPLE_IMPORTANCE, PathTracerSampling::LIGHT_ONLY}) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = 64;
+            settings.sampling = sampling;
+            std::vector<vec3> image;
+            tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+            const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+            std::string report;
+            DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), PathTracerTests::samplingName(sampling) << ": " << report);
+            float darkest = std::numeric_limits<float>::max();
+            for (uint row = 8; row <= 39; row++) {
+                for (uint column = 8; column <= 55; column++) {
+                    darkest = std::min(darkest, image[row * 64 + column].x);
+                }
             }
+            DOCTEST_CHECK_MESSAGE(darkest > 0.995 * expected_value, PathTracerTests::samplingName(sampling) << ": darkest pixel " << darkest << " vs " << expected_value);
         }
-        DOCTEST_CHECK_MESSAGE(darkest > 0.995 * expected_value, PathTracerTests::samplingName(sampling) << ": darkest pixel " << darkest << " vs " << expected_value);
     }
 }
 
@@ -9529,36 +9533,40 @@ DOCTEST_TEST_CASE("PathTracer environment map lights a plane as the sky above it
     Context context;
     const float albedo = 0.5f;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
-    PathTracer tracer(&context);
-    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(albedo), false}});
-    const vec3 sky = make_vec3(2.f, 1.f, 0.5f);
-    PathTracerLighting lighting;
-    // A coarse map: interpolation must not blend the last sky row with the first black row across the horizon, which took 0.15% of the
-    // irradiance at 16 rows and darkened a thin band just above the horizon in view
-    lighting.sky_map = PathTracerTests::hemisphereMap(32, 16, sky, make_vec3(0, 0, 0));
-    DOCTEST_CHECK(lighting.sky_map->radiance(make_vec3(1, 0, 0.01f)).x == doctest::Approx(sky.x));
-    DOCTEST_CHECK(lighting.sky_map->samplingWeight() == doctest::Approx(3.14159265f * (0.2126f * 2.f + 0.7152f * 1.f + 0.0722f * 0.5f)).epsilon(1e-3));
-    const std::array<double, 3> expected = {albedo * 2.0, albedo * 1.0, albedo * 0.5};
-    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
+        const vec3 sky = make_vec3(2.f, 1.f, 0.5f);
+        PathTracerLighting lighting;
+        // A coarse map: interpolation must not blend the last sky row with the first black row across the horizon, which took 0.15% of the
+        // irradiance at 16 rows and darkened a thin band just above the horizon in view
+        lighting.sky_map = PathTracerTests::hemisphereMap(32, 16, sky, make_vec3(0, 0, 0));
+        DOCTEST_CHECK(lighting.sky_map->radiance(make_vec3(1, 0, 0.01f)).x == doctest::Approx(sky.x));
+        DOCTEST_CHECK(lighting.sky_map->samplingWeight() == doctest::Approx(3.14159265f * (0.2126f * 2.f + 0.7152f * 1.f + 0.0722f * 0.5f)).epsilon(1e-3));
+        const std::array<double, 3> expected = {albedo * 2.0, albedo * 1.0, albedo * 0.5};
+        for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = 64;
+            settings.sampling = sampling;
+            std::vector<vec3> image;
+            tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+            const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+            std::string report;
+            DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), PathTracerTests::samplingName(sampling) << ": " << report);
+        }
+
+        // A map of constant radiance behaves like the uniform sky
+        lighting.sky_map = PathTracerTests::hemisphereMap(16, 8, sky, sky);
         PathTracerRenderSettings settings;
         settings.samples_per_pixel = 64;
-        settings.sampling = sampling;
         std::vector<vec3> image;
-        tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
         const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
         std::string report;
-        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), PathTracerTests::samplingName(sampling) << ": " << report);
+        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), "constant map: " << report);
     }
-
-    // A map of constant radiance behaves like the uniform sky
-    lighting.sky_map = PathTracerTests::hemisphereMap(16, 8, sky, sky);
-    PathTracerRenderSettings settings;
-    settings.samples_per_pixel = 64;
-    std::vector<vec3> image;
-    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-    const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
-    std::string report;
-    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, expected, report), "constant map: " << report);
 }
 
 DOCTEST_TEST_CASE("PathTracer environment map with a bright spot gives the same light in every sampling mode" * doctest::test_suite("no_opengl")) {
@@ -9566,40 +9574,44 @@ DOCTEST_TEST_CASE("PathTracer environment map with a bright spot gives the same 
     // sampling with a wrong map density would not.
     Context context;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
-    PathTracer tracer(&context);
-    tracer.setScene({{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
-    const uint width = 64, height = 32;
-    std::vector<vec3> texels(size_t(width) * height, make_vec3(0.2f, 0.3f, 0.5f));
-    for (uint row = 5; row < 8; row++) {
-        for (uint column = 20; column < 24; column++) {
-            texels[size_t(row) * width + column] = make_vec3(60, 50, 40);
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+        const uint width = 64, height = 32;
+        std::vector<vec3> texels(size_t(width) * height, make_vec3(0.2f, 0.3f, 0.5f));
+        for (uint row = 5; row < 8; row++) {
+            for (uint column = 20; column < 24; column++) {
+                texels[size_t(row) * width + column] = make_vec3(60, 50, 40);
+            }
         }
-    }
-    PathTracerLighting lighting;
-    lighting.sky_map = std::make_shared<const PathTracerEnvironment>(width, height, texels);
+        PathTracerLighting lighting;
+        lighting.sky_map = std::make_shared<const PathTracerEnvironment>(width, height, texels);
 
-    std::vector<double> means, errors;
-    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
-        PathTracerRenderSettings settings;
-        settings.samples_per_pixel = (sampling == PathTracerSampling::REFLECTION_ONLY) ? 256 : 64;
-        settings.sampling = sampling;
-        std::vector<vec3> image;
-        tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-        double mean = 0, standard_error = 0;
-        PathTracerTests::redMeanAndError(image, 64, 8, 39, 8, 55, mean, standard_error);
-        means.push_back(mean);
-        errors.push_back(standard_error);
-    }
-    for (size_t a = 0; a < means.size(); a++) {
-        for (size_t b = a + 1; b < means.size(); b++) {
-            const double combined = std::sqrt(errors[a] * errors[a] + errors[b] * errors[b]);
-            DOCTEST_CHECK_MESSAGE(std::fabs(means[a] - means[b]) < 5.0 * combined + 2e-4 * means[a], PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[a])
-                                                                                                             << " " << means[a] << " vs " << PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[b]) << " " << means[b]);
+        std::vector<double> means, errors;
+        for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = (sampling == PathTracerSampling::REFLECTION_ONLY) ? 256 : 64;
+            settings.sampling = sampling;
+            std::vector<vec3> image;
+            tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+            double mean = 0, standard_error = 0;
+            PathTracerTests::redMeanAndError(image, 64, 8, 39, 8, 55, mean, standard_error);
+            means.push_back(mean);
+            errors.push_back(standard_error);
         }
+        for (size_t a = 0; a < means.size(); a++) {
+            for (size_t b = a + 1; b < means.size(); b++) {
+                const double combined = std::sqrt(errors[a] * errors[a] + errors[b] * errors[b]);
+                DOCTEST_CHECK_MESSAGE(std::fabs(means[a] - means[b]) < 5.0 * combined + 2e-4 * means[a], PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[a])
+                                                                                                                 << " " << means[a] << " vs " << PathTracerTests::samplingName(PathTracerTests::all_sampling_modes[b]) << " " << means[b]);
+            }
+        }
+        // Sampling the map is what makes the bright spot cheap to estimate: with a quarter of the samples, multiple importance sampling is
+        // still less noisy than reflection sampling alone
+        DOCTEST_CHECK(errors[0] < errors[2]);
     }
-    // Sampling the map is what makes the bright spot cheap to estimate: with a quarter of the samples, multiple importance sampling is
-    // still less noisy than reflection sampling alone
-    DOCTEST_CHECK(errors[0] < errors[2]);
 }
 
 DOCTEST_TEST_CASE("PathTracer environment map rejects invalid maps" * doctest::test_suite("no_opengl")) {
@@ -9612,90 +9624,98 @@ DOCTEST_TEST_CASE("PathTracer environment map rejects invalid maps" * doctest::t
 
 DOCTEST_TEST_CASE("PathTracer draws the sun disc for camera rays only when asked" * doctest::test_suite("no_opengl")) {
     Context context;
-    PathTracer tracer(&context);
-    tracer.setScene({}); // nothing in view: the camera looks straight up at the sun
-    PathTracerCamera camera;
-    camera.position = make_vec3(0, 0, 0);
-    camera.lookat = make_vec3(0, 0, 1);
-    camera.up = make_vec3(0, 1, 0);
-    camera.vertical_fov_degrees = 10.f;
-    camera.resolution = make_uint2(33, 33);
-    PathTracerLighting lighting;
-    lighting.sky_radiance = make_vec3(1, 1, 1);
-    lighting.sun_enabled = true;
-    lighting.sun_direction = make_vec3(0, 0, 1);
-    lighting.sun_angular_diameter_degrees = 2.f;
-    lighting.sun_irradiance = make_vec3(1000, 1000, 1000);
-    PathTracerRenderSettings settings;
-    settings.samples_per_pixel = 4;
-    std::vector<vec3> image;
-    tracer.renderRadiance(camera, lighting, settings, image);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f)); // the sky only
-    lighting.sun_visible_to_camera = true;
-    tracer.renderRadiance(camera, lighting, settings, image);
-    const float disc_radiance = 1000.f / (3.14159265f * std::pow(std::sin(deg2rad(1.f)), 2.f));
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f + disc_radiance).epsilon(1e-3));
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {}); // nothing in view: the camera looks straight up at the sun
+        PathTracerCamera camera;
+        camera.position = make_vec3(0, 0, 0);
+        camera.lookat = make_vec3(0, 0, 1);
+        camera.up = make_vec3(0, 1, 0);
+        camera.vertical_fov_degrees = 10.f;
+        camera.resolution = make_uint2(33, 33);
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(1, 1, 1);
+        lighting.sun_enabled = true;
+        lighting.sun_direction = make_vec3(0, 0, 1);
+        lighting.sun_angular_diameter_degrees = 2.f;
+        lighting.sun_irradiance = make_vec3(1000, 1000, 1000);
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 4;
+        std::vector<vec3> image;
+        tracer->renderRadiance(camera, lighting, settings, image);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f)); // the sky only
+        lighting.sun_visible_to_camera = true;
+        tracer->renderRadiance(camera, lighting, settings, image);
+        const float disc_radiance = 1000.f / (3.14159265f * std::pow(std::sin(deg2rad(1.f)), 2.f));
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f + disc_radiance).epsilon(1e-3));
+    }
 }
 
 DOCTEST_TEST_CASE("PathTracer fades the environment below the horizon for camera rays only" * doctest::test_suite("no_opengl")) {
     Context context;
-    PathTracer tracer(&context);
-    tracer.setScene({});
-    PathTracerCamera camera;
-    camera.position = make_vec3(0, 0, 0);
-    camera.up = make_vec3(0, 0, 1);
-    camera.vertical_fov_degrees = 10.f;
-    camera.resolution = make_uint2(33, 33);
-    PathTracerLighting lighting;
-    lighting.sky_radiance = make_vec3(1, 1, 1);
-    PathTracerRenderSettings settings;
-    settings.samples_per_pixel = 16;
-    std::vector<vec3> image;
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {});
+        PathTracerCamera camera;
+        camera.position = make_vec3(0, 0, 0);
+        camera.up = make_vec3(0, 0, 1);
+        camera.vertical_fov_degrees = 10.f;
+        camera.resolution = make_uint2(33, 33);
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(1, 1, 1);
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 16;
+        std::vector<vec3> image;
 
-    // Looking 11 degrees below the horizon: the environment itself, then faded by (1 + 2.5 z)^3
-    camera.lookat = make_vec3(1, 0, -0.2f);
-    tracer.renderRadiance(camera, lighting, settings, image);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
-    lighting.fade_below_horizon_for_camera = true;
-    tracer.renderRadiance(camera, lighting, settings, image);
-    const float z = -0.2f / std::sqrt(1.04f);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(std::pow(1.f + 2.5f * z, 3.f)).epsilon(0.02));
-    // Black more than about 24 degrees below the horizon, and unchanged above it
-    camera.lookat = make_vec3(1, 0, -0.6f);
-    tracer.renderRadiance(camera, lighting, settings, image);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == 0.f);
-    camera.lookat = make_vec3(1, 0, 0.3f);
-    tracer.renderRadiance(camera, lighting, settings, image);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
+        // Looking 11 degrees below the horizon: the environment itself, then faded by (1 + 2.5 z)^3
+        camera.lookat = make_vec3(1, 0, -0.2f);
+        tracer->renderRadiance(camera, lighting, settings, image);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
+        lighting.fade_below_horizon_for_camera = true;
+        tracer->renderRadiance(camera, lighting, settings, image);
+        const float z = -0.2f / std::sqrt(1.04f);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(std::pow(1.f + 2.5f * z, 3.f)).epsilon(0.02));
+        // Black more than about 24 degrees below the horizon, and unchanged above it
+        camera.lookat = make_vec3(1, 0, -0.6f);
+        tracer->renderRadiance(camera, lighting, settings, image);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == 0.f);
+        camera.lookat = make_vec3(1, 0, 0.3f);
+        tracer->renderRadiance(camera, lighting, settings, image);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(1.f));
 
-    // With a map whose ground differs from the sky, the view below the horizon starts at the horizon's radiance (no seam) and blends into
-    // the ground's: 2 above the horizon and 0.5 below give f^3 (2 f + 0.5 (1 - f))
-    lighting.sky_map = PathTracerTests::hemisphereMap(512, 256, make_vec3(2, 2, 2), make_vec3(0.5f, 0.5f, 0.5f));
-    DOCTEST_CHECK(lighting.sky_map->horizonRadiance(make_vec3(1, 0, -0.5f)).x == doctest::Approx(2.f));
-    camera.lookat = make_vec3(1, 0, -0.2f);
-    tracer.renderRadiance(camera, lighting, settings, image);
-    const float f = 1.f + 2.5f * z;
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(f * f * f * (2.f * f + 0.5f * (1.f - f))).epsilon(0.02));
-    camera.lookat = make_vec3(1, 0, -0.01f); // half a degree below the horizon: close to the horizon's radiance
-    tracer.renderRadiance(camera, lighting, settings, image);
-    DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(2.f).epsilon(0.1));
-    lighting.sky_map = nullptr;
+        // With a map whose ground differs from the sky, the view below the horizon starts at the horizon's radiance (no seam) and blends into
+        // the ground's: 2 above the horizon and 0.5 below give f^3 (2 f + 0.5 (1 - f))
+        lighting.sky_map = PathTracerTests::hemisphereMap(512, 256, make_vec3(2, 2, 2), make_vec3(0.5f, 0.5f, 0.5f));
+        DOCTEST_CHECK(lighting.sky_map->horizonRadiance(make_vec3(1, 0, -0.5f)).x == doctest::Approx(2.f));
+        camera.lookat = make_vec3(1, 0, -0.2f);
+        tracer->renderRadiance(camera, lighting, settings, image);
+        const float f = 1.f + 2.5f * z;
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(f * f * f * (2.f * f + 0.5f * (1.f - f))).epsilon(0.02));
+        camera.lookat = make_vec3(1, 0, -0.01f); // half a degree below the horizon: close to the horizon's radiance
+        tracer->renderRadiance(camera, lighting, settings, image);
+        DOCTEST_CHECK(image[16 * 33 + 16].x == doctest::Approx(2.f).epsilon(0.1));
+        lighting.sky_map = nullptr;
 
-    // The underside of a patch above the camera is lit by the environment below the horizon, which the fade must not change
-    const uint ceiling = context.addPatch(make_vec3(0, 0, 1), make_vec2(50, 50));
-    tracer.setScene({{ceiling, PathTracerTests::encodedAlbedo(0.5f), false}});
-    camera.lookat = make_vec3(0.01f, 0, 1);
-    lighting.fade_below_horizon_for_camera = false;
-    std::vector<vec3> without_fade, with_fade;
-    tracer.renderRadiance(camera, lighting, settings, without_fade);
-    lighting.fade_below_horizon_for_camera = true;
-    tracer.renderRadiance(camera, lighting, settings, with_fade);
-    DOCTEST_CHECK(without_fade[16 * 33 + 16].x == doctest::Approx(0.5f).epsilon(0.02));
-    bool identical = true;
-    for (size_t pixel = 0; pixel < with_fade.size(); pixel++) {
-        identical = identical && with_fade[pixel].x == without_fade[pixel].x && with_fade[pixel].y == without_fade[pixel].y && with_fade[pixel].z == without_fade[pixel].z;
+        // The underside of a patch above the camera is lit by the environment below the horizon, which the fade must not change
+        const uint ceiling = context.addPatch(make_vec3(0, 0, 1), make_vec2(50, 50));
+        PathTracerTests::setBackendScene(*tracer, context, {{ceiling, PathTracerTests::encodedAlbedo(0.5f), false}});
+        camera.lookat = make_vec3(0.01f, 0, 1);
+        lighting.fade_below_horizon_for_camera = false;
+        std::vector<vec3> without_fade, with_fade;
+        tracer->renderRadiance(camera, lighting, settings, without_fade);
+        lighting.fade_below_horizon_for_camera = true;
+        tracer->renderRadiance(camera, lighting, settings, with_fade);
+        DOCTEST_CHECK(without_fade[16 * 33 + 16].x == doctest::Approx(0.5f).epsilon(0.02));
+        bool identical = true;
+        for (size_t pixel = 0; pixel < with_fade.size(); pixel++) {
+            identical = identical && with_fade[pixel].x == without_fade[pixel].x && with_fade[pixel].y == without_fade[pixel].y && with_fade[pixel].z == without_fade[pixel].z;
+        }
+        DOCTEST_CHECK(identical);
     }
-    DOCTEST_CHECK(identical);
 }
 
 namespace NishitaTests {
@@ -10066,36 +10086,40 @@ DOCTEST_TEST_CASE("PathTracer glossy translucent sheet in a uniform sky has the 
     // times its directional albedo (reflected plus transmitted) toward the viewer: L (E(mu) + (1 - E(mu)) (rho_d + rho_t)).
     Context context;
     const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
-    PathTracer tracer(&context);
-    PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.5f), false};
-    primitive.material = MaterialTests::material(0.25f, 1.f, 0.4f);
-    tracer.setScene({primitive});
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.5f), false};
+        primitive.material = MaterialTests::material(0.25f, 1.f, 0.4f);
+        PathTracerTests::setBackendScene(*tracer, context, {primitive});
 
-    PathTracerCamera camera;
-    const float view_elevation = deg2rad(35.f); // the viewer is 55 degrees from the normal
-    camera.position = make_vec3(0, -10.f * std::cos(view_elevation), 10.f * std::sin(view_elevation));
-    camera.lookat = make_vec3(0, 0, 0);
-    camera.vertical_fov_degrees = 4.f;
-    camera.resolution = make_uint2(24, 24);
-    PathTracerLighting lighting;
-    lighting.sky_radiance = make_vec3(2.f, 2.f, 2.f);
+        PathTracerCamera camera;
+        const float view_elevation = deg2rad(35.f); // the viewer is 55 degrees from the normal
+        camera.position = make_vec3(0, -10.f * std::cos(view_elevation), 10.f * std::sin(view_elevation));
+        camera.lookat = make_vec3(0, 0, 0);
+        camera.vertical_fov_degrees = 4.f;
+        camera.resolution = make_uint2(24, 24);
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(2.f, 2.f, 2.f);
 
-    const float mu = std::sin(view_elevation);
-    const float coat = pathtracer_material::coatAlbedo(mu, pathtracer_material::alphaOfRoughness(0.25f), 0.08f);
-    const double expected_value = 2.0 * (coat + (1.f - coat) * 0.5f);
-    const std::array<double, 3> expected = {expected_value, expected_value, expected_value};
-    for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
-        PathTracerRenderSettings settings;
-        settings.samples_per_pixel = 256;
-        settings.sampling = sampling;
-        std::vector<vec3> image;
-        tracer.renderRadiance(camera, lighting, settings, image);
-        PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 24, 4, 19, 4, 19);
-        std::string report;
-        // The coat albedo comes from the table, so allow its error (0.3% at most) on top of the noise
-        const bool close = std::fabs(statistics.mean[1] - expected_value) < 5.0 * statistics.standard_error[1] + 0.006 * expected_value;
-        static_cast<void>(PathTracerTests::matchesExpected(statistics, expected, report));
-        DOCTEST_CHECK_MESSAGE(close, PathTracerTests::samplingName(sampling) << ": " << report);
+        const float mu = std::sin(view_elevation);
+        const float coat = pathtracer_material::coatAlbedo(mu, pathtracer_material::alphaOfRoughness(0.25f), 0.08f);
+        const double expected_value = 2.0 * (coat + (1.f - coat) * 0.5f);
+        const std::array<double, 3> expected = {expected_value, expected_value, expected_value};
+        for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = 256;
+            settings.sampling = sampling;
+            std::vector<vec3> image;
+            tracer->renderRadiance(camera, lighting, settings, image);
+            PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 24, 4, 19, 4, 19);
+            std::string report;
+            // The coat albedo comes from the table, so allow its error (0.3% at most) on top of the noise
+            const bool close = std::fabs(statistics.mean[1] - expected_value) < 5.0 * statistics.standard_error[1] + 0.006 * expected_value;
+            static_cast<void>(PathTracerTests::matchesExpected(statistics, expected, report));
+            DOCTEST_CHECK_MESSAGE(close, PathTracerTests::samplingName(sampling) << ": " << report);
+        }
     }
 }
 
@@ -10103,46 +10127,50 @@ DOCTEST_TEST_CASE("PathTracer back-lit leaf transmits sunlight only when its mat
     // The sun shines on the underside of a horizontal sheet; a camera above sees only light transmitted through it: rho_t E cos / pi
     Context context;
     const uint sheet = context.addPatch(make_vec3(0, 0, 0), make_vec2(400, 400));
-    PathTracer tracer(&context);
-    PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.8f), false};
-    primitive.material = MaterialTests::material(0.5f, 0.f, 0.5f);
-    PathTracerLighting lighting;
-    lighting.sun_enabled = true;
-    const float elevation = deg2rad(-40.f);
-    lighting.sun_direction = make_vec3(std::cos(elevation), 0.f, std::sin(elevation));
-    lighting.sun_irradiance = make_vec3(500.f, 500.f, 500.f);
-    PathTracerRenderSettings settings;
-    settings.samples_per_pixel = 16;
-    const double expected_value = 0.5 * 0.8 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerPrimitive primitive{sheet, PathTracerTests::encodedAlbedo(0.8f), false};
+        primitive.material = MaterialTests::material(0.5f, 0.f, 0.5f);
+        PathTracerLighting lighting;
+        lighting.sun_enabled = true;
+        const float elevation = deg2rad(-40.f);
+        lighting.sun_direction = make_vec3(std::cos(elevation), 0.f, std::sin(elevation));
+        lighting.sun_irradiance = make_vec3(500.f, 500.f, 500.f);
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 16;
+        const double expected_value = 0.5 * 0.8 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
 
-    tracer.setScene({primitive});
-    std::vector<vec3> image;
-    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-    PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
-    std::string report;
-    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {expected_value, expected_value, expected_value}, report), report);
+        PathTracerTests::setBackendScene(*tracer, context, {primitive});
+        std::vector<vec3> image;
+        tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+        std::string report;
+        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {expected_value, expected_value, expected_value}, report), report);
 
-    // A transmission color replaces the surface's color for transmitted light
-    primitive.material.transmission_color_set = true;
-    primitive.material.transmission_color = make_vec3(1.f, 0.5f, 0.f);
-    tracer.setScene({primitive});
-    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-    statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
-    const double colored = 0.5 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
-    DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {colored, 0.5 * colored, 0.0}, report), report);
+        // A transmission color replaces the surface's color for transmitted light
+        primitive.material.transmission_color_set = true;
+        primitive.material.transmission_color = make_vec3(1.f, 0.5f, 0.f);
+        PathTracerTests::setBackendScene(*tracer, context, {primitive});
+        tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+        const double colored = 0.5 * 500.0 * std::sin(deg2rad(40.f)) / 3.14159265358979323846;
+        DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {colored, 0.5 * colored, 0.0}, report), report);
 
-    // Without transmission the lit underside is not seen from above
-    primitive.material = MaterialTests::material(0.5f, 0.f, 0.f);
-    tracer.setScene({primitive});
-    tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
-    statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
-    DOCTEST_CHECK(statistics.mean[1] == 0.0);
+        // Without transmission the lit underside is not seen from above
+        primitive.material = MaterialTests::material(0.5f, 0.f, 0.f);
+        PathTracerTests::setBackendScene(*tracer, context, {primitive});
+        tracer->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        statistics = PathTracerTests::regionStatistics(image, 64, 8, 39, 8, 55);
+        DOCTEST_CHECK(statistics.mean[1] == 0.0);
 
-    // Transmission through a voxel is refused
-    const uint voxel = context.addVoxel(make_vec3(0, 0, 5), make_vec3(1, 1, 1));
-    PathTracerPrimitive box{voxel, PathTracerTests::encodedAlbedo(0.5f), false};
-    box.material = MaterialTests::material(0.5f, 0.f, 0.3f);
-    DOCTEST_CHECK_THROWS_WITH_AS(tracer.setScene({box}), doctest::Contains("voxel"), std::runtime_error);
+        // Transmission through a voxel is refused
+        const uint voxel = context.addVoxel(make_vec3(0, 0, 5), make_vec3(1, 1, 1));
+        PathTracerPrimitive box{voxel, PathTracerTests::encodedAlbedo(0.5f), false};
+        box.material = MaterialTests::material(0.5f, 0.f, 0.3f);
+        DOCTEST_CHECK_THROWS_WITH_AS(PathTracerTests::setBackendScene(*tracer, context, {box}), doctest::Contains("voxel"), std::runtime_error);
+    }
 }
 
 DOCTEST_TEST_CASE("PathTracer material with a tilted shading normal does not gain energy" * doctest::test_suite("no_opengl")) {
@@ -10336,62 +10364,66 @@ DOCTEST_TEST_CASE("PathTracer depth of field keeps the plane in focus sharp and 
     // a box filter: at most about one pixel when the patch is in focus, and the expected blur disc out of focus.
     Context context;
     const uint patch = context.addPatch(make_vec3(50, 0, 0), make_vec2(100, 100));
-    PathTracer tracer(&context);
-    tracer.setScene({{patch, PathTracerTests::encodedAlbedo(1.f), false}});
-    PathTracerLighting lighting;
-    lighting.sun_enabled = true;
-    lighting.sun_direction = make_vec3(0, 0, 1);
-    lighting.sun_irradiance = make_vec3(PI_F, PI_F, PI_F); // radiance 1 on the patch
-    PathTracerRenderSettings settings;
-    settings.samples_per_pixel = 256;
-    settings.max_bounces = 0;
-    PathTracerCamera camera = PathTracerTests::overheadCamera(); // 64 x 48 pixels, 90 degrees, 5 m up
-    auto edgeWidth = [&](const PathTracerCamera &render_camera) {
-        std::vector<vec3> image;
-        tracer.renderRadiance(render_camera, lighting, settings, image);
-        // Mean profile over the middle rows; width between 5% and 95% of the step
-        std::vector<double> profile(64, 0.0);
-        for (uint row = 16; row < 32; row++) {
-            for (uint column = 0; column < 64; column++) {
-                profile[column] += image[row * 64 + column].x / 16.0;
-            }
-        }
-        auto crossing = [&](double level) {
-            for (uint column = 0; column + 1 < 64; column++) {
-                if (profile[column] < level && profile[column + 1] >= level) {
-                    return column + 0.5 + (level - profile[column]) / (profile[column + 1] - profile[column]);
+    // A conformance test: it runs on every backend
+    for (const PathTracerDevice device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        std::unique_ptr<PathTracerBackend> tracer = PathTracerBackend::create(&context, device);
+        PathTracerTests::setBackendScene(*tracer, context, {{patch, PathTracerTests::encodedAlbedo(1.f), false}});
+        PathTracerLighting lighting;
+        lighting.sun_enabled = true;
+        lighting.sun_direction = make_vec3(0, 0, 1);
+        lighting.sun_irradiance = make_vec3(PI_F, PI_F, PI_F); // radiance 1 on the patch
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 256;
+        settings.max_bounces = 0;
+        PathTracerCamera camera = PathTracerTests::overheadCamera(); // 64 x 48 pixels, 90 degrees, 5 m up
+        auto edgeWidth = [&](const PathTracerCamera &render_camera) {
+            std::vector<vec3> image;
+            tracer->renderRadiance(render_camera, lighting, settings, image);
+            // Mean profile over the middle rows; width between 5% and 95% of the step
+            std::vector<double> profile(64, 0.0);
+            for (uint row = 16; row < 32; row++) {
+                for (uint column = 0; column < 64; column++) {
+                    profile[column] += image[row * 64 + column].x / 16.0;
                 }
             }
-            return -1.0;
+            auto crossing = [&](double level) {
+                for (uint column = 0; column + 1 < 64; column++) {
+                    if (profile[column] < level && profile[column + 1] >= level) {
+                        return column + 0.5 + (level - profile[column]) / (profile[column + 1] - profile[column]);
+                    }
+                }
+                return -1.0;
+            };
+            return crossing(0.95) - crossing(0.05);
         };
-        return crossing(0.95) - crossing(0.05);
-    };
-    const double pinhole_width = edgeWidth(camera);
-    camera.aperture_diameter = 2.f;
-    camera.focus_distance = 5.f;
-    const double focused_width = edgeWidth(camera);
-    camera.focus_distance = 2.5f;
-    const double blurred_width = edgeWidth(camera);
-    // Blur disc on the image: a point at depth 5 seen through an aperture A focused at 2.5 spreads over an angle A |1/2.5 - 1/5|, and a
-    // pixel spans 2 tan(45 degrees) / 48 radians at the image centre
-    const double disc_pixels = 2.0 * (1.0 / 2.5 - 1.0 / 5.0) / (2.0 / 48.0);
-    DOCTEST_CHECK(pinhole_width < 1.2);
-    DOCTEST_CHECK(focused_width < 1.2);
-    // A disc blur moves an edge from 5% to 95% of its height over 0.805 of the disc's diameter
-    DOCTEST_CHECK_MESSAGE(blurred_width == doctest::Approx(0.805 * disc_pixels).epsilon(0.15), "blurred " << blurred_width << " px, disc " << disc_pixels << " px");
+        const double pinhole_width = edgeWidth(camera);
+        camera.aperture_diameter = 2.f;
+        camera.focus_distance = 5.f;
+        const double focused_width = edgeWidth(camera);
+        camera.focus_distance = 2.5f;
+        const double blurred_width = edgeWidth(camera);
+        // Blur disc on the image: a point at depth 5 seen through an aperture A focused at 2.5 spreads over an angle A |1/2.5 - 1/5|, and a
+        // pixel spans 2 tan(45 degrees) / 48 radians at the image centre
+        const double disc_pixels = 2.0 * (1.0 / 2.5 - 1.0 / 5.0) / (2.0 / 48.0);
+        DOCTEST_CHECK(pinhole_width < 1.2);
+        DOCTEST_CHECK(focused_width < 1.2);
+        // A disc blur moves an edge from 5% to 95% of its height over 0.805 of the disc's diameter
+        DOCTEST_CHECK_MESSAGE(blurred_width == doctest::Approx(0.805 * disc_pixels).epsilon(0.15), "blurred " << blurred_width << " px, disc " << disc_pixels << " px");
 
-    // Invalid lens settings
-    camera.focus_distance = 0.f;
-    std::vector<vec3> image;
-    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderRadiance(camera, lighting, settings, image), doctest::Contains("focus distance"), std::runtime_error);
-    camera.aperture_diameter = -1.f;
-    DOCTEST_CHECK_THROWS_WITH_AS(tracer.renderRadiance(camera, lighting, settings, image), doctest::Contains("aperture"), std::runtime_error);
+        // Invalid lens settings
+        camera.focus_distance = 0.f;
+        std::vector<vec3> image;
+        DOCTEST_CHECK_THROWS_WITH_AS(tracer->renderRadiance(camera, lighting, settings, image), doctest::Contains("focus distance"), std::runtime_error);
+        camera.aperture_diameter = -1.f;
+        DOCTEST_CHECK_THROWS_WITH_AS(tracer->renderRadiance(camera, lighting, settings, image), doctest::Contains("aperture"), std::runtime_error);
 
-    // The first-hit normal faces the camera
-    PathTracerFirstHit first_hit;
-    tracer.renderFirstHit(PathTracerTests::overheadCamera(), first_hit);
-    DOCTEST_CHECK(first_hit.normal[24 * 64 + 48].z == doctest::Approx(1.f));
-    DOCTEST_CHECK(first_hit.normal[24 * 64 + 10].z == 0.f); // the black sky beyond the patch's edge
+        // The first-hit normal faces the camera
+        PathTracerFirstHit first_hit;
+        tracer->renderFirstHit(PathTracerTests::overheadCamera(), first_hit);
+        DOCTEST_CHECK(first_hit.normal[24 * 64 + 48].z == doctest::Approx(1.f));
+        DOCTEST_CHECK(first_hit.normal[24 * 64 + 10].z == 0.f); // the black sky beyond the patch's edge
+    }
 }
 
 namespace DenoiseTests {
@@ -11074,17 +11106,14 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     const uint blocker = context.addPatch(make_vec3(0, 0, 1), make_vec2(1, 1));
     const std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {blocker, PathTracerTests::encodedAlbedo(0.8f), false}};
 
-    // The factory: AUTO and CPU give the CPU backend (AUTO until the Vulkan backend renders radiance); VULKAN gives the Vulkan backend, or
-    // raises the reason no Vulkan device is usable
+    // The factory: AUTO and CPU give the CPU backend (AUTO until the Vulkan backend is chosen automatically); VULKAN gives the Vulkan backend,
+    // or raises the reason no Vulkan device is usable
     DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::AUTO)->name() == "cpu");
     DOCTEST_CHECK(PathTracerBackend::create(&context, PathTracerDevice::CPU)->name() == "cpu");
     const pathtracer_gpu::VulkanAvailability vulkan = pathtracer_gpu::probeVulkan();
     if (vulkan.available) {
         const std::unique_ptr<PathTracerBackend> vulkan_backend = PathTracerBackend::create(&context, PathTracerDevice::VULKAN);
         DOCTEST_CHECK(vulkan_backend->name() == "vulkan");
-        // Radiance is not rendered on the Vulkan device yet
-        std::vector<vec3> radiance;
-        DOCTEST_CHECK_THROWS_WITH_AS(vulkan_backend->renderRadiance(PathTracerTests::overheadCamera(), PathTracerLighting(), PathTracerRenderSettings(), radiance), doctest::Contains("not implemented"), std::runtime_error);
     } else {
         DOCTEST_CHECK_THROWS_AS(static_cast<void>(PathTracerBackend::create(&context, PathTracerDevice::VULKAN)), std::runtime_error);
     }
@@ -11173,11 +11202,23 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced reports the device it rendered on
     Visualizer::PathTraceSettings settings;
     settings.samples_per_pixel = 2;
     DOCTEST_CHECK(settings.device == Visualizer::PathTraceDevice::AUTO);
+    // AUTO renders on the CPU, until the GPU becomes the automatic choice
+    const bool vulkan_available = pathtracer_gpu::probeVulkan().available;
     visualizer.renderPathTraced((directory / "auto.exr").string(), settings);
-    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu"); // no GPU backend exists yet
+    DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");
     settings.device = Visualizer::PathTraceDevice::CPU;
     visualizer.renderPathTraced((directory / "cpu.exr").string(), settings);
     DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "cpu");
+    // VULKAN renders on the GPU, or raises the reason none is usable
+    settings.device = Visualizer::PathTraceDevice::VULKAN;
+    if (vulkan_available) {
+        visualizer.renderPathTraced((directory / "vulkan.exr").string(), settings);
+        DOCTEST_CHECK(visualizer.getLastPathTraceDevice() == "vulkan");
+        DOCTEST_CHECK(std::filesystem::exists(directory / "vulkan.exr"));
+    } else {
+        DOCTEST_CHECK_THROWS_AS(visualizer.renderPathTraced((directory / "vulkan.exr").string(), settings), std::runtime_error);
+    }
+    std::filesystem::remove_all(directory);
 }
 
 namespace PathTracerTests {
@@ -11684,10 +11725,22 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refu
     const size_t centre = 24 * 64 + 32;
     PathTracerFirstHit hits;
 
-    // An empty scene shows nothing
+    // An empty scene shows nothing but the sky
     gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build({})));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
     DOCTEST_CHECK(std::count(hits.pixel_UUIDs.begin(), hits.pixel_UUIDs.end(), 0u) == 64 * 48);
+    PathTracerLighting sky_only;
+    sky_only.sky_radiance = make_vec3(0.3f, 0.5f, 0.7f);
+    PathTracerRenderSettings two_samples;
+    two_samples.samples_per_pixel = 2;
+    std::vector<vec3> empty_radiance;
+    PathTracerFeatures empty_features;
+    gpu->renderRadiance(PathTracerTests::overheadCamera(), sky_only, two_samples, empty_radiance, &empty_features);
+    size_t not_sky = 0;
+    for (size_t pixel = 0; pixel < empty_radiance.size(); pixel++) {
+        not_sky += ((empty_radiance[pixel] - sky_only.sky_radiance).magnitude() > 1e-6f || empty_features.surface_samples[pixel] != 0) ? 1 : 0;
+    }
+    DOCTEST_CHECK(not_sky == 0);
 
     // A new color shows without a new geometry generation; a moved primitive shows with one; a new order of the same primitives too
     std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {marker, PathTracerTests::encodedAlbedo(0.8f), false}};
@@ -11708,6 +11761,17 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refu
     gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
     DOCTEST_CHECK(hits.pixel_UUIDs[centre] == ground + 1);
+
+    // An empty scene after a full one still shows only the sky (the previous scene's buffers stay on the device)
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build({})));
+    gpu->renderRadiance(PathTracerTests::overheadCamera(), sky_only, two_samples, empty_radiance, &empty_features);
+    not_sky = 0;
+    for (size_t pixel = 0; pixel < empty_radiance.size(); pixel++) {
+        not_sky += ((empty_radiance[pixel] - sky_only.sky_radiance).magnitude() > 1e-6f || empty_features.surface_samples[pixel] != 0) ? 1 : 0;
+    }
+    DOCTEST_CHECK(not_sky == 0);
+    gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
+    DOCTEST_CHECK(std::count(hits.pixel_UUIDs.begin(), hits.pixel_UUIDs.end(), 0u) == 64 * 48);
 
     // Invalid cameras and scene data are refused as on the CPU
     PathTracerCamera camera = PathTracerTests::overheadCamera();
@@ -11742,5 +11806,130 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend shows a new texture even where the 
         DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(use_green ? 0.f : 1.f));
         DOCTEST_CHECK(hits.albedo[centre].g == doctest::Approx(use_green ? 1.f : 0.f));
     }
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend renders the CPU backend's radiance")) {
+        return;
+    }
+    // Every part of the integrator at once: textured and cut-out leaves, a normal map, glossy, rough and transmitting materials, voxels, a
+    // sky map with the sun disc seen by the camera and faded below the horizon, a thin lens and the Blackman-Harris filter. The two backends
+    // draw the same random numbers, so their images differ only where rounding flips a discrete decision (a hit on an edge, a lobe, a
+    // roulette draw) and replaces a path: far less than an image with another seed differs.
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("vulkan_radiance");
+    std::vector<RGBAcolor> relief(8 * 6);
+    for (uint row = 0; row < 6; row++) {
+        for (uint column = 0; column < 8; column++) {
+            const float x = 0.45f * std::sin(1.3f * float(column));
+            const float y = 0.35f * std::cos(0.9f * float(row));
+            relief[row * 8 + column] = make_RGBAcolor(0.5f * (x + 1.f), 0.5f * (y + 1.f), 0.5f * (std::sqrt(1.f - x * x - y * y) + 1.f), 1.f);
+        }
+    }
+    const std::string relief_file = (directory / "relief.png").string();
+    writePNG(relief_file, 8, 6, relief);
+    Context context;
+    const std::vector<uint> UUIDs = PathTracerTests::buildRayQueryScene(context, directory);
+    context.setPrimitiveNormalMap(UUIDs[4], relief_file); // the tilted patch
+    std::vector<PathTracerPrimitive> primitives;
+    for (size_t index = 0; index < UUIDs.size(); index++) {
+        const uint UUID = UUIDs[index];
+        PathTracerPrimitive primitive{UUID, PathTracerTests::encodedAlbedo(0.35f + 0.08f * float(index % 5)), context.primitiveTextureHasTransparencyChannel(UUID) && index % 2 == 0};
+        primitive.material.roughness = 0.15f + 0.1f * float(index % 4);
+        primitive.material.specular = (index % 3 == 0) ? 0.f : 0.5f;
+        if (context.getPrimitiveType(UUID) != PRIMITIVE_TYPE_VOXEL && index % 2 == 1) {
+            primitive.material.transmission = 0.4f; // leaves and the tilted patch let light through
+            primitive.material.transmission_color_set = index % 4 == 1;
+            primitive.material.transmission_color = make_vec3(0.6f, 0.8f, 0.2f);
+        }
+        primitives.push_back(primitive);
+    }
+    std::vector<vec3> sky(32 * 16);
+    for (uint row = 0; row < 16; row++) {
+        for (uint column = 0; column < 32; column++) {
+            const float brightness = row < 8 ? 0.6f + 0.4f * std::sin(0.4f * float(column)) : 0.15f;
+            sky[row * 32 + column] = make_vec3(0.5f * brightness, 0.6f * brightness, (row == 3 && column == 7) ? 40.f : 0.9f * brightness);
+        }
+    }
+    PathTracerLighting lighting;
+    lighting.sky_map = std::make_shared<const PathTracerEnvironment>(32, 16, sky);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0.4f, -0.5f, 0.75f);
+    lighting.sun_angular_diameter_degrees = 3.f;
+    lighting.sun_irradiance = make_vec3(900.f, 850.f, 700.f);
+    lighting.sun_visible_to_camera = true;
+    lighting.fade_below_horizon_for_camera = true;
+    PathTracerCamera camera;
+    camera.position = make_vec3(3.5f, -5.5f, 4.f);
+    camera.lookat = make_vec3(0, 0.5f, 0.5f);
+    camera.vertical_fov_degrees = 50.f;
+    camera.resolution = make_uint2(120, 90);
+    camera.aperture_diameter = 0.15f;
+    camera.focus_distance = 7.f;
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 16;
+    settings.max_bounces = 6;
+    settings.pixel_filter = PathTracerPixelFilterType::BLACKMAN_HARRIS;
+
+    const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, primitives);
+    const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerDevice::VULKAN, primitives);
+    std::vector<vec3> cpu_image, gpu_image, other_seed_image;
+    PathTracerFeatures cpu_features, gpu_features;
+    cpu->renderRadiance(camera, lighting, settings, cpu_image, &cpu_features);
+    gpu->renderRadiance(camera, lighting, settings, gpu_image, &gpu_features);
+    PathTracerRenderSettings other_seed = settings;
+    other_seed.seed = 7;
+    cpu->renderRadiance(camera, lighting, other_seed, other_seed_image);
+    DOCTEST_REQUIRE(gpu_image.size() == cpu_image.size());
+
+    // Per pixel that sees a surface in every sample (where the paths are traced; the sky is drawn the same with any seed), relative to the
+    // pixel's brightness
+    auto relativeDifference = [](const vec3 &a, const vec3 &b) { return (a - b).magnitude() / std::max(0.05f, 0.5f * (a.magnitude() + b.magnitude())); };
+    std::vector<float> same_seed, different_seed;
+    double cpu_sum = 0.0, gpu_sum = 0.0;
+    size_t identical = 0;
+    for (size_t pixel = 0; pixel < cpu_image.size(); pixel++) {
+        if (cpu_features.surface_samples[pixel] != settings.samples_per_pixel) {
+            continue;
+        }
+        same_seed.push_back(relativeDifference(cpu_image[pixel], gpu_image[pixel]));
+        different_seed.push_back(relativeDifference(cpu_image[pixel], other_seed_image[pixel]));
+        cpu_sum += cpu_image[pixel].x + cpu_image[pixel].y + cpu_image[pixel].z;
+        gpu_sum += gpu_image[pixel].x + gpu_image[pixel].y + gpu_image[pixel].z;
+        identical += same_seed.back() < 1e-4f ? 1 : 0;
+    }
+    DOCTEST_REQUIRE(same_seed.size() > cpu_image.size() / 4);
+    std::sort(same_seed.begin(), same_seed.end());
+    std::sort(different_seed.begin(), different_seed.end());
+    const float same_median = same_seed[same_seed.size() / 2], different_median = different_seed[different_seed.size() / 2];
+    const float same_p99 = same_seed[same_seed.size() * 99 / 100];
+    size_t outliers = 0;
+    for (const float difference: same_seed) {
+        outliers += difference > 0.5f * different_median ? 1 : 0;
+    }
+    DOCTEST_INFO("same seed: median " << same_median << ", 99th percentile " << same_p99 << ", " << identical << " of " << same_seed.size() << " pixels within 1e-4, " << outliers << " beyond half the other seed's median; other seed: median "
+                                      << different_median << "; image sums " << cpu_sum << " and " << gpu_sum);
+    DOCTEST_CHECK(same_median < 0.01f * different_median);
+    DOCTEST_CHECK(double(outliers) / double(same_seed.size()) < 0.05);
+    DOCTEST_CHECK(gpu_sum == doctest::Approx(cpu_sum).epsilon(0.01));
+    // The features agree too: coverage exactly where the camera rays agree, guides and the direct sun
+    size_t coverage_differs = 0;
+    for (size_t pixel = 0; pixel < cpu_image.size(); pixel++) {
+        coverage_differs += cpu_features.surface_samples[pixel] != gpu_features.surface_samples[pixel] ? 1 : 0;
+    }
+    DOCTEST_CHECK(double(coverage_differs) / double(cpu_image.size()) < 0.02);
+    size_t guides_differ = 0, compared = 0;
+    for (size_t pixel = 0; pixel < cpu_image.size(); pixel++) {
+        if (cpu_features.surface_samples[pixel] != settings.samples_per_pixel || gpu_features.surface_samples[pixel] != settings.samples_per_pixel) {
+            continue;
+        }
+        compared++;
+        const bool differs = relativeDifference(cpu_features.direct_sun[pixel], gpu_features.direct_sun[pixel]) > 1e-3f || relativeDifference(cpu_features.albedo[pixel], gpu_features.albedo[pixel]) > 1e-3f ||
+                             cpu_features.normal[pixel] * gpu_features.normal[pixel] < 0.9999f || std::fabs(cpu_features.depth[pixel] - gpu_features.depth[pixel]) > 1e-4f * cpu_features.depth[pixel] ||
+                             std::fabs(cpu_features.demodulated_luminance_sum[pixel] - gpu_features.demodulated_luminance_sum[pixel]) > 1e-3 * std::max(1.0, std::fabs(cpu_features.demodulated_luminance_sum[pixel]));
+        guides_differ += differs ? 1 : 0;
+    }
+    DOCTEST_INFO("features differ in " << guides_differ << " of " << compared << " pixels");
+    DOCTEST_CHECK(double(guides_differ) / double(compared) < 0.01);
     std::filesystem::remove_all(directory);
 }

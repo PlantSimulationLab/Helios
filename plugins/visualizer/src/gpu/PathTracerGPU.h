@@ -73,7 +73,7 @@ namespace helios::pathtracer_gpu {
 
     //! Render backend of the path tracer on the Vulkan device (PathTracerBackend::create() with PathTracerDevice::VULKAN)
     /**
-     * Renders first hits; rendering radiance is not implemented yet and raises an error.
+     * Renders the same images as the CPU backend (PathTracer) from the same scene data, up to rounding.
      * \param[in] context Context holding the primitives.
      * \note An error is raised, giving the reason, if no Vulkan device is available (see probeVulkan()).
      */
