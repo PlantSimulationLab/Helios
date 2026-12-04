@@ -689,7 +689,7 @@
   - Primitives that do not carry the data label are not annotated, although they still hide whatever is behind them.
   - Each data label is given a <b>class ID</b> when the annotations are written.
 
-  A Context labeled for one of the two can therefore be annotated by the other without change, and both write their files through the same routines. The two renderers sample the scene differently, so their annotations of the same view should not be expected to match pixel for pixel.
+  A Context labeled for one of the two can therefore be annotated by the other without change, and both write their files through the same routines. The same functions label path-traced images of the %Visualizer (see \ref PathTraceImages "Images" under path-traced rendering). The two renderers sample the scene differently, so their annotations of the same view should not be expected to match pixel for pixel.
 
   ~~~~~~{.cpp}
    Context context;
@@ -1387,6 +1387,8 @@
   - <b>Standard</b> clips the radiance to 1 and sRGB-encodes it. Colors below 1 come out exactly, so use it when colors carry meaning, such as primitives colored by data with a colormap, which AgX would desaturate.
 
   An EXR image holds the radiance itself in linear R, G and B channels, for tone mapping elsewhere. With \ref Visualizer::PathTraceSettings::write_aovs "write_aovs" it also holds, for the surface seen through each pixel's centre, its albedo ("albedo.R", "albedo.G", "albedo.B"), shading normal facing the camera ("N.X", "N.Y", "N.Z"), depth along the view ("Z", -1 where nothing is seen) and Context UUID plus one ("primitive", 0 where nothing is seen; exact for UUIDs below 2<sup>24</sup>), which \ref helios::readEXR() reads back.
+
+  A path-traced image can be labeled for machine learning with the functions of \ref Annotation "Annotated Images for Machine Learning" (\ref Visualizer::writeImageBoundingBoxes() "writeImageBoundingBoxes()", \ref Visualizer::writeImageSegmentationMasks() "writeImageSegmentationMasks()", \ref Visualizer::writeDepthImageData() "writeDepthImageData()"), called on the same %Visualizer after \ref Visualizer::renderPathTraced() "renderPathTraced()" with the path-traced image as their image file. The path tracer renders through the %Visualizer's camera onto the pixels of its window, so the labels fit the image: boxes, mask areas and depths agree with its "primitive" and "Z" channels pixel for pixel, on either device. They are the scene as seen through a pinhole at the centre of each pixel, so they do not follow the blur of depth of field (\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter"), nor the slight softening of edges by the pixel filter; render training images without an aperture when their labels must fit exactly.
 
   The samples of a pixel are spread with a Blackman-Harris filter of half-width 1.5 pixels by default, as in Cycles, which softens edges slightly and avoids the jagged edges of a box filter (\ref Visualizer::PathTraceSettings::pixel_filter "pixel_filter", \ref Visualizer::PathTraceSettings::filter_width "filter_width"). A lens aperture (\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter", in the units of the scene) gives depth of field: what lies on the plane in focus stays sharp and the rest blurs, by a disc whose angular size is the aperture times the difference of the inverse distances. The plane in focus passes through the camera's look-at point unless \ref Visualizer::PathTraceSettings::focus_distance "focus_distance" says otherwise.
 

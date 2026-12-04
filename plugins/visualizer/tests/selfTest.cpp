@@ -11980,3 +11980,142 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps textures as 8-bit values and 
     DOCTEST_CHECK_THROWS_WITH_AS(gpu->setSceneData(std::make_shared<const PathTracerSceneData>(data)), doctest::Contains("8-bit"), std::runtime_error);
     std::filesystem::remove_all(directory);
 }
+
+DOCTEST_TEST_CASE("Visualizer labels a path-traced image with boxes, masks and depth that match its own AOVs") {
+    // The label writers read the OpenGL view, and renderPathTraced() renders through the same camera onto the same pixel grid, so labels
+    // written for a path-traced image fit it: each object's box, mask area and depth agree with the image's own "primitive" and "Z" AOVs
+    // (rendered on every device), up to the pixels on its outline. One fruit is partly hidden by an unlabeled leaf.
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(12, 12), make_SphericalCoord(0, 0), make_RGBcolor(0.4f, 0.3f, 0.2f));
+    const uint first_fruit = context.addPatch(make_vec3(-1.5f, 0.5f, 1.f), make_vec2(1.2f, 1.f), make_SphericalCoord(0.3f, 0.5f), make_RGBcolor(0.8f, 0.1f, 0.1f));
+    const uint second_fruit = context.addVoxel(make_vec3(1.5f, -0.5f, 0.8f), make_vec3(0.9f, 0.9f, 0.9f), 0.4f, make_RGBcolor(0.9f, 0.6f, 0.1f));
+    const uint leaf = context.addPatch(make_vec3(1.2f, -1.4f, 2.f), make_vec2(1.2f, 0.8f), make_SphericalCoord(0.2f, 0.f), make_RGBcolor(0.1f, 0.6f, 0.1f));
+    context.setPrimitiveData(first_fruit, "fruit", int(1));
+    context.setPrimitiveData(second_fruit, "fruit", int(2));
+    static_cast<void>(ground);
+    static_cast<void>(leaf);
+
+    const uint width = 160, height = 120;
+    Visualizer visualizer(width, height, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.hideWatermark();
+    visualizer.hideNavigationGizmo();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(1.f, -6.f, 7.f), make_vec3(0, 0, 0.6f));
+    visualizer.setPathTraceSkyUniform(RGB::white, 1.f);
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("label_path_traced");
+    const std::string image_path = directory.string() + "/";
+    const std::string image_file = image_path + "render.exr";
+
+    for (const PathTracerDevice device: PathTracerTests::firstHitDevices()) {
+        DOCTEST_INFO("device " << PathTracerTests::deviceName(device));
+        Visualizer::PathTraceSettings settings;
+        settings.device = (device == PathTracerDevice::VULKAN) ? Visualizer::PathTraceDevice::VULKAN : Visualizer::PathTraceDevice::CPU;
+        settings.samples_per_pixel = 2;
+        settings.write_aovs = true;
+        visualizer.renderPathTraced(image_file, settings);
+        uint image_width = 0, image_height = 0;
+        std::vector<std::vector<float>> channels;
+        std::vector<std::string> names;
+        readEXR(image_file, image_width, image_height, channels, names);
+        DOCTEST_REQUIRE(image_width == width);
+        DOCTEST_REQUIRE(image_height == height);
+        const std::vector<float> &primitive = channels[size_t(std::find(names.begin(), names.end(), "primitive") - names.begin())];
+        const std::vector<float> &depth = channels[size_t(std::find(names.begin(), names.end(), "Z") - names.begin())];
+
+        // Each fruit's pixels in the path-traced image, from its own AOV
+        struct Extent {
+            int min_column = INT32_MAX, max_column = -1, min_row = INT32_MAX, max_row = -1;
+            int pixels = 0;
+        };
+        std::map<int, Extent> extent_of_fruit;
+        for (uint row = 0; row < height; row++) {
+            for (uint column = 0; column < width; column++) {
+                const uint UUID_plus_one = uint(std::lround(primitive[size_t(row) * width + column]));
+                const int fruit = (UUID_plus_one == first_fruit + 1) ? 1 : (UUID_plus_one == second_fruit + 1 ? 2 : 0);
+                if (fruit == 0) {
+                    continue;
+                }
+                Extent &extent = extent_of_fruit[fruit];
+                extent.min_column = std::min(extent.min_column, int(column));
+                extent.max_column = std::max(extent.max_column, int(column));
+                extent.min_row = std::min(extent.min_row, int(row));
+                extent.max_row = std::max(extent.max_row, int(row));
+                extent.pixels++;
+            }
+        }
+        DOCTEST_REQUIRE(extent_of_fruit.size() == 2);
+
+        // Bounding boxes: one per fruit, within a pixel and a half of the AOV's extent
+        visualizer.writeImageBoundingBoxes("fruit", 0, image_file, "classes.txt", image_path);
+        const std::vector<Visualizer::BoundingBox> boxes = Visualizer::readBoundingBoxFile(image_path + "render.txt");
+        DOCTEST_REQUIRE(boxes.size() == 2);
+        for (const auto &[fruit, extent]: extent_of_fruit) {
+            const float center_x = 0.5f * float(extent.min_column + extent.max_column + 1) / float(width);
+            const float center_y = 0.5f * float(extent.min_row + extent.max_row + 1) / float(height);
+            const Visualizer::BoundingBox *nearest = &boxes.front();
+            for (const auto &box: boxes) {
+                if (std::hypot(box.center.x - center_x, box.center.y - center_y) < std::hypot(nearest->center.x - center_x, nearest->center.y - center_y)) {
+                    nearest = &box;
+                }
+            }
+            DOCTEST_INFO("fruit " << fruit);
+            DOCTEST_CHECK(std::fabs(nearest->center.x - center_x) < 1.5f / float(width));
+            DOCTEST_CHECK(std::fabs(nearest->center.y - center_y) < 1.5f / float(height));
+            DOCTEST_CHECK(std::fabs(nearest->size.x - float(extent.max_column - extent.min_column + 1) / float(width)) < 1.5f / float(width));
+            DOCTEST_CHECK(std::fabs(nearest->size.y - float(extent.max_row - extent.min_row + 1) / float(height)) < 1.5f / float(height));
+        }
+
+        // Segmentation masks: each fruit's mask area within its outline of the AOV's pixel count (the leaf hides part of the second fruit
+        // in both)
+        const std::string json_file = image_path + "masks.json";
+        visualizer.writeImageSegmentationMasks("fruit", 0, json_file, image_file);
+        std::ifstream json_stream(json_file);
+        nlohmann::json coco_json;
+        json_stream >> coco_json;
+        DOCTEST_CHECK(coco_json["images"][0]["file_name"] == "render.exr");
+        int total_mask_area = 0;
+        for (const auto &annotation: coco_json["annotations"]) {
+            total_mask_area += annotation["area"].get<int>();
+        }
+        const int total_aov_pixels = extent_of_fruit[1].pixels + extent_of_fruit[2].pixels;
+        const int outline = 2 * (extent_of_fruit[1].max_column - extent_of_fruit[1].min_column + extent_of_fruit[1].max_row - extent_of_fruit[1].min_row) +
+                            2 * (extent_of_fruit[2].max_column - extent_of_fruit[2].min_column + extent_of_fruit[2].max_row - extent_of_fruit[2].min_row);
+        DOCTEST_CHECK(std::abs(total_mask_area - total_aov_pixels) <= outline / 4);
+
+        // Depth: the OpenGL depth image agrees with the "Z" AOV wherever both see the same surface away from edges
+        const std::string depth_file = image_path + "depth.txt";
+        visualizer.writeDepthImageData(depth_file);
+        std::ifstream depth_stream(depth_file);
+        std::vector<float> opengl_depth;
+        float value;
+        while (depth_stream >> value) {
+            opengl_depth.push_back(value);
+        }
+        DOCTEST_REQUIRE(opengl_depth.size() == size_t(width) * height);
+        std::vector<uint> pixel_UUIDs;
+        uint map_width, map_height;
+        visualizer.getPixelUUIDs(pixel_UUIDs, map_width, map_height);
+        size_t compared = 0, differing = 0;
+        for (uint row = 1; row + 1 < height; row++) {
+            for (uint column = 1; column + 1 < width; column++) {
+                const size_t pixel = size_t(row) * width + column;
+                const uint UUID_plus_one = uint(std::lround(primitive[pixel]));
+                bool interior = UUID_plus_one != 0 && pixel_UUIDs[pixel] == UUID_plus_one;
+                for (int dy = -1; dy <= 1 && interior; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        interior = interior && uint(std::lround(primitive[size_t(int(row) + dy) * width + size_t(int(column) + dx)])) == UUID_plus_one;
+                    }
+                }
+                if (!interior) {
+                    continue;
+                }
+                compared++;
+                differing += std::fabs(opengl_depth[pixel] - depth[pixel]) > 1e-3f * depth[pixel] ? 1 : 0;
+            }
+        }
+        DOCTEST_CHECK(compared > size_t(width) * height / 2);
+        DOCTEST_CHECK(differing == 0);
+    }
+    std::filesystem::remove_all(directory);
+}
