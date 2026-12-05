@@ -113,7 +113,7 @@ namespace helios {
      * not part of it: each backend builds its own from the primitives, and rebuilds it only when \ref geometry_generation changes.
      */
     struct PathTracerSceneData {
-        //! One record per primitive
+        //! One record per primitive, in increasing order of UUID
         std::vector<PathTracerSceneRecord> records;
         //! Vertex positions, 3 floats per vertex (referenced by PathTracerSceneRecord::vertex_offset)
         std::vector<float> vertices;
@@ -141,8 +141,9 @@ namespace helios {
 
         //! Build the scene data for a list of primitives
         /**
-         * \param[in] primitives Each Context primitive to render, listed once, with its appearance.
-         * \return The scene data. Its geometry_generation is that of the previous build unless the primitives listed differ from the previous
+         * \param[in] primitives Each Context primitive to render, listed once, with its appearance, in any order.
+         * \return The scene data, which does not depend on the order of the list: its records are in increasing order of UUID, and its
+         * tables are filled in that order. Its geometry_generation is that of the previous build unless the primitives listed differ from the previous
          * build's or one of them has been changed, hidden, shown or deleted in the Context since (\ref Context::getModifiedUUIDs()).
          * \note An error is raised if a UUID does not exist in the Context, is listed twice, has a material parameter out of range, is a voxel
          * with transmission, a texture or a normal map (not supported), or is textured or normal mapped without valid texture coordinates.

@@ -11237,11 +11237,14 @@ DOCTEST_TEST_CASE("PathTracer backend factory and scene builder" * doctest::test
     const uint cut_leaf = context.addTriangle(make_vec3(0, 0, 3), make_vec3(1, 0, 3), make_vec3(0, 1, 3), mask_texture.c_str(), make_vec2(0, 0), make_vec2(1, 0), make_vec2(0, 1));
     const PathTracerSceneData masked = builder.build({{colored_leaf, make_RGBAcolor(1, 1, 1, 1), true}, {cut_leaf, make_RGBAcolor(1, 1, 1, 1), false}, {ground, PathTracerTests::encodedAlbedo(0.5f), false}});
     DOCTEST_REQUIRE(masked.masks.size() == 1);
-    DOCTEST_CHECK(masked.records[0].mask == 0);
+    // The records are in the order of the UUIDs, not of the list: the ground, the colored leaf, the cut leaf
+    DOCTEST_REQUIRE(masked.records[0].UUID == ground);
+    DOCTEST_REQUIRE(masked.records[2].UUID == cut_leaf);
+    DOCTEST_CHECK(masked.records[0].mask == -1);
     DOCTEST_CHECK(masked.records[1].mask == 0);
-    DOCTEST_CHECK(masked.records[2].mask == -1);
-    DOCTEST_CHECK(masked.records[1].color_texture == -1); // its texture only cuts it
-    DOCTEST_CHECK(masked.records[1].uv_count == 3);
+    DOCTEST_CHECK(masked.records[2].mask == 0);
+    DOCTEST_CHECK(masked.records[2].color_texture == -1); // its texture only cuts it
+    DOCTEST_CHECK(masked.records[2].uv_count == 3);
     const PathTracerSceneMask &mask = *masked.masks[0];
     const std::vector<std::vector<bool>> *transparency = context.getPrimitiveTextureTransparencyData(colored_leaf);
     DOCTEST_REQUIRE(mask.width == 4);
@@ -11980,7 +11983,7 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refu
     }
     DOCTEST_CHECK(not_sky == 0);
 
-    // A new color shows without a new geometry generation; a moved primitive shows with one; a new order of the same primitives too
+    // A new color shows without a new geometry generation; a moved primitive shows with one; a new order of the same records too
     std::vector<PathTracerPrimitive> primitives{{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {marker, PathTracerTests::encodedAlbedo(0.8f), false}};
     gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
@@ -11990,11 +11993,18 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend keeps its scene up to date and refu
     gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
     DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(0.2f).epsilon(1e-6));
-    std::swap(primitives[0], primitives[1]);
-    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
+    // The builder gives the records in the order of the UUIDs whatever the list's, so a new order is made by hand: the same primitives and
+    // geometry generation, the records exchanged (each keeps its own vertices), which the acceleration structure must follow
+    PathTracerSceneData reordered = builder.build(primitives);
+    DOCTEST_REQUIRE(reordered.records.size() == 2);
+    std::swap(reordered.records[0], reordered.records[1]);
+    gpu->setSceneData(std::make_shared<const PathTracerSceneData>(reordered));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
     DOCTEST_CHECK(hits.pixel_UUIDs[centre] == marker + 1);
     DOCTEST_CHECK(hits.albedo[centre].r == doctest::Approx(0.2f).epsilon(1e-6));
+    // A pixel of the ground beside the marker too, so that each record is seen where its primitive is
+    DOCTEST_CHECK(hits.pixel_UUIDs[centre + 6] == ground + 1);
+    DOCTEST_CHECK(hits.albedo[centre + 6].r == doctest::Approx(0.5f).epsilon(1e-6));
     context.translatePrimitive(marker, make_vec3(10, 0, 0));
     gpu->setSceneData(std::make_shared<const PathTracerSceneData>(builder.build(primitives)));
     gpu->renderFirstHit(PathTracerTests::overheadCamera(), hits);
@@ -12392,6 +12402,112 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend follows a texture mask that changes
     DOCTEST_CHECK(cut_pixels + whole_pixels / 20 < whole_pixels);
     DOCTEST_CHECK(pixelsOnLeaf(whole) == whole_pixels);
     DOCTEST_CHECK(pixelsOnLeaf(cut) == cut_pixels);
+    std::filesystem::remove_all(directory);
+}
+
+DOCTEST_TEST_CASE("PathTracer scene and image do not depend on the order its primitives are listed in" * doctest::test_suite("no_opengl")) {
+    // The Visualizer lists the primitives it draws in the order of a hash table, which differs from one run of a program to the next. The
+    // scene data built from the list, and so every backend's acceleration structure and image, must not: a ray that meets two surfaces at
+    // the same distance is given to whichever a backend comes to first, which an acceleration structure built in the list's order would
+    // decide by that order. Here two patches lie on each other, in different colors, among primitives with materials, texture masks and
+    // textures of their own (whose tables are filled in the order the primitives come).
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("listing_order");
+    const RGBAcolor clear = make_RGBAcolor(0, 0, 0, 0);
+    const std::string first_texture = PathTracerTests::writeQuadrantTexture(directory, "first.png", {clear, make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1), make_RGBAcolor(0, 1, 0, 1)});
+    const std::string second_texture = PathTracerTests::writeQuadrantTexture(directory, "second.png", {make_RGBAcolor(1, 1, 0, 1), clear, make_RGBAcolor(1, 1, 0, 1), clear});
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(6, 6));
+    const uint lower_leaf = context.addPatch(make_vec3(-1.6f, 0.4f, 0.8f), make_vec2(1.2f, 1.2f), make_SphericalCoord(0, 0), first_texture.c_str());
+    const uint red = context.addPatch(make_vec3(0.3f, 0, 1), make_vec2(2, 2));
+    const uint upper_leaf = context.addPatch(make_vec3(1.8f, -0.5f, 1.4f), make_vec2(1.f, 1.f), make_SphericalCoord(0, 0), second_texture.c_str());
+    const uint blue = context.addPatch(make_vec3(0.3f, 0, 1), make_vec2(2, 2)); // on the red patch
+    const uint box = context.addVoxel(make_vec3(-1.5f, -1.6f, 0.5f), make_vec3(0.8f, 0.8f, 0.8f));
+    std::vector<PathTracerPrimitive> listed = {{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {lower_leaf, make_RGBAcolor(1, 1, 1, 1), true},       {red, make_RGBAcolor(0.8f, 0.1f, 0.1f, 1.f), false},
+                                               {upper_leaf, make_RGBAcolor(1, 1, 1, 1), true},        {blue, make_RGBAcolor(0.1f, 0.1f, 0.8f, 1.f), false}, {box, PathTracerTests::encodedAlbedo(0.3f), false}};
+    listed[0].material = MaterialTests::material(0.6f, 0.2f, 0.f);
+    listed[1].material = MaterialTests::material(0.4f, 0.5f, 0.4f);
+    listed[2].material = MaterialTests::material(0.2f, 0.9f, 0.f);
+    listed[3].material = MaterialTests::material(0.4f, 0.5f, 0.3f);
+    listed[4].material = MaterialTests::material(0.7f, 0.1f, 0.f);
+    listed[5].material = MaterialTests::material(0.5f, 0.5f, 0.f);
+    // The same primitives in other orders: reversed, the coincident patches exchanged, and others that move the tables' first users
+    const std::vector<std::vector<size_t>> orders = {{5, 4, 3, 2, 1, 0}, {0, 1, 4, 3, 2, 5}, {4, 3, 5, 2, 1, 0}, {2, 4, 0, 1, 3, 5}, {3, 0, 5, 4, 1, 2}};
+    std::vector<std::vector<PathTracerPrimitive>> relistings;
+    for (const std::vector<size_t> &order: orders) {
+        std::vector<PathTracerPrimitive> relisted;
+        for (const size_t index: order) {
+            relisted.push_back(listed[index]);
+        }
+        relistings.push_back(relisted);
+    }
+
+    // The scene data is the same, record for record, in the order of the UUIDs
+    PathTracerSceneBuilder first_builder(&context);
+    const PathTracerSceneData first = first_builder.build(listed);
+    DOCTEST_REQUIRE(first.records.size() == listed.size());
+    DOCTEST_REQUIRE(first.textures.size() == 2);
+    DOCTEST_REQUIRE(first.masks.size() == 2);
+    size_t out_of_order = 0;
+    for (size_t index = 1; index < first.records.size(); index++) {
+        out_of_order += first.records[index].UUID <= first.records[index - 1].UUID ? 1 : 0;
+    }
+    DOCTEST_CHECK(out_of_order == 0);
+    for (size_t listing = 0; listing < relistings.size(); listing++) {
+        DOCTEST_INFO("listing " << listing);
+        PathTracerSceneBuilder builder(&context);
+        const PathTracerSceneData other = builder.build(relistings[listing]);
+        DOCTEST_REQUIRE(other.records.size() == first.records.size());
+        DOCTEST_CHECK(std::memcmp(first.records.data(), other.records.data(), first.records.size() * sizeof(PathTracerSceneRecord)) == 0);
+        DOCTEST_CHECK(first.vertices == other.vertices);
+        DOCTEST_CHECK(first.uvs == other.uvs);
+        DOCTEST_REQUIRE(first.materials.size() == other.materials.size());
+        DOCTEST_CHECK(std::memcmp(first.materials.data(), other.materials.data(), first.materials.size() * sizeof(PathTracerSceneMaterial)) == 0);
+        DOCTEST_REQUIRE(other.textures.size() == 2);
+        DOCTEST_REQUIRE(other.masks.size() == 2);
+        for (size_t index = 0; index < 2; index++) {
+            DOCTEST_CHECK(first.masks[index]->bits == other.masks[index]->bits);
+        }
+    }
+
+    // Every backend sees the same surfaces and renders the same image from every list
+    PathTracerLighting lighting;
+    lighting.sky_radiance = make_vec3(0.5f, 0.6f, 0.8f);
+    lighting.sun_enabled = true;
+    lighting.sun_direction = make_vec3(0.3f, 0.2f, 0.9f);
+    lighting.sun_irradiance = make_vec3(500.f, 500.f, 500.f);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 8;
+    settings.max_bounces = 3;
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        const std::unique_ptr<PathTracerBackend> first_backend = PathTracerTests::backendWithScene(context, device, listed);
+        PathTracerFirstHit first_hits;
+        first_backend->renderFirstHit(PathTracerTests::overheadCamera(), first_hits);
+        std::vector<vec3> first_image;
+        first_backend->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, first_image);
+        size_t on_coincident_patches = 0;
+        for (const uint pixel_UUID: first_hits.pixel_UUIDs) {
+            on_coincident_patches += (pixel_UUID == red + 1 || pixel_UUID == blue + 1) ? 1 : 0;
+        }
+        DOCTEST_CHECK(on_coincident_patches > 100);
+        size_t surfaces_differ = 0, radiance_differs = 0;
+        for (const std::vector<PathTracerPrimitive> &relisted: relistings) {
+            const std::unique_ptr<PathTracerBackend> other_backend = PathTracerTests::backendWithScene(context, device, relisted);
+            PathTracerFirstHit other_hits;
+            other_backend->renderFirstHit(PathTracerTests::overheadCamera(), other_hits);
+            std::vector<vec3> other_image;
+            other_backend->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, other_image);
+            DOCTEST_REQUIRE(other_hits.pixel_UUIDs.size() == first_hits.pixel_UUIDs.size());
+            DOCTEST_REQUIRE(other_image.size() == first_image.size());
+            for (size_t pixel = 0; pixel < first_image.size(); pixel++) {
+                surfaces_differ += first_hits.pixel_UUIDs[pixel] != other_hits.pixel_UUIDs[pixel] ? 1 : 0;
+                radiance_differs += (first_image[pixel].x != other_image[pixel].x || first_image[pixel].y != other_image[pixel].y || first_image[pixel].z != other_image[pixel].z) ? 1 : 0;
+            }
+        }
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device) << ": " << on_coincident_patches << " pixels see the coincident patches; over the other listings " << surfaces_differ << " pixels see another primitive and " << radiance_differs
+                                << " have another radiance");
+        DOCTEST_CHECK(surfaces_differ == 0);
+        DOCTEST_CHECK(radiance_differs == 0);
+    }
     std::filesystem::remove_all(directory);
 }
 

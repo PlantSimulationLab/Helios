@@ -153,7 +153,18 @@ PathTracerSceneData PathTracerSceneBuilder::build(const std::vector<PathTracerPr
     std::map<const NormalMapTexels *, int> index_of_normal_map;
     std::map<std::array<uint32_t, 8>, uint32_t> index_of_material;
 
-    for (const PathTracerPrimitive &primitive: primitives) {
+    // The primitives are taken in the order of their UUIDs, whatever the order of the list, which need not be the same from one run of a
+    // program to the next (the Visualizer lists its primitives in the order of a hash table). The records, the tables that their first
+    // users fill, and so the acceleration structure a backend builds from them are then the same for the same primitives: a ray that
+    // meets two surfaces at one distance is given to whichever a backend comes to first, which must not depend on the list.
+    std::vector<size_t> listing_order(primitives.size());
+    for (size_t index = 0; index < listing_order.size(); index++) {
+        listing_order[index] = index;
+    }
+    std::sort(listing_order.begin(), listing_order.end(), [&](size_t a, size_t b) { return primitives[a].UUID < primitives[b].UUID; });
+
+    for (const size_t listed_index: listing_order) {
+        const PathTracerPrimitive &primitive = primitives[listed_index];
         const uint UUID = primitive.UUID;
         if (!context->doesPrimitiveExist(UUID)) {
             helios_runtime_error("ERROR (PathTracer::setScene): Primitive " + std::to_string(UUID) + " does not exist in the Context.");
