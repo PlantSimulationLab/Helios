@@ -223,25 +223,32 @@ current build and Blender, using the options above.
 Measured 2026-12-04 on two nodes of a shared cluster (Linux, driver 580.167, Blender 4.0.2), with the settings of the table above (960 x 540,
 Nishita sky, `--sun-intensity 0.8`, 4 bounces; Cycles with `--match-helios-pathtracer --principled --leaf-translucency 0.4`). Helios renders
 with `--device vulkan`, and `--software-traversal` to keep a GPU that has ray-tracing hardware tracing in software; the timing line names
-the device that rendered. Seconds per sample exclude set-up: for Helios `(T_144 - T_48) / 96` from the second (cached) render of a run
-(`(T_48 - T_16) / 32` on the V100; on a fast GPU that pair is dominated by the run-to-run noise of the fixed cost), for Cycles
-`(T_N - T_1) / (N - 1)` with N = 256 on the RTX 6000 Ada and 32 on the V100. Two rounds, alternating; values are milliseconds per sample.
+the device that rendered. Seconds per sample exclude set-up: for Helios the difference of two sample counts, from the second (cached) render
+of each run, `(T_576 - T_144) / 432` on the RTX 6000 Ada and `(T_144 - T_48) / 96` on the V100 (a sample takes about a millisecond on the
+RTX 6000 Ada, so a short pair there is dominated by the run-to-run noise of the fixed cost); for Cycles `(T_N - T_1) / (N - 1)` with N = 256
+on the RTX 6000 Ada and 32 on the V100. Two rounds, alternating; values are milliseconds per sample.
 
 | | Tesla V100 (no ray-tracing hardware) | | RTX 6000 Ada | |
 |---|---|---|---|---|
 | | bean_canopy | almond_tree | bean_canopy | almond_tree |
-| Helios GPU, hardware ray queries | not offered | not offered | 4.9 | 4.4 |
-| Helios GPU, software traversal | 28-33 | 23-24 | 7.7-8.6 | 7.1 |
-| Cycles OptiX | 17 | 8.5-9.5 | 2.9 | 1.6 |
-| Cycles CUDA | 16-17 | 7-9 | 5.2 | 2.3 |
+| Helios GPU, hardware ray queries | not offered | not offered | 1.15 | 0.75 |
+| Helios GPU, software traversal | 23 | 15 | 4.3-4.4 | 3.5 |
+| Cycles OptiX | 17 | 8.5-9.5 | 2.9-3.0 | 1.6-1.7 |
+| Cycles CUDA | 16-17 | 7-9 | 5.1-5.2 | 2.3 |
 | Helios CPU / Cycles CPU | 1430-1470 / 720 (6 threads) | 700 / 395 | 520 / 215 (8 threads) | 245 / 118 |
 
-With ray queries the tracing itself (the time of the compute dispatches) is 4 to 5 times faster than in software on the RTX 6000 Ada: 1.1
-against 4.2 ms per sample for bean_canopy and 0.6 against 3.4 ms for almond_tree. The whole sample gains less, because every sample's
-results (80 bytes per pixel, 41 MB at this resolution) are read back and accumulated on the host: `sky_view`, with nothing to trace, takes
-3.5 ms per sample with either traversal, which estimates that cost. The V100 has no ray-tracing hardware, so there Cycles OptiX also
-traverses in software and is no faster than Cycles CUDA. The CPU rows come from 6 threads of a Xeon Silver 4114 and 8 threads of an
-EPYC 9354P on nodes that other jobs were using.
+With ray queries a sample is about 4 times faster than with software traversal on the RTX 6000 Ada, and takes 0.39 (bean_canopy) and 0.45
+(almond_tree) of the time of Cycles OptiX on the same GPU, the two timed alternately in one job; on the V100, where Cycles OptiX also traverses in software (and is no faster than Cycles CUDA), Helios takes 1.4
+to 1.7 times as long as Cycles. `sky_view`, with nothing to trace, takes 0.25 ms per sample on the RTX 6000 Ada and 0.5 ms on the V100,
+which estimates what a sample costs apart from tracing. The second render of a run also has a fixed cost, about 0.5 s for bean_canopy and
+0.15 s for almond_tree on the RTX 6000 Ada (the time of a render less its samples; what it consists of was not measured), which is most
+of the time of a render of fewer than a few hundred samples there.
+
+The device adds up the samples of each pixel in slices of 32 and the host reads the sums once per slice. Before that (commit 4f7a0ed2e)
+the host read every sample back, 80 bytes per pixel, which cost 3.5 ms per sample on the RTX 6000 Ada: a sample then took 4.9
+(bean_canopy) and 4.4 ms (almond_tree) with ray queries and 7.7-8.6 and 7.1 ms in software, and 28-33 and 23-24 ms on the V100. The CPU
+rows and the V100's Cycles rows were measured with those earlier builds, when other jobs were using more of the nodes (6 threads of a Xeon
+Silver 4114 and 8 threads of an EPYC 9354P).
 
 ## The AgX view transform
 
