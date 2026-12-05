@@ -7717,6 +7717,13 @@ uint PlantArchitecture::addChildShoot(uint plantID, int parent_shoot_ID, uint pa
     // Build phytomer geometry
     shoot_new->buildShootPhytomers(internode_radius, internode_length_max, internode_length_scale_factor_fraction, leaf_scale_factor_fraction, radius_taper);
 
+    // A manually tapered child may end below its type's radius_initial. Preserve that positive tip
+    // for automatic apical growth, or its first new phytomer reverses the taper. A zero-radius tip
+    // is a library sentinel, not a useful bound (see the bud-break path below).
+    if (current_node_number > 1 && radius_taper > 0.f && shoot_new->phytomers.back()->internode_radius_initial > 0.f) {
+        shoot_new->growth_state.internode_radius_cap = shoot_new->shoot_internode_radii.back().back();
+    }
+
     return childID;
 }
 
@@ -7940,9 +7947,9 @@ uint PlantArchitecture::addEpicormicShoot(uint plantID, int parent_shoot_ID, flo
 
     const uint childID = addChildShoot(plantID, parent_shoot_ID, parent_node_index, current_node_number, base_rotation, internode_radius, internode_length_max, internode_length_scale_factor_fraction, leaf_scale_factor_fraction, radius_taper,
                                        shoot_type_label, 0);
-    if (bearing_radius_is_bound) {
-        plant_instances.at(plantID).shoot_tree.at(childID)->growth_state.internode_radius_cap = bearing_internode_radius;
-    }
+    // Replace the provisional bound from addChildShoot(): an epicormic shoot is bounded by the
+    // current bearing internode, not by the tip of the geometry the caller requested at birth.
+    plant_instances.at(plantID).shoot_tree.at(childID)->growth_state.internode_radius_cap = bearing_radius_is_bound ? bearing_internode_radius : -1.f;
     return childID;
 }
 

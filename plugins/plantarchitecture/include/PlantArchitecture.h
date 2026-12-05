@@ -1714,11 +1714,11 @@ struct ShootGrowthState {
     bool geometry_is_prescribed = false;
     //! Upper bound (m) on the initial radius of phytomers this shoot grows at its apex; a value of zero or less (the default, -1) means no bound beyond the shoot type's radius_initial.
     /**
-     * Set when a shoot emerges, so that the limit that keeps the shoot's first phytomer from being thicker than its bearing axis
-     * also applies to every phytomer the shoot grows afterwards. For a lateral that breaks from a bud during advanceTime() it is the
-     * bearing phytomer's radius at that phytomer's creation; for an epicormic shoot (PlantArchitecture::addEpicormicShoot()) it is the
-     * bearing internode's current radius, since epicormic shoots break from old wood that has thickened since. A shoot that continues
-     * its parent's axis (PlantArchitecture::appendShoot()) inherits the parent's bound.
+     * A manually added, tapered child shoot (PlantArchitecture::addChildShoot()) with more than one phytomer starts with its positive
+     * tip radius as its bound. For a lateral that breaks from a bud during advanceTime() the bound is instead the bearing phytomer's
+     * radius at that phytomer's creation; for an epicormic shoot (PlantArchitecture::addEpicormicShoot()) it is the bearing
+     * internode's current radius, since epicormic shoots break from old wood that has thickened since. A shoot that continues its
+     * parent's axis (PlantArchitecture::appendShoot()) inherits the parent's bound. Explicitly appended phytomers retain their requested radii.
      */
     float internode_radius_cap = -1.f;
 };
@@ -4606,6 +4606,7 @@ public:
      * \param[in] shoot_type_label Label of the shoot type to be used for the new shoot. This requires that the shoot type has already been defined using the defineShootType() method.
      * \param[in] petiole_index [optional] Index of the petiole within the internode to which the new shoot will be attached (when there are multiple petioles per internode)
      * \return ID of the newly generated shoot.
+     * \note For a multi-phytomer shoot built with positive taper and a positive tip radius, subsequent phytomers grown automatically at the apex are bounded by that tip radius. Manually appended phytomers keep the radius supplied by the caller.
      * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error. See \ref PlantArchCallbackEdits.
      */
     uint addChildShoot(uint plantID, int parent_shoot_ID, uint parent_node_index, uint current_node_number, const AxisRotation &shoot_base_rotation, float internode_radius, float internode_length_max, float internode_length_scale_factor_fraction,
