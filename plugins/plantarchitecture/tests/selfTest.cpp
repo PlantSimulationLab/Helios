@@ -29462,7 +29462,176 @@ namespace {
         lateral_phytomer_radius_records.push_back({static_cast<uint>(shoot->ID), static_cast<uint>(phytomer->shoot_index.x), phytomer->internode_radius_initial, bearing_phytomer->internode_radius_initial,
                                                    bearing_shoot->shoot_internode_radii.at(shoot->parent_node_index).back()});
     }
+    struct AppleScaffoldApicalRadius {
+        float previous_tip;
+        float initial;
+        float built_tip;
+    };
+    std::vector<AppleScaffoldApicalRadius> apple_scaffold_apical_radii;
+
+    void recordAppleScaffoldApicalRadius(std::shared_ptr<Phytomer> phytomer, uint node, uint parent_node, uint max_nodes, float age) {
+        ApplePhytomerCreationFunction(phytomer, node, parent_node, max_nodes, age);
+        if (node > 0) {
+            const Shoot *shoot = phytomer->parent_shoot_ptr;
+            apple_scaffold_apical_radii.push_back({shoot->shoot_internode_radii.at(node - 1).back(), phytomer->internode_radius_initial, shoot->shoot_internode_radii.at(node).back()});
+        }
+    }
 } // namespace
+
+DOCTEST_TEST_CASE("PlantArchitecture library apple scaffold does not widen at new apical growth") {
+    // The library seeds tapered scaffolds explicitly; unlike bud-grown laterals, they previously had no
+    // apical bound and grew a 4 mm node from a 2.5 mm tip.
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0.f);
+
+    uint scaffolds = 0;
+    uint narrower_tips = 0;
+    for (uint shootID: plantarchitecture.getAllShootIDs(plantID)) {
+        const auto &shoot = plantarchitecture.getPlantShoot(plantID, shootID);
+        if (shoot->parent_shoot_ID == 0 && shoot->shoot_type_label == "proleptic") {
+            if (shoot->shoot_internode_radii.back().back() < shoot->shoot_parameters.phytomer_parameters.internode.radius_initial.val()) {
+                narrower_tips++;
+            }
+            shoot->shoot_parameters.phytomer_parameters.phytomer_creation_function = recordAppleScaffoldApicalRadius;
+            scaffolds++;
+        }
+    }
+    DOCTEST_REQUIRE(scaffolds > 0);
+    DOCTEST_REQUIRE(narrower_tips > 0);
+    apple_scaffold_apical_radii.clear();
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 10.f);
+    DOCTEST_REQUIRE(!apple_scaffold_apical_radii.empty());
+    for (const auto &radii: apple_scaffold_apical_radii) {
+        DOCTEST_CHECK(radii.initial <= radii.previous_tip);
+        DOCTEST_CHECK(radii.built_tip <= radii.previous_tip);
+    }
+    apple_scaffold_apical_radii.clear();
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture seeded lateral growth keeps explicit radii and leaves root growth uncapped") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    uint plantID, rootID;
+    buildLeafyPrescribedShoot(context, plantarchitecture, plantID, rootID);
+    const auto root = plantarchitecture.getPlantShoot(plantID, rootID);
+    const uint childID = plantarchitecture.addChildShoot(plantID, rootID, 0, 2, make_AxisRotation(0.5f, 0, 0), 0.004f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+    const auto child = plantarchitecture.getPlantShoot(plantID, childID);
+    const uint untaperedID = plantarchitecture.addChildShoot(plantID, rootID, 0, 2, make_AxisRotation(0.5f, 0, 0), 0.001f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto untapered = plantarchitecture.getPlantShoot(plantID, untaperedID);
+    DOCTEST_CHECK(child->phytomers.front()->internode_radius_initial == doctest::Approx(0.004f));
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.002f));
+
+    // Both public append paths honor explicit radii, even on a bounded lateral.
+    plantarchitecture.appendPhytomerToShoot(plantID, childID, child->shoot_parameters.phytomer_parameters, 0.009f, 0.1f, 1.f, 1.f);
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.009f));
+    child->appendPhytomer(0.011f, 0.1f, 1.f, 1.f, child->shoot_parameters.phytomer_parameters);
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.011f));
+    plantarchitecture.appendPhytomerToShoot(plantID, rootID, root->shoot_parameters.phytomer_parameters, 0.012f, 0.1f, 1.f, 1.f);
+    DOCTEST_CHECK(root->phytomers.back()->internode_radius_initial == doctest::Approx(0.012f));
+    root->appendPhytomer(0.014f, 0.1f, 1.f, 1.f, root->shoot_parameters.phytomer_parameters);
+    DOCTEST_CHECK(root->phytomers.back()->internode_radius_initial == doctest::Approx(0.014f));
+
+    const size_t root_nodes = root->phytomers.size();
+    const size_t child_nodes = child->phytomers.size();
+    const size_t untapered_nodes = untapered->phytomers.size();
+    root->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.016f;
+    child->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    untapered->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(root->phytomers.size() > root_nodes);
+    DOCTEST_REQUIRE(child->phytomers.size() > child_nodes);
+    DOCTEST_REQUIRE(untapered->phytomers.size() > untapered_nodes);
+    for (size_t node = root_nodes; node < root->phytomers.size(); node++) {
+        DOCTEST_CHECK(root->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.016f));
+    }
+    for (size_t node = child_nodes; node < child->phytomers.size(); node++) {
+        DOCTEST_CHECK(child->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.002f));
+    }
+    for (size_t node = untapered_nodes; node < untapered->phytomers.size(); node++) {
+        DOCTEST_CHECK(untapered->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.012f));
+    }
+
+    // A continued axis keeps the bound for automatic growth, while its explicitly supplied first
+    // phytomer is still built at the caller's requested radius.
+    const uint continuationID = plantarchitecture.appendShoot(plantID, childID, 1, make_AxisRotation(0, 0, 0), 0.009f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto continuation = plantarchitecture.getPlantShoot(plantID, continuationID);
+    DOCTEST_CHECK(continuation->phytomers.front()->internode_radius_initial == doctest::Approx(0.009f));
+    const size_t continuation_nodes = continuation->phytomers.size();
+    continuation->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(continuation->phytomers.size() > continuation_nodes);
+    for (size_t node = continuation_nodes; node < continuation->phytomers.size(); node++) {
+        DOCTEST_CHECK(continuation->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.002f));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture bud-grown laterals retain the bearing-axis radius bound") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    ShootParameters parameters = plantarchitecture.getCurrentShootParameters("proleptic");
+    parameters.phytomer_parameters.internode.radius_initial = 0.001f;
+    parameters.vegetative_bud_break_probability_min = 1.f;
+    parameters.vegetative_bud_break_probability_max = 1.f;
+    parameters.vegetative_bud_break_time = 0.f;
+    parameters.defineChildShootTypes({"proleptic"}, {1.f});
+    plantarchitecture.updateCurrentShootParameters("proleptic", parameters);
+    const uint plantID = plantarchitecture.addPlantInstance(make_vec3(0, 0, 0), 0.f);
+    const uint rootID = plantarchitecture.addBaseStemShoot(plantID, 2, make_AxisRotation(0, 0, 0), 0.006f, 0.03f, 1.f, 1.f, 0.f, "proleptic");
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 1.f);
+
+    std::vector<std::pair<std::shared_ptr<Shoot>, size_t>> laterals;
+    for (uint shootID: plantarchitecture.getAllShootIDs(plantID)) {
+        const auto shoot = plantarchitecture.getPlantShoot(plantID, shootID);
+        if (shoot->parent_shoot_ID == int(rootID)) {
+            DOCTEST_CHECK(shoot->phytomers.front()->internode_radius_initial == doctest::Approx(0.001f));
+            shoot->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.004f;
+            laterals.emplace_back(shoot, shoot->phytomers.size());
+        }
+    }
+    DOCTEST_REQUIRE(!laterals.empty());
+    plantarchitecture.advanceTime(plantID, 6.f);
+    for (const auto &lateral: laterals) {
+        DOCTEST_REQUIRE(lateral.first->phytomers.size() > lateral.second);
+        for (size_t node = lateral.second; node < lateral.first->phytomers.size(); node++) {
+            // The shoot may grow wider than its first node, provided it stays within its bearing-axis bound.
+            DOCTEST_CHECK(lateral.first->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.004f));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture epicormic growth retains the bearing-axis radius bound") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    uint plantID, rootID;
+    buildLeafyPrescribedShoot(context, plantarchitecture, plantID, rootID);
+    const uint shootID = plantarchitecture.addEpicormicShoot(plantID, rootID, 0.25f, 2, 0.f, 0.002f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+    const auto shoot = plantarchitecture.getPlantShoot(plantID, shootID);
+    DOCTEST_CHECK(shoot->phytomers.front()->internode_radius_initial == doctest::Approx(0.002f));
+    DOCTEST_CHECK(shoot->phytomers.back()->internode_radius_initial == doctest::Approx(0.001f));
+    const size_t nodes_before = shoot->phytomers.size();
+    shoot->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.006f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(shoot->phytomers.size() > nodes_before);
+    for (size_t node = nodes_before; node < shoot->phytomers.size(); node++) {
+        DOCTEST_CHECK(shoot->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.006f));
+    }
+}
 
 DOCTEST_TEST_CASE("PlantArchitecture lateral shoot stays no thicker than its bearing axis beyond its first phytomer") {
     // Regression test (GitHub issue #110). When a lateral bud breaks, its first phytomer is clamped so the lateral is never born
