@@ -1605,13 +1605,17 @@ DOCTEST_TEST_CASE("PlantPhysics - kinematic box sweeping through the plant displ
     PlantArchitecture plantarchitecture(&context);
     uint plantID = buildTestPlant(context, plantarchitecture);
 
+    // The box crosses the stem three quarters of the way up it, from beyond the plant on one side to beyond it on the other. It is aimed
+    // by the stem rather than the whole plant, whose bounding box the leaves set, so that it meets wood whatever shape the leaves take.
     vec3 lower, upper;
     context.getObjectBoundingBox(plantarchitecture.getAllPlantObjectIDs(plantID), lower, upper);
-    vec3 center = 0.5f * (lower + upper);
+    vec3 stem_lower, stem_upper;
+    context.getObjectBoundingBox(plantarchitecture.getPlantInternodeObjectIDs(plantID), stem_lower, stem_upper);
+    vec3 stem_center = 0.5f * (stem_lower + stem_upper);
     float height = upper.z - lower.z;
     float box_size = 0.2f * height;
-    vec3 box_start = make_vec3(lower.x - box_size, center.y, lower.z + 0.75f * height);
-    vec3 box_end = make_vec3(upper.x + box_size, center.y, box_start.z);
+    vec3 box_start = make_vec3(lower.x - box_size, stem_center.y, stem_lower.z + 0.75f * (stem_upper.z - stem_lower.z));
+    vec3 box_end = make_vec3(upper.x + box_size, stem_center.y, box_start.z);
 
     // Gravity-only reference run, so that the sweep is judged against the sag it would have anyway
     float sag_only = 0.f;
