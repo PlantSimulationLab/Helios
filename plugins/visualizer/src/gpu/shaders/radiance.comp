@@ -23,9 +23,13 @@ layout(local_size_x = 64) in;
 #include "common/material.glsl"
 #include "common/lighting.glsl"
 
-layout(std430, set = 0, binding = 16) writeonly buffer Samples {
+layout(std430, set = 0, binding = 16) buffer Samples {
     vec4 data[];
-} samples_buf; // 5 per pixel of the batch: (surface radiance, hit), (sky radiance, depth), (direct sun, 0), (albedo, 0), (normal, 0)
+} samples_buf; // 5 per pixel of the batch, summed over the samples of a slice (see the end of main()): (surface radiance, hits),
+               // (sky radiance, depth), (direct sun, sum of luminance offsets), (albedo, sum of their squares), (normal, reference luminance)
+
+// PATH_TRACER_ALBEDO_FLOOR (PathTracer.h)
+const float ALBEDO_FLOOR = 0.01;
 
 const uint CAMERA_DIMENSIONS = 4u;
 const uint DIMENSIONS_PER_VERTEX = 8u;
@@ -237,10 +241,41 @@ void main() {
         reflection_pdf = scattered_pdf;
     }
 
+    // The sample is added to the sums of its pixel over a slice of samples, which the host reads once per slice and adds to its own sums
+    // in double precision (PathTracerAccumulator::addSampleSums()): reading every sample back costs from a quarter of a sample to several
+    // times the tracing. A sample that left the scene adds zeros to the surface's sums, and one that met a surface zeros to the sky's.
+    //
+    // The noise estimate needs the sum and the sum of squares of each surface sample's demodulated luminance (its radiance less the direct
+    // sunlight, over its albedo: PathTracerAccumulator::addSample()), whose difference single precision would lose for a pixel with little
+    // noise. So the luminance of the slice's first surface sample is kept as a reference, and the sums are of the offsets from it.
+    float luminance = 0.0;
+    if (hit_surface) {
+        vec3 indirect = surface_radiance - direct_sun;
+        luminance = 0.2126 * indirect.x / max(first_albedo.x, ALBEDO_FLOOR) + 0.7152 * indirect.y / max(first_albedo.y, ALBEDO_FLOOR) + 0.0722 * indirect.z / max(first_albedo.z, ALBEDO_FLOOR);
+    }
     uint base = 5u * local_pixel;
-    samples_buf.data[base] = vec4(surface_radiance, hit_surface ? 1.0 : 0.0);
-    samples_buf.data[base + 1u] = vec4(sky_radiance, first_depth);
-    samples_buf.data[base + 2u] = vec4(direct_sun, 0.0);
-    samples_buf.data[base + 3u] = vec4(first_albedo, 0.0);
-    samples_buf.data[base + 4u] = vec4(first_normal, 0.0);
+    if (parameters.scene_info.y == 0u) {
+        // The first sample of the slice starts the sums
+        samples_buf.data[base] = vec4(surface_radiance, hit_surface ? 1.0 : 0.0);
+        samples_buf.data[base + 1u] = vec4(sky_radiance, first_depth);
+        samples_buf.data[base + 2u] = vec4(direct_sun, 0.0);
+        samples_buf.data[base + 3u] = vec4(first_albedo, 0.0);
+        samples_buf.data[base + 4u] = vec4(first_normal, luminance);
+        return;
+    }
+    vec4 surface_sum = samples_buf.data[base];
+    vec4 normal_sum = samples_buf.data[base + 4u];
+    float reference = normal_sum.w;
+    float offset = 0.0;
+    if (hit_surface) {
+        if (surface_sum.w == 0.0) {
+            reference = luminance; // the slice's first surface sample
+        }
+        offset = luminance - reference;
+    }
+    samples_buf.data[base] = surface_sum + vec4(surface_radiance, hit_surface ? 1.0 : 0.0);
+    samples_buf.data[base + 1u] += vec4(sky_radiance, first_depth);
+    samples_buf.data[base + 2u] += vec4(direct_sun, offset);
+    samples_buf.data[base + 3u] += vec4(first_albedo, offset * offset);
+    samples_buf.data[base + 4u] = vec4(normal_sum.xyz + first_normal, reference);
 }

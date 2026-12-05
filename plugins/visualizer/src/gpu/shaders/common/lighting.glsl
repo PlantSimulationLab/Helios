@@ -23,7 +23,8 @@ layout(std430, set = 0, binding = RENDER_PARAMETERS_BINDING) readonly buffer Ren
     vec4 sun_bitangent; // xyz, 1 - cos(half-angle)
     vec4 sun_disc; // sin^2(half-angle), cos(half-angle), solid angle
     vec4 sun_radiance;
-    uvec4 scene_info; // 1 if the scene has no primitives (its buffers are then placeholders, and every ray leaves the scene)
+    uvec4 scene_info; // x: 1 if the scene has no primitives (its buffers are then placeholders, and every ray leaves the scene); y: 0 if the
+                      // sample starts the sums of its pixels in the samples buffer, 1 if it is added to them
 } parameters;
 
 layout(std430, set = 0, binding = ENVIRONMENT_BINDING) readonly buffer Environment {

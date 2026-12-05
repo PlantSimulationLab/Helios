@@ -47,6 +47,10 @@ namespace {
     //! Longest a radiance dispatch should take, in seconds, before the batches are made smaller
     constexpr double MAX_DISPATCH_SECONDS = 0.5;
     constexpr size_t RADIANCE_FLOATS_PER_PIXEL = 20; // 5 vec4 per pixel of a batch in radiance.comp's output
+    //! Samples of a pixel that the device adds up, in single precision, before the host reads the sums (a constant, so that an image does
+    //! not depend on how its pixels are batched). Few enough for single precision to keep the sums of a slice to a few parts in 10^7; enough
+    //! that reading the sums back costs little beside tracing the samples.
+    constexpr uint RADIANCE_SAMPLES_PER_SLICE = 32;
 
     //! The render parameters of radiance.comp (common/lighting.glsl): vec4s and uvec4s only, so that the host and std430 layouts agree
     struct RenderParameters {
@@ -246,28 +250,49 @@ namespace {
             setVector(parameters.sun_radiance, sun.radiance);
             parameters.scene_info[0] = scene.empty() ? 1u : 0u;
 
-            // Batches shrink while a dispatch takes longer than MAX_DISPATCH_SECONDS, which keeps a slow GPU clear of the operating system's reset
-            // (each pixel's samples are added in sample order whatever the batches, so they do not change the image)
+            // The samples are traced a slice at a time: one dispatch per sample of the slice for a batch of pixels, each adding to the sums
+            // the device keeps for the batch, which are then read back and added to the host's sums in double precision. Reading every
+            // sample back (80 bytes per pixel) costs a quarter of a sample on a GPU that traces in software, and several times the tracing on
+            // one with ray-tracing hardware. The slices are the same whatever the batches (each pixel's sums cover samples 0 to 31, 32 to 63,
+            // ...), so the batches do not change the image.
+            //
+            // Batches shrink while a dispatch takes longer than MAX_DISPATCH_SECONDS, which keeps a slow GPU clear of the operating system's
+            // reset. A batch keeps its size through its slice, so it is halved once per slice at most: when the first dispatch of a slice is
+            // too slow the batch is started again smaller (its sums are started by that dispatch, so nothing of it remains), and when a
+            // later one is, the batches that follow are smaller.
             size_t pixels_per_dispatch = std::min(MAX_RADIANCE_PIXELS_PER_DISPATCH, size_t(device->info().max_workgroup_count_x) * RADIANCE_WORKGROUP_SIZE);
             std::vector<const VulkanBuffer *> bindings = scene.allBindings();
             bindings.insert(bindings.end(), {&status, &tables_buffer, &environment_buffer, &parameters_buffer, &samples_buffer});
             std::vector<float> host(RADIANCE_FLOATS_PER_PIXEL * std::min(pixels_per_dispatch, pixel_count));
-            for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
+            for (uint slice_first = 0; slice_first < settings.samples_per_pixel; slice_first += std::min(RADIANCE_SAMPLES_PER_SLICE, settings.samples_per_pixel - slice_first)) {
+                const uint slice_count = std::min(RADIANCE_SAMPLES_PER_SLICE, settings.samples_per_pixel - slice_first);
                 long long non_finite = 0;
                 for (size_t first = 0; first < pixel_count;) {
                     const size_t batch = std::min(pixels_per_dispatch, pixel_count - first);
                     if (samples_buffer.size() < batch * RADIANCE_FLOATS_PER_PIXEL * sizeof(float)) {
                         samples_buffer = device->createBuffer(batch * RADIANCE_FLOATS_PER_PIXEL * sizeof(float));
                     }
-                    parameters.settings[0] = sample;
                     parameters.image[2] = uint32_t(first);
                     parameters.image[3] = uint32_t(batch);
-                    device->upload(parameters_buffer, &parameters, sizeof(parameters));
                     const uint32_t no_overflows = 0;
                     device->upload(status, &no_overflows, sizeof(no_overflows));
-                    const double dispatch_seconds = device->dispatch(*radiance_pipeline, bindings, nullptr, batch, scene.accelerationStructure());
-                    if (dispatch_seconds > MAX_DISPATCH_SECONDS && pixels_per_dispatch > MIN_RADIANCE_PIXELS_PER_DISPATCH) {
-                        pixels_per_dispatch = std::max(MIN_RADIANCE_PIXELS_PER_DISPATCH, pixels_per_dispatch / 2);
+                    bool start_again_smaller = false, halved = false;
+                    for (uint k = 0; k < slice_count; k++) {
+                        parameters.settings[0] = slice_first + k;
+                        parameters.scene_info[1] = (k == 0) ? 0u : 1u; // the first sample starts the sums, the others add to them
+                        device->upload(parameters_buffer, &parameters, sizeof(parameters));
+                        const double dispatch_seconds = device->dispatch(*radiance_pipeline, bindings, nullptr, batch, scene.accelerationStructure());
+                        if (!halved && dispatch_seconds > MAX_DISPATCH_SECONDS && pixels_per_dispatch > MIN_RADIANCE_PIXELS_PER_DISPATCH) {
+                            pixels_per_dispatch = std::max(MIN_RADIANCE_PIXELS_PER_DISPATCH, pixels_per_dispatch / 2);
+                            halved = true;
+                            if (k == 0) {
+                                start_again_smaller = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (start_again_smaller) {
+                        continue;
                     }
                     uint32_t overflows = 0;
                     device->download(status, &overflows, sizeof(overflows));
@@ -275,13 +300,13 @@ namespace {
                         helios_runtime_error("ERROR (PathTracerVulkanBackend::renderRadiance): " + scene.unfinishedTraversalMessage(overflows));
                     }
                     device->download(samples_buffer, host.data(), batch * RADIANCE_FLOATS_PER_PIXEL * sizeof(float));
-                    // The pixels' sums, in sample order, as on the CPU
+                    // The slice's sums, slices in sample order: (surface radiance, hits), (sky radiance, depth), (direct sun, sum of the
+                    // luminance offsets), (albedo, sum of their squares), (normal, reference luminance), as radiance.comp adds them up
 #pragma omp parallel for reduction(+ : non_finite)
                     for (long long k = 0; k < static_cast<long long>(batch); k++) {
                         const float *values = &host[RADIANCE_FLOATS_PER_PIXEL * size_t(k)];
-                        const bool hit = values[3] != 0.f;
-                        const bool finite = accumulator.addSample(first + size_t(k), hit, make_vec3(values[0], values[1], values[2]), make_vec3(values[4], values[5], values[6]), make_vec3(values[8], values[9], values[10]),
-                                                                  make_vec3(values[12], values[13], values[14]), make_vec3(values[16], values[17], values[18]), values[7]);
+                        const bool finite = accumulator.addSampleSums(first + size_t(k), uint(values[3]), make_vec3(values[0], values[1], values[2]), make_vec3(values[4], values[5], values[6]), make_vec3(values[8], values[9], values[10]),
+                                                                      make_vec3(values[12], values[13], values[14]), make_vec3(values[16], values[17], values[18]), values[7], values[19], values[11], values[15]);
                         if (!finite) {
                             non_finite++;
                         }
@@ -289,8 +314,8 @@ namespace {
                     first += batch;
                 }
                 if (non_finite > 0) {
-                    helios_runtime_error("ERROR (PathTracerVulkanBackend::renderRadiance): Sample " + std::to_string(sample) + " gave a radiance that is not finite in " + std::to_string(non_finite) +
-                                         " pixels. Check that the sky, sun and primitive colors are finite; otherwise this is a bug in the path tracer.");
+                    helios_runtime_error("ERROR (PathTracerVulkanBackend::renderRadiance): Samples " + std::to_string(slice_first) + " to " + std::to_string(slice_first + slice_count - 1) + " gave a radiance that is not finite in " +
+                                         std::to_string(non_finite) + " pixels. Check that the sky, sun and primitive colors are finite; otherwise this is a bug in the path tracer.");
                 }
             }
             accumulator.finish(settings.samples_per_pixel, radiance, features);

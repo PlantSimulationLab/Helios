@@ -312,6 +312,37 @@ bool PathTracerAccumulator::addSample(size_t pixel, bool hit, const vec3 &surfac
     return finite;
 }
 
+bool PathTracerAccumulator::addSampleSums(size_t pixel, uint hits, const vec3 &surface_sum, const vec3 &sky_sum, const vec3 &sun_sum, const vec3 &albedo_sum, const vec3 &normal_sum, float summed_depth, float luminance_reference,
+                                          float luminance_offset_sum, float luminance_offset_square_sum) {
+    sky_r[pixel] += double(sky_sum.x);
+    sky_g[pixel] += double(sky_sum.y);
+    sky_b[pixel] += double(sky_sum.z);
+    surface_r[pixel] += double(surface_sum.x);
+    surface_g[pixel] += double(surface_sum.y);
+    surface_b[pixel] += double(surface_sum.z);
+    hit_samples[pixel] += hits;
+    const bool finite = std::isfinite(sky_sum.x) && std::isfinite(sky_sum.y) && std::isfinite(sky_sum.z) && std::isfinite(surface_sum.x) && std::isfinite(surface_sum.y) && std::isfinite(surface_sum.z);
+    if (!keep_features || hits == 0) {
+        return finite;
+    }
+    sun_r[pixel] += double(sun_sum.x);
+    sun_g[pixel] += double(sun_sum.y);
+    sun_b[pixel] += double(sun_sum.z);
+    albedo_r[pixel] += double(albedo_sum.x);
+    albedo_g[pixel] += double(albedo_sum.y);
+    albedo_b[pixel] += double(albedo_sum.z);
+    normal_x[pixel] += double(normal_sum.x);
+    normal_y[pixel] += double(normal_sum.y);
+    normal_z[pixel] += double(normal_sum.z);
+    depth_sum[pixel] += double(summed_depth);
+    // Each luminance is the reference plus its offset: sum l = n r + sum d, and sum l^2 = n r^2 + 2 r sum d + sum d^2
+    const double count = double(hits);
+    const double reference = double(luminance_reference);
+    luminance_sum[pixel] += count * reference + double(luminance_offset_sum);
+    luminance_square_sum[pixel] += count * reference * reference + 2.0 * reference * double(luminance_offset_sum) + double(luminance_offset_square_sum);
+    return finite;
+}
+
 void PathTracerAccumulator::finish(uint samples_per_pixel, std::vector<vec3> &radiance, PathTracerFeatures *features) const {
     radiance.resize(pixel_count);
     const double inverse_samples = 1.0 / double(samples_per_pixel);

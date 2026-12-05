@@ -1498,10 +1498,10 @@ public:
         uint seed = 0;
         //! Device to render on (see getLastPathTraceDevice() for the one a render used)
         PathTraceDevice device = PathTraceDevice::AUTO;
-        //! Whether a GPU that has ray-tracing hardware (Vulkan ray queries, as on NVIDIA RTX cards) traces its rays with it, which makes the tracing
-        //! several times faster and a whole render up to about twice as fast. If false, or on a GPU without it, the rays are traced in software on
-        //! the GPU. The two find the same surfaces except where rounding decides: at the edge of a primitive, and between surfaces within
-        //! micrometres of each other. See getLastPathTraceDevice() for what a render used.
+        //! Whether a GPU that has ray-tracing hardware (Vulkan ray queries, as on NVIDIA RTX cards) traces its rays with it, which makes each
+        //! sample several times faster. If false, or on a GPU without it, the rays are traced in software on the GPU. The two find the same surfaces
+        //! except where rounding decides: at the edge of a primitive, and between surfaces within micrometres of each other. See
+        //! getLastPathTraceDevice() for what a render used.
         bool hardware_ray_tracing = true;
         //! View transform of a PNG or JPEG image (an EXR image holds the radiance itself)
         PathTraceViewTransform view_transform = PathTraceViewTransform::AGX;

@@ -12192,6 +12192,97 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance"
     std::filesystem::remove_all(directory);
 }
 
+DOCTEST_TEST_CASE("PathTracer Vulkan backend adds up samples over slices and batches as the CPU adds them one by one" * doctest::test_suite("no_opengl")) {
+    if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend adds up samples over slices and batches as the CPU adds them one by one")) {
+        return;
+    }
+    // The device adds up a slice of 32 samples of each pixel in single precision before the host reads the sums, a batch of at most 262,144
+    // pixels at a time. Here there are more pixels than one batch and two slices and a remainder of samples, of a ground that fills the
+    // view (so every sample of every pixel meets it, and there are no edges for rounding to decide). A slice or a batch that was lost,
+    // counted twice or added to another's sums shows in the count of surface samples, exactly.
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(60, 60));
+    PathTracerCamera camera;
+    camera.position = make_vec3(0, 0, 5);
+    camera.lookat = make_vec3(0.5f, 0.3f, 0);
+    camera.up = make_vec3(0, 1, 0);
+    camera.vertical_fov_degrees = 60.f;
+    camera.resolution = make_uint2(640, 420);
+    const size_t pixel_count = size_t(camera.resolution.x) * camera.resolution.y;
+    DOCTEST_REQUIRE(pixel_count > 262144);
+    PathTracerRenderSettings settings;
+    settings.samples_per_pixel = 70;
+    const double n = double(settings.samples_per_pixel);
+    // Noise of a pixel as the denoiser estimates it: the variance of its samples' demodulated luminance, from their sum and sum of squares
+    auto sampleVariance = [&](const PathTracerFeatures &features, size_t pixel) {
+        const double sum = features.demodulated_luminance_sum[pixel];
+        return (features.demodulated_luminance_square_sum[pixel] - sum * sum / n) / (n - 1.0);
+    };
+
+    // Two renders. A glossy ground under a sky and a sun, whose samples differ widely. And a matte ground under a uniform sky, lit only by
+    // its reflected rays, each of which brings the same light: there the noise is almost nothing beside the luminance, so that sums of the
+    // luminance and its square in single precision would give a noise made of their rounding. The device sums offsets from a reference
+    // luminance for that reason, and must give the CPU's noise to a small part of the luminance squared.
+    for (const bool noiseless: {false, true}) {
+        PathTracerPrimitive primitive{ground, PathTracerTests::encodedAlbedo(0.6f), false};
+        primitive.material = noiseless ? MaterialTests::material(0.5f, 0.f, 0.f) : MaterialTests::material(0.3f, 0.5f, 0.f);
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(0.4f, 0.5f, 0.7f);
+        if (noiseless) {
+            settings.sampling = PathTracerSampling::REFLECTION_ONLY;
+            settings.max_bounces = 1;
+        } else {
+            settings.sampling = PathTracerSampling::MULTIPLE_IMPORTANCE;
+            settings.max_bounces = 2;
+            lighting.sun_enabled = true;
+            lighting.sun_direction = make_vec3(0.3f, -0.2f, 0.9f);
+            lighting.sun_angular_diameter_degrees = 2.f;
+            lighting.sun_irradiance = make_vec3(600.f, 600.f, 600.f);
+        }
+        const std::unique_ptr<PathTracerBackend> cpu = PathTracerTests::backendWithScene(context, PathTracerDevice::CPU, {primitive});
+        std::vector<vec3> cpu_image;
+        PathTracerFeatures cpu_features;
+        cpu->renderRadiance(camera, lighting, settings, cpu_image, &cpu_features);
+        double cpu_relative_noise = 0.0;
+        for (size_t pixel = 0; pixel < pixel_count; pixel += 997) {
+            const double mean = cpu_features.demodulated_luminance_sum[pixel] / n;
+            cpu_relative_noise = std::max(cpu_relative_noise, std::sqrt(std::max(sampleVariance(cpu_features, pixel), 0.0)) / mean);
+        }
+
+        for (const PathTracerTraversal traversal: PathTracerTests::vulkanTraversals()) {
+            const std::unique_ptr<PathTracerBackend> gpu = PathTracerTests::backendWithScene(context, PathTracerTests::TestDevice{PathTracerDevice::VULKAN, traversal}, {primitive});
+            std::vector<vec3> gpu_image;
+            PathTracerFeatures gpu_features;
+            gpu->renderRadiance(camera, lighting, settings, gpu_image, &gpu_features);
+            DOCTEST_REQUIRE(gpu_image.size() == pixel_count);
+            DOCTEST_REQUIRE(gpu_features.surface_samples.size() == pixel_count);
+
+            size_t wrong_count = 0, radiance_differs = 0, noise_differs = 0;
+            float worst_radiance = 0.f;
+            double worst_noise = 0.0;
+            for (size_t pixel = 0; pixel < pixel_count; pixel++) {
+                wrong_count += (gpu_features.surface_samples[pixel] != settings.samples_per_pixel || cpu_features.surface_samples[pixel] != settings.samples_per_pixel) ? 1 : 0;
+                const float radiance_difference = (cpu_image[pixel] - gpu_image[pixel]).magnitude() / std::max(1e-3f, cpu_image[pixel].magnitude());
+                worst_radiance = std::max(worst_radiance, radiance_difference);
+                radiance_differs += radiance_difference > 1e-4f ? 1 : 0;
+                const double cpu_variance = sampleVariance(cpu_features, pixel);
+                const double mean = cpu_features.demodulated_luminance_sum[pixel] / n;
+                const double noise_difference = std::fabs(sampleVariance(gpu_features, pixel) - cpu_variance);
+                worst_noise = std::max(worst_noise, noise_difference / (mean * mean));
+                noise_differs += (noise_difference > 1e-3 * cpu_variance + 1e-10 * mean * mean) ? 1 : 0;
+            }
+            const std::string render_name = noiseless ? "matte ground by reflection only" : "glossy ground under the sun";
+            DOCTEST_INFO(render_name << ", " << PathTracerTests::traversalName(traversal) << " traversal, " << pixel_count << " pixels (noise of the CPU's samples up to " << cpu_relative_noise << " of the luminance): " << wrong_count
+                                     << " with a wrong count of surface samples; radiance differs beyond 1e-4 in " << radiance_differs << " (worst " << worst_radiance << "); noise estimate differs in " << noise_differs << " (worst by " << worst_noise
+                                     << " of the luminance squared)");
+            DOCTEST_CHECK(wrong_count == 0);
+            // The same paths on both, but for a pixel where rounding flips a discrete choice of a path (a lobe, the roulette)
+            DOCTEST_CHECK(double(radiance_differs) / double(pixel_count) < 1e-3);
+            DOCTEST_CHECK(double(noise_differs) / double(pixel_count) < 1e-3);
+        }
+    }
+}
+
 DOCTEST_TEST_CASE("PathTracer Vulkan backend draws a sky map across its azimuth seam as the CPU does" * doctest::test_suite("no_opengl")) {
     if (PathTracerTests::skipWithoutVulkan("PathTracer Vulkan backend draws a sky map across its azimuth seam as the CPU does")) {
         return;

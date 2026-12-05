@@ -275,8 +275,9 @@ namespace helios {
 
     //! Per-pixel sums of the samples of a radiance render, and the radiance and features they give (every backend accumulates with this)
     /**
-     * Sums are kept in double precision and each pixel's samples are added in sample order, so that the result does not depend on how the
-     * work is divided.
+     * Sums are kept in double precision and each pixel's samples are added in sample order, one at a time (\ref addSample()) or as the sums
+     * of consecutive samples that a device added up in single precision (\ref addSampleSums()), so that the result does not depend on how
+     * the pixels are divided between threads or dispatches.
      */
     class PathTracerAccumulator {
     public:
@@ -296,6 +297,29 @@ namespace helios {
          * \return False if the sample's radiance is not finite (it is added nonetheless; the caller raises the error).
          */
         bool addSample(size_t pixel, bool hit, const vec3 &surface, const vec3 &sky, const vec3 &sun, const vec3 &albedo, const vec3 &normal, float depth);
+
+        //! Add the sums of consecutive samples of a pixel, as a device adds them up before the host reads them (each pixel's sums in sample
+        //! order; different pixels may be added from different threads)
+        /**
+         * The sums are of the quantities \ref addSample() takes, each sample adding zeros where it does not count: to the surface's sums if it
+         * left the scene, to the sky's if it met a surface. The demodulated luminance (see \ref addSample()) is summed as its offset from a
+         * reference, the luminance of the first of these samples that met a surface, so that single precision keeps the spread of a pixel
+         * with little noise: the sum of the luminances is hits x reference + offset_sum, and the sum of their squares follows likewise.
+         * \param[in] pixel Pixel index.
+         * \param[in] hits Number of the samples that met a surface.
+         * \param[in] surface_sum Sum of the radiance of the samples that met a surface.
+         * \param[in] sky_sum Sum of the radiance of the samples that left the scene.
+         * \param[in] sun_sum Sum of the direct sunlight of the surfaces met (features only).
+         * \param[in] albedo_sum Sum of the albedo of the surfaces met (features only).
+         * \param[in] normal_sum Sum of the shading normals of the surfaces met (features only).
+         * \param[in] summed_depth Sum of the depths of the surfaces met (features only).
+         * \param[in] luminance_reference Demodulated luminance of the first sample that met a surface (features only).
+         * \param[in] luminance_offset_sum Sum over the samples that met a surface of the demodulated luminance less the reference (features only).
+         * \param[in] luminance_offset_square_sum Sum of the squares of those offsets (features only).
+         * \return False if a radiance sum is not finite (the sums are added nonetheless; the caller raises the error).
+         */
+        bool addSampleSums(size_t pixel, uint hits, const vec3 &surface_sum, const vec3 &sky_sum, const vec3 &sun_sum, const vec3 &albedo_sum, const vec3 &normal_sum, float summed_depth, float luminance_reference, float luminance_offset_sum,
+                           float luminance_offset_square_sum);
 
         //! The mean radiance of each pixel over \p samples_per_pixel samples, and the features if kept and asked for
         void finish(uint samples_per_pixel, std::vector<vec3> &radiance, PathTracerFeatures *features) const;
