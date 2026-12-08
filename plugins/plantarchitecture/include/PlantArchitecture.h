@@ -5837,6 +5837,32 @@ public:
      */
     std::vector<std::vector<uint>> prunePlantsByPlane(uint plantID, const helios::vec3 &plane_point, const helios::vec3 &plane_normal, bool keep_trimmed_material = false);
 
+    //! Optionally prune intersecting internode capsules on a plant
+    /**
+     * This operation is never applied automatically during plant construction or growth. Each
+     * internode span is represented by a capsule with the larger of its endpoint radii; the
+     * resulting conservative approximation can be wider than tapered wood.
+     *
+     * The closest points of two spans on the same shoot are treated as connected when their
+     * distance along the shoot is no greater than the sum of their radii and the clearance.
+     * Parent-child and same-node sibling forks have finite local collar exclusions; their widths
+     * are geometric heuristics (in metres), not a reconstruction of the junction mesh. Shallow
+     * or unusually shaped forks can therefore be cut, or local collisions intentionally ignored.
+     * Base shoots are never pruned, so crossings between or within base shoots may remain.
+     *
+     * For each eligible overlapping pair, the higher-rank shoot is cut at the colliding phytomer;
+     * ties choose the thinner shoot, then the larger shoot ID. A self-intersection cuts the distal
+     * phytomer. Cuts use \ref pruneBranch() and delete the cut material and its descendants. Pairs
+     * are reconsidered after each cut, in deterministic shoot-ID and phytomer order.
+     *
+     * \param[in] plantID Identifier of the plant to prune.
+     * \param[in] clearance_m Non-negative, finite clearance [m] between capsule surfaces (default 0.002 m).
+     *                Exactly touching capsules are not cut.
+     * \return Number of calls to pruneBranch(), excluding descendants removed by those calls.
+     * \note Cannot be called from inside a phytomer callback.
+     */
+    uint pruneSelfIntersectingShoots(uint plantID, float clearance_m = 0.002f);
+
     // -- methods for querying information about the plant -- //
 
     /**

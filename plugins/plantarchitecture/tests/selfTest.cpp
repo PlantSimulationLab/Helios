@@ -31256,3 +31256,345 @@ TEST_CASE("PlantArchitecture - Emerging petiole radius floor") {
         DOCTEST_CHECK(mature > 0);
     }
 }
+
+namespace {
+    uint crossing_prune_callback_attempts = 0;
+
+    void crossingPruneCreationCallback(std::shared_ptr<Phytomer> phytomer, uint, uint, uint, float) {
+        ++crossing_prune_callback_attempts;
+        DOCTEST_CHECK_THROWS(phytomer->parent_shoot_ptr->plantarchitecture_ptr->pruneSelfIntersectingShoots(phytomer->plantID));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture - pruneSelfIntersectingShoots") {
+    DOCTEST_SUBCASE("rejects invalid plant or negative/non-finite clearance") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.2f), make_vec3(0, 0, 0.4f)}, {0.01f, 0.01f, 0.01f}, "leafless");
+
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID + 99u, 0.002f));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, -0.001f));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::quiet_NaN()));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::infinity()));
+        // Large finite clearances must not overflow grid indices or enumerate an
+        // unbounded number of cells. Base shoots are deliberately retained.
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::max()) == 0);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, 0));
+    }
+
+    DOCTEST_SUBCASE("rejects a phytomer creation callback before it can modify the plant") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        ShootParameters parameters = pa.getCurrentShootParameters("leafless");
+        parameters.phytomer_parameters.phytomer_creation_function = crossingPruneCreationCallback;
+        pa.defineShootType("leafless", parameters);
+        crossing_prune_callback_attempts = 0;
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        DOCTEST_CHECK(crossing_prune_callback_attempts == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, trunk)->phytomers.size() == 1);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("leaves well-separated fork and sibling collars intact") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(
+            plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.20f), make_vec3(0, 0, 0.40f), make_vec3(0, 0, 0.60f)},
+            {0.015f, 0.015f, 0.015f, 0.015f},
+            "leafless"
+        );
+        // Two siblings attached at trunk node 1 extending in opposite directions.
+        const vec3 node1 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint left = pa.addShootFromNodePositions(
+            plantID, int(trunk), 1,
+            {node1, node1 + make_vec3(-0.15f, 0.f, 0.05f), node1 + make_vec3(-0.30f, 0.f, 0.10f)},
+            {0.008f, 0.006f, 0.005f},
+            "leafless"
+        );
+        const uint right = pa.addShootFromNodePositions(
+            plantID, int(trunk), 1,
+            {node1, node1 + make_vec3(0.15f, 0.f, 0.05f), node1 + make_vec3(0.30f, 0.f, 0.10f)},
+            {0.008f, 0.006f, 0.005f},
+            "leafless"
+        );
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, left));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, right));
+    }
+
+    DOCTEST_SUBCASE("prunes thinner or higher-rank non-joined crossing branch to a fixed point") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(
+            plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.25f), make_vec3(0, 0, 0.50f), make_vec3(0, 0, 0.75f)},
+            {0.015f, 0.015f, 0.015f, 0.015f},
+            "leafless"
+        );
+        const vec3 node1 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint thick_lower = pa.addShootFromNodePositions(
+            plantID, int(trunk), 1,
+            {node1, node1 + make_vec3(0.20f, 0.f, 0.f), node1 + make_vec3(0.40f, 0.f, 0.f)},
+            {0.012f, 0.010f, 0.008f},
+            "leafless"
+        );
+        const vec3 target = pa.getPlantShoot(plantID, thick_lower)->shoot_internode_vertices.at(1).back();
+        // Attach at node 2 (distant from node 1) and plunge down right through thick_lower's second node.
+        const vec3 node2 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(2).back();
+        const vec3 start2 = node2;
+        const vec3 mid2 = 0.5f * (start2 + target) + make_vec3(0.f, 0.03f, 0.05f);
+        const uint thin_upper = pa.addShootFromNodePositions(
+            plantID, int(trunk), 2,
+            {start2, start2 + (mid2 - start2) * 0.5f, target, target + make_vec3(0.10f, 0.f, -0.15f)},
+            {0.005f, 0.004f, 0.004f, 0.003f},
+            "leafless"
+        );
+
+        const uint first_cuts = pa.pruneSelfIntersectingShoots(plantID, 0.002f);
+        DOCTEST_CHECK(first_cuts >= 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, thick_lower));
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, thin_upper)->phytomers.size() < 3);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+    }
+
+    DOCTEST_SUBCASE("clearance detects near capsules across grid cells without changing construction") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        // At clearance 0.0012 m, the trunk's padded AABB makes the grid's
+        // first z boundary 0.3156 m. These centerlines lie on opposite sides.
+        const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.2f, 0.099f, 0.0151f), base + make_vec3(0.4f, 0.099f, 0.0151f)},
+            {0.0005f, 0.0005f, 0.0005f}, "leafless");
+        const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.3f, 0.2f, 0.0161f), base + make_vec3(0.3f, 0.1009f, 0.0161f)},
+            {0.0005f, 0.0005f, 0.0005f}, "leafless");
+
+        // Construction alone does not invoke the optional operation.
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, b)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0005f) == 0);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0012f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 1);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0012f) == 0);
+    }
+
+    DOCTEST_SUBCASE("higher shoot rank takes priority over a thicker radius") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint lower_rank = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)},
+            {0.002f, 0.002f, 0.002f}, "leafless");
+        const uint parent = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0, 0.25f, 0)}, {0.003f, 0.003f}, "leafless");
+        const vec3 attachment = pa.getPlantShoot(plantID, parent)->shoot_internode_vertices.at(0).back();
+        const uint higher_rank = pa.addShootFromNodePositions(plantID, int(parent), 0,
+            {attachment, attachment + make_vec3(0.3f, -0.25f, 0)}, {0.01f, 0.01f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, lower_rank)->phytomers.size() == 2);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, parent));
+        DOCTEST_CHECK(pa.isShootPruned(plantID, higher_rank));
+    }
+
+    DOCTEST_SUBCASE("touching capsules are retained until the requested clearance exceeds the gap") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const float r = 0.015625f;
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.25f)}, {r, r}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0, -0.25f, 0), base + make_vec3(0.25f, -0.25f, 0), base + make_vec3(0.5f, -0.25f, 0)},
+            {r, r, r, r}, "leafless");
+        const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0, 0.25f, 0), base + make_vec3(0.25f, -0.21875f, 0), base + make_vec3(0.5f, -0.21875f, 0)},
+            {r, r, r, r}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0009765625f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 3);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 1);
+    }
+
+    DOCTEST_SUBCASE("short nearly parallel capsules are tested at their closest points") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const float r = 1e-8f;
+        const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.19f, 0.f, 0.f), base + make_vec3(0.20f, 0.03f, 0.f), base + make_vec3(0.201f, 0.03f, 0.f)},
+            {r, r, r, r}, "leafless");
+        const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.f, 0.1f, 0.f), base + make_vec3(0.19f, 0.04f, 0.f),
+             base + make_vec3(0.20f, 0.0300002f, 0.f), base + make_vec3(0.201f, 0.0299998f, 0.f)},
+            {r, r, r, r, r}, "leafless");
+        const uint skew = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0.f, 0.1f, 0.0001f), base + make_vec3(0.19f, 0.04f, 0.0001f),
+             base + make_vec3(0.20f, 0.0300002f, 0.0001f), base + make_vec3(0.201f, 0.0299998f, 0.0001f)},
+            {r, r, r, r, r}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 3);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 3);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, skew)->phytomers.size() == 4);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+    }
+
+    DOCTEST_SUBCASE("a crossing beyond a parent collar on the first phytomer is not hidden") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f), make_vec3(0, 0, 0.6f), make_vec3(0, 0, 0.9f)},
+            {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint child = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+            {base, base + make_vec3(0, 0, 0.35f)}, {0.005f, 0.005f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK(pa.isShootPruned(plantID, child));
+    }
+
+    DOCTEST_SUBCASE("cuts are deterministic and do not remove shoots crossing only discarded wood") {
+        for (int repetition = 0; repetition < 2; ++repetition) {
+            Context context;
+            PlantArchitecture pa(&context);
+            pa.disableMessages();
+            definePrescribedGeometryShootType(context, pa);
+            const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+            const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0,
+                {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+            const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+            const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+                {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)},
+                {0.005f, 0.005f, 0.005f}, "leafless");
+            const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+                {base, base + make_vec3(0, 0.3f, 0), base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, -0.3f, 0)},
+                {0.005f, 0.005f, 0.005f, 0.005f}, "leafless");
+            const uint c = pa.addShootFromNodePositions(plantID, int(trunk), 0,
+                {base, base + make_vec3(0, -0.3f, 0), base + make_vec3(0.6f, -0.3f, 0)},
+                {0.005f, 0.005f, 0.005f}, "leafless");
+            const vec3 retained_base = pa.getPlantShoot(plantID, b)->shoot_internode_vertices.at(0).back();
+            const vec3 removed_base = pa.getPlantShoot(plantID, b)->shoot_internode_vertices.at(1).back();
+            const uint retained_child = pa.addShootFromNodePositions(plantID, int(b), 0,
+                {retained_base, retained_base + make_vec3(0, 0, 0.2f)}, {0.002f, 0.002f}, "leafless");
+            const uint removed_child = pa.addShootFromNodePositions(plantID, int(b), 1,
+                {removed_base, removed_base + make_vec3(0, 0, 0.2f)}, {0.002f, 0.002f}, "leafless");
+            const uint removed_tube = pa.getPlantShoot(plantID, removed_child)->internode_tube_objID;
+            const uint b_tube = pa.getPlantShoot(plantID, b)->internode_tube_objID;
+            DOCTEST_REQUIRE(context.doesObjectExist(removed_tube));
+            const uint b_nodes_before = context.getTubeObjectNodeCount(b_tube);
+
+            DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 1);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 1);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, c)->phytomers.size() == 2);
+            DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, retained_child));
+            DOCTEST_CHECK(pa.isShootPruned(plantID, removed_child));
+            DOCTEST_CHECK_FALSE(context.doesObjectExist(removed_tube));
+            DOCTEST_CHECK(context.getTubeObjectNodeCount(b_tube) < b_nodes_before);
+            DOCTEST_CHECK(pa.getChildShootIDs(plantID, b) == std::vector<uint>{retained_child});
+            DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+        }
+    }
+
+    DOCTEST_SUBCASE("the default clearance resolves independent crossings on many whorls") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        std::vector<vec3> trunk_nodes;
+        std::vector<float> trunk_radii;
+        for (int i = 0; i <= 17; ++i) {
+            trunk_nodes.push_back(make_vec3(0, 0, 0.25f * float(i)));
+            trunk_radii.push_back(0.015f);
+        }
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, trunk_nodes, trunk_radii, "leafless");
+        std::vector<uint> retained, cut;
+        for (uint node = 0; node < 17; ++node) {
+            const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(node).back();
+            retained.push_back(pa.addShootFromNodePositions(plantID, int(trunk), node,
+                {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)},
+                {0.005f, 0.005f, 0.005f}, "leafless"));
+            cut.push_back(pa.addShootFromNodePositions(plantID, int(trunk), node,
+                {base, base + make_vec3(0, 0.3f, 0), base + make_vec3(0.3f, 0, 0), base + make_vec3(0.3f, -0.3f, 0)},
+                {0.005f, 0.005f, 0.005f, 0.005f}, "leafless"));
+        }
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 17);
+        for (uint i = 0; i < retained.size(); ++i) {
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, retained[i])->phytomers.size() == 2);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, cut[i])->phytomers.size() == 1);
+        }
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("same-shoot self-intersection prunes distal phytomer") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(
+            plantID, -1, 0,
+            {make_vec3(0, 0, 0), make_vec3(0, 0, 0.30f)},
+            {0.015f, 0.015f},
+            "leafless"
+        );
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint loop = pa.addShootFromNodePositions(
+            plantID, int(trunk), 0,
+            {base, base + make_vec3(0.20f, 0.f, 0.f), base + make_vec3(0.20f, 0.15f, 0.f),
+             base + make_vec3(0.10f, 0.15f, 0.f), base + make_vec3(0.10f, 0.f, 0.f)},
+            {0.008f, 0.008f, 0.008f, 0.008f, 0.008f},
+            "leafless"
+        );
+        const uint cuts = pa.pruneSelfIntersectingShoots(plantID, 0.002f);
+        DOCTEST_CHECK(cuts == 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, loop));
+        // Remove exactly the curling distal phytomer, retaining the proximal branch.
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, loop)->phytomers.size() == 3);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+    }
+}
