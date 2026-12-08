@@ -10887,6 +10887,357 @@ std::vector<std::vector<uint>> PlantArchitecture::prunePlantsByPlane(const std::
     return fragments;
 }
 
+namespace {
+
+struct SegmentDistance {
+    double squared;
+    double s;
+    double t;
+};
+
+// Closest points on two (possibly clipped) segments. The cross-product form avoids
+// treating short or nearly parallel, but intersecting, segments as parallel.
+SegmentDistance segmentSegmentDistance3D(const helios::vec3 &p1, const helios::vec3 &q1, const helios::vec3 &p2, const helios::vec3 &q2,
+                                         double s0 = 0.0, double s1 = 1.0, double t0 = 0.0, double t1 = 1.0) {
+    const double u0[3] = {double(q1.x) - double(p1.x), double(q1.y) - double(p1.y), double(q1.z) - double(p1.z)};
+    const double v0[3] = {double(q2.x) - double(p2.x), double(q2.y) - double(p2.y), double(q2.z) - double(p2.z)};
+    const double u[3] = {u0[0] * (s1 - s0), u0[1] * (s1 - s0), u0[2] * (s1 - s0)};
+    const double v[3] = {v0[0] * (t1 - t0), v0[1] * (t1 - t0), v0[2] * (t1 - t0)};
+    const double r[3] = {double(p1.x) + u0[0] * s0 - double(p2.x) - v0[0] * t0,
+                         double(p1.y) + u0[1] * s0 - double(p2.y) - v0[1] * t0,
+                         double(p1.z) + u0[2] * s0 - double(p2.z) - v0[2] * t0};
+    const double a = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    const double e = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    const double f = v[0] * r[0] + v[1] * r[1] + v[2] * r[2];
+    double s = 0.0, t = 0.0;
+    if (a == 0.0) {
+        if (e != 0.0) {
+            t = std::clamp(f / e, 0.0, 1.0);
+        }
+    } else {
+        const double c = u[0] * r[0] + u[1] * r[1] + u[2] * r[2];
+        if (e == 0.0) {
+            s = std::clamp(-c / a, 0.0, 1.0);
+        } else {
+            const double b = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+            const double cross[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+            const double denom = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+            if (denom > 0.0) {
+                const double rcrossv[3] = {r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0]};
+                s = std::clamp(-(rcrossv[0] * cross[0] + rcrossv[1] * cross[1] + rcrossv[2] * cross[2]) / denom, 0.0, 1.0);
+            }
+            t = (b * s + f) / e;
+            if (t < 0.0) {
+                t = 0.0;
+                s = std::clamp(-c / a, 0.0, 1.0);
+            } else if (t > 1.0) {
+                t = 1.0;
+                s = std::clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    const double dx = r[0] + u[0] * s - v[0] * t;
+    const double dy = r[1] + u[1] * s - v[1] * t;
+    const double dz = r[2] + u[2] * s - v[2] * t;
+    return {dx * dx + dy * dy + dz * dz, s0 + (s1 - s0) * s, t0 + (t1 - t0) * t};
+}
+
+} // namespace
+
+uint PlantArchitecture::pruneSelfIntersectingShoots(uint plantID, float clearance_m) {
+    if (isInsidePhytomerCallback()) {
+        helios_runtime_error("ERROR (PlantArchitecture::pruneSelfIntersectingShoots): Cannot be called inside a phytomer callback.");
+    }
+    if (plant_instances.find(plantID) == plant_instances.end()) {
+        helios_runtime_error("ERROR (PlantArchitecture::pruneSelfIntersectingShoots): Plant with ID of " + std::to_string(plantID) + " does not exist.");
+    }
+    if (!std::isfinite(clearance_m) || clearance_m < 0.0f) {
+        helios_runtime_error("ERROR (PlantArchitecture::pruneSelfIntersectingShoots): clearance_m must be finite and non-negative.");
+    }
+
+    struct InternodeCapsule {
+        uint shoot_id;
+        int parent_shoot_id;
+        int parent_node_index;
+        int rank;
+        uint phytomer;
+        float base_radius;
+        double arc_from_base;
+        double length;
+        double attach_arc_on_parent;
+        helios::vec3 p0;
+        helios::vec3 p1;
+        float radius;
+        double lo[3];
+        double hi[3];
+        int cell_lo[3];
+        int cell_hi[3];
+    };
+
+    auto overlaps = [clearance_m](const InternodeCapsule &a, const InternodeCapsule &b) {
+        for (int axis = 0; axis < 3; ++axis) {
+            if (a.hi[axis] < b.lo[axis] || b.hi[axis] < a.lo[axis]) {
+                return false;
+            }
+        }
+        const double threshold = double(a.radius) + double(b.radius) + double(clearance_m);
+        const double threshold_squared = threshold * threshold;
+        auto test = [&](const InternodeCapsule &x, const InternodeCapsule &y, double start, double end) {
+            return segmentSegmentDistance3D(x.p0, x.p1, y.p0, y.p1, start, end).squared < threshold_squared;
+        };
+        auto after = [&](const InternodeCapsule &x, const InternodeCapsule &y, double arc) {
+            if (x.length == 0.0) {
+                return x.arc_from_base > arc && test(x, y, 0.0, 1.0);
+            }
+            const double start = (arc - x.arc_from_base) / x.length;
+            return start < 1.0 && test(x, y, std::max(0.0, start), 1.0);
+        };
+        auto before = [&](const InternodeCapsule &x, const InternodeCapsule &y, double arc) {
+            if (x.length == 0.0) {
+                return x.arc_from_base < arc && test(x, y, 0.0, 1.0);
+            }
+            const double end = (arc - x.arc_from_base) / x.length;
+            return end > 0.0 && test(x, y, 0.0, std::min(1.0, end));
+        };
+
+        if (a.shoot_id == b.shoot_id) {
+            const SegmentDistance distance = segmentSegmentDistance3D(a.p0, a.p1, b.p0, b.p1);
+            const double arc_a = a.arc_from_base + distance.s * a.length;
+            const double arc_b = b.arc_from_base + distance.t * b.length;
+            return std::abs(arc_a - arc_b) > threshold && distance.squared < threshold_squared;
+        }
+
+        auto forkOverlap = [&](const InternodeCapsule &parent, const InternodeCapsule &child) {
+            const double radii = double(parent.radius) + double(child.base_radius);
+            const double child_collar = 2.2 * radii + 0.015;
+            const double parent_collar = 2.2 * radii + 0.030;
+            // Test the portions outside the collar, not whole segments: an internode
+            // can start in a fork and still cross the parent farther along its length.
+            return after(child, parent, child_collar) ||
+                   before(parent, child, child.attach_arc_on_parent - parent_collar) ||
+                   after(parent, child, child.attach_arc_on_parent + parent_collar);
+        };
+        if (b.parent_shoot_id == int(a.shoot_id)) {
+            return forkOverlap(a, b);
+        }
+        if (a.parent_shoot_id == int(b.shoot_id)) {
+            return forkOverlap(b, a);
+        }
+        if (a.parent_shoot_id >= 0 && a.parent_shoot_id == b.parent_shoot_id && a.parent_node_index == b.parent_node_index) {
+            const double collar = 2.0 * (double(a.base_radius) + double(b.base_radius)) + 0.025;
+            return after(a, b, collar) || after(b, a, collar);
+        }
+        return test(a, b, 0.0, 1.0);
+    };
+
+    auto chooseVictim = [](const InternodeCapsule &a, const InternodeCapsule &b) -> const InternodeCapsule & {
+        // Never prune the trunk (parent_shoot_id < 0).
+        if (a.parent_shoot_id < 0 && b.parent_shoot_id >= 0) {
+            return b;
+        }
+        if (b.parent_shoot_id < 0 && a.parent_shoot_id >= 0) {
+            return a;
+        }
+        if (a.shoot_id == b.shoot_id) {
+            return (a.phytomer >= b.phytomer) ? a : b;
+        }
+        if (a.rank != b.rank) {
+            return (a.rank > b.rank) ? a : b;
+        }
+        if (a.base_radius != b.base_radius) {
+            return (a.base_radius < b.base_radius) ? a : b;
+        }
+        return (a.shoot_id > b.shoot_id) ? a : b;
+    };
+
+    auto segmentLength = [](const helios::vec3 &a, const helios::vec3 &b) {
+        const double dx = double(b.x) - double(a.x), dy = double(b.y) - double(a.y), dz = double(b.z) - double(a.z);
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    uint total_cuts = 0;
+    while (true) {
+        const auto &shoot_tree = plant_instances.at(plantID).shoot_tree;
+        std::vector<std::vector<double>> shoot_node_end_arc(shoot_tree.size());
+        for (uint sid = 0; sid < shoot_tree.size(); ++sid) {
+            const auto &shoot = shoot_tree.at(sid);
+            if (shoot->isPruned() || shoot->phytomers.empty()) {
+                continue;
+            }
+            auto &end_arcs = shoot_node_end_arc[sid];
+            end_arcs.resize(shoot->shoot_internode_vertices.size(), 0.0f);
+            double arc = 0.0;
+            bool has_prev = false;
+            helios::vec3 prev_v(0, 0, 0);
+            for (size_t p = 0; p < shoot->shoot_internode_vertices.size(); ++p) {
+                const auto &verts = shoot->shoot_internode_vertices[p];
+                if (!verts.empty()) {
+                    if (has_prev) {
+                        arc += segmentLength(prev_v, verts[0]);
+                    }
+                    for (size_t j = 0; j + 1 < verts.size(); ++j) {
+                        arc += segmentLength(verts[j], verts[j + 1]);
+                    }
+                    prev_v = verts.back();
+                    has_prev = true;
+                }
+                end_arcs[p] = arc;
+            }
+        }
+
+        std::vector<InternodeCapsule> capsules;
+        double origin[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+        double upper[3] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+        double cell_size = 0.10;
+
+        for (uint sid = 0; sid < shoot_tree.size(); ++sid) {
+            const auto &shoot = shoot_tree.at(sid);
+            if (shoot->isPruned() || shoot->phytomers.empty()) {
+                continue;
+            }
+            float base_radius = 0.0f;
+            for (const auto &radii: shoot->shoot_internode_radii) {
+                if (!radii.empty()) {
+                    base_radius = radii.front();
+                    break;
+                }
+            }
+            double attach_arc = 0.0;
+            if (shoot->parent_shoot_ID >= 0 && size_t(shoot->parent_shoot_ID) < shoot_node_end_arc.size() && shoot->parent_node_index >= 0) {
+                const auto &parent_arcs = shoot_node_end_arc[shoot->parent_shoot_ID];
+                if (size_t(shoot->parent_node_index) < parent_arcs.size()) {
+                    attach_arc = parent_arcs[shoot->parent_node_index];
+                }
+            }
+            double arc = 0.0;
+            bool has_prev = false;
+            helios::vec3 prev_v(0, 0, 0);
+            float prev_r = base_radius;
+
+            for (size_t p = 0; p < shoot->shoot_internode_vertices.size(); ++p) {
+                const auto &verts = shoot->shoot_internode_vertices[p];
+                const auto &rads = shoot->shoot_internode_radii[p];
+                if (verts.empty() || verts.size() != rads.size()) {
+                    continue;
+                }
+                auto addSpan = [&](const helios::vec3 &v0, float r0, const helios::vec3 &v1, float r1) {
+                    const double len = segmentLength(v0, v1);
+                    const float r = std::max(r0, r1);
+                    InternodeCapsule cap{};
+                    cap.shoot_id = sid;
+                    cap.parent_shoot_id = shoot->parent_shoot_ID;
+                    cap.parent_node_index = shoot->parent_node_index;
+                    cap.rank = shoot->rank;
+                    cap.phytomer = uint(p);
+                    cap.base_radius = base_radius;
+                    cap.arc_from_base = arc;
+                    cap.length = len;
+                    cap.attach_arc_on_parent = attach_arc;
+                    cap.p0 = v0;
+                    cap.p1 = v1;
+                    cap.radius = r;
+                    const double pad = double(r) + 0.5 * double(clearance_m);
+                    const double start[3] = {double(v0.x), double(v0.y), double(v0.z)};
+                    const double end[3] = {double(v1.x), double(v1.y), double(v1.z)};
+                    for (int axis = 0; axis < 3; ++axis) {
+                        cap.lo[axis] = std::min(start[axis], end[axis]) - pad;
+                        cap.hi[axis] = std::max(start[axis], end[axis]) + pad;
+                        origin[axis] = std::min(origin[axis], cap.lo[axis]);
+                        upper[axis] = std::max(upper[axis], cap.hi[axis]);
+                        cell_size = std::max(cell_size, cap.hi[axis] - cap.lo[axis]);
+                    }
+                    capsules.push_back(cap);
+                    arc += len;
+                };
+                if (has_prev && (prev_v.x != verts[0].x || prev_v.y != verts[0].y || prev_v.z != verts[0].z)) {
+                    addSpan(prev_v, prev_r, verts[0], rads[0]);
+                }
+                for (size_t j = 0; j + 1 < verts.size(); ++j) {
+                    addSpan(verts[j], rads[j], verts[j + 1], rads[j + 1]);
+                }
+                prev_v = verts.back();
+                prev_r = rads.back();
+                has_prev = true;
+            }
+        }
+
+        if (capsules.empty()) {
+            break;
+        }
+        // Keep every cell index representable even for widely separated or translated
+        // float coordinates. A cell is at least as wide as every padded AABB, so each
+        // capsule occupies at most two cells per axis, including across cell boundaries.
+        for (int axis = 0; axis < 3; ++axis) {
+            cell_size = std::max(cell_size, (upper[axis] - origin[axis]) / 1000000.0);
+        }
+
+        // Spatial hash grid for fast AABB candidate generation.
+        struct CellKey {
+            int x, y, z;
+            bool operator==(const CellKey &o) const {
+                return x == o.x && y == o.y && z == o.z;
+            }
+        };
+        struct CellHash {
+            size_t operator()(const CellKey &k) const {
+                size_t h = size_t(k.x) * 73856093u;
+                h ^= size_t(k.y) * 19349663u;
+                h ^= size_t(k.z) * 83492791u;
+                return h;
+            }
+        };
+
+        std::unordered_map<CellKey, std::vector<size_t>, CellHash> grid;
+        grid.reserve(capsules.size() * 2);
+        for (size_t i = 0; i < capsules.size(); ++i) {
+            auto &c = capsules[i];
+            for (int axis = 0; axis < 3; ++axis) {
+                c.cell_lo[axis] = int(std::floor((c.lo[axis] - origin[axis]) / cell_size));
+                c.cell_hi[axis] = int(std::floor((c.hi[axis] - origin[axis]) / cell_size));
+            }
+            for (int x = c.cell_lo[0]; x <= c.cell_hi[0]; ++x) {
+                for (int y = c.cell_lo[1]; y <= c.cell_hi[1]; ++y) {
+                    for (int z = c.cell_lo[2]; z <= c.cell_hi[2]; ++z) {
+                        grid[{x, y, z}].push_back(i);
+                    }
+                }
+            }
+        }
+
+        // Reconsider the geometry after each cut. Otherwise a branch could be cut
+        // because it crossed a portion already removed by another scheduled cut.
+        std::pair<uint, uint> best_cut = {std::numeric_limits<uint>::max(), std::numeric_limits<uint>::max()};
+        for (const auto &[key, bucket]: grid) {
+            for (size_t ii = 0; ii < bucket.size(); ++ii) {
+                const auto &a = capsules[bucket[ii]];
+                for (size_t jj = ii + 1; jj < bucket.size(); ++jj) {
+                    const auto &b = capsules[bucket[jj]];
+                    // Each pair is evaluated only in its first common cell, independent
+                    // of hash iteration order, without allocating a pair set.
+                    if (key.x != std::max(a.cell_lo[0], b.cell_lo[0]) || key.y != std::max(a.cell_lo[1], b.cell_lo[1]) ||
+                        key.z != std::max(a.cell_lo[2], b.cell_lo[2])) {
+                        continue;
+                    }
+                    if (!overlaps(a, b)) {
+                        continue;
+                    }
+                    const auto &victim = chooseVictim(a, b);
+                    if (victim.parent_shoot_id >= 0) {
+                        best_cut = std::min(best_cut, std::make_pair(victim.shoot_id, victim.phytomer));
+                    }
+                }
+            }
+        }
+        if (best_cut.first == std::numeric_limits<uint>::max()) {
+            break;
+        }
+        pruneBranch(plantID, best_cut.first, best_cut.second, false);
+        ++total_cuts;
+    }
+
+    return total_cuts;
+}
+
 void PlantArchitecture::invalidateOrganIndex() const {
     organ_index_current = false;
 }
