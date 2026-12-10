@@ -7,7 +7,7 @@
  <table>
    <tr>	
       <th>Dependencies</th>
-      <td>X11/xorg (Mac/Linux)</td>
+      <td>X11/xorg (Mac/Linux)<br>CollisionDetection plug-in (loaded automatically)</td>
    </tr>
    <tr>	
       <th>CMakeLists.txt</th>
@@ -47,6 +47,8 @@
    </tr>
  </table>
  
+ The %Visualizer also uses the collision detection plug-in, for path-traced rendering (\ref PathTraced). A project that uses the %Visualizer builds it automatically, without listing it.
+
  \section VisIssues Known Issues
 
  - **macOS OpenGL Warning**: On macOS you may see a warning like:
@@ -60,6 +62,17 @@
  \section VisIntro Introduction
 
  This plugin facilitates visualization of model geometry and data.  It can visualize a number of different geometric shapes, including all of the primitive types supported by the Helios context.  Individual geometric objects can be added though API commands, and there is a command to automatically add all geometric primitives from the Helios context.
+
+ \subsection VisRenderPaths Choosing a Rendering Path
+
+ Helios can make an image of a scene in three ways. Which one to use depends on what the image is for:
+
+ <table>
+ <tr><th>Rendering path</th><th>Use it for</th></tr>
+ <tr><td>%Visualizer OpenGL view (\ref Visualizer::plotInteractive() "plotInteractive()", \ref Visualizer::printWindow(const char *outfile, const std::string &image_format) "printWindow()")</td><td>Fast rendering for previews and interactive viewing. While a scene is being developed and needs many test renders, start here.</td></tr>
+ <tr><td>%Visualizer path tracer (\ref Visualizer::renderPathTraced() "renderPathTraced()", see \ref PathTraced)</td><td>High-quality, realistic still images when only RGB images are needed. Primitive colors are used as RGB reflectances rather than spectra, so pixel values are not radiometric measurements.</td></tr>
+ <tr><td>Radiation camera of the radiation plug-in (see \ref RadCam)</td><td>Multispectral or thermal images, and images coupled to the simulated physics: leaf optical properties (for example from the \ref LeafOpticsDoc "leaf optics plug-in" and leaf nitrogen), temperatures from the energy balance, and the fluxes the radiation model computes. It needs a GPU and spectral properties for the light sources and surfaces.</td></tr>
+ </table>
 
  \section VisClass Class Constructor(s)
 
@@ -687,7 +700,7 @@
   - Primitives that do not carry the data label are not annotated, although they still hide whatever is behind them.
   - Each data label is given a <b>class ID</b> when the annotations are written.
 
-  A Context labeled for one of the two can therefore be annotated by the other without change, and both write their files through the same routines. The two renderers sample the scene differently, so their annotations of the same view should not be expected to match pixel for pixel.
+  A Context labeled for one of the two can therefore be annotated by the other without change, and both write their files through the same routines. The same functions label path-traced images of the %Visualizer (see \ref PathTraceImages "Images" under path-traced rendering). The two renderers sample the scene differently, so their annotations of the same view should not be expected to match pixel for pixel.
 
   ~~~~~~{.cpp}
    Context context;
@@ -736,6 +749,32 @@
   - Bounding box and mask coordinates are measured from the <b>top-left</b> corner of the image, as the YOLO and COCO formats require.
   - Rectangles and triangles added directly to the %Visualizer (rather than through the Context) hide the Context primitives behind them, but cannot themselves be annotated. Lines and points added to the %Visualizer are ignored: they hide nothing in the annotations or the depth image. The sky dome, colorbar and watermark are ignored by the annotations and have no depth, though they do appear in a saved image; hide the ones that should not be in a training image.
   - On a high-DPI display a windowed %Visualizer renders more pixels than the window size it was created with. The saved image and its annotations always have the same dimensions, which are given by \ref Visualizer::getFramebufferSize() "getFramebufferSize()". A headless %Visualizer always renders at exactly the size requested.
+
+  \subsubsection PrepareContextGeometry Rendering several visualizers quickly
+
+   Most of the time in \ref Visualizer::plotUpdate() can go to bringing changed Context geometry into the visualizer, rather than to drawing. When several visualizers are rendered one after another, each with its own Context, \ref Visualizer::prepareContextGeometry() lets them do that work at the same time. It needs no OpenGL, so it can run on other threads. The next call to plotUpdate() then skips the work, unless the Context geometry has changed in the meantime, and it is that call which must be on the thread that created the visualizers.
+
+   In headless mode, plotUpdate() also starts the GPU on the frame without waiting for it, so reading images back only after all are drawn lets the GPU work through them while the next is drawn.
+
+  ~~~~~~{.cpp}
+   std::vector<std::thread> threads;
+   for( int i=0; i<visualizers.size(); i++ ){
+     threads.emplace_back( [&visualizers, i](){ visualizers.at(i)->prepareContextGeometry(); } );
+   }
+   for( std::thread &thread : threads ){
+     thread.join();
+   }
+
+   for( auto &visualizer : visualizers ){
+     visualizer->plotUpdate(true);
+   }
+
+   for( auto &visualizer : visualizers ){
+     std::vector<uint> pixels;
+     uint width, height;
+     visualizer->getWindowPixelsRGB(pixels, width, height);
+   }
+  ~~~~~~
 
   \subsubsection AnnotationDepth Depth images
 
@@ -1002,6 +1041,79 @@
 
   Shadows are rendered with cascaded shadow maps. The camera's view is divided in depth into four ranges, each with its own 4096 x 4096 shadow map, so surfaces close to the camera receive finely resolved shadows in close-ups while distant surfaces are still covered in wide shots. The depth ranges are fitted to the geometry actually in view, out to its farthest visible point, so geometry outside the field of view (for example the far corners of a large ground plane) does not coarsen the shadows near the camera. Geometry outside the camera's view still casts shadows into it. Shadow edges are softened over roughly one and a half shadow-map texels, and the shadow maps are aligned to a fixed texel grid so that shadow edges do not shimmer as the camera moves through an animation.
 
+  The directional light is a warm white by default. Its color is set with \ref Visualizer::setLightColor(), and tints the light that arrives directly from it; the ambient light keeps its own colors (see \ref PhongMaterial). Setting the color to black turns the directional light off and leaves the ambient light.
+
+  <b>Depth pre-pass.</b> With either Phong model, the Visualizer first draws the depth of the opaque surfaces with no lighting, and then lights only the fragments that are not hidden behind a nearer surface. In a scene where surfaces overlap many deep on screen, such as a canopy, most fragments are hidden, and lighting them is most of the cost of a frame once shadows or light sources are in use; such scenes are drawn several times faster for it. The image is unchanged, except that a partly transparent texel at the soft edge of a texture's mask, or a translucent triangle, that is drawn before the surface behind it is blended with the background where it was before blended with whatever had been drawn there. The pre-pass can be turned off with \ref Visualizer::disableDepthPrepass().
+
+  \subsubsection LightSources Sphere, rectangle and disk light sources
+
+  Besides the directional light, which suits the sun, light sources of a finite size can be placed in the scene, for a lamp in a growth chamber or a greenhouse, say. There are three shapes, which follow the conventions of the sphere, rectangle and disk sources of the radiation model (see \ref RadSources), so that a source is described to both in the same way:
+
+ <table>
+   <tr>
+      <th>Shape</th>
+      <th>Method</th>
+      <th>Emission</th>
+   </tr>
+   <tr>
+      <td>Sphere</td>
+      <td>\ref Visualizer::addSphereLightSource()</td>
+      <td>Uniformly from its surface, in all directions.</td>
+   </tr>
+   <tr>
+      <td>Rectangle</td>
+      <td>\ref Visualizer::addRectangleLightSource()</td>
+      <td>From one face only, most strongly along the normal of that face.</td>
+   </tr>
+   <tr>
+      <td>Disk</td>
+      <td>\ref Visualizer::addDiskLightSource()</td>
+      <td>From one face only, most strongly along the normal of that face.</td>
+   </tr>
+ </table>
+
+  A rectangle or disk lies in the x-y plane and emits upward (toward +z) until it is rotated. Its rotation is three angles in radians, about the x-, y- and then z-axis, so a rotation of (\f$\pi\f$,0,0) turns it to emit downward. Nothing is lit from behind the emitting face.
+
+  Each method returns an identifier, with which the source can later be moved, turned, resized, recolored or deleted. Unlike the source identifiers of the radiation model, an identifier stays valid for as long as its source exists: deleting one source does not change the identifiers of the others. At most 25 light sources can exist at a time.
+
+  ~~~~~~{.cpp}
+   Visualizer vis( 1200 );
+   vis.buildContextGeometry( &context );
+   vis.setLightingModel( Visualizer::LIGHTING_PHONG );
+
+   // A 1 m x 0.5 m panel 2 m above the origin, turned to face down
+   uint panel = vis.addRectangleLightSource( make_vec3(0,0,2), make_vec2(1,0.5), make_vec3(M_PI,0,0) );
+   vis.setLightSourceColor( panel, make_RGBcolor(1.0,0.85,0.7) );
+   vis.setLightSourceIntensity( panel, 10 );
+
+   // Light the scene with the panel and the ambient light only
+   vis.setLightColor( RGB::black );
+
+   // Later: move the panel up
+   vis.setLightSourcePosition( panel, make_vec3(0,0,2.5) );
+  ~~~~~~
+
+  The properties of a source are set and read with \ref Visualizer::setLightSourcePosition(), \ref Visualizer::setLightSourceRotation() (rectangle and disk), \ref Visualizer::setLightSourceRadius() (sphere and disk), \ref Visualizer::setLightSourceSize() (rectangle), \ref Visualizer::setLightSourceColor() and \ref Visualizer::setLightSourceIntensity(), and the matching `get` methods. \ref Visualizer::deleteLightSource() removes a source, and \ref Visualizer::getAllLightSourceIDs() lists those that exist. A source can also be turned off with \ref Visualizer::disableLightSource() and on again with \ref Visualizer::enableLightSource(), which keeps everything set for it: while it is off it gives no light and costs nothing to draw, though it still counts as one of the 25.
+
+  <b>Intensity.</b> The intensity of a source is the brightness of its surface, as the flux of a radiation model source is the flux leaving its surface. A surface whose whole view is filled by a source of intensity 1 is lit as it is by the directional light shining straight onto it; a source that fills a fraction of that view lights the surface by that fraction. The light a surface receives therefore falls off with the square of its distance from a small source, and with the angle of the surface to the source, and it grows with the size of the source. A small source that is to light a scene from a distance needs a large intensity: a sphere of radius \f$R\f$ at a distance \f$d\f$ lights a surface facing it as the directional light does when its intensity is \f$(d/R)^2\f$. The light stays finite where a surface comes right up to a source. \ref Visualizer::setLightIntensityFactor() scales the directional and ambient light and not the light sources; \ref Visualizer::setExposure() brightens or darkens the whole image.
+
+  A larger source also gives a wider, softer specular highlight than a small one of the same output.
+
+  <b>Shadows.</b> With the \ref Visualizer::LIGHTING_PHONG_SHADOWED lighting model the light sources cast shadows, as the directional light does. The shadow of a source of some size has a soft edge, or penumbra: it is sharp where the object that casts it touches the surface it falls on, and widens with the distance between the two and with the size of the source, so a large panel close above a canopy gives soft, diffuse shadows and a small lamp gives crisp ones. A rectangle softens a shadow more along its length than across its width.
+
+  The shadows of each source come from a shadow map of the scene as seen from the center of the source, in every direction, which is drawn again only when the geometry or the source changes and not when the camera moves. \ref Visualizer::setLightSourceShadowResolution() sets the resolution of the maps (1024 by default, taking 24 MB for each source that casts shadows, so 600 MB for 25), and \ref Visualizer::disableLightSourceShadows() stops a source from casting shadows, which saves the cost of its map and of looking the shadows up. The following are consequences of how the shadows are drawn:
+  - A penumbra is estimated from the shadow map, not traced, and is drawn as a fine grain rather than a smooth gradient where it is wide. A shadow cast by something much nearer the source than the surface it falls on is drawn sharper than it would be: the penumbra is at most twice as wide as the source.
+  - Geometry inside a sphere source, or in or behind the emitting face of a rectangle or disk, casts no shadow, so a ball the size of a sphere source, or a panel and its housing behind a rectangle or disk, can be drawn at the position of the source without shutting its light in. Anything in front of the emitting face does cast a shadow, and because the shadows are drawn from the center of the source, something close in front of the center shades nearly everything the source lights. This includes the arrow that RadiationModel::enableLightModelVisualization() draws on its rectangle and disk sources.
+  - Lines and points cast no shadows, and neither do the transparent parts of a textured primitive, as for the directional light.
+
+  The following points should be kept in mind:
+  - Light sources illuminate the scene but are not themselves drawn.
+  - With \ref Visualizer::LIGHTING_PHONG, light sources cast no shadows: geometry between a source and a surface does not block its light.
+  - Light sources have no effect with \ref Visualizer::LIGHTING_NONE.
+  - A surface is lit on the side its normal points to, as it is by the directional light, so a single-sided leaf lit from behind shows only the ambient light.
+  - Lines and points have no surface for a light to shine on. With a lighting model they are lit by the ambient light alone, taking the color halfway between the ambient sky and ground colors, whatever the directional light and the light sources are doing.
+  - Clearing the geometry with \ref Visualizer::clearGeometry() leaves the light sources in place.
+
   \subsubsection PhongMaterial Material properties and ambient light
 
   The shading model combines three terms: a hemispheric ambient term, a Lambertian diffuse term,
@@ -1161,7 +1273,8 @@
   than the single geometric normal of the face. On a tessellated curved surface this removes the
   faceted appearance, so a stem, fruit or trunk reads as smoothly curved rather than as a series of
   flat panels. Smooth shading is the default; \ref Visualizer::disableSmoothShading() selects flat
-  shading, and \ref Visualizer::enableSmoothShading() restores it.
+  shading, and \ref Visualizer::enableSmoothShading() restores it. Path-traced renders
+  (\ref PathTraced) follow the same setting and smooth the same geometry.
 
   Smooth shading only changes the appearance of geometry that actually supplies distinct vertex
   normals. Primitives added without them carry the face normal replicated across every vertex, so
@@ -1181,12 +1294,13 @@
   \ref helios::Context::getObjectPrimitiveVertexNormals() "getObjectPrimitiveVertexNormals()".
 
   A `Polymesh` has no such closed-form definition -- an arbitrary mesh is only what its faces say it
-  is -- so its normals must instead be retained from the source data: a mesh loaded from an OBJ or
-  PLY file that supplies vertex normals (see \ref helios::Context::loadOBJ() "loadOBJ()" and
-  \ref helios::Context::loadPLY() "loadPLY()"), or one whose normals were generated explicitly with
-  \ref helios::Context::computePolymeshObjectVertexNormals() "computePolymeshObjectVertexNormals()".
-  Helios never synthesizes the normals of a mesh implicitly, so a mesh whose source file provided
-  none is shaded flat until they are computed.
+  is -- so its normals are those of the source data or are computed from its faces. A mesh loaded
+  from an OBJ or PLY file (see \ref helios::Context::loadOBJ() "loadOBJ()" and
+  \ref helios::Context::loadPLY() "loadPLY()") keeps the vertex normals the file supplies; if the
+  file supplies none, the loader computes them from the faces, blending across every edge. A mesh
+  assembled in code has none, and is shaded flat, until they are computed with
+  \ref helios::Context::computePolymeshObjectVertexNormals() "computePolymeshObjectVertexNormals()",
+  which also computes the normals of a loaded mesh anew with a crease angle.
 
   ~~~~~~{.cpp}
    #include "Visualizer.h"
@@ -1195,10 +1309,11 @@
       Context context;
       std::vector<uint> UUIDs = context.loadOBJ( "mesh.obj", true );
 
-      // If the file supplied no vertex normals, generate them. The crease angle keeps edges sharper
-      // than 30 degrees hard, so a chamfered or boxy model does not turn into a rounded blob.
+      // If the file supplied no vertex normals, the loader computed them blending across every edge.
+      // Compute them again with a crease angle, which keeps edges sharper than 30 degrees hard, so
+      // that a chamfered or boxy model does not turn into a rounded blob.
       uint objID = context.getPrimitiveParentObjectID( UUIDs.front() );
-      if( context.getPolymeshObjectVertexNormalSource(objID) == NORMAL_SOURCE_NONE ){
+      if( context.getPolymeshObjectVertexNormalSource(objID) == NORMAL_SOURCE_COMPUTED ){
          context.computePolymeshObjectVertexNormals( objID, 30.f );
       }
 
@@ -1209,9 +1324,11 @@
    }
   ~~~~~~
 
-  \note On alpha-masked cutouts such as leaf textures, smooth shading can look worse than flat
-  shading: the interpolated normal no longer agrees with the visible silhouette, which the alpha mask
-  rather than the geometry defines. Use \ref Visualizer::disableSmoothShading() for such scenes.
+  \note In the OpenGL view, on alpha-masked cutouts such as leaf textures, smooth shading can look
+  worse than flat shading: the interpolated normal no longer agrees with the visible silhouette, which
+  the alpha mask rather than the geometry defines. Use \ref Visualizer::disableSmoothShading() for such
+  scenes. In path-traced renders (\ref PathTraced), smooth shading removes the pattern of triangles
+  from the highlights of leaves.
 
   \subsubsection NormalMapShading Normal and bump maps
 
@@ -1240,6 +1357,14 @@
   together until they fit (the radiation model keeps every map at its full resolution). Maps are found through the
   material of each primitive, so they add nothing to the memory per primitive. Maps are sampled with the same texel
   convention as the radiation model, so relief lines up between visualizer and radiation camera images.
+
+  Maps are mipmapped and filtered anisotropically, at the largest anisotropy the graphics driver supports, so relief
+  stays visible on ground seen at a slant. Trilinear filtering alone would choose the mipmap level from the long side of
+  a pixel's footprint on such a surface and average the map across the view as well, and a normal map's tilts cancel
+  when averaged, leaving distant ground flat. Relief finer than a pixel still averages out, as it does for any
+  rasterizer: the radiation camera, which samples a map at full resolution for every ray, shows its effect on the
+  brightness of such a pixel, and the visualizer does not. A driver without anisotropic filtering, which is rare, keeps
+  trilinear filtering and prints a warning.
 
   ~~~~~~{.cpp}
    #include "Visualizer.h"
@@ -1312,6 +1437,154 @@
  The other method involves specifying the spherical coordinates of the camera with respect to the (x,y,z) position the camera is looking at.  This is accomplished using the \ref Visualizer::setCameraPosition( const helios::SphericalCoord &cameraAngle, const helios::vec3 &lookAt ) "setCameraPosition( SphericalCoord cameraAngle, vec3 lookAt )".
 
   \image html CameraSchematic.jpeg
+
+  \section PathTraced Path-Traced Rendering
+
+  The OpenGL view is made for interactive viewing. For a still image with realistic lighting -- soft sun shadows, light from the whole sky, light passing through leaves and light reflected between leaves and the ground -- the %Visualizer can also render its current view by path tracing, with \ref Visualizer::renderPathTraced() "renderPathTraced()". The rendering uses the same camera, the same Context primitives and the same colors and textures as the OpenGL view (including colormap colors), shades curved objects smoothly where the OpenGL view does, and needs no set-up beyond choosing the light. It runs on a GPU where one is usable and otherwise on the CPU (\ref PathTracePerformance).
+
+  <table>
+  <tr><td>\image html OpenGLBeanCanopy.jpeg "The OpenGL view"</td></tr>
+  <tr><td>\image html PathTracedBeanCanopy.jpeg "The same view path traced under the physical sky (64 samples per pixel, denoised)"</td></tr>
+  </table>
+
+  A complete program that renders both images above is the sample project <tt>samples/visualizer_pathtrace</tt>. Its core is:
+
+  ~~~~~~{.cpp}
+   Visualizer vis(1200, 675);
+   vis.buildContextGeometry(&context);
+   vis.setCameraPosition(make_vec3(2.0, -2.4, 1.3), make_vec3(0, 0, 0.15));
+   vis.setLightDirection(sphere2cart(make_SphericalCoord(1, deg2rad(50), deg2rad(215))));  // toward the sun
+
+   vis.setPathTraceSkyNishita();          // a physical sky, with its sun in the light direction
+
+   Visualizer::PathTraceSettings settings;
+   settings.samples_per_pixel = 64;
+   settings.exposure_stops = -5.f;        // the sky's radiance is physical: a sunlit white surface is near 50
+   vis.renderPathTraced("canopy.png", settings);  // or "canopy.exr" for linear radiance
+  ~~~~~~
+
+  \subsection PathTraceLighting Lighting
+
+  The scene is lit by a sky of the same radiance in every direction (\ref Visualizer::setPathTraceSkyUniform() "setPathTraceSkyUniform()"; white with strength 1 by default) and, optionally, by the sun (\ref Visualizer::setPathTraceSun() "setPathTraceSun()"), a disc of a given angular diameter in the direction set by \ref Visualizer::setLightDirection() "setLightDirection()". Sky strength is a radiance and sun strength an irradiance on a surface facing the sun, so for example a sky of strength 30 and a sun of 800 W m<sup>-2</sup> give a sunlit scene whose brightness the exposure then adjusts.
+
+  ~~~~~~{.cpp}
+   Visualizer vis(1200, 800);
+   vis.buildContextGeometry(&context);
+   vis.setCameraPosition(make_vec3(3, -4, 2), make_vec3(0, 0, 0.5));
+
+   vis.setLightDirection(make_vec3(0.4, -0.3, 0.8));            // toward the sun
+   vis.setPathTraceSkyUniform(make_RGBcolor(0.55, 0.7, 1.0), 30.f);  // blue sky
+   vis.setPathTraceSun(RGB::white, 800.f);                       // sunlight, 0.545 degree disc
+
+   Visualizer::PathTraceSettings settings;
+   settings.samples_per_pixel = 128;
+   settings.exposure_stops = -6.f;
+   vis.renderPathTraced("canopy.png", settings);                 // or "canopy.exr" for linear radiance
+  ~~~~~~
+
+  For a natural sky, \ref Visualizer::setPathTraceSkyNishita() "setPathTraceSkyNishita()" replaces the uniform sky with a physical sky computed for the sun in the light direction: sunlight scattered once by air molecules and aerosols in a spherical atmosphere and absorbed by ozone (after Nishita et al., 1993). The sky is blue overhead, whiter toward the horizon and bright around the sun, and the sun dims and reddens as it sets. The sky includes its own sun, which the camera also sees, so it is used without \ref Visualizer::setPathTraceSun() "setPathTraceSun()". Below the horizon lies a ground of adjustable color (\ref Visualizer::PathTraceNishitaSky::ground_color "ground_color", soil brown by default), lit by the sun and sky, which lights surfaces from below. Where the camera looks below the horizon past the scene, it sees the horizon's color continued downward, blending into the ground's and fading to black about 24 degrees down, as with Blender's sky (\ref Visualizer::PathTraceNishitaSky::fade_ground_in_view "fade_ground_in_view" shows the ground itself instead). The settings in \ref Visualizer::PathTraceNishitaSky "PathTraceNishitaSky" (air, dust and ozone density, altitude, sun size and intensity) have the meanings of those of Blender's Nishita sky texture, and the radiance has the same scale: a sunlit white surface is near 50, so an exposure of about -5 stops suits.
+
+  ~~~~~~{.cpp}
+   vis.setLightDirection(make_vec3(0.4, -0.3, 0.3));            // the sun about 31 degrees above the horizon
+   Visualizer::PathTraceNishitaSky sky;
+   sky.dust_density = 2.f;                                      // a little hazier than a clear day
+   vis.setPathTraceSkyNishita(sky);
+
+   Visualizer::PathTraceSettings settings;
+   settings.exposure_stops = -5.f;
+   vis.renderPathTraced("canopy_sky.png", settings);
+  ~~~~~~
+
+  With the same settings, the sky is close to Blender's but not identical. High in the sky the dome is about 5% brighter in red and green and 10% in blue, from differences in the spectral data (the solar spectrum and Rayleigh scattering here come from documented sources). Within a few degrees of the horizon it is 20-60% brighter, because Blender's coarser integration along each view ray darkens the horizon. The sun gives about 25% more light, since Blender darkens the edge of the sun disc without keeping its total irradiance, and a low sun is redder here, because its light passes through the ozone layer, which Blender leaves out of the sun's path. Setting \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" to 0.8 brings the sunlight close to Blender's.
+
+  \subsection PathTraceMaterials Materials
+
+  Every surface is a thin sheet, the same on both faces, with its color as albedo: a glossy dielectric coat (GGX microfacets, with the Fresnel reflectance of a dielectric) over a diffuse layer that reflects part of the light passing the coat back to the side it came from and, optionally, transmits part to the other side, as a leaf does. Colors are taken as sRGB-encoded, as everywhere in Helios, and decoded to linear reflectances; texture transparency cuts out leaf shapes as in the OpenGL view. The coat and the transmission are set per material with Context material data (\ref helios::Context::setMaterialData()); every label is optional:
+
+  <table>
+  <tr><th>Label</th><th>Type</th><th>Default</th><th>Meaning</th></tr>
+  <tr><td>render_roughness</td><td>float, 0 to 1</td><td>0.5</td><td>Roughness of the coat, from mirror-like (0) to fully rough (1); the GGX width is its square, as in Blender. Values below 0.03 act as 0.03.</td></tr>
+  <tr><td>render_specular</td><td>float, 0 to 1</td><td>0.5</td><td>Strength of the coat: its reflectance at normal incidence is 0.08 times this (0.5 gives 0.04, that of a refractive index of 1.5, as Blender's Principled BSDF with Specular IOR Level 0.5). 0 leaves a matte (Lambertian) surface.</td></tr>
+  <tr><td>render_transmission</td><td>float, 0 to 1</td><td>0</td><td>Fraction of the light reaching the diffuse layer that is transmitted to the other side rather than reflected.</td></tr>
+  <tr><td>render_transmission_color</td><td>vec3, sRGB-encoded, each 0 to 1</td><td>the surface's color</td><td>Color of transmitted light.</td></tr>
+  </table>
+
+  A label of the wrong type or out of range stops the render with an error naming the material; so does transmission on a voxel, which is a closed box rather than a sheet. Material data set on one of Helios's automatic materials (the label given by \ref helios::Context::getPrimitiveMaterialLabel()) applies to every primitive of the same appearance. Leaves built by the plant architecture plug-in come with render_transmission 0.4 and render_roughness 0.4 on their leaf materials; set other values on those materials to change them.
+
+  ~~~~~~{.cpp}
+   const std::string leaf_material = context.getPrimitiveMaterialLabel(leaf_UUID);
+   context.setMaterialData(leaf_material, "render_transmission", 0.4f);  // leaves pass on 40% of what reaches their diffuse layer
+   context.setMaterialData(leaf_material, "render_roughness", 0.35f);    // a slightly glossy, waxy surface
+  ~~~~~~
+
+  The surfaces conserve energy: a white surface with any coat reflects and transmits all the light it receives. The diffuse layer receives what the coat does not reflect, in both the incoming and the outgoing direction, so that scattering is the same with the two directions exchanged. A material's normal or bump map (\ref helios::Context::setMaterialNormalMap(), \ref helios::Context::setMaterialBumpMap()) tilts the shading normal, in the tangent space of the OpenGL view and the radiation model (the opposite face sees the mirror of the relief), with the shadow-terminator softening the OpenGL view also uses. As in the OpenGL view, \ref Visualizer::disableNormalMaps() "disableNormalMaps()" turns the maps off.
+
+  Curved objects are shaded smoothly as in the OpenGL view (\ref SmoothShading): the triangles of a sphere, tube or cone object, and of a mesh that has vertex normals, are shaded with the normal interpolated from their vertices, and \ref Visualizer::disableSmoothShading() "disableSmoothShading()" turns this off for path-traced renders too. A normal map tilts the interpolated normal, and the normal channels of an EXR image hold the result. The smooth surface, not the flat triangle, also decides which light a point reflects and which it transmits, so a coarse sphere or stem is lit up to the line where the surface it stands for turns away from the sun, not in whole triangles. A ray that leaves such a point for a direction below its triangle starts from the point lifted onto the smooth surface (Hanika, "Hacking the Shadow Terminator", Ray Tracing Gems II, 2021), so that the triangle and its neighbours do not block it.
+
+  Compared with Blender's Principled BSDF with the same roughness and specular level (single-scattering GGX), the coat reflects exactly the same light, but Blender attenuates the diffuse layer by more than its coat reflects (a white surface returns about 1.3% less than it receives at the view of a typical scene) and does not make the attenuation reciprocal. As measured, a surface lit by a uniform sky is about 1% brighter here, one in sunlight about 3%, and a dense canopy 2-4%. Leaf translucency in Blender is usually a Translucent BSDF mixed with the Principled BSDF by a factor t, which also weakens the leaf's coat to (1 - t) of its strength and lets the transmitted light bypass it: render_transmission t with render_specular 0.5 (1 - t) gives a similar leaf.
+
+  \subsection PathTraceNoise Samples, Noise and Denoising
+
+  The noise of the image falls at least as fast as one over the square root of \ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel" (the samples of a pixel are spread evenly over its area, the sun disc and the other random choices of a path, by scrambled Sobol sequences, which lowers the noise of a canopy by about 15-20% at the same number of samples compared with independent random samples), and \ref Visualizer::PathTraceSettings::max_bounces "max_bounces" limits how many times light may be reflected or transmitted (0 gives direct lighting only). The same scene, view, lighting and settings always give the same image. Successive renders from one %Visualizer reuse the scene's acceleration structure, the textures read and the physical sky, which are rebuilt only when the geometry of the scene, the light direction or the sky settings change: rendering several views, sample counts or color schemes of one scene pays the set-up time (a few seconds for a million primitives) once.
+
+  By default (\ref Visualizer::PathTraceSettings::denoise "denoise") the image is also passed through the %Visualizer's own denoiser, which needs no other library. It is an edge-avoiding wavelet filter (Dammertz et al., 2010) that averages each pixel with its neighbours on the same surface -- those with a similar shading normal and depth -- and stops at changes in brightness larger than the noise of the two pixels, which it estimates from their samples (as in Schied et al., 2017). It filters the lighting divided by the surface color, so textures stay sharp. Sunlight reaching the visible surface directly is not filtered, so the edges of sun shadows and the pattern of sunlit and shaded leaves stay exactly as rendered; nor is the sky. What it smooths is the light from the sky and the light reflected between surfaces, which carry most of the noise on smooth surfaces such as the ground and large leaves, where it removes most of it. In a dense canopy seen from a distance, where each leaf covers only a few pixels, much of the noise comes from which leaf each sample of a pixel lands on, sunlit or shaded, which no filter can tell from detail: there the denoiser lowers the error by only about 5-25% (less the smaller the leaves are on screen), and more samples remain the way to a cleaner image. The mean brightness of a region is kept to within about 1%. Shadows cast by sky light can soften by a pixel or two at low sample counts, and sharp reflections on glossy (low-roughness) surfaces can blur. With fewer than 4 samples per pixel the noise cannot be estimated, and the filter is guided by normal and depth alone. It applies to PNG, JPEG and EXR images alike; turn it off to keep the raw estimate, for example to measure noise or to use another denoiser on the EXR channels.
+
+  \subsection PathTraceImages Images
+
+  A PNG or JPEG image holds the radiance multiplied by 2 to the power \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops" and passed through a view transform (\ref Visualizer::PathTraceSettings::view_transform "view_transform"). (The exposure of the OpenGL view, \ref Visualizer::setExposure(), does not apply.)
+  - <b>AgX</b> (the default) is a close approximation of Blender's default "AgX" view: highlights roll off toward white over about 6.5 stops above middle grey, and bright saturated colors desaturate, so skies and sunlit leaves do not clip. It was fitted to Blender 4.0's AgX view by passing 42,401 colors through Blender: grey matches to about 0.001 and colors to an RMS difference of 0.005 (on a 0 to 1 display scale), up to 0.09 for the most saturated.
+  - <b>Standard</b> clips the radiance to 1 and sRGB-encodes it. Colors below 1 come out exactly, so use it when colors carry meaning, such as primitives colored by data with a colormap, which AgX would desaturate.
+
+  An EXR image holds the radiance itself in linear R, G and B channels, for tone mapping elsewhere. With \ref Visualizer::PathTraceSettings::write_aovs "write_aovs" it also holds, for the surface seen through each pixel's centre, its albedo ("albedo.R", "albedo.G", "albedo.B"), shading normal facing the camera ("N.X", "N.Y", "N.Z"), depth along the view ("Z", -1 where nothing is seen) and Context UUID plus one ("primitive", 0 where nothing is seen; exact for UUIDs below 2<sup>24</sup>), which \ref helios::readEXR() reads back.
+
+  A path-traced image can be labeled for machine learning with the functions of \ref Annotation "Annotated Images for Machine Learning" (\ref Visualizer::writeImageBoundingBoxes() "writeImageBoundingBoxes()", \ref Visualizer::writeImageSegmentationMasks() "writeImageSegmentationMasks()", \ref Visualizer::writeDepthImageData() "writeDepthImageData()"), called on the same %Visualizer after \ref Visualizer::renderPathTraced() "renderPathTraced()" with the path-traced image as their image file. The path tracer renders through the %Visualizer's camera onto the pixels of its window, so the labels fit the image: boxes, mask areas and depths agree with its "primitive" and "Z" channels pixel for pixel, on either device. They are the scene as seen through a pinhole at the centre of each pixel, so they do not follow the blur of depth of field (\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter"), nor the slight softening of edges by the pixel filter; render training images without an aperture when their labels must fit exactly.
+
+  The samples of a pixel are spread with a Blackman-Harris filter of half-width 1.5 pixels by default, as in Cycles, which softens edges slightly and avoids the jagged edges of a box filter (\ref Visualizer::PathTraceSettings::pixel_filter "pixel_filter", \ref Visualizer::PathTraceSettings::filter_width "filter_width"). A lens aperture (\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter", in the units of the scene) gives depth of field: what lies on the plane in focus stays sharp and the rest blurs, by a disc whose angular size is the aperture times the difference of the inverse distances. The plane in focus passes through the camera's look-at point unless \ref Visualizer::PathTraceSettings::focus_distance "focus_distance" says otherwise.
+
+  The overlays of the OpenGL view -- the colorbar, text, the watermark and other geometry in window-normalized coordinates -- are drawn by OpenGL and laid over PNG and JPEG images, as \ref Visualizer::printWindow() "printWindow()" shows them (\ref Visualizer::PathTraceSettings::draw_overlays "draw_overlays" turns this off). The navigation gizmo is left out, and EXR images never have overlays.
+
+  \subsection PathTraceBlender Matching Blender Cycles
+
+  The path tracer follows Cycles' conventions, so a scene can be rendered in both and compared. These settings correspond (the benchmark in <tt>benchmarks/pathtracer_vs_cycles</tt> exports Helios scenes to Blender with them):
+
+  <table>
+  <tr><th>%Visualizer</th><th>Blender Cycles</th></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::samples_per_pixel "samples_per_pixel"</td><td>Sampling: Render samples, with adaptive sampling off</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::max_bounces "max_bounces"</td><td>Light Paths: Total, Diffuse, Glossy and Transmission bounces all set to it (the path tracer counts every scattering against one limit); clamping off</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::pixel_filter "pixel_filter" and \ref Visualizer::PathTraceSettings::filter_width "filter_width"</td><td>Film: Pixel Filter (Blackman-Harris, 1.5 px by default in both)</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::view_transform "view_transform" AgX, \ref Visualizer::PathTraceSettings::exposure_stops "exposure_stops"</td><td>Color Management: View Transform AgX, Look None, Exposure</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSkyUniform() "setPathTraceSkyUniform(color, strength)"</td><td>World: Background of that color and strength</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSun() "setPathTraceSun(color, irradiance, diameter)"</td><td>A Sun light of strength equal to the irradiance (W m<sup>-2</sup>) and angle equal to the diameter</td></tr>
+  <tr><td>\ref Visualizer::setPathTraceSkyNishita() "setPathTraceSkyNishita(sky)"</td><td>World: Sky Texture, Nishita, with the same densities, altitude, sun size and intensity; for a light direction (x, y, z), sun elevation asin(z) and sun rotation atan2(x, y) (a compass azimuth); \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" 0.8 in Helios matches Blender's sun</td></tr>
+  <tr><td>render_roughness, render_specular</td><td>Principled BSDF: Roughness, Specular IOR Level (GGX distribution)</td></tr>
+  <tr><td>render_transmission t</td><td>Approximately: Principled BSDF with Specular IOR Level 0.5 (1 - t) mixed with a Translucent BSDF by t (see \ref PathTraceMaterials "Materials")</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::aperture_diameter "aperture_diameter", \ref Visualizer::PathTraceSettings::focus_distance "focus_distance"</td><td>Camera: Depth of Field, with an aperture radius of half the diameter and the same focus distance</td></tr>
+  <tr><td>\ref Visualizer::PathTraceSettings::denoise "denoise"</td><td>Denoising (Cycles uses a different, learned denoiser)</td></tr>
+  </table>
+
+  With matched settings the two renderers agree to within the differences given under \ref PathTraceLighting "Lighting" (the physical sky) and \ref PathTraceMaterials "Materials" (a few percent in the diffuse layer).
+
+  \subsection PathTracePerformance Performance
+
+  The path tracer renders on a GPU through Vulkan compute, or on the CPU, on all cores. \ref Visualizer::PathTraceSettings::device "device" chooses: AUTO (the default) renders on a usable GPU and otherwise on the CPU, printing why no GPU was used when messages are enabled; VULKAN asks for the GPU, and raises an error giving the reason if none is usable; CPU asks for the CPU. \ref Visualizer::getLastPathTraceDevice() "getLastPathTraceDevice()" reports the device the last render used ("cpu", "vulkan" or "vulkan (hardware ray tracing)").
+
+  A GPU with ray-tracing hardware (one whose driver offers Vulkan ray queries, such as an NVIDIA RTX card) traces its rays with it; any other GPU traces them in software, in the same shaders. \ref Visualizer::PathTraceSettings::hardware_ray_tracing "hardware_ray_tracing" = false turns the hardware off, for comparison or to work around a driver. The two ways find the same surfaces except where rounding decides: for a ray that grazes the edge of a primitive, which the hardware tests exactly and the software test (like the CPU) with a small tolerance, and between two surfaces within micrometres of each other. On an NVIDIA RTX 6000 Ada the hardware makes a sample of the benchmark scenes about 4 times faster: about 1.2 milliseconds for the bean canopy and 0.75 for the almond tree at 960 x 540 pixels, against 4.4 and 3.5 in software.
+
+  The GPU needs a Vulkan driver and the Vulkan loader, which the Visualizer opens when it first renders (it does not link them, so it builds and runs without them, rendering on the CPU): on Windows both come with the GPU's driver; on Linux install the loader package (<tt>libvulkan1</tt> on Debian and Ubuntu) with the driver; on macOS install them with <tt>brew install vulkan-loader molten-vk</tt>. The GPU must support 64-bit integers in shaders, which current GPUs do; software (CPU) Vulkan drivers are not used. The two devices render the same image from the same settings and seed, up to rounding, which changes a path where it flips a discrete choice (a hit on a primitive's edge, the lobe of a reflection) and so gives a few pixels a different sample.
+
+  On a 10-core Apple M1 Max, a sample of the bean canopy of <tt>benchmarks/pathtracer_vs_cycles</tt> (670,000 primitives, 960 x 540 pixels, 4 bounces) takes about 0.06 seconds on the GPU and 0.33 seconds on the CPU, and a sample of the almond tree about 0.034 and 0.13 seconds. On the GPU this is about as fast as Blender Cycles on the same GPU (Metal) for the bean canopy, and 1.7 times slower for the almond tree. The sample project (286,000 primitives, 1200 x 675 pixels, 64 samples per pixel, 4 bounces) renders each image in about 5 seconds on the GPU and 20 to 30 seconds on the CPU. Per sample, the CPU path tracer takes about 2 to 2.4 times as long as Cycles on the same CPU, most of the difference being in ray traversal. The time grows with the number of pixels and samples, and only slowly with the number of primitives and bounces.
+
+  The first render of a scene also builds its acceleration structure, a few seconds for a million primitives. Later renders from the same %Visualizer reuse it, and the physical sky, until the scene's geometry, the light direction or the sky settings change, so rendering several views or sample counts of one scene pays this once.
+
+  For previews, 16 to 32 samples per pixel with the denoiser give a usable image of most scenes. For final images of canopies, whose fine detail the denoiser cannot clean much, use 256 samples or more.
+
+  \subsection PathTraceLimitations Limitations
+
+  - The GPU renders through Vulkan compute only. Ray-tracing hardware is used through Vulkan ray queries where the driver offers them; Apple GPUs do not (through MoltenVK), and trace in software.
+  - Only Context primitives are path traced. Geometry added directly to the %Visualizer in 3D (rectangles, triangles, points and lines) does not appear, and a warning reports how many such elements were skipped.
+  - A path-traced image does not match the OpenGL view pixel for pixel, even under flat lighting: the OpenGL view brightens untextured colors by a factor of 1.5 and applies a tone curve, whereas the path tracer uses colors as reflectances.
+  - The sun of \ref Visualizer::setPathTraceSun() "setPathTraceSun()" lights the scene but is not drawn where the camera sees the sky; the sun of the physical sky is drawn.
+  - Smooth shading changes how a surface is lit, not its shape: the outline of a coarsely tessellated object and the shadow it casts stay polygonal. On the hollow (concave) side of a coarse object, such as the inside of a bend, light from below a triangle's plane is still blocked by the triangle, so the shading there steps from triangle to triangle near the line where the surface turns away from the light. A ray lifted onto the smooth surface starts as far in front of its triangle as the curved surface would lie (a fraction of the triangle's size on a coarse object), and misses anything nearer to the triangle than that.
 
   \section VisAcklowledgements Acknowledgements
 

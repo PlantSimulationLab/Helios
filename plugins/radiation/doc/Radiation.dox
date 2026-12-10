@@ -142,6 +142,8 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
  \subsection RadInputData Input Primitive Data
 
+ Where "Can be set on a material" is Yes, the value may be set once on a named material with Context::setMaterialData() instead of on each primitive, and the material's value takes precedence over primitive data with the same label (Sect. \ref RadMaterialProps).
+
  <table>
    <tr>	
      <th>Primitive Data</th>
@@ -150,6 +152,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <th>Description</th>
      <th>Available Plug-ins</th>
      <th>Default Value</th>
+     <th>Can be set on a material</th>
    </tr>
    <tr>
      <td>temperature</td>
@@ -158,6 +161,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Primitive surface temperature. <b>NOTE: Only needed if performing emission calculations.</b></td>
      <td>Can be computed by \ref EnergyBalanceModel plug-in</td>
      <td>300 K</td>
+     <td>No</td>
    </tr>
    <tr>
      <td>reflectivity\_*</td>
@@ -166,6 +170,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Primitive reflectivity for band <code>*</code> (i.e., reflectivity for band 'PAR' would be 'reflectivity_PAR').</td>
      <td>N/A</td>
      <td>0</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>transmissivity\_*</td>
@@ -174,6 +179,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Primitive transmissivity for band <code>*</code> (i.e., transmissivity for band 'PAR' would be 'transmissivity_PAR').</td>
      <td>N/A</td>
      <td>0</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>glass\_n\_*</td>
@@ -182,6 +188,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Refractive index of a translucent cover (glass/plastic) for band <code>*</code>. <b>Setting this activates the Fresnel+Bouguer angular-transmittance model for the primitive in that band</b>, overriding any constant <code>reflectivity_*</code>/<code>transmissivity_*</code>. See Sect. \ref RadGlass.</td>
      <td>N/A</td>
      <td>N/A (model off)</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>glass\_KL\_*</td>
@@ -190,6 +197,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Bouguer absorption product K·L (extinction coefficient × thickness) of a translucent cover for band <code>*</code>. Optional; only used when <code>glass_n_*</code> is set. Default 0 = lossless (non-absorbing) sheet. See Sect. \ref RadGlass.</td>
      <td>N/A</td>
      <td>0</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>emissivity\_*</td>
@@ -198,6 +206,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Primitive emissivity for band <code>*</code> (i.e., emissivity for band 'PAR' would be 'emissivity_PAR'). <b>NOTE: Only needed if performing emission calculations.</b></td>
      <td>N/A</td>
      <td>1.0</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>twosided\_flag</td>
@@ -206,6 +215,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Flag to determine whether a primitive should be treated as two-sided (=1) or single-sided (=0). See Sect. \ref RadTwoSided below for more information.</td>
      <td>N/A</td>
      <td>1</td>
+     <td>Yes (the material's two-sided flag, Context::setMaterialTwosidedFlag())</td>
    </tr>
    <tr>
      <td>invisibility\_flag</td>
@@ -214,6 +224,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>If set to 1, the primitive is invisible to the radiation model. See Sect. \ref RadInvisible below for more information.</td>
      <td>N/A</td>
      <td>0</td>
+     <td>No</td>
    </tr>
    <tr>
      <td>specular\_roughness</td>
@@ -222,6 +233,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>GGX roughness (0.05 to 1) of a specular surface layer, which makes reflection, transmission and emission depend on the angle. Can be set on a material. See Sect. \ref RadSurfaceLayer below.</td>
      <td>N/A</td>
      <td>no surface layer</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>specular\_n</td>
@@ -230,6 +242,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Refractive index (1 to 3) of the surface layer in every band. Can be set on a material.</td>
      <td>N/A</td>
      <td>1.5</td>
+     <td>Yes</td>
    </tr>
    <tr>
      <td>specular\_n\_*</td>
@@ -238,6 +251,34 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
      <td>Refractive index of the surface layer in band <code>*</code>, overriding specular_n; 1 removes the layer in that band. Can be set on a material.</td>
      <td>N/A</td>
      <td>specular_n</td>
+     <td>Yes</td>
+   </tr>
+   <tr>
+     <td>reflectivity\_spectrum</td>
+     <td>N/A</td>
+     <td>\htmlonly<span style="font-family: Courier, monospace; color: green;">std::string</span>\endhtmlonly</td>
+     <td>Label of the global data (or spectral library entry) holding the primitive's reflectivity spectrum, from which its reflectivity in each band is computed. See Sect. \ref RadProps.</td>
+     <td>Can be set by \ref LeafOptics plug-in</td>
+     <td>reflectivity\_* or 0</td>
+     <td>Yes</td>
+   </tr>
+   <tr>
+     <td>transmissivity\_spectrum</td>
+     <td>N/A</td>
+     <td>\htmlonly<span style="font-family: Courier, monospace; color: green;">std::string</span>\endhtmlonly</td>
+     <td>Label of the primitive's transmissivity spectrum, as for reflectivity_spectrum.</td>
+     <td>Can be set by \ref LeafOptics plug-in</td>
+     <td>transmissivity\_* or 0</td>
+     <td>Yes</td>
+   </tr>
+   <tr>
+     <td>fluspect\_spectrum</td>
+     <td>N/A</td>
+     <td>\htmlonly<span style="font-family: Courier, monospace; color: green;">std::string</span>\endhtmlonly</td>
+     <td>Label of the leaf biochemistry from which a leaf's chlorophyll fluorescence is computed (\ref RadiationModel::addSIFCamera()).</td>
+     <td>Can be set by \ref LeafOptics plug-in</td>
+     <td>no fluorescence</td>
+     <td>Yes</td>
    </tr>
  </table>	
  
@@ -439,6 +480,20 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
  where \f$c\f$ runs over every source with a flux in the band and the band's diffuse radiation, \f$F_c\f$ is its band flux, and \f$\rho_c\f$ is the reflectivity weighted by its spectrum alone (the diffuse radiation is weighted by the spectrum set with \ref RadiationModel::setDiffuseSpectrum(), except in emission-enabled bands, where that spectrum does not apply; a source or diffuse flux without a spectrum is spectrally flat over the band). This is the same as weighting by \f$W_\lambda = \sum_c F_c \hat{I}_{c,\lambda}\f$, where \f$\hat{I}_{c,\lambda}\f$ is each spectrum normalized to integrate to 1 over the band. It is an approximation that is uniform over the scene: a shaded leaf that sees mostly scattered light gets the same properties for that light as a sunlit one. If a band receives no source or diffuse radiation at all (e.g., an emission-only longwave band), the unweighted band average \f$\int\rho_\lambda d\lambda / (\lambda_{max}-\lambda_{min})\f$ is used. The weighting is recomputed on every call to \ref RadiationModel::runBand(), so changes to source or diffuse fluxes are picked up.
 
+ \anchor RadMaterialProps <b>Setting radiative properties on a material.</b> Every label above can also be set once on a named material with Context::setMaterialData(), instead of on each primitive: <code>reflectivity_spectrum</code>, <code>transmissivity_spectrum</code>, <code>reflectivity_[band]</code>, <code>transmissivity_[band]</code>, <code>emissivity_[band]</code>, <code>glass_n_[band]</code>, <code>glass_KL_[band]</code>, <code>fluspect_spectrum</code> and the surface-layer data (Sect. \ref RadSurfaceLayer). Each primitive that uses the material then has the material's value. The labels are read one at a time, and the rules that combine them are the same wherever each was set: a band value beats a spectrum, and a translucent-cover index beats both, whether the band value is on the primitive and the spectrum on the material or the other way around. A material value takes precedence over primitive data with the same label, as for the two-sided flag; when it hides a value set on primitives, \ref RadiationModel::runBand() prints one warning giving the number of primitives affected. <code>temperature</code>, <code>twosided_flag</code> primitive data and <code>invisibility_flag</code> are read from primitives only (the two-sided flag of a named material is set with Context::setMaterialTwosidedFlag()).
+
+ ~~~~~~{.cpp}
+  context.loadXML("plugins/radiation/spectral_data/leaf_surface_spectral_library.xml");
+  context.addMaterial("vine_leaf");
+  context.setMaterialData("vine_leaf", "reflectivity_spectrum", std::string("grape_leaf_reflectivity_0000"));
+  context.setMaterialData("vine_leaf", "transmissivity_spectrum", std::string("grape_leaf_transmissivity_0000"));
+  context.assignMaterialToPrimitive(leaf_UUIDs, "vine_leaf");
+ ~~~~~~
+
+ For a large canopy this saves memory and time. A spectrum label stored on every primitive costs tens of bytes per primitive (about 70 bytes for a label of more than 15 characters), which for millions of primitives is hundreds of megabytes, while on a material it is stored once. The radiation model also resolves each distinct set of radiative properties only once: primitives whose resolved properties are the same (the same spectra, band values, translucent-cover data and surface layer, whether they come from the material or from primitive data) share one set of reflectivity and transmissivity values per source, band and camera, on the host and on the GPU with every backend, and each primitive holds only a 4-byte index into these sets. A primitive with a spectral texture has a set of its own, and each class of its palette another. Setting the same values as primitive data on every primitive therefore costs the radiation model no more than setting them on a material, but it still costs the Context the memory of the primitive data.
+
+ Data cannot be set on the materials Helios creates automatically for primitives of the same color or texture (labels beginning with "__auto_", including the copies "__auto_copy_", and the default material), since every primitive of that color or texture shares them; \ref RadiationModel::runBand() raises an error naming the material if a primitive using one is reached. Assign such primitives a named material first, as above. When a primitive of a named material is given its own color or texture (e.g., Context::setPrimitiveColor()), Helios gives it a copy of the material labelled "__copy_...", which keeps the material's data, so its radiative properties do not change. A copy made in this way from an automatic material is labelled "__auto_copy_..." and is itself automatic. Changing a material's data is detected like a change of primitive data, and takes effect at the next run (Sect. \ref RadRun).
+
  \subsection RadSpectralTexture Spectral Textures
 
  A primitive with a spectral texture (\ref helios::Context::setPrimitiveSpectralTexture( uint, const std::string &, const std::string & ); see \ref SpectralTexture in the user guide) takes its reflectivity and transmissivity from the class of its class map at each point, instead of from the primitive data "reflectivity_spectrum" and "transmissivity_spectrum", which it ignores. Each class's spectra are weighted exactly as a primitive's are (\ref RadProps), so a class has the same values a primitive with those spectra would have. A palette's spectra are loaded like a primitive's, from the Context's global data or the plug-in's spectral libraries, and a spectrum that cannot be found raises an error.
@@ -593,7 +648,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
  }
  ~~~~~~
 
- The parameters are usually the same for all the leaves of a plant, so they are best set on a material (Context::setMaterialData()), which every leaf shares. They can also be set as primitive data; when both are present the material's value is used, as for other material data. They cannot be set on the automatically generated materials Helios gives primitives of the same color or texture, whose labels begin with "__", since every primitive of that color would then get them. The PlantArchitecture plug-in gives the leaves of each shoot type a named material that holds their texture, such as "tomato_mainstem_leaf", with a numbered suffix when a shoot type has more than one leaf texture, as for "bean_trifoliate_leaf" and "bean_trifoliate_leaf_1". The example above sets the parameters on those existing materials. Do not assign textured leaves a new material with Context::assignMaterialToObject() to hold these parameters: a primitive's texture comes from its material, so a material without the texture removes the leaf's shape and makes each facet a solid surface, which increases the leaf area.
+ The parameters are usually the same for all the leaves of a plant, so they are best set on a material (Context::setMaterialData()), which every leaf shares. They can also be set as primitive data; when both are present the material's value is used, as for other material data. They cannot be set on the automatically generated materials Helios gives primitives of the same color or texture, whose labels begin with "__auto_", or on the default material, since every primitive of that color would then get them. The PlantArchitecture plug-in gives the leaves of each shoot type a named material that holds their texture, such as "tomato_mainstem_leaf", with a numbered suffix when a shoot type has more than one leaf texture, as for "bean_trifoliate_leaf" and "bean_trifoliate_leaf_1". The example above sets the parameters on those existing materials. Do not assign textured leaves a new material with Context::assignMaterialToObject() to hold these parameters: a primitive's texture comes from its material, so a material without the texture removes the leaf's shape and makes each facet a solid surface, which increases the leaf area.
 
  The material data "specular_roughness" and "specular_n" are also what the \ref VisualizerDoc "Visualizer" shades its specular highlight from, so a Visualizer render previews the layer. Models loaded with Context::loadOBJ() get them from the "Ks", "Ns" and "illum" lines of their .mtl file, so a model exported from Blender, which writes those lines for every material, reflects specularly unless the lines are removed (see the User Guide section on reading OBJ files).
 
@@ -890,6 +945,8 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
  \subsection RadCam Radiation Cameras
 
  Simulated cameras can be added to the domain in order to measure radiative fluxes and produce simulated images (with annotations if desired).
+
+ Radiation cameras are the rendering path for multispectral or thermal images, and for images coupled to the rest of the simulation (leaf optical properties, temperatures, absorbed fluxes). For fast previews while a scene is being developed, use the %Visualizer's OpenGL view; for high-quality RGB still images that need no coupling to the physics, use its path tracer. See \ref VisRenderPaths in the %Visualizer documentation.
 
  \subsubsection RadCamAdd Adding a Radiation Camera
 

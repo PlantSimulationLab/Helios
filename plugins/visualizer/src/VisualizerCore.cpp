@@ -27,6 +27,7 @@ extern "C" {
 }
 
 #include "Visualizer.h"
+#include "PathTracerCache.h"
 #include "VisualizerMacOS.h"
 
 #include "json.hpp"
@@ -998,6 +999,79 @@ void Visualizer::createShadowFramebuffer() {
     }
 }
 
+void Visualizer::createLightSourceShadowFramebuffer(uint slot_count) {
+
+    // One light source takes six layers, the faces of a cube around it
+    const uint layer_count = 6 * slot_count;
+    const std::string size_description = std::to_string(slot_count) + " light source(s) at a shadow resolution of " + std::to_string(light_source_shadow_resolution) + " (" +
+                                         std::to_string(size_t(layer_count) * light_source_shadow_resolution * light_source_shadow_resolution * 4 / (1024 * 1024)) + " MB)";
+
+    GLint max_texture_size_supported = 0;
+    GLint max_layers_supported = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size_supported);
+    glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &max_layers_supported);
+    if (GLint(light_source_shadow_resolution) > max_texture_size_supported || GLint(layer_count) > max_layers_supported) {
+        helios_runtime_error("ERROR (Visualizer::createLightSourceShadowFramebuffer): The shadow maps of " + size_description + " need a texture of " + std::to_string(light_source_shadow_resolution) + " texels a side with " +
+                             std::to_string(layer_count) + " layers, but the graphics driver supports at most " + std::to_string(max_texture_size_supported) + " texels a side and " + std::to_string(max_layers_supported) +
+                             " layers. Lower the resolution with Visualizer::setLightSourceShadowResolution(), or turn the shadows of some light sources off with Visualizer::disableLightSourceShadows().");
+    }
+
+    // Whatever shadow maps there were are gone from here on, whether or not the new texture can be made
+    auto discardShadowMaps = [this]() {
+        if (light_source_shadow_texture != 0) {
+            glDeleteTextures(1, &light_source_shadow_texture);
+            light_source_shadow_texture = 0;
+        }
+        light_source_shadow_slot_count = 0;
+        light_source_shadow_texture_resolution = 0;
+        for (auto &[light_ID, light_source]: light_sources) {
+            light_source.shadow_slot = -1;
+            light_source.shadow_map_drawn = false;
+        }
+    };
+    discardShadowMaps();
+    if (light_source_shadow_framebuffer == 0) {
+        glGenFramebuffers(1, &light_source_shadow_framebuffer);
+    }
+
+    glActiveTexture(GL_TEXTURE14);
+    glGenTextures(1, &light_source_shadow_texture);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, light_source_shadow_texture);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT32F, light_source_shadow_resolution, light_source_shadow_resolution, layer_count, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+
+    // Hardware depth comparison with linear filtering, as for the cascades of the directional light: each lookup returns the lit fraction of the 2x2
+    // texels around it. A lookup never leaves the face it was aimed at, so the edge is clamped.
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glActiveTexture(GL_TEXTURE0);
+
+    if (!checkerrors()) {
+        discardShadowMaps();
+        helios_runtime_error("ERROR (Visualizer::createLightSourceShadowFramebuffer): The graphics driver could not create the texture for the shadow maps of " + size_description +
+                             ". Lower the resolution with Visualizer::setLightSourceShadowResolution(), or turn the shadows of some light sources off with Visualizer::disableLightSourceShadows().");
+    }
+
+    // Attach the first layer for the completeness check; renderLightSourceShadowMaps() attaches each layer in turn
+    glBindFramebuffer(GL_FRAMEBUFFER, light_source_shadow_framebuffer);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, light_source_shadow_texture, 0, 0);
+    glDrawBuffer(GL_NONE); // No color buffer is drawn to
+    glReadBuffer(GL_NONE);
+    const GLenum framebuffer_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE || !checkerrors()) {
+        discardShadowMaps();
+        helios_runtime_error("ERROR (Visualizer::createLightSourceShadowFramebuffer): The framebuffer for the shadow maps of the light sources is incomplete (status " + std::to_string(framebuffer_status) +
+                             "). This typically occurs in environments with limited graphics support or missing GPU drivers. The light sources can be used without shadows by calling Visualizer::disableLightSourceShadows() for each.");
+    }
+
+    light_source_shadow_slot_count = slot_count;
+    light_source_shadow_texture_resolution = light_source_shadow_resolution;
+}
+
 void Visualizer::setupOffscreenFramebuffer() {
     // Create a complete framebuffer for offscreen rendering with both color and depth attachments
     // This enables full OpenGL testing in CI environments
@@ -1451,6 +1525,16 @@ void Visualizer::renderToOffscreenBuffer() {
 }
 
 void Visualizer::initialize(uint window_width_pixels, uint window_height_pixels, int aliasing_samples, bool window_decorations, bool headless_mode) {
+    // run_tests.sh --visbuildonly sets HELIOS_FORBID_OPENGL=1 while it runs the "no_opengl" test suite, whose tests must pass on
+    // runners that cannot create an OpenGL context (the CI runners). Refusing before any OpenGL call turns a test wrongly placed in
+    // that suite into a clear failure instead of a crash or hang inside the driver.
+    const char *forbid_opengl = std::getenv("HELIOS_FORBID_OPENGL");
+    if (forbid_opengl != nullptr && std::string(forbid_opengl) == "1") {
+        helios_runtime_error("ERROR (Visualizer::initialize): A Visualizer was constructed while HELIOS_FORBID_OPENGL=1. run_tests.sh --visbuildonly sets this variable while it runs the "
+                             "visualizer tests in the \"no_opengl\" test suite, which must not create an OpenGL context because the CI runners cannot provide one. Move the test out of that "
+                             "suite, or unset HELIOS_FORBID_OPENGL.");
+    }
+
     Wdisplay = window_width_pixels;
     Hdisplay = window_height_pixels;
 
@@ -1956,12 +2040,17 @@ void Visualizer::initialize(uint window_width_pixels, uint window_height_pixels,
     std::string shadowVertShader = helios::resolvePluginAsset("visualizer", "shaders/shadow.vert").string();
     std::string shadowFragShader = helios::resolvePluginAsset("visualizer", "shaders/shadow.frag").string();
     std::string annotationFragShader = helios::resolvePluginAsset("visualizer", "shaders/annotation.frag").string();
+    std::string lightSourceShadowVertShader = helios::resolvePluginAsset("visualizer", "shaders/lightSourceShadow.vert").string();
+    std::string lightSourceShadowFragShader = helios::resolvePluginAsset("visualizer", "shaders/lightSourceShadow.frag").string();
+    std::string depthPrepassFragShader = helios::resolvePluginAsset("visualizer", "shaders/depthPrepass.frag").string();
     std::string lineVertShader = helios::resolvePluginAsset("visualizer", "shaders/line.vert").string();
     std::string lineGeomShader = helios::resolvePluginAsset("visualizer", "shaders/line.geom").string();
 
     primaryShader.initialize(primaryVertShader.c_str(), primaryFragShader.c_str(), this);
     depthShader.initialize(shadowVertShader.c_str(), shadowFragShader.c_str(), this);
     annotationShader.initialize(shadowVertShader.c_str(), annotationFragShader.c_str(), this);
+    lightSourceShadowShader.initialize(lightSourceShadowVertShader.c_str(), lightSourceShadowFragShader.c_str(), this);
+    depthPrepassShader.initialize(primaryVertShader.c_str(), depthPrepassFragShader.c_str(), this);
     lineShader.initialize(lineVertShader.c_str(), primaryFragShader.c_str(), this, lineGeomShader.c_str());
 
     // Check for OpenGL errors after shader initialization
@@ -1976,6 +2065,23 @@ void Visualizer::initialize(uint window_width_pixels, uint window_height_pixels,
     // behind them are used, and an unbound sampler is an incomplete one on every draw call.
     // They are therefore given valid, inert contents up front rather than left at texture 0.
     createShadowMapPlaceholderTexture();
+
+    // The fragment shader reads the shadow maps of the light sources twice: on unit 14 with the depth comparison the texture itself is set up for, and on
+    // unit 15 as plain depths. A sampler object bound to a unit takes the place of the settings of whatever texture is bound there, so this one stays on
+    // unit 15 for the life of the Visualizer, over the placeholder as well as the real maps.
+    glGenSamplers(1, &light_source_shadow_depth_sampler);
+    glSamplerParameteri(light_source_shadow_depth_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(light_source_shadow_depth_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glSamplerParameteri(light_source_shadow_depth_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(light_source_shadow_depth_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(light_source_shadow_depth_sampler, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    glBindSampler(15, light_source_shadow_depth_sampler);
+    glActiveTexture(GL_TEXTURE14);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadow_map_placeholder_texture);
+    glActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadow_map_placeholder_texture);
+    glActiveTexture(GL_TEXTURE0);
+
     uploadPhongMaterialTable({});
     uploadNormalMapMaterialTable({});
     transferNormalMapData();
@@ -1996,13 +2102,9 @@ void Visualizer::initialize(uint window_width_pixels, uint window_height_pixels,
 
     // Default values
 
+    // Sent to the shader with the rest of the frame's state by uploadFrameUniforms()
     light_direction = make_vec3(1, 1, 1);
     light_direction.normalize();
-    // Must be sent to the shader in headless mode too. The only other unconditional call
-    // site sits inside render() behind a line_count>0 check, so a scene made of patches
-    // would otherwise leave the uniform at its zero default, killing both the diffuse
-    // term and the shadow branch (which is gated on dot(normal,lightDirection)>0).
-    primaryShader.setLightDirection(light_direction);
 
     primaryLightingModel = Visualizer::LIGHTING_NONE;
 
@@ -2065,6 +2167,20 @@ Visualizer::~Visualizer() {
     if (depthbufferTexture != 0) {
         glDeleteTextures(1, &depthbufferTexture);
         depthbufferTexture = 0;
+    }
+
+    // Clean up the shadow maps of the light sources
+    if (light_source_shadow_framebuffer != 0) {
+        glDeleteFramebuffers(1, &light_source_shadow_framebuffer);
+        light_source_shadow_framebuffer = 0;
+    }
+    if (light_source_shadow_texture != 0) {
+        glDeleteTextures(1, &light_source_shadow_texture);
+        light_source_shadow_texture = 0;
+    }
+    if (light_source_shadow_depth_sampler != 0) {
+        glDeleteSamplers(1, &light_source_shadow_depth_sampler);
+        light_source_shadow_depth_sampler = 0;
     }
 
     // Clean up the framebuffer used by the annotation pass
@@ -2260,11 +2376,24 @@ void Visualizer::setCameraPrincipalPoint(float column, float row) {
 
 void Visualizer::setLightDirection(const helios::vec3 &direction) {
     rendered_frame_is_current = false; // changes what is drawn
-    makeContextCurrent("Visualizer::setLightDirection");
+    // Stored normalized: the shader scales the diffuse term by dot(normal,lightDirection), so the raw argument would scale shading by the caller's vector
+    // magnitude. It is uploaded with the rest of the frame's state by uploadFrameUniforms(), not here, where the shader that draws the image may not be the
+    // one in use.
     light_direction = direction / direction.magnitude();
-    // Send the normalized vector: the shader scales the diffuse term by dot(normal,lightDirection),
-    // so passing the raw argument would scale shading by the caller's vector magnitude.
-    primaryShader.setLightDirection(light_direction);
+}
+
+helios::vec3 Visualizer::getLightDirection() const {
+    return light_direction;
+}
+
+void Visualizer::setLightColor(const helios::RGBcolor &color) {
+    rendered_frame_is_current = false; // changes what is drawn
+    // No range validation is needed here: helios::RGBcolor clamps its components to [0,1] in its own constructor.
+    light_color = color;
+}
+
+helios::RGBcolor Visualizer::getLightColor() const {
+    return light_color;
 }
 
 void Visualizer::setLightingModel(LightingModel lightingmodel) {
@@ -2275,6 +2404,280 @@ void Visualizer::setLightingModel(LightingModel lightingmodel) {
 void Visualizer::setLightIntensityFactor(float lightintensityfactor) {
     rendered_frame_is_current = false; // changes what is drawn
     lightintensity = lightintensityfactor;
+}
+
+namespace {
+
+    bool isFinite(const helios::vec3 &v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+
+    //! Text of a vector, for an error message
+    template<typename VectorType>
+    std::string vectorText(const VectorType &v) {
+        std::ostringstream text;
+        text << v;
+        return text.str();
+    }
+
+    void validateLightSourcePosition(const helios::vec3 &position, const char *caller) {
+        if (!isFinite(position)) {
+            helios_runtime_error("ERROR (" + std::string(caller) + "): The position given for the light source, " + vectorText(position) + ", is not finite.");
+        }
+    }
+
+    void validateLightSourceRotation(const helios::vec3 &rotation_rad, const char *caller) {
+        if (!isFinite(rotation_rad)) {
+            helios_runtime_error("ERROR (" + std::string(caller) + "): The rotation given for the light source, " + vectorText(rotation_rad) + ", is not finite. It is three angles in radians, about the x-, y- and z-axis.");
+        }
+    }
+
+    void validateLightSourceRadius(float radius, const char *caller) {
+        if (!(radius > 0.f) || !std::isfinite(radius)) {
+            helios_runtime_error("ERROR (" + std::string(caller) + "): The radius of a light source must be positive and finite, but " + std::to_string(radius) + " was given.");
+        }
+    }
+
+    void validateLightSourceSize(const helios::vec2 &size, const char *caller) {
+        if (!(size.x > 0.f) || !(size.y > 0.f) || !std::isfinite(size.x) || !std::isfinite(size.y)) {
+            helios_runtime_error("ERROR (" + std::string(caller) + "): Both side lengths of a rectangular light source must be positive and finite, but " + vectorText(size) + " was given.");
+        }
+    }
+
+    const char *lightSourceTypeName(Visualizer::LightSourceType type) {
+        switch (type) {
+            case Visualizer::LIGHT_SOURCE_SPHERE:
+                return "sphere";
+            case Visualizer::LIGHT_SOURCE_RECTANGLE:
+                return "rectangle";
+            case Visualizer::LIGHT_SOURCE_DISK:
+                return "disk";
+        }
+        helios_runtime_error("ERROR (Visualizer): Light source type " + std::to_string(static_cast<int>(type)) + " is not a Visualizer::LightSourceType.");
+        return "";
+    }
+
+} // namespace
+
+uint Visualizer::addLightSource(const LightSource &light_source, const char *caller) {
+    if (light_sources.size() >= max_light_sources) {
+        helios_runtime_error("ERROR (" + std::string(caller) + "): The Visualizer already has " + std::to_string(max_light_sources) +
+                             " light sources, which is the most it can shade with. Remove one with Visualizer::deleteLightSource() before adding another.");
+    }
+    rendered_frame_is_current = false; // changes what is drawn
+    const uint light_ID = next_light_source_ID++;
+    light_sources.emplace(light_ID, light_source);
+    return light_ID;
+}
+
+const Visualizer::LightSource &Visualizer::getLightSource(uint light_ID, const char *caller) const {
+    const auto light_source = light_sources.find(light_ID);
+    if (light_source == light_sources.end()) {
+        helios_runtime_error("ERROR (" + std::string(caller) + "): Light source " + std::to_string(light_ID) + " does not exist. It was never added, or it has been deleted; Visualizer::getAllLightSourceIDs() lists the light sources that exist.");
+    }
+    return light_source->second;
+}
+
+Visualizer::LightSource &Visualizer::getLightSource(uint light_ID, const char *caller) {
+    return const_cast<LightSource &>(static_cast<const Visualizer &>(*this).getLightSource(light_ID, caller));
+}
+
+uint Visualizer::addSphereLightSource(const helios::vec3 &position, float radius) {
+    validateLightSourcePosition(position, "Visualizer::addSphereLightSource");
+    validateLightSourceRadius(radius, "Visualizer::addSphereLightSource");
+    LightSource light_source;
+    light_source.type = LIGHT_SOURCE_SPHERE;
+    light_source.position = position;
+    light_source.radius = radius;
+    return addLightSource(light_source, "Visualizer::addSphereLightSource");
+}
+
+uint Visualizer::addRectangleLightSource(const helios::vec3 &position, const helios::vec2 &size, const helios::vec3 &rotation_rad) {
+    validateLightSourcePosition(position, "Visualizer::addRectangleLightSource");
+    validateLightSourceSize(size, "Visualizer::addRectangleLightSource");
+    validateLightSourceRotation(rotation_rad, "Visualizer::addRectangleLightSource");
+    LightSource light_source;
+    light_source.type = LIGHT_SOURCE_RECTANGLE;
+    light_source.position = position;
+    light_source.size = size;
+    light_source.rotation = rotation_rad;
+    return addLightSource(light_source, "Visualizer::addRectangleLightSource");
+}
+
+uint Visualizer::addDiskLightSource(const helios::vec3 &position, float radius, const helios::vec3 &rotation_rad) {
+    validateLightSourcePosition(position, "Visualizer::addDiskLightSource");
+    validateLightSourceRadius(radius, "Visualizer::addDiskLightSource");
+    validateLightSourceRotation(rotation_rad, "Visualizer::addDiskLightSource");
+    LightSource light_source;
+    light_source.type = LIGHT_SOURCE_DISK;
+    light_source.position = position;
+    light_source.radius = radius;
+    light_source.rotation = rotation_rad;
+    return addLightSource(light_source, "Visualizer::addDiskLightSource");
+}
+
+void Visualizer::deleteLightSource(uint light_ID) {
+    static_cast<void>(getLightSource(light_ID, "Visualizer::deleteLightSource"));
+    rendered_frame_is_current = false; // changes what is drawn
+    light_sources.erase(light_ID);
+}
+
+bool Visualizer::doesLightSourceExist(uint light_ID) const {
+    return light_sources.find(light_ID) != light_sources.end();
+}
+
+std::vector<uint> Visualizer::getAllLightSourceIDs() const {
+    std::vector<uint> light_IDs;
+    light_IDs.reserve(light_sources.size());
+    for (const auto &[light_ID, light_source]: light_sources) {
+        light_IDs.push_back(light_ID);
+    }
+    return light_IDs;
+}
+
+Visualizer::LightSourceType Visualizer::getLightSourceType(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::getLightSourceType").type;
+}
+
+void Visualizer::setLightSourcePosition(uint light_ID, const helios::vec3 &position) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourcePosition");
+    validateLightSourcePosition(position, "Visualizer::setLightSourcePosition");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.position = position;
+    light_source.shape_revision++;
+}
+
+helios::vec3 Visualizer::getLightSourcePosition(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::getLightSourcePosition").position;
+}
+
+void Visualizer::setLightSourceRotation(uint light_ID, const helios::vec3 &rotation_rad) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourceRotation");
+    if (light_source.type == LIGHT_SOURCE_SPHERE) {
+        helios_runtime_error("ERROR (Visualizer::setLightSourceRotation): Light source " + std::to_string(light_ID) + " is a sphere, which emits the same in every direction and has no rotation. Only rectangle and disk light sources can be rotated.");
+    }
+    validateLightSourceRotation(rotation_rad, "Visualizer::setLightSourceRotation");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.rotation = rotation_rad;
+    light_source.shape_revision++;
+}
+
+helios::vec3 Visualizer::getLightSourceRotation(uint light_ID) const {
+    const LightSource &light_source = getLightSource(light_ID, "Visualizer::getLightSourceRotation");
+    if (light_source.type == LIGHT_SOURCE_SPHERE) {
+        helios_runtime_error("ERROR (Visualizer::getLightSourceRotation): Light source " + std::to_string(light_ID) + " is a sphere, which emits the same in every direction and has no rotation. Only rectangle and disk light sources have one.");
+    }
+    return light_source.rotation;
+}
+
+void Visualizer::setLightSourceRadius(uint light_ID, float radius) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourceRadius");
+    if (light_source.type == LIGHT_SOURCE_RECTANGLE) {
+        helios_runtime_error("ERROR (Visualizer::setLightSourceRadius): Light source " + std::to_string(light_ID) + " is a rectangle, which has no radius. Set its side lengths with Visualizer::setLightSourceSize().");
+    }
+    validateLightSourceRadius(radius, "Visualizer::setLightSourceRadius");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.radius = radius;
+    light_source.shape_revision++;
+}
+
+float Visualizer::getLightSourceRadius(uint light_ID) const {
+    const LightSource &light_source = getLightSource(light_ID, "Visualizer::getLightSourceRadius");
+    if (light_source.type == LIGHT_SOURCE_RECTANGLE) {
+        helios_runtime_error("ERROR (Visualizer::getLightSourceRadius): Light source " + std::to_string(light_ID) + " is a rectangle, which has no radius. Its side lengths are given by Visualizer::getLightSourceSize().");
+    }
+    return light_source.radius;
+}
+
+void Visualizer::setLightSourceSize(uint light_ID, const helios::vec2 &size) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourceSize");
+    if (light_source.type != LIGHT_SOURCE_RECTANGLE) {
+        helios_runtime_error("ERROR (Visualizer::setLightSourceSize): Light source " + std::to_string(light_ID) + " is a " + lightSourceTypeName(light_source.type) + ", whose size is its radius. Set it with Visualizer::setLightSourceRadius().");
+    }
+    validateLightSourceSize(size, "Visualizer::setLightSourceSize");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.size = size;
+    light_source.shape_revision++;
+}
+
+helios::vec2 Visualizer::getLightSourceSize(uint light_ID) const {
+    const LightSource &light_source = getLightSource(light_ID, "Visualizer::getLightSourceSize");
+    if (light_source.type != LIGHT_SOURCE_RECTANGLE) {
+        helios_runtime_error("ERROR (Visualizer::getLightSourceSize): Light source " + std::to_string(light_ID) + " is a " + lightSourceTypeName(light_source.type) + ", whose size is its radius. It is given by Visualizer::getLightSourceRadius().");
+    }
+    return light_source.size;
+}
+
+void Visualizer::setLightSourceColor(uint light_ID, const helios::RGBcolor &color) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourceColor");
+    rendered_frame_is_current = false; // changes what is drawn
+    // No range validation is needed here: helios::RGBcolor clamps its components to [0,1] in its own constructor.
+    light_source.color = color;
+}
+
+helios::RGBcolor Visualizer::getLightSourceColor(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::getLightSourceColor").color;
+}
+
+void Visualizer::setLightSourceIntensity(uint light_ID, float intensity) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::setLightSourceIntensity");
+    if (!(intensity >= 0.f) || !std::isfinite(intensity)) {
+        helios_runtime_error("ERROR (Visualizer::setLightSourceIntensity): The intensity of a light source must be finite and not negative, but " + std::to_string(intensity) + " was given. An intensity of 0 turns the light source off.");
+    }
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.intensity = intensity;
+}
+
+float Visualizer::getLightSourceIntensity(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::getLightSourceIntensity").intensity;
+}
+
+void Visualizer::enableLightSource(uint light_ID) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::enableLightSource");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.enabled = true;
+}
+
+void Visualizer::disableLightSource(uint light_ID) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::disableLightSource");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.enabled = false;
+}
+
+bool Visualizer::isLightSourceEnabled(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::isLightSourceEnabled").enabled;
+}
+
+void Visualizer::enableLightSourceShadows(uint light_ID) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::enableLightSourceShadows");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.casts_shadows = true;
+}
+
+void Visualizer::disableLightSourceShadows(uint light_ID) {
+    LightSource &light_source = getLightSource(light_ID, "Visualizer::disableLightSourceShadows");
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source.casts_shadows = false;
+}
+
+bool Visualizer::isLightSourceShadowEnabled(uint light_ID) const {
+    return getLightSource(light_ID, "Visualizer::isLightSourceShadowEnabled").casts_shadows;
+}
+
+void Visualizer::setLightSourceShadowResolution(uint resolution) {
+    makeContextCurrent("Visualizer::setLightSourceShadowResolution");
+    GLint max_texture_size_supported = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size_supported);
+    if (resolution < 16 || GLint(resolution) > max_texture_size_supported || max_texture_size_supported <= 0) {
+        helios_runtime_error("ERROR (Visualizer::setLightSourceShadowResolution): A shadow resolution of " + std::to_string(resolution) + " was given, but it must be at least 16 and no more than " + std::to_string(max_texture_size_supported) +
+                             ", the largest texture the graphics driver supports. The default is 1024.");
+    }
+    rendered_frame_is_current = false; // changes what is drawn
+    light_source_shadow_resolution = resolution;
+}
+
+uint Visualizer::getLightSourceShadowResolution() const {
+    return light_source_shadow_resolution;
 }
 
 void Visualizer::enableExactColorMode() {
@@ -2389,6 +2792,20 @@ bool Visualizer::isSmoothShadingEnabled() const {
     return smooth_shading_enabled;
 }
 
+void Visualizer::enableDepthPrepass() {
+    rendered_frame_is_current = false; // changes how the frame is drawn
+    depth_prepass_enabled = true;
+}
+
+void Visualizer::disableDepthPrepass() {
+    rendered_frame_is_current = false; // changes how the frame is drawn
+    depth_prepass_enabled = false;
+}
+
+bool Visualizer::isDepthPrepassEnabled() const {
+    return depth_prepass_enabled;
+}
+
 void Visualizer::enableNormalMaps() {
     rendered_frame_is_current = false; // changes what is drawn
     normal_maps_enabled = true;
@@ -2483,8 +2900,12 @@ std::unordered_map<uint, int> Visualizer::buildPhongMaterialTable(const helios::
     }
 
     phong_material_table_size = static_cast<GLint>(table.size() / 4);
-    uploadPhongMaterialTable(std::move(table));
-    uploadNormalMapMaterialTable(std::move(normal_map_table));
+    // Uploaded before the next draw rather than here, because building Context geometry must not need OpenGL (see prepareContextGeometry())
+    if (table != phong_material_table_data || normal_map_table != normal_map_material_table_data || phong_material_table_buffer == 0) {
+        phong_material_table_data = std::move(table);
+        normal_map_material_table_data = std::move(normal_map_table);
+        phong_material_table_upload_pending = true;
+    }
     // The maps themselves are uploaded by transferBufferData(), which compares this list with what the GPU holds
     normal_map_layers = std::move(layers);
 
@@ -3537,12 +3958,16 @@ static bool farthestDepthInView(const glm::vec3 &eye, const glm::vec3 &forward, 
     return found;
 }
 
-void Visualizer::computeShadowCascades() {
-
+void Visualizer::updateShadowCasterBounds() {
     if (shadow_caster_bounds_dirty) {
         shadow_caster_bounds_valid = geometry_handler.getShadowCasterBoundingBox(shadow_caster_bounds_min, shadow_caster_bounds_max);
         shadow_caster_bounds_dirty = false;
     }
+}
+
+void Visualizer::computeShadowCascades() {
+
+    updateShadowCasterBounds();
 
     shadow_cascade_far_depths.fill(0.f);
     if (!shadow_caster_bounds_valid) {
@@ -3864,6 +4289,7 @@ uint Visualizer::registerTexture(Texture &&candidate) {
     texture_key_to_ID.emplace(candidate.texture_key, textureID);
     texture_manager.try_emplace(textureID, std::move(candidate));
     textures_dirty = true;
+    texture_revision++;
 
     return textureID;
 }

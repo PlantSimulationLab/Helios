@@ -233,6 +233,12 @@ If you are using a PC, it is likely you will need to increase the GPU timeout in
  order-independent invariant; coincident primitives at an exact tie may be reported in a different order). A
  \p packet_size of 1 simply reproduces the per-ray traversal.
 
+ \note When only whether a ray is blocked matters -- shadow rays toward a light, or line-of-sight tests --
+ \ref CollisionDetection::castOcclusionRaysSoA answers it for a batch of rays, writing 1 for each ray that meets a primitive
+ within \p max_distance and 0 otherwise. A ray is occluded exactly when \ref CollisionDetection::castRaysSoA would report a
+ hit, but the CPU traversal stops at the first primitive it meets instead of searching for the nearest, which is faster where
+ most rays are blocked.
+
  \subsection CDConeQueries Cone-Based Spatial Queries
 
  Find optimal paths through cones for directional obstacle avoidance:

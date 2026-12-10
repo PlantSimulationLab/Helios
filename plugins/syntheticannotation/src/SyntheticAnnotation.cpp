@@ -541,13 +541,12 @@ void SyntheticAnnotation::render(const char *outputdir) {
         outfile << odir << "view" << std::setfill('0') << std::setw(5) << view << "/pixelID_combined.txt";
         // std::snprintf(outfile, odir.size()+48, "%sview%05d/pixelID_combined.txt", odir.c_str(), view);
         std::ofstream file(outfile.str());
-        // Rows are emitted top-down to match RGB_rendering.jpeg and the segmentation masks.
-        // getWindowPixelsRGB() returns the framebuffer bottom-up, so source row
-        // (framebufferH-1-j) supplies output row j.
+        // Rows are emitted top-down to match RGB_rendering.jpeg and the segmentation masks, the
+        // order getWindowPixelsRGB() returns them in.
         for (int j = 0; j < framebufferH; j++) {
             for (int i = 0; i < framebufferW; i++) {
 
-                int t_row = 3 * ((framebufferH - 1 - j) * framebufferW + i);
+                int t_row = 3 * (j * framebufferW + i);
                 uint ID = rgb2int(make_RGBcolor(pixels[t_row] / 255.f, pixels[t_row + 1] / 255.f, pixels[t_row + 2] / 255.f));
                 file << ID << " ";
             }
@@ -653,13 +652,12 @@ void SyntheticAnnotation::render(const char *outputdir) {
                 }
 
                 // Stamp this label's class index into every pixel occupied by one of its objects.
-                // Rows are emitted top-down, but getWindowPixelsRGB() returns the framebuffer
-                // bottom-up, so source row (framebufferH-1-j) supplies output row j.
+                // Rows are emitted top-down, the order getWindowPixelsRGB() returns them in.
                 size_t element_position = 0;
                 for (int j = 0; j < framebufferH; j++) {
                     for (int i = 0; i < framebufferW; i++) {
 
-                        const int t_row = 3 * ((framebufferH - 1 - j) * framebufferW + i);
+                        const int t_row = 3 * (j * framebufferW + i);
                         if (std::count(groupID.begin(), groupID.end(), rgb2int(make_RGBcolor(pixels[t_row] / 255.f, pixels[t_row + 1] / 255.f, pixels[t_row + 2] / 255.f)))) {
                             semantic_mask.at(element_position) = new_label;
                         }
@@ -777,12 +775,11 @@ std::map<int, std::pair<helios::int4, uint>> SyntheticAnnotation::buildRectangul
     // leaves needs 2.6e11 pixel tests that way, against 5.3e6 here.
     //
     // The bounding box is reported in image coordinates with the origin at the TOP-left, which is
-    // what the YOLO annotation format requires. getWindowPixelsRGB() returns the framebuffer
-    // bottom-up, so source row (framebuffer_height-1-j) supplies image row j.
+    // what the YOLO annotation format requires and the order getWindowPixelsRGB() returns the rows in.
     for (uint j = 0; j < framebuffer_height; j++) {
         for (uint i = 0; i < framebuffer_width; i++) {
 
-            const size_t t = 3 * (size_t(framebuffer_height - 1 - j) * size_t(framebuffer_width) + size_t(i));
+            const size_t t = 3 * (size_t(j) * size_t(framebuffer_width) + size_t(i));
             const int ID = rgb2int(make_RGBcolor(pixels[t] / 255.f, pixels[t + 1] / 255.f, pixels[t + 2] / 255.f));
 
             if (ID == background_ID) { // background and unlabeled primitives
@@ -813,12 +810,12 @@ std::map<int, std::vector<std::vector<bool>>> SyntheticAnnotation::buildObjectMa
     std::map<int, std::vector<std::vector<bool>>> object_masks;
     std::map<int, uint> pixel_counts;
 
-    // Rows are built top-down to match the rendered image, but getWindowPixelsRGB() returns the
-    // framebuffer bottom-up, so source row (framebuffer_height-1-j) supplies image row j.
+    // Rows are built top-down to match the rendered image, the order getWindowPixelsRGB() returns
+    // them in.
     for (uint j = 0; j < framebuffer_height; j++) {
         for (uint i = 0; i < framebuffer_width; i++) {
 
-            const size_t t = 3 * (size_t(framebuffer_height - 1 - j) * size_t(framebuffer_width) + size_t(i));
+            const size_t t = 3 * (size_t(j) * size_t(framebuffer_width) + size_t(i));
             const int ID = rgb2int(make_RGBcolor(pixels[t] / 255.f, pixels[t + 1] / 255.f, pixels[t + 2] / 255.f));
 
             if (ID == background_ID) { // background and unlabeled primitives

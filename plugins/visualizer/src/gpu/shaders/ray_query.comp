@@ -1,0 +1,47 @@
+#version 450
+// Batch ray queries of the path tracer's scene (the Vulkan ray backend, PathTracerVulkanRayBackend.cpp): the nearest hit of each ray, or whether it meets anything.
+
+#extension GL_GOOGLE_include_directive : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 64) in;
+
+#define TRAVERSAL_STATUS_BINDING 8
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 9
+#include "common/traversal.glsl"
+
+layout(std430, set = 0, binding = 6) readonly buffer Rays {
+    vec4 data[];
+} rays_buf; // 2 per ray: origin, direction (any length, not zero)
+layout(std430, set = 0, binding = 7) writeonly buffer Results {
+    vec4 data[];
+} results_buf; // nearest: 2 per ray, (distance, primitive index bits, 0, 0) (normal, 0); any hit: 1 per ray, (1 if occluded else 0, 0, 0, 0)
+
+layout(push_constant) uniform Parameters {
+    uint ray_count;
+    uint any_hit;
+} parameters;
+
+void main() {
+    uint ray = gl_GlobalInvocationID.x;
+    if (ray >= parameters.ray_count) {
+        return;
+    }
+    vec3 origin = rays_buf.data[2u * ray].xyz;
+    vec3 direction = normalize(rays_buf.data[2u * ray + 1u].xyz);
+    float distance;
+    uint slot = traceSceneRay(origin, direction, parameters.any_hit != 0u, distance);
+    if (parameters.any_hit != 0u) {
+        results_buf.data[ray] = vec4(slot != TRAVERSAL_MISS ? 1.0 : 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    if (slot == TRAVERSAL_MISS) {
+        results_buf.data[2u * ray] = vec4(0.0, uintBitsToFloat(TRAVERSAL_MISS), 0.0, 0.0);
+        results_buf.data[2u * ray + 1u] = vec4(0.0);
+        return;
+    }
+    results_buf.data[2u * ray] = vec4(distance, uintBitsToFloat(traversalSlotPrimitive(slot)), 0.0, 0.0);
+    results_buf.data[2u * ray + 1u] = vec4(traversalHitNormal(slot, origin + distance * direction), 0.0);
+}

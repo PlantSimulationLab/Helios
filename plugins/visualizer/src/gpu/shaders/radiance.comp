@@ -1,0 +1,299 @@
+#version 450
+// One sample of each pixel of a batch (PathTracerVulkanBackend::renderRadiance): a path traced from the camera, a line-by-line port of the
+// per-path work of PathTracer::renderRadiance(). Each invocation follows one path to its end, sampling the sun and the sky at every surface
+// (multiple importance sampling with the scattering, power heuristic), continuing by sampling the material, with Russian roulette from the
+// third surface. The same random numbers as on the CPU: dimensions 0-3 for the camera ray, then 8 per surface.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 64) in;
+
+#define TRAVERSAL_STATUS_BINDING 13
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 18
+#define MATERIAL_TABLES_BINDING 14
+#define ENVIRONMENT_BINDING 15
+#define RENDER_PARAMETERS_BINDING 16
+#include "common/traversal.glsl"
+#include "common/scene.glsl"
+#include "common/random.glsl"
+#include "common/material.glsl"
+#include "common/lighting.glsl"
+
+layout(std430, set = 0, binding = 17) buffer Samples {
+    vec4 data[];
+} samples_buf; // 5 per pixel of the batch, summed over the samples of a slice (see the end of main()): (surface radiance, hits),
+               // (sky radiance, depth), (direct sun, sum of luminance offsets), (albedo, sum of their squares), (normal, reference luminance)
+
+// PATH_TRACER_ALBEDO_FLOOR (PathTracer.h)
+const float ALBEDO_FLOOR = 0.01;
+
+const uint CAMERA_DIMENSIONS = 4u;
+const uint DIMENSIONS_PER_VERTEX = 8u;
+const uint SUN_U1 = 0u;
+const uint SKY_U1 = 2u;
+const uint REFLECTION_U1 = 4u;
+const uint ROULETTE = 6u;
+const uint LOBE = 7u;
+const uint SAMPLING_LIGHT_ONLY = 1u;
+const uint SAMPLING_REFLECTION_ONLY = 2u;
+
+uint vertexDimension(uint vertex, uint which) {
+    return CAMERA_DIMENSIONS + (vertex - 1u) * DIMENSIONS_PER_VERTEX + which;
+}
+
+bool sunShines() {
+    return parameters.flags.x != 0u;
+}
+bool skyShines() {
+    return parameters.flags.y != 0u;
+}
+bool sampleLights() {
+    return parameters.settings.w != SAMPLING_REFLECTION_ONLY;
+}
+bool countEscapes() {
+    return parameters.settings.w != SAMPLING_LIGHT_ONLY;
+}
+
+float sunPdf(vec3 direction) {
+    return (sunShines() && sunContains(direction)) ? 1.0 / parameters.sun_disc.z : 0.0;
+}
+
+float skyPdf(vec3 direction) {
+    return skyShines() ? environmentPdf(direction) : 0.0;
+}
+
+float misWeight(float own_pdf, vec3 direction, float reflection_pdf) {
+    float sun_pdf = sampleLights() ? sunPdf(direction) : 0.0;
+    float sky_pdf = sampleLights() ? skyPdf(direction) : 0.0;
+    float reflected_pdf = countEscapes() ? reflection_pdf : 0.0;
+    float denominator = sun_pdf * sun_pdf + sky_pdf * sky_pdf + reflected_pdf * reflected_pdf;
+    return (denominator > 0.0) ? own_pdf * own_pdf / denominator : 0.0;
+}
+
+vec3 lightRadiance(vec3 direction) {
+    vec3 light = environmentRadiance(direction);
+    if (sunContains(direction)) {
+        light = light + parameters.sun_radiance.xyz;
+    }
+    return light;
+}
+
+// PathTracer::cameraRayDirection()
+// Where a ray leaves a surface point from (leavingPoint in PathTracer::renderRadiance()): just off the face it leaves by. A direction
+// that the smooth surface of a triangle with vertex normals reflects to, but that lies below the flat facet, leaves from the point
+// lifted onto the smooth surface, in front of the facet.
+vec3 leavingPoint(vec3 point, vec3 lifted_point, vec3 front, vec3 surface_normal, bool smooth_triangle, float offset, vec3 leaving_direction) {
+    if (dot(leaving_direction, front) >= 0.0) {
+        return point + offset * front;
+    }
+    if (smooth_triangle && dot(leaving_direction, surface_normal) > 0.0) {
+        return lifted_point + offset * front;
+    }
+    return point - offset * front;
+}
+
+vec3 cameraRayDirection(float column, float row) {
+    float width = float(parameters.image.x);
+    float height = float(parameters.image.y);
+    float x_ndc = 2.0 * column / width - 1.0;
+    float y_ndc = 1.0 - 2.0 * row / height;
+    float a = (x_ndc - parameters.projection.y) * parameters.projection.w * parameters.projection.x;
+    float b = (y_ndc - parameters.projection.z) * parameters.projection.x;
+    return parameters.camera_forward.xyz + a * parameters.camera_right.xyz + b * parameters.camera_up.xyz;
+}
+
+void main() {
+    uint local_pixel = gl_GlobalInvocationID.x;
+    if (local_pixel >= parameters.image.w) {
+        return;
+    }
+    uint pixel = parameters.image.z + local_pixel;
+    uint row = pixel / parameters.image.x;
+    uint column = pixel % parameters.image.x;
+    uint sample_index = parameters.settings.x;
+    uint seed = parameters.settings.y;
+    uint max_bounces = parameters.settings.z;
+
+    // The camera ray, through a point distributed over and around the pixel as the pixel filter, from a point on the lens aperture
+    vec2 filter_u = pathTracerRandomPair(seed, pixel, sample_index, 0u);
+    vec3 pinhole_direction = cameraRayDirection(float(column) + 0.5 + pixelFilterOffset(filter_u.x), float(row) + 0.5 + pixelFilterOffset(filter_u.y));
+    vec3 origin = parameters.camera_position.xyz;
+    vec3 direction;
+    if (parameters.lens.x > 0.0) {
+        vec2 lens_u = pathTracerRandomPair(seed, pixel, sample_index, 2u);
+        float radius = 0.5 * parameters.lens.x * sqrt(lens_u.x);
+        float angle = 2.0 * PI * lens_u.y;
+        vec3 lens_point = parameters.camera_position.xyz + radius * cos(angle) * parameters.camera_right.xyz + radius * sin(angle) * parameters.camera_up.xyz;
+        vec3 focus_point = parameters.camera_position.xyz + parameters.lens.y * pinhole_direction;
+        vec3 through_lens = focus_point - lens_point;
+        origin = lens_point;
+        direction = through_lens / length(through_lens);
+    } else {
+        direction = pinhole_direction / length(pinhole_direction);
+    }
+
+    vec3 surface_radiance = vec3(0.0);
+    vec3 sky_radiance = vec3(0.0);
+    vec3 direct_sun = vec3(0.0);
+    vec3 first_albedo = vec3(0.0);
+    vec3 first_normal = vec3(0.0);
+    float first_depth = 0.0;
+    bool hit_surface = false;
+    vec3 throughput = vec3(1.0);
+    float reflection_pdf = 0.0;
+
+    for (uint vertex = 1u;; vertex++) {
+        float distance;
+        uint slot = (parameters.scene_info.x != 0u) ? TRAVERSAL_MISS : traceSceneRay(origin, direction, false, distance);
+        if (slot == TRAVERSAL_MISS) {
+            // The ray leaves the scene. A camera ray sees the sky; a reflected ray brings light from the sky and the sun.
+            if (vertex == 1u) {
+                vec3 arriving = environmentRadiance(direction);
+                if (parameters.flags.z != 0u && sunContains(direction)) {
+                    arriving = arriving + parameters.sun_radiance.xyz;
+                }
+                if (parameters.flags.w != 0u && direction.z < 0.0) {
+                    float fade = max(0.0, 1.0 + 2.5 * direction.z);
+                    vec3 blended = fade * environmentHorizonRadiance(direction) + (1.0 - fade) * arriving;
+                    arriving = (fade * fade * fade) * blended;
+                }
+                sky_radiance = throughput * arriving;
+            } else if (countEscapes()) {
+                surface_radiance = surface_radiance + throughput * (misWeight(reflection_pdf, direction, reflection_pdf) * lightRadiance(direction));
+            }
+            break;
+        }
+        if (vertex - 1u > max_bounces) {
+            break; // the path has reflected as often as allowed; this ray was traced only for light it might bring from the sky
+        }
+
+        uint record = traversalSlotPrimitive(slot);
+        bool is_voxel = recordWord(record, RECORD_TYPE) == PRIMITIVE_VOXEL;
+        vec3 point = origin + distance * direction;
+        vec3 facet_normal = is_voxel ? traversalHitNormal(slot, point) : recordVector(record, RECORD_FACET_NORMAL);
+        vec3 albedo = surfaceAlbedo(record, point);
+        vec3 smooth_normal = is_voxel ? facet_normal : surfaceSmoothNormal(record, point);
+        vec3 shading_normal = is_voxel ? facet_normal : surfaceShadingNormal(record, point, smooth_normal);
+        BSDF bsdf = makeBSDF(recordWord(record, RECORD_MATERIAL), albedo, facet_normal, smooth_normal, shading_normal, -direction);
+        if (vertex == 1u) {
+            hit_surface = true;
+            first_albedo = albedo;
+            first_normal = (dot(facet_normal, direction) > 0.0) ? -shading_normal : shading_normal;
+            first_depth = distance * dot(direction, parameters.camera_forward.xyz);
+        }
+        vec3 front = bsdf.front;
+        // New rays leave from just off the surface, on the side they leave from, by an amount that grows with the coordinates. A ray for a
+        // direction the smooth surface reflects to but that lies below the flat facet starts from the point lifted onto the smooth surface
+        // (leavingPoint in PathTracer::renderRadiance()).
+        float offset = 1e-5 * (1.0 + max(abs(point.x), max(abs(point.y), abs(point.z))));
+        bool smooth_triangle = !is_voxel && recordInt(record, RECORD_VERTEX_NORMAL_OFFSET) >= 0;
+        vec3 lifted_point = smooth_triangle ? point + surfaceLift(record, point, front) : point;
+
+        // Light sampling: one direction in the sun disc (slot 0) and one in the sky (slot 1), each tested for occlusion by a shadow ray
+        if (sampleLights()) {
+            for (uint light_slot = 0u; light_slot < 2u; light_slot++) {
+                if ((light_slot == 0u && !sunShines()) || (light_slot == 1u && !skyShines())) {
+                    continue;
+                }
+                vec3 light_direction;
+                float own_pdf;
+                if (light_slot == 0u) {
+                    vec2 sun_u = pathTracerRandomPair(seed, pixel, sample_index, vertexDimension(vertex, SUN_U1));
+                    light_direction = sunSample(sun_u.x, sun_u.y);
+                    own_pdf = sunPdf(light_direction);
+                } else {
+                    float sampled_pdf;
+                    vec2 sky_u = pathTracerRandomPair(seed, pixel, sample_index, vertexDimension(vertex, SKY_U1));
+                    light_direction = environmentSample(sky_u.x, sky_u.y, sampled_pdf);
+                    own_pdf = skyPdf(light_direction);
+                }
+                if (!(own_pdf > 0.0)) {
+                    continue;
+                }
+                float scattering_pdf;
+                vec3 scattering = bsdfEvaluate(bsdf, light_direction, scattering_pdf);
+                if (!(scattering.x > 0.0 || scattering.y > 0.0 || scattering.z > 0.0)) {
+                    continue;
+                }
+                float weight = misWeight(own_pdf, light_direction, scattering_pdf);
+                vec3 contribution = (weight / own_pdf) * (throughput * scattering * lightRadiance(light_direction));
+                if (!(contribution.x > 0.0 || contribution.y > 0.0 || contribution.z > 0.0)) {
+                    continue;
+                }
+                vec3 shadow_origin = leavingPoint(point, lifted_point, front, bsdf.surface, smooth_triangle, offset, light_direction);
+                float unused;
+                if (traceSceneRay(shadow_origin, light_direction, true, unused) == TRAVERSAL_MISS) {
+                    surface_radiance = surface_radiance + contribution;
+                    if (vertex == 1u && light_slot == 0u) {
+                        direct_sun = contribution;
+                    }
+                }
+            }
+        }
+
+        // Scattering sampling: continue the path in a direction drawn from the material, weighted by its value over its density
+        vec3 scattered, scattering_weight;
+        float scattered_pdf;
+        vec2 reflection_u = pathTracerRandomPair(seed, pixel, sample_index, vertexDimension(vertex, REFLECTION_U1));
+        if (!bsdfSample(bsdf, pathTracerRandom(seed, pixel, sample_index, vertexDimension(vertex, LOBE)), reflection_u.x, reflection_u.y, scattered, scattering_weight, scattered_pdf)) {
+            break;
+        }
+        throughput = throughput * scattering_weight;
+        if (vertex >= 3u) {
+            // Russian roulette: continue with probability q and divide by it, which leaves the expected value unchanged
+            float survival = min(0.95, max(throughput.x, max(throughput.y, throughput.z)));
+            if (pathTracerRandom(seed, pixel, sample_index, vertexDimension(vertex, ROULETTE)) >= survival) {
+                break;
+            }
+            throughput = throughput / survival;
+        }
+        if (!(throughput.x > 0.0 || throughput.y > 0.0 || throughput.z > 0.0)) {
+            break;
+        }
+        origin = leavingPoint(point, lifted_point, front, bsdf.surface, smooth_triangle, offset, scattered);
+        direction = scattered;
+        reflection_pdf = scattered_pdf;
+    }
+
+    // The sample is added to the sums of its pixel over a slice of samples, which the host reads once per slice and adds to its own sums
+    // in double precision (PathTracerAccumulator::addSampleSums()): reading every sample back costs from a quarter of a sample to several
+    // times the tracing. A sample that left the scene adds zeros to the surface's sums, and one that met a surface zeros to the sky's.
+    //
+    // The noise estimate needs the sum and the sum of squares of each surface sample's demodulated luminance (its radiance less the direct
+    // sunlight, over its albedo: PathTracerAccumulator::addSample()), whose difference single precision would lose for a pixel with little
+    // noise. So the luminance of the slice's first surface sample is kept as a reference, and the sums are of the offsets from it.
+    float luminance = 0.0;
+    if (hit_surface) {
+        vec3 indirect = surface_radiance - direct_sun;
+        luminance = 0.2126 * indirect.x / max(first_albedo.x, ALBEDO_FLOOR) + 0.7152 * indirect.y / max(first_albedo.y, ALBEDO_FLOOR) + 0.0722 * indirect.z / max(first_albedo.z, ALBEDO_FLOOR);
+    }
+    uint base = 5u * local_pixel;
+    if (parameters.scene_info.y == 0u) {
+        // The first sample of the slice starts the sums
+        samples_buf.data[base] = vec4(surface_radiance, hit_surface ? 1.0 : 0.0);
+        samples_buf.data[base + 1u] = vec4(sky_radiance, first_depth);
+        samples_buf.data[base + 2u] = vec4(direct_sun, 0.0);
+        samples_buf.data[base + 3u] = vec4(first_albedo, 0.0);
+        samples_buf.data[base + 4u] = vec4(first_normal, luminance);
+        return;
+    }
+    vec4 surface_sum = samples_buf.data[base];
+    vec4 normal_sum = samples_buf.data[base + 4u];
+    float reference = normal_sum.w;
+    float offset = 0.0;
+    if (hit_surface) {
+        if (surface_sum.w == 0.0) {
+            reference = luminance; // the slice's first surface sample
+        }
+        offset = luminance - reference;
+    }
+    samples_buf.data[base] = surface_sum + vec4(surface_radiance, hit_surface ? 1.0 : 0.0);
+    samples_buf.data[base + 1u] += vec4(sky_radiance, first_depth);
+    samples_buf.data[base + 2u] += vec4(direct_sun, offset);
+    samples_buf.data[base + 3u] += vec4(first_albedo, offset * offset);
+    samples_buf.data[base + 4u] = vec4(normal_sum.xyz + first_normal, reference);
+}

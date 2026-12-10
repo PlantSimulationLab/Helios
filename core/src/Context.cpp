@@ -559,10 +559,7 @@ std::vector<uint> Context::getAllUUIDs() const {
 
 std::vector<uint> Context::getDirtyUUIDs(bool include_deleted_UUIDs) const {
 
-    size_t dirty_count = std::count_if(primitives.begin(), primitives.end(), [&](auto const &kv) { return isPrimitiveDirty(kv.first); });
-
     std::vector<uint> dirty_UUIDs;
-    dirty_UUIDs.reserve(dirty_count);
     for (const auto &[UUID, primitive]: primitives) {
         if (!primitive->dirty_flag || primitive->ishidden) {
             continue;
@@ -1164,9 +1161,7 @@ void Context::deleteObject(uint ObjID) {
 
     CompoundObject *obj = objects.at(ObjID);
 
-    for (const auto &[label, type]: obj->object_data_types) {
-        decrementObjectDataLabelCounter(label);
-    }
+    obj->object_data.forEach([&](DataLabelID label, HeliosDataType) { decrementObjectDataLabelCounter(DataLabelRegistry::name(label)); });
 
     const std::vector<uint> &UUIDs = obj->getPrimitiveUUIDs();
 
@@ -1274,8 +1269,8 @@ uint Context::copyObject(uint ObjID) {
         polymesh_new->face_UUIDs.resize(o->face_UUIDs.size());
         for (size_t f = 0; f < o->face_UUIDs.size(); f++) {
             polymesh_new->face_UUIDs.at(f) = UUID_source_to_copy.at(o->face_UUIDs.at(f));
-            polymesh_new->UUID_to_face[polymesh_new->face_UUIDs.at(f)] = f;
         }
+        polymesh_new->rebuildFaceLookup();
 
         objects[currentObjectID] = polymesh_new;
     } else if (type == OBJECT_TYPE_CONE) {
@@ -1667,11 +1662,8 @@ void Context::regenerateTileObjectSubpatches(uint ObjID, const int2 &new_subdiv)
     std::vector<uint> UUIDs_new = copyPrimitive(template_UUIDs); // index-aligned with template_UUIDs
 
     // Map each new sub-patch from canonical unit space into the original tile's frame.
-    float T_prim[16];
+    transformObjectPrimitives_private(UUIDs_new, M);
     for (uint UUID: UUIDs_new) {
-        getPrimitiveTransformationMatrix(UUID, T_prim);
-        matmult(M, T_prim, T_prim);
-        setPrimitiveTransformationMatrix(UUID, T_prim);
         getPrimitivePointer_private(UUID)->setParentObjectID(ObjID);
     }
 
@@ -3525,10 +3517,11 @@ float Context::getPrimitiveNormalMapStrength(uint UUID) const {
 std::vector<vec2> Context::getPrimitiveNormalMapUV(uint UUID) const {
     const Primitive *primitive = getPrimitivePointer_private(UUID);
     validateNormalMapFrame(primitive, "getPrimitiveNormalMapUV", materials.at(primitive->materialID).normal_map_file);
-    if (primitive->uv.empty()) {
+    std::vector<vec2> uv = primitive->getTextureUV();
+    if (uv.empty()) {
         return {make_vec2(0, 0), make_vec2(1, 0), make_vec2(1, 1), make_vec2(0, 1)};
     }
-    return primitive->uv;
+    return uv;
 }
 
 void Context::addSpectralPalette(const std::string &label, const std::vector<SpectralTextureClass> &classes) {
@@ -4191,7 +4184,7 @@ void Context::validateNormalMapFrame(const Primitive *primitive, const std::stri
     if (primitive->prim_type == PRIMITIVE_TYPE_PATCH) {
         return;
     }
-    if (primitive->prim_type == PRIMITIVE_TYPE_TRIANGLE && !primitive->uv.empty()) {
+    if (primitive->prim_type == PRIMITIVE_TYPE_TRIANGLE && static_cast<const Triangle *>(primitive)->has_uv) {
         return;
     }
     const std::string kind = primitive->prim_type == PRIMITIVE_TYPE_VOXEL ? "a voxel" : "a triangle without texture (u,v) coordinates";
@@ -4240,8 +4233,8 @@ namespace {
      */
     bool materialPropertiesDiffer(const Material &old_material, const Material &new_material) {
         return old_material.twosided_flag != new_material.twosided_flag || old_material.normal_map_kind != new_material.normal_map_kind || old_material.normal_map_file != new_material.normal_map_file ||
-               old_material.normal_map_strength != new_material.normal_map_strength || old_material.normal_map_flip_green != new_material.normal_map_flip_green || !old_material.material_data_types.empty() ||
-               !new_material.material_data_types.empty();
+               old_material.normal_map_strength != new_material.normal_map_strength || old_material.normal_map_flip_green != new_material.normal_map_flip_green || !old_material.material_data.empty() ||
+               !new_material.material_data.empty();
     }
 } // namespace
 
@@ -4291,8 +4284,9 @@ uint Context::copyMaterialForPrimitive(uint primitiveUUID) {
     uint oldMaterialID = prim->materialID;
     const Material &oldMaterial = materials.at(oldMaterialID);
 
-    // Generate unique label using primitive UUID
-    std::string newLabel = "__copy_" + std::to_string(currentMaterialID) + "_" + std::to_string(primitiveUUID);
+    // Generate unique label using primitive UUID. A copy of an automatic material stays automatic (see isMaterialAutomatic()), and a copy of a named material carries its data.
+    const std::string prefix = isMaterialAutomatic(oldMaterialID) ? "__auto_copy_" : "__copy_";
+    std::string newLabel = prefix + std::to_string(currentMaterialID) + "_" + std::to_string(primitiveUUID);
 
     // Create new material with same base properties
     uint newMaterialID = addMaterial_internal(newLabel, oldMaterial.color, oldMaterial.texture_file);
@@ -4305,20 +4299,8 @@ uint Context::copyMaterialForPrimitive(uint primitiveUUID) {
     materials[newMaterialID].normal_map_strength = oldMaterial.normal_map_strength;
     materials[newMaterialID].normal_map_flip_green = oldMaterial.normal_map_flip_green;
 
-    // Copy all material data (all types)
-    materials[newMaterialID].material_data_types = oldMaterial.material_data_types;
-    materials[newMaterialID].material_data_int = oldMaterial.material_data_int;
-    materials[newMaterialID].material_data_uint = oldMaterial.material_data_uint;
-    materials[newMaterialID].material_data_float = oldMaterial.material_data_float;
-    materials[newMaterialID].material_data_double = oldMaterial.material_data_double;
-    materials[newMaterialID].material_data_vec2 = oldMaterial.material_data_vec2;
-    materials[newMaterialID].material_data_vec3 = oldMaterial.material_data_vec3;
-    materials[newMaterialID].material_data_vec4 = oldMaterial.material_data_vec4;
-    materials[newMaterialID].material_data_int2 = oldMaterial.material_data_int2;
-    materials[newMaterialID].material_data_int3 = oldMaterial.material_data_int3;
-    materials[newMaterialID].material_data_int4 = oldMaterial.material_data_int4;
-    materials[newMaterialID].material_data_string = oldMaterial.material_data_string;
-    materials[newMaterialID].material_data_bool = oldMaterial.material_data_bool;
+    // Copy all material data (shares its arrays and long strings with the old material)
+    materials[newMaterialID].material_data = oldMaterial.material_data;
 
     // Update material reference counts
     materials[oldMaterialID].reference_count--; // Decrement old material
@@ -4336,7 +4318,7 @@ void Context::setPrimitiveAppearance(Primitive *primitive, const MaterialAppeara
 
     // An automatic material is found again by the label that hashes its appearance, so it is never edited: the primitive moves to the automatic material of its new
     // appearance. One carrying material data is copied instead, so that the data stays with the primitive.
-    if (is_automatic && current_material.material_data_types.empty()) {
+    if (is_automatic && current_material.material_data.empty()) {
         const std::string label = generateMaterialLabel(appearance);
         uint materialID;
         if (doesMaterialExist(label)) {
@@ -4626,12 +4608,47 @@ void Context::pruneNormalMapCache() {
     }
 }
 
-uint Context::getPrimitiveTwosidedFlag(uint UUID, uint default_value) const {
-    std::string mat_label = getPrimitiveMaterialLabel(UUID);
-    bool has_user_material = (mat_label.substr(0, 7) != "__auto_" && mat_label != DEFAULT_MATERIAL_LABEL);
+void Context::copyMaterialData(const std::string &source_label, const std::string &destination_label) {
+    const uint source = getMaterialIDFromLabel(source_label);
+    const uint destination = getMaterialIDFromLabel(destination_label);
+    if (source == destination) {
+        return;
+    }
+    materials.at(destination).material_data = materials.at(source).material_data;
+    material_revision.markModified();
+}
 
-    if (has_user_material) {
-        return getMaterialTwosidedFlag(mat_label);
+bool Context::doMaterialsHaveSameData(const std::string &material_label_1, const std::string &material_label_2) const {
+    return materials.at(getMaterialIDFromLabel(material_label_1)).material_data == materials.at(getMaterialIDFromLabel(material_label_2)).material_data;
+}
+
+std::vector<uint> Context::getAllMaterialIDs() const {
+    std::vector<uint> IDs;
+    IDs.reserve(materials.size());
+    for (const auto &material: materials) {
+        IDs.push_back(material.first);
+    }
+    return IDs;
+}
+
+bool Context::isMaterialAutomatic(uint materialID) const {
+    const auto material = materials.find(materialID);
+    if (material == materials.end()) {
+        helios_runtime_error("ERROR (Context::isMaterialAutomatic): Material ID " + std::to_string(materialID) + " does not exist.");
+    }
+    const std::string &label = material->second.label;
+    return label == DEFAULT_MATERIAL_LABEL || label.rfind("__auto_", 0) == 0;
+}
+
+size_t Context::getPrimitiveDataLabelCount(const char *label) const {
+    const auto count = primitive_data_label_counts.find(label);
+    return count == primitive_data_label_counts.end() ? 0 : count->second;
+}
+
+uint Context::getPrimitiveTwosidedFlag(uint UUID, uint default_value) const {
+    const uint materialID = getPrimitivePointer_private(UUID)->materialID;
+    if (!isMaterialAutomatic(materialID)) {
+        return materials.at(materialID).twosided_flag;
     }
 
     if (doesPrimitiveDataExist(UUID, "twosided_flag")) {
@@ -4745,6 +4762,22 @@ void Context::clearMaterialData(const std::string &material_label, const char *d
 uint Context::getPrimitiveMaterialID(uint UUID) const {
     Primitive *prim = getPrimitivePointer_private(UUID);
     return prim->materialID;
+}
+
+void Context::getPrimitiveMaterialIDs(const std::vector<uint> &UUIDs, std::vector<uint> &materialIDs) const {
+    for (uint UUID: UUIDs) {
+        if (!doesPrimitiveExist(UUID)) {
+            helios_runtime_error("ERROR (Context::getPrimitiveMaterialIDs): UUID of " + std::to_string(UUID) + " does not exist in the Context.");
+        }
+    }
+    materialIDs.resize(UUIDs.size());
+    const int count = static_cast<int>(UUIDs.size());
+#ifdef USE_OPENMP
+#pragma omp parallel for if (count > 10000)
+#endif
+    for (int i = 0; i < count; i++) {
+        materialIDs[i] = primitives.at(UUIDs[i])->materialID;
+    }
 }
 
 const Material &Context::getMaterial(uint materialID) const {

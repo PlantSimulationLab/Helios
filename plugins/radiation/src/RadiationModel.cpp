@@ -512,11 +512,10 @@ const helios::FluspectKernel *RadiationModel::getOrComputeFluspectKernel(uint UU
     // string primitive-data field that points at a corresponding
     // "fluspect_biochem_<label>" global data entry (authored by LeafOptics::run()
     // or directly by the user). This mirrors how "reflectivity_spectrum" works.
-    if (!context->doesPrimitiveDataExist(UUID, "fluspect_spectrum")) {
+    std::string biochem_label;
+    if (getMaterialFirstData(context, UUID, "fluspect_spectrum", biochem_label, "RadiationModel::getOrComputeFluspectKernel") == MaterialFirstSource::NONE) {
         return nullptr;
     }
-    std::string biochem_label;
-    context->getPrimitiveData(UUID, "fluspect_spectrum", biochem_label);
 
     // Resolve and validate the global-data biochemistry vector the label points at.
     if (!context->doesGlobalDataExist(biochem_label.c_str())) {
@@ -701,22 +700,22 @@ void RadiationModel::populateExcitationSet(ExcitationSet &exc, const std::vector
         launch_slot[b] = std::distance(launch_band_labels.begin(), slot_it);
     }
 
-    // material_data is laid out [slot][primitive][band], with primitives in context_UUIDs order and bands in radiation_bands order. Slots 0..Nsources-1
+    // material_data is laid out [slot][primitive][band], with primitives in geometry_data.primitive_UUIDs order and bands in radiation_bands order. Slots 0..Nsources-1
     // hold each source's properties; the diffuse/scatter slot after them is not used here.
     const size_t Nsources = radiation_sources.size();
-    const size_t Nprimitives = context_UUIDs.size();
+    const size_t Nprimitives = geometry_data.primitive_UUIDs.size();
     const size_t Nbands = radiation_bands.size();
     if (radiation_in.size() < Nprimitives * Nbands_launch || radiation_in_top.size() < Nprimitives * Nbands_launch) {
         helios_runtime_error("ERROR (RadiationModel::populateExcitationSet): The absorbed radiation read back from the ray tracer does not cover every primitive and launched band. This is an internal inconsistency.");
     }
-    MaterialPropertyIndexer mat_idx(Nsources + 1, Nprimitives, Nbands);
+    MaterialPropertyIndexer mat_idx(Nsources + 1, material_data.num_rows, Nbands); // indexed by optical row
     std::vector<size_t> material_band_index(n_bands);
     for (size_t b = 0; b < n_bands; ++b) {
         material_band_index[b] = std::distance(radiation_bands.begin(), radiation_bands.find(exc.band_labels[b]));
     }
     std::unordered_map<uint, size_t> primitive_index;
     for (size_t u = 0; u < Nprimitives; ++u) {
-        primitive_index.emplace(context_UUIDs[u], u);
+        primitive_index.emplace(geometry_data.primitive_UUIDs[u], u);
     }
 
     // Emission bands whose excitation resolution is this set's
@@ -731,14 +730,14 @@ void RadiationModel::populateExcitationSet(ExcitationSet &exc, const std::vector
     const float step = exc.bin_width_nm;
     std::vector<float> incident_top(n_bands);
     std::vector<float> incident_bottom(n_bands);
+    const MaterialFirstDataReader<std::string> fluspect_reader(context, "fluspect_spectrum", "RadiationModel::computeExcitationEmission");
     for (uint UUID: all_UUIDs) {
-        // Only track primitives we care about: leaves with a fluspect_spectrum label.
-        if (!context->doesPrimitiveDataExist(UUID, "fluspect_spectrum")) {
-            continue;
-        }
+        // Only track primitives we care about: leaves with a fluspect_spectrum label, on their material or as primitive data.
         // Record the biochemistry the emission is computed from, so that a later change to it is detected (isExcitationEmissionCurrent)
         std::string biochem_label;
-        context->getPrimitiveData(UUID, "fluspect_spectrum", biochem_label);
+        if (fluspect_reader.get(UUID, biochem_label) == MaterialFirstSource::NONE) {
+            continue;
+        }
         auto [label_it, new_label] = biochem_label_index.try_emplace(biochem_label, static_cast<uint>(exc.biochem_label_versions.size()));
         if (new_label) {
             exc.biochem_label_versions.emplace_back(biochem_label, context->getGlobalDataVersion(biochem_label.c_str()));
@@ -769,8 +768,8 @@ void RadiationModel::populateExcitationSet(ExcitationSet &exc, const std::vector
                 float weighted_absorptance = 0.f;
                 float weight_sum = 0.f;
                 for (size_t source = 0; source < Nsources; ++source) {
-                    const size_t ind = mat_idx(source, u, material_band_index[b]);
-                    const float absorptance = 1.f - material_data.reflectivity[ind] - material_data.transmissivity[ind];
+                    const size_t ind = mat_idx(source, material_data.row(u), material_band_index[b]);
+                    const float absorptance = 1.f - material_data.row_reflectivity[ind] - material_data.row_transmissivity[ind];
                     const float weight = getSourceFlux(source, exc.band_labels[b]);
                     weighted_absorptance += weight * absorptance;
                     weight_sum += weight;
@@ -840,6 +839,11 @@ void RadiationModel::populateExcitationSet(ExcitationSet &exc, const std::vector
             exc.base_emission[band_label][UUID] = helios::make_vec2(static_cast<float>(emission_top), static_cast<float>(emission_bottom));
         }
     }
+    // As for the optical properties (see updateRadiativeProperties()), a leaf's own biochemistry label is not used where its material has one
+    if (fluspect_reader.shadowedCount() > 0 && message_flag) {
+        std::cerr << "WARNING (RadiationModel::populateExcitationSet): " << fluspect_reader.shadowedCount()
+                  << " primitive(s) have 'fluspect_spectrum' both as primitive data and in their material; the material value is used." << std::endl;
+    }
     // Clear primitive data for internal excitation bands from ALL primitives.
     for (uint UUID: all_UUIDs) {
         for (const auto &band_label: exc.band_labels) {
@@ -904,15 +908,15 @@ bool RadiationModel::isExcitationEmissionCurrent(const ExcitationSet &exc, const
         }
     }
     std::string biochem_label;
+    const MaterialFirstDataReader<std::string> fluspect_reader(context, "fluspect_spectrum", "RadiationModel::isExcitationEmissionCurrent");
     for (uint UUID: context->getAllUUIDs()) {
-        if (!context->doesPrimitiveDataExist(UUID, "fluspect_spectrum")) {
+        if (fluspect_reader.get(UUID, biochem_label) == MaterialFirstSource::NONE) {
             continue;
         }
         auto leaf_it = exc.leaf_biochem_label.find(UUID);
         if (leaf_it == exc.leaf_biochem_label.end() || band_it->second.find(UUID) == band_it->second.end()) {
             return false;
         }
-        context->getPrimitiveData(UUID, "fluspect_spectrum", biochem_label);
         if (biochem_label != exc.biochem_label_versions.at(leaf_it->second).first) {
             return false;
         }
@@ -970,8 +974,10 @@ void RadiationModel::computeSIFEmission(const std::string &emission_band) {
     size_t n_applied = 0;
     size_t n_skipped_no_biochem_has_etr = 0;  // primitives with electron_transport_ratio but no biochemistry label
     size_t n_skipped_has_biochem_no_etr = 0;  // leaves with biochemistry but no electron_transport_ratio
+    const MaterialFirstDataReader<std::string> fluspect_reader(context, "fluspect_spectrum", "RadiationModel::computeSIFEmission");
     for (uint UUID : all_UUIDs) {
-        const bool has_biochem = context->doesPrimitiveDataExist(UUID, "fluspect_spectrum");
+        std::string biochem_label;
+        const bool has_biochem = fluspect_reader.get(UUID, biochem_label) != MaterialFirstSource::NONE;
         const bool has_etr = context->doesPrimitiveDataExist(UUID, "electron_transport_ratio");
         if (!has_etr) {
             if (has_biochem) ++n_skipped_has_biochem_no_etr;
@@ -1000,8 +1006,6 @@ void RadiationModel::computeSIFEmission(const std::string &emission_band) {
         // fqe multiplies Phi_F here to produce the final emission scaling.
         float fqe = 1.f;
         {
-            std::string biochem_label;
-            context->getPrimitiveData(UUID, "fluspect_spectrum", biochem_label);
             if (context->doesGlobalDataExist(biochem_label.c_str())) {
                 std::vector<float> biochem_vec;
                 context->getGlobalData(biochem_label.c_str(), biochem_vec);
@@ -1100,8 +1104,9 @@ void RadiationModel::addSIFCamera(const std::string &camera_label, const std::ve
         const auto all_UUIDs = context->getAllUUIDs();
         const size_t n_prims = all_UUIDs.size();
         size_t n_with_biochem = 0;
+        const MaterialFirstDataReader<std::string> fluspect_reader(context, "fluspect_spectrum", "RadiationModel::addSIFCamera");
         for (uint UUID : all_UUIDs) {
-            if (context->doesPrimitiveDataExist(UUID, "fluspect_spectrum")) {
+            if (fluspect_reader.exists(UUID)) {
                 ++n_with_biochem;
             }
         }
@@ -2302,12 +2307,30 @@ void RadiationModel::disableCameraFluxSmoothing() {
 }
 
 void RadiationModel::uploadCameraFluxSmoothingTopology() {
+    // The topology and the transformation matrices of the upload are read from the Context. They describe the built geometry only if the Context's geometry has not changed since the build; otherwise
+    // the upload would mix the two (primitives moved in the acceleration structure while their areas and other data stay as built, deleted ones collapsed). The topology is then left to the next
+    // build: runBand() rebuilds a geometry built from the whole Context when the Context has changed, and refuses to trace a geometry built from a list of primitives until updateGeometry() is called.
+    if (context->getPrimitiveCount() != geometry_build_primitive_count || context->getShapeRevision() != geometry_build_shape_revision) {
+        cameraflux_smoothing_topology_stale = true;
+        return;
+    }
+
     buildCameraFluxSmoothingTopology();
+
+    // The transformation matrices are released once uploaded (see updateGeometry()), so they are read again from the Context for the upload; the Context's geometry is that of the build (checked above)
+    const size_t Nprimitives = geometry_data.primitive_UUIDs.size();
+    geometry_data.transform_matrices.assign(Nprimitives * 16, 0.f);
+    for (size_t p = 0; p < Nprimitives; p++) {
+        float T[16];
+        context->getPrimitiveTransformationMatrix(geometry_data.primitive_UUIDs[p], T);
+        std::memcpy(&geometry_data.transform_matrices[16 * p], T, sizeof(T));
+    }
 
     // Re-uploading the geometry releases the buffers the acceleration structure was built from, so it is rebuilt here rather than left pointing at storage that has been freed. Toggling smoothing is a
     // deliberate one-off, so paying for a rebuild is preferable to carrying a second upload path that only writes this one buffer.
     backend->updateGeometry(geometry_data);
     backend->buildAccelerationStructure();
+    std::vector<float>().swap(geometry_data.transform_matrices);
 }
 
 bool RadiationModel::isCameraFluxSmoothingEnabled() const {
@@ -2337,7 +2360,7 @@ void RadiationModel::buildCameraFluxSmoothingTopology() {
         return;
     }
 
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
     if (primitive_count == 0) {
         return;
     }
@@ -2350,7 +2373,7 @@ void RadiationModel::buildCameraFluxSmoothingTopology() {
     // Gather the primitives of each parent object together, so that the per-object topology is fetched once rather than once per facet.
     std::map<uint, std::vector<size_t>> positions_by_object;
     for (size_t position = 0; position < primitive_count; position++) {
-        const uint UUID = context_UUIDs.at(position);
+        const uint UUID = geometry_data.primitive_UUIDs.at(position);
         smoothing_primitive_area.at(position) = context->getPrimitiveArea(UUID);
 
         const uint parent_ObjID = context->getPrimitiveParentObjectID(UUID);
@@ -2384,7 +2407,7 @@ void RadiationModel::buildCameraFluxSmoothingTopology() {
         std::vector<uint> object_UUIDs;
         object_UUIDs.reserve(positions.size());
         for (size_t position: positions) {
-            object_UUIDs.push_back(context_UUIDs.at(position));
+            object_UUIDs.push_back(geometry_data.primitive_UUIDs.at(position));
         }
 
         const std::vector<std::vector<int>> local_indices = context->getObjectPrimitiveSharedVertexIndices(parent_ObjID, object_UUIDs, helios::WELD_FULL);
@@ -2553,7 +2576,7 @@ void RadiationModel::accumulateCameraFluxAtVertices(const std::vector<float> &fl
         return;
     }
 
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
 
     // A topology built against a different primitive ordering would attribute each facet's flux to whichever vertices now occupy those slots, producing a plausible but wrong image with no other symptom.
     if (smoothing_vertex_indices.size() != 4 * primitive_count || smoothing_primitive_area.size() != primitive_count) {
@@ -2570,8 +2593,9 @@ void RadiationModel::accumulateCameraFluxAtVertices(const std::vector<float> &fl
     // The second component, a surface layer's reflection, is averaged over the facets that have a layer only, so that the zeros of their neighbours without one do not dim it near a seam between the two
     std::vector<float> layered_area;
     if (component_count > 1) {
-        if (material_data.surface_model.size() != primitive_count) {
-            helios_runtime_error("ERROR (RadiationModel::accumulateCameraFluxAtVertices): The surface models describe " + std::to_string(material_data.surface_model.size()) + " primitives but the geometry holds " + std::to_string(primitive_count) +
+        if (material_data.row_surface_model.size() != material_data.num_rows || (!material_data.optical_row.empty() && material_data.optical_row.size() != primitive_count) ||
+            (material_data.optical_row.empty() && material_data.num_rows != primitive_count)) {
+            helios_runtime_error("ERROR (RadiationModel::accumulateCameraFluxAtVertices): The materials describe a different number of primitives than the geometry's " + std::to_string(primitive_count) +
                                  ". The materials must be updated after the geometry.");
         }
         layered_area.assign(smoothing_vertex_count, 0.f);
@@ -2602,7 +2626,7 @@ void RadiationModel::accumulateCameraFluxAtVertices(const std::vector<float> &fl
             if (background_field) {
                 background_area.at(size_t(global_vertex)) += facet_area;
             }
-            const bool has_layer = component_count > 1 && material_data.surface_model.at(position) != 0;
+            const bool has_layer = component_count > 1 && material_data.surfaceModel(position) != 0;
             if (has_layer) {
                 layered_area.at(size_t(global_vertex)) += facet_area;
             }
@@ -2650,19 +2674,18 @@ bool RadiationModel::cameraDirectRemovedExactly(size_t position) const {
 
 bool RadiationModel::coverInAllLaunchedBands(size_t position, const std::vector<char> &band_launch_flag) const {
     const size_t source_count = source_data.size();
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
     const size_t global_band_count = band_launch_flag.size();
-    if (material_data.is_glass.size() != (source_count + 1) * primitive_count * global_band_count) {
-        return false; // no translucent cover materials
+    if (material_data.row_is_glass.empty() || material_data.row_is_glass.size() != material_data.num_rows * global_band_count || primitive_count == 0 || position >= primitive_count) {
+        return false; // no translucent cover materials (or not a primitive)
     }
-    MaterialPropertyIndexer material_index(source_count + 1, primitive_count, global_band_count);
     bool any_band_launched = false;
     for (size_t b = 0; b < global_band_count; b++) {
         if (band_launch_flag.at(b) == 0) {
             continue;
         }
         any_band_launched = true;
-        if (material_data.is_glass.at(material_index(source_count, position, b)) == 0) {
+        if (material_data.row_is_glass.at(material_data.row(position) * global_band_count + b) == 0) {
             return false;
         }
     }
@@ -2670,7 +2693,7 @@ bool RadiationModel::coverInAllLaunchedBands(size_t position, const std::vector<
 }
 
 void RadiationModel::subtractCameraDirectFlux(std::vector<float> &camera_scatter_top, std::vector<float> &camera_scatter_bottom, const std::vector<float> &direct_flux, uint camera_index, const std::vector<char> &band_launch_flag) const {
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
     const size_t source_count = source_data.size();
     const size_t global_band_count = band_launch_flag.size();
     std::vector<size_t> launch_to_global;
@@ -2694,14 +2717,14 @@ void RadiationModel::subtractCameraDirectFlux(std::vector<float> &camera_scatter
         helios_runtime_error("ERROR (RadiationModel::subtractCameraDirectFlux): The camera flux smoothing topology describes a different number of primitives than the geometry's " + std::to_string(primitive_count) +
                              ". Call updateGeometry() after changing the geometry.");
     }
-    const size_t camera_material_size = (source_count + 1) * primitive_count * global_band_count * camera_count;
-    if (material_data.reflectivity_cam.size() != camera_material_size || material_data.transmissivity_cam.size() != camera_material_size) {
-        helios_runtime_error("ERROR (RadiationModel::subtractCameraDirectFlux): The camera-weighted reflectivity and transmissivity hold " + std::to_string(material_data.reflectivity_cam.size()) + " and " +
-                             std::to_string(material_data.transmissivity_cam.size()) + " values, but " + std::to_string(camera_material_size) + " are required. The materials must be updated for the current cameras.");
+    const size_t camera_material_size = (source_count + 1) * material_data.num_rows * global_band_count * camera_count;
+    if (material_data.row_reflectivity_cam.size() != camera_material_size || material_data.row_transmissivity_cam.size() != camera_material_size) {
+        helios_runtime_error("ERROR (RadiationModel::subtractCameraDirectFlux): The camera-weighted reflectivity and transmissivity hold " + std::to_string(material_data.row_reflectivity_cam.size()) + " and " +
+                             std::to_string(material_data.row_transmissivity_cam.size()) + " values, but " + std::to_string(camera_material_size) + " are required. The materials must be updated for the current cameras.");
     }
-    const bool layers_present = material_data.surface_layer_enabled && material_data.surface_model.size() == primitive_count;
+    const bool layers_present = material_data.surface_layer_enabled && material_data.row_surface_model.size() == material_data.num_rows;
     const size_t table_size = material_data.surface_layer_table_size;
-    CameraMaterialIndexer camera_material_index(source_count + 1, primitive_count, global_band_count, camera_count);
+    CameraMaterialIndexer camera_material_index(source_count + 1, material_data.num_rows, global_band_count, camera_count); // indexed by optical row
 
     for (size_t position = 0; position < primitive_count; position++) {
         if (smoothing_vertex_indices.at(4 * position) < 0) {
@@ -2729,8 +2752,8 @@ void RadiationModel::subtractCameraDirectFlux(std::vector<float> &camera_scatter
                 const size_t global_band = launch_to_global.at(b);
                 // A surface layer reflects a(mu) of the arriving radiation at its surface, so the body receives the rest
                 float body_fraction = 1.f;
-                if (layers_present && material_data.surface_model.at(position) != 0) {
-                    const uint32_t table = material_data.surface_model_band_table.at((size_t(material_data.surface_model.at(position)) - 1) * global_band_count + global_band);
+                if (layers_present && material_data.surfaceModel(position) != 0) {
+                    const uint32_t table = material_data.surface_model_band_table.at((size_t(material_data.surfaceModel(position)) - 1) * global_band_count + global_band);
                     if (table != UINT32_MAX) {
                         const float *albedo = &material_data.surface_layer_tables.at(size_t(table) * (table_size + 3));
                         const float x = std::min(1.f, std::fabs(mu_facet)) * float(table_size - 1);
@@ -2738,9 +2761,9 @@ void RadiationModel::subtractCameraDirectFlux(std::vector<float> &camera_scatter
                         body_fraction = 1.f - (albedo[i] + (x - float(i)) * (albedo[i + 1] - albedo[i]));
                     }
                 }
-                const size_t material = camera_material_index(s, position, global_band, camera_index);
-                const float reflected = material_data.reflectivity_cam.at(material) * body_fraction * incident;
-                const float transmitted = material_data.transmissivity_cam.at(material) * body_fraction * incident;
+                const size_t material = camera_material_index(s, material_data.row(position), global_band, camera_index);
+                const float reflected = material_data.row_reflectivity_cam.at(material) * body_fraction * incident;
+                const float transmitted = material_data.row_transmissivity_cam.at(material) * body_fraction * incident;
                 const size_t index = position * launch_band_count + b;
                 (lit_top ? camera_scatter_top : camera_scatter_bottom).at(index) -= reflected;
                 (lit_top ? camera_scatter_bottom : camera_scatter_top).at(index) -= transmitted;
@@ -2752,7 +2775,7 @@ void RadiationModel::subtractCameraDirectFlux(std::vector<float> &camera_scatter
 void RadiationModel::accumulateNormalMapMomentsAtVertices(const std::vector<float> &moments, size_t launch_band_count, std::vector<float> &vertex_moments, bool background_field) const {
     const size_t values_per_slot = 2 * launch_band_count * 3;
     vertex_moments.assign(smoothing_vertex_count * values_per_slot, 0.f);
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
     if (smoothing_vertex_count == 0 || geometry_data.normal_map_slot_count == 0) {
         return;
     }
@@ -2811,7 +2834,7 @@ void RadiationModel::accumulateNormalMapMomentsAtVertices(const std::vector<floa
 }
 
 void RadiationModel::accumulateSpectralIncidentAtVertices(const std::vector<float> &spectral_incident, const std::vector<float> &spectral_emitted, size_t slot_count, size_t band_count, std::vector<float> &vertex_values, bool background_field) const {
-    const size_t primitive_count = context_UUIDs.size();
+    const size_t primitive_count = geometry_data.primitive_UUIDs.size();
     const size_t layer_count = 2; // the last source slot (the sky and other surfaces) and the emitted radiation
     vertex_values.assign(2 * layer_count * smoothing_vertex_count * band_count, 0.f);
     if (smoothing_vertex_count == 0) {
@@ -2870,7 +2893,7 @@ void RadiationModel::accumulateSpectralIncidentAtVertices(const std::vector<floa
 
 void RadiationModel::sumCameraWhiteReference(RadiationCamera &camera, uint camera_index, const std::vector<std::string> &band_labels, const std::vector<float> &white_reference_top_cam,
                                              const std::vector<float> &white_reference_bottom_cam) const {
-    const size_t Nprimitives = context_UUIDs.size();
+    const size_t Nprimitives = geometry_data.primitive_UUIDs.size();
     const size_t Nbands_launch = band_labels.size();
     const size_t camera_block_offset = camera_index * Nprimitives * Nbands_launch;
     if (white_reference_top_cam.size() < camera_block_offset + Nprimitives * Nbands_launch || white_reference_bottom_cam.size() != white_reference_top_cam.size()) {
@@ -2900,7 +2923,7 @@ void RadiationModel::sumCameraWhiteReference(RadiationCamera &camera, uint camer
         if (pixel_count.at(position) == 0) {
             continue;
         }
-        const uint UUID = context_UUIDs.at(position);
+        const uint UUID = geometry_data.primitive_UUIDs.at(position);
         const std::vector<helios::vec3> vertices = context->getPrimitiveVertices(UUID);
         helios::vec3 centroid;
         for (const auto &vertex: vertices) {
@@ -2929,17 +2952,17 @@ void RadiationModel::updateGeometry(const std::vector<uint> &UUIDs) {
 
     // Upload geometry through backend abstraction layer
     buildGeometryData(UUIDs);
-    buildUUIDMapping(); // Build UUID↔position mapping for efficient indexing
 
-    // CRITICAL: context_UUIDs must match GPU buffer ordering (primitive_UUIDs_ordered)
-    // Emission data is indexed by position, which corresponds to primitive_UUIDs order
-    context_UUIDs = geometry_data.primitive_UUIDs;
+    // The primitives are indexed by their position in geometry_data.primitive_UUIDs, the GPU buffer ordering (emission and every per-primitive result are indexed by it)
 
     // The smoothing topology names primitives by their position in the buffer just built, so it is only meaningful for this ordering and must be rebuilt whenever the ordering is.
     buildCameraFluxSmoothingTopology();
 
     backend->updateGeometry(geometry_data);
     backend->buildAccelerationStructure();
+
+    // The backends have their own copy of the transformation matrices (64 bytes per primitive), and nothing reads them on the host after the upload
+    std::vector<float>().swap(geometry_data.transform_matrices);
 
     // SIF excitation traced against the old geometry is stale. Done here and not only through radiativepropertiesneedupdate, because
     // runBand() rebuilds the geometry after it has already checked that flag for this purpose.
@@ -2954,6 +2977,7 @@ void RadiationModel::updateGeometry(const std::vector<uint> &UUIDs) {
     geometry_build_primitive_count = context->getPrimitiveCount();
     geometry_build_shape_revision = context->getShapeRevision();
     isgeometrysubset = UUIDs.size() < geometry_build_primitive_count;
+    cameraflux_smoothing_topology_stale = false; // the topology was built with the geometry
 
     if (message_flag) {
         std::cout << "done." << std::endl;
@@ -3177,7 +3201,7 @@ void RadiationModel::updateRadiativeProperties() {
     uint Nsources = radiation_sources.size();
     uint Ncameras = cameras.size();
     size_t Nobjects = primitiveID.size();
-    size_t Nprimitives = context_UUIDs.size();
+    size_t Nprimitives = geometry_data.primitive_UUIDs.size();
 
     scattering_iterations_needed.clear();
     for (auto &band: radiation_bands) {
@@ -3206,26 +3230,15 @@ void RadiationModel::updateRadiativeProperties() {
     const uint Nslots = Nsources + 1;
     const uint diffuse_slot = Nsources;
 
-    size_t mat_size = (size_t) Nslots * Nprimitives * Nbands;
-    material_data.reflectivity.assign(mat_size, rho_default);
-    material_data.transmissivity.assign(mat_size, tau_default);
-
-    // Translucent cover (glass/plastic) material arrays. Default: not glass (is_glass=0), lossless (KL=0).
-    material_data.glass_n.assign(mat_size, 0.f);
-    material_data.glass_KL.assign(mat_size, 0.f);
-    material_data.is_glass.assign(mat_size, 0);
-
-    if (Ncameras > 0) {
-        size_t cam_size = (size_t) Nslots * Nprimitives * Nbands * Ncameras;
-        material_data.reflectivity_cam.assign(cam_size, rho_default);
-        material_data.transmissivity_cam.assign(cam_size, tau_default);
-    } else {
-        material_data.reflectivity_cam.clear();
-        material_data.transmissivity_cam.clear();
-    }
-
-    MaterialPropertyIndexer mat_idx(Nslots, Nprimitives, Nbands);
-    CameraMaterialIndexer cam_idx(Nslots, Nprimitives, Nbands, Ncameras);
+    // The optical-row arrays are allocated below, once the primitives' optical rows are known
+    std::vector<float>().swap(material_data.row_reflectivity);
+    std::vector<float>().swap(material_data.row_transmissivity);
+    std::vector<float>().swap(material_data.row_reflectivity_cam);
+    std::vector<float>().swap(material_data.row_transmissivity_cam);
+    std::vector<float>().swap(material_data.row_emissivity);
+    std::vector<float>().swap(material_data.row_glass_n);
+    std::vector<float>().swap(material_data.row_glass_KL);
+    std::vector<char>().swap(material_data.row_is_glass);
 
     // Cache all unique camera spectral responses for all cameras and bands
     std::vector<std::vector<std::vector<helios::vec2>>> camera_response_unique;
@@ -3545,6 +3558,24 @@ void RadiationModel::updateRadiativeProperties() {
         }
     }
 
+    // The radiative properties may be set on a primitive's material, once for every primitive using it, or as primitive data; a material value takes precedence (see helios::MaterialFirstDataReader)
+    const char *reader_caller = "RadiationModel::updateRadiativeProperties";
+    const MaterialFirstDataReader<std::string> rho_spectrum_reader(context, "reflectivity_spectrum", reader_caller);
+    const MaterialFirstDataReader<std::string> tau_spectrum_reader(context, "transmissivity_spectrum", reader_caller);
+    struct BandPropertyReaders {
+        MaterialFirstDataReader<float> reflectivity, transmissivity, emissivity, glass_n, glass_KL;
+        BandPropertyReaders(const helios::Context *context, const BandPropertyLabels &labels, const char *caller) :
+            reflectivity(context, labels.reflectivity, caller), transmissivity(context, labels.transmissivity, caller), emissivity(context, labels.emissivity, caller), glass_n(context, labels.glass_n, caller),
+            glass_KL(context, labels.glass_KL, caller) {
+        }
+    };
+    std::vector<std::unique_ptr<BandPropertyReaders>> band_readers;
+    for (const BandPropertyLabels &labels: property_labels) {
+        band_readers.push_back(std::make_unique<BandPropertyReaders>(context, labels, reader_caller));
+    }
+    std::vector<uint> primitive_material_IDs;
+    context->getPrimitiveMaterialIDs(geometry_data.primitive_UUIDs, primitive_material_IDs);
+
     // Cache all unique primitive reflectivity and transmissivity spectra before assigning to primitives
 
     // first, figure out all of the spectra referenced by all primitives and store it in "surface_spectra" to avoid having to load it again
@@ -3552,36 +3583,24 @@ void RadiationModel::updateRadiativeProperties() {
     std::map<std::string, std::vector<helios::vec2>> surface_spectra_tau;
     for (size_t u = 0; u < Nprimitives; u++) {
 
-        uint UUID = context_UUIDs.at(u);
+        uint UUID = geometry_data.primitive_UUIDs.at(u);
 
         // A primitive with a spectral texture takes its spectra from its palette (collected below), and its own spectrum data are not used
         if (context->primitiveHasSpectralTexture(UUID)) {
             continue;
         }
 
-        if (context->doesPrimitiveDataExist(UUID, "reflectivity_spectrum")) {
-            if (context->getPrimitiveDataType("reflectivity_spectrum") == HELIOS_TYPE_STRING) {
-                std::string spectrum_label;
-                context->getPrimitiveData(UUID, "reflectivity_spectrum", spectrum_label);
-
-                // get the spectral reflectivity data and store it in surface_spectra to avoid having to load it again. loadSpectralData() loads a spectrum from the
-                // radiation plug-in's spectral libraries if it is not already in the Context, and raises an error naming it if it is found nowhere or is not a valid spectrum.
-                if (!spectrum_label.empty() && surface_spectra_rho.find(spectrum_label) == surface_spectra_rho.end()) {
-                    surface_spectra_rho.emplace(spectrum_label, loadSpectralData(spectrum_label));
-                }
-            }
+        std::string spectrum_label;
+        // get the spectral reflectivity data and store it in surface_spectra to avoid having to load it again. loadSpectralData() loads a spectrum from the
+        // radiation plug-in's spectral libraries if it is not already in the Context, and raises an error naming it if it is found nowhere or is not a valid spectrum.
+        if (rho_spectrum_reader.get(UUID, primitive_material_IDs[u], spectrum_label) != MaterialFirstSource::NONE && !spectrum_label.empty() && surface_spectra_rho.find(spectrum_label) == surface_spectra_rho.end()) {
+            surface_spectra_rho.emplace(spectrum_label, loadSpectralData(spectrum_label));
         }
 
-        if (context->doesPrimitiveDataExist(UUID, "transmissivity_spectrum")) {
-            if (context->getPrimitiveDataType("transmissivity_spectrum") == HELIOS_TYPE_STRING) {
-                std::string spectrum_label;
-                context->getPrimitiveData(UUID, "transmissivity_spectrum", spectrum_label);
-
-                // get the spectral transmissivity data and store it in surface_spectra to avoid having to load it again (see the reflectivity above)
-                if (!spectrum_label.empty() && surface_spectra_tau.find(spectrum_label) == surface_spectra_tau.end()) {
-                    surface_spectra_tau.emplace(spectrum_label, loadSpectralData(spectrum_label));
-                }
-            }
+        // get the spectral transmissivity data and store it in surface_spectra to avoid having to load it again (see the reflectivity above)
+        spectrum_label.clear();
+        if (tau_spectrum_reader.get(UUID, primitive_material_IDs[u], spectrum_label) != MaterialFirstSource::NONE && !spectrum_label.empty() && surface_spectra_tau.find(spectrum_label) == surface_spectra_tau.end()) {
+            surface_spectra_tau.emplace(spectrum_label, loadSpectralData(spectrum_label));
         }
     }
 
@@ -3601,7 +3620,7 @@ void RadiationModel::updateRadiativeProperties() {
         }
     };
     for (size_t u = 0; u < Nprimitives; u++) {
-        const uint UUID = context_UUIDs.at(u);
+        const uint UUID = geometry_data.primitive_UUIDs.at(u);
         if (!context->primitiveHasSpectralTexture(UUID)) {
             continue;
         }
@@ -3625,8 +3644,8 @@ void RadiationModel::updateRadiativeProperties() {
         primitive_palette_offset.at(u) = palette_it->second;
     }
 
-    checkNormalMapsCurrent(context_UUIDs);
-    checkTwosidedFlagsCurrent(context_UUIDs);
+    checkNormalMapsCurrent(geometry_data.primitive_UUIDs);
+    checkTwosidedFlagsCurrent(geometry_data.primitive_UUIDs);
 
     // The properties hold until the global data of one of these spectra changes (see radiativePropertiesAreCurrent())
     for (const auto *spectra: {&surface_spectra_rho, &surface_spectra_tau}) {
@@ -3747,17 +3766,17 @@ void RadiationModel::updateRadiativeProperties() {
         computeUniqueValues(spectrum.first, spectrum.second, "transmissivity", tau_default, tau_unique.at(spectrum.first), tau_cam_unique.at(spectrum.first), tau_band_error.at(spectrum.first));
     }
 
-    // Palette tables: the value of each class in each slot and band, from the same unique values the primitives use, clamped to [0, 1]
-    // as a primitive's are. A class without a transmissivity spectrum transmits nothing.
+    // Palette entries: the value of each class in each slot and band ([slot][entry][band](+[camera])), from the same unique values the primitives use, clamped to [0, 1]
+    // as a primitive's are. A class without a transmissivity spectrum transmits nothing. They become optical rows below, after the primitives' rows.
     const size_t Nentries = palette_entries.size();
-    material_data.num_palette_entries = Nentries;
-    material_data.palette_offset = primitive_palette_offset;
-    material_data.palette_reflectivity.assign((size_t) Nslots * Nentries * Nbands, 0.f);
-    material_data.palette_transmissivity.assign((size_t) Nslots * Nentries * Nbands, 0.f);
-    material_data.palette_reflectivity_cam.assign((size_t) Nslots * Nentries * Nbands * Ncameras, 0.f);
-    material_data.palette_transmissivity_cam.assign((size_t) Nslots * Nentries * Nbands * Ncameras, 0.f);
     MaterialPropertyIndexer palette_idx(Nslots, Nentries, Nbands);
     CameraMaterialIndexer palette_cam_idx(Nslots, Nentries, Nbands, Ncameras);
+    std::vector<float> palette_rho((size_t) Nslots * Nentries * Nbands, 0.f);
+    std::vector<float> palette_tau(palette_rho.size(), 0.f);
+    std::vector<float> palette_rho_cam(palette_rho.size() * Ncameras, 0.f);
+    std::vector<float> palette_tau_cam(palette_rho_cam.size(), 0.f);
+    material_data.num_palette_entries = Nentries;
+    material_data.palette_offset = primitive_palette_offset;
     material_data.palette_band_active.assign(Nbands, 1);
     {
         uint b = 0;
@@ -3782,9 +3801,9 @@ void RadiationModel::updateRadiativeProperties() {
                                                 std::string(is_rho ? "Reflectivity" : "Transmissivity") + " of spectrum '" + label + "' in a spectral palette must be between 0 and 1. Clamping it for band " + band + ".");
                             value = std::clamp(value, 0.f, 1.f);
                         }
-                        (is_rho ? material_data.palette_reflectivity : material_data.palette_transmissivity)[palette_idx(slot, entry, b)] = value;
+                        (is_rho ? palette_rho : palette_tau)[palette_idx(slot, entry, b)] = value;
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            (is_rho ? material_data.palette_reflectivity_cam : material_data.palette_transmissivity_cam)[palette_cam_idx(slot, entry, b, cam)] = (is_rho ? rho_cam_unique : tau_cam_unique).at(label).at(b).at(unique_index).at(cam);
+                            (is_rho ? palette_rho_cam : palette_tau_cam)[palette_cam_idx(slot, entry, b, cam)] = (is_rho ? rho_cam_unique : tau_cam_unique).at(label).at(b).at(unique_index).at(cam);
                         }
                     }
                 }
@@ -3823,9 +3842,278 @@ void RadiationModel::updateRadiativeProperties() {
         }
     };
 
-    for (size_t u = 0; u < Nprimitives; u++) {
+    // Surface model of each primitive (0 for none), from its specular surface-layer parameters
+    const std::vector<uint32_t> primitive_surface_model = assignSurfaceModels(warnings);
 
-        uint UUID = context_UUIDs.at(u);
+    // Optical rows. Primitives whose resolved optical properties are the same - the same surface model, spectra and band values, whether these come from their material or
+    // from primitive data - get the same values in every array, so they share one row, computed once from the first of them (its representative). The properties of every
+    // primitive are read once, in parallel, into a hash that groups them; each primitive is then compared with its group's representative, so that a hash collision cannot
+    // merge different properties. Primitives with a spectral texture have rows of their own, as their values are means over their class maps. Voxels take none of these
+    // properties and share one row.
+    std::vector<const MaterialFirstDataReader<std::string> *> spectrum_readers;
+    for (const auto *reader: {&rho_spectrum_reader, &tau_spectrum_reader}) {
+        if (reader->anywhere()) {
+            spectrum_readers.push_back(reader);
+        }
+    }
+    std::vector<const MaterialFirstDataReader<float> *> value_readers;
+    for (const auto &readers: band_readers) {
+        for (const auto *reader: {&readers->reflectivity, &readers->transmissivity, &readers->emissivity, &readers->glass_n, &readers->glass_KL}) {
+            if (reader->anywhere()) {
+                value_readers.push_back(reader);
+            }
+        }
+    }
+    struct RowKey {
+        uint32_t kind = 0; //!< 0: properties below; 1: voxel; 2: own row
+        uint32_t surface_model = 0;
+        std::vector<char> spectrum_present;
+        std::vector<std::string> spectra;
+        std::vector<char> value_present;
+        std::vector<float> values;
+    };
+    auto readRowKey = [&](size_t u, RowKey &key) {
+        const uint UUID = geometry_data.primitive_UUIDs[u];
+        if (primitive_palette_offset[u] != UINT32_MAX) {
+            key.kind = 2;
+            return;
+        }
+        if (context->getPrimitiveType(UUID) == helios::PRIMITIVE_TYPE_VOXEL) {
+            key.kind = 1;
+            return;
+        }
+        key.kind = 0;
+        key.surface_model = primitive_surface_model[u];
+        const uint materialID = primitive_material_IDs[u];
+        key.spectrum_present.resize(spectrum_readers.size());
+        key.spectra.resize(spectrum_readers.size());
+        for (size_t i = 0; i < spectrum_readers.size(); i++) {
+            key.spectrum_present[i] = spectrum_readers[i]->get(UUID, materialID, key.spectra[i]) != MaterialFirstSource::NONE ? 1 : 0;
+            if (key.spectrum_present[i] == 0) {
+                key.spectra[i].clear();
+            }
+        }
+        key.value_present.resize(value_readers.size());
+        key.values.resize(value_readers.size());
+        for (size_t i = 0; i < value_readers.size(); i++) {
+            key.value_present[i] = value_readers[i]->get(UUID, materialID, key.values[i]) != MaterialFirstSource::NONE ? 1 : 0;
+            if (key.value_present[i] == 0) {
+                key.values[i] = 0.f;
+            }
+        }
+    };
+    auto sameRowKey = [](const RowKey &a, const RowKey &b) {
+        if (a.kind != b.kind) {
+            return false;
+        }
+        if (a.kind != 0) {
+            return a.kind == 1; // voxels share; primitives with own rows never compare equal
+        }
+        if (a.surface_model != b.surface_model || a.spectrum_present != b.spectrum_present || a.spectra != b.spectra || a.value_present != b.value_present) {
+            return false;
+        }
+        return a.values.empty() || std::memcmp(a.values.data(), b.values.data(), a.values.size() * sizeof(float)) == 0;
+    };
+    auto hashRowKey = [](const RowKey &key) -> uint64_t {
+        uint64_t hash = 0x84222325cbf29ce4ull;
+        auto mix = [&hash](uint64_t value) { hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2); };
+        mix(key.kind);
+        mix(key.surface_model);
+        for (size_t i = 0; i < key.spectra.size(); i++) {
+            mix(key.spectrum_present[i]);
+            mix(std::hash<std::string>{}(key.spectra[i]));
+        }
+        for (size_t i = 0; i < key.values.size(); i++) {
+            uint32_t bits;
+            std::memcpy(&bits, &key.values[i], sizeof(bits));
+            mix((uint64_t(key.value_present[i]) << 32) | bits);
+        }
+        return hash;
+    };
+
+    // An error raised inside a parallel loop is carried out of it and raised again
+    std::string parallel_error;
+    auto runParallel = [&](size_t count, const std::function<void(size_t)> &body) {
+#ifdef USE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (long long i = 0; i < (long long) count; i++) {
+            if (!parallel_error.empty()) {
+                continue;
+            }
+            try {
+                body(size_t(i));
+            } catch (const std::exception &error) {
+#ifdef USE_OPENMP
+#pragma omp critical(radiation_row_error)
+#endif
+                {
+                    if (parallel_error.empty()) {
+                        parallel_error = error.what();
+                    }
+                }
+            }
+        }
+        if (!parallel_error.empty()) {
+            throw std::runtime_error(parallel_error);
+        }
+    };
+
+    std::vector<uint64_t> row_hash(Nprimitives);
+    std::vector<char> row_own(Nprimitives, 0);
+    runParallel(Nprimitives, [&](size_t u) {
+        thread_local RowKey key;
+        readRowKey(u, key);
+        row_own[u] = key.kind == 2 ? 1 : 0;
+        row_hash[u] = hashRowKey(key);
+    });
+    // A material value takes precedence over the same property set on a primitive using the material; counted in the pass above, which reads every primitive once
+    std::map<std::string, size_t> shadowed_counts;
+    for (const auto *reader: spectrum_readers) {
+        shadowed_counts[reader->getLabel()] = reader->shadowedCount();
+    }
+    for (const auto *reader: value_readers) {
+        shadowed_counts[reader->getLabel()] = reader->shadowedCount();
+    }
+
+    std::vector<size_t> row_representative; // position of the primitive whose properties fill each row
+    std::vector<uint32_t> &optical_row = material_data.optical_row;
+    optical_row.assign(Nprimitives, 0);
+    {
+        std::unordered_map<uint64_t, uint32_t> hash_row;
+        for (size_t u = 0; u < Nprimitives; u++) {
+            if (row_own[u] != 0) {
+                optical_row[u] = uint32_t(row_representative.size());
+                row_representative.push_back(u);
+                continue;
+            }
+            auto inserted = hash_row.emplace(row_hash[u], uint32_t(row_representative.size()));
+            if (inserted.second) {
+                row_representative.push_back(u);
+            }
+            optical_row[u] = inserted.first->second;
+        }
+        // A primitive grouped with different properties (a hash collision) gets a row of its own
+        std::vector<char> mismatched(Nprimitives, 0);
+        runParallel(Nprimitives, [&](size_t u) {
+            const size_t representative = row_representative[optical_row[u]];
+            if (representative == u || row_own[u] != 0) {
+                return;
+            }
+            thread_local RowKey key, representative_key;
+            readRowKey(u, key);
+            readRowKey(representative, representative_key);
+            if (!sameRowKey(key, representative_key)) {
+                mismatched[u] = 1;
+            }
+        });
+        for (size_t u = 0; u < Nprimitives; u++) {
+            if (mismatched[u] != 0) {
+                optical_row[u] = uint32_t(row_representative.size());
+                row_representative.push_back(u);
+            }
+        }
+    }
+    std::vector<uint64_t>().swap(row_hash);
+    std::vector<char>().swap(row_own);
+    const size_t Nprimitive_rows = row_representative.size();
+
+    // The entries of the palettes follow the primitives' rows. A primitive's surface layer converts the palette classes it shows to its body's values (see below), and primitives
+    // with different layers, or none, can share a palette, so its entries are copied for each surface model they are used under, and each primitive points to the copy for its
+    // own (RayTracingMaterial::palette_offset).
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> converted_palette_offset; // (first entry of a palette, surface model) -> first entry of its converted copy
+    std::vector<uint32_t> copied_from; // for each entry of the copies, the entry it was copied from
+    std::vector<uint32_t> copied_model; // and the surface model it is converted for
+    std::vector<uint32_t> copied_class; // and its class number within its palette
+    std::vector<std::string> copied_palette; // and its palette's label
+    std::vector<uint> copied_shown_by; // and a primitive whose class map shows that class, or UINT_MAX if none does (its values are then never read, and not checked)
+    for (size_t u = 0; u < Nprimitives; u++) {
+        const uint32_t first_entry = primitive_palette_offset.at(u);
+        const uint32_t model = primitive_surface_model.at(u);
+        if (first_entry == UINT32_MAX || model == 0) {
+            continue;
+        }
+        auto copy_it = converted_palette_offset.find({first_entry, model});
+        if (copy_it == converted_palette_offset.end()) {
+            const std::string palette_label = context->getPrimitiveSpectralPalette(geometry_data.primitive_UUIDs.at(u));
+            const size_t palette_size = context->getSpectralPalette(palette_label).size();
+            copy_it = converted_palette_offset.emplace(std::make_pair(first_entry, model), uint32_t(Nentries + copied_from.size())).first;
+            for (size_t k = 0; k < palette_size; k++) {
+                copied_from.push_back(first_entry + uint32_t(k));
+                copied_model.push_back(model);
+                copied_class.push_back(uint32_t(k + 1));
+                copied_palette.push_back(palette_label);
+                copied_shown_by.push_back(UINT_MAX);
+            }
+        }
+        material_data.palette_offset.at(u) = copy_it->second;
+        for (const auto &fraction: spectral_class_fractions.at(u)) {
+            uint &shown_by = copied_shown_by.at(copy_it->second - Nentries + fraction.first - 1);
+            if (shown_by == UINT_MAX) {
+                shown_by = geometry_data.primitive_UUIDs.at(u);
+            }
+        }
+    }
+    const size_t Nentries_with_copies = Nentries + copied_from.size();
+    material_data.num_palette_entries = Nentries_with_copies;
+    material_data.palette_first_row = Nprimitive_rows;
+
+    // Rows are numbered in the order of their representatives, so as many primitive rows as primitives, and no palette, means each primitive has its own row, at its position
+    if (Nprimitive_rows == Nprimitives && Nentries_with_copies == 0) {
+        std::vector<uint32_t>().swap(optical_row);
+    }
+    const size_t Nrows = Nprimitive_rows + Nentries_with_copies;
+    material_data.num_rows = Nrows;
+
+    const size_t mat_size = (size_t) Nslots * Nrows * Nbands;
+    material_data.row_reflectivity.assign(mat_size, rho_default);
+    material_data.row_transmissivity.assign(mat_size, tau_default);
+    if (Ncameras > 0) {
+        material_data.row_reflectivity_cam.assign(mat_size * Ncameras, rho_default);
+        material_data.row_transmissivity_cam.assign(mat_size * Ncameras, tau_default);
+    }
+    material_data.row_emissivity.assign(Nrows * Nbands, eps_default);
+    material_data.row_surface_model.assign(Nrows, 0);
+    // Translucent cover (glass/plastic) material arrays, only if some primitive or material has glass data; empty otherwise (no primitive is glass)
+    const bool glass_anywhere = std::any_of(band_readers.begin(), band_readers.end(), [](const std::unique_ptr<BandPropertyReaders> &readers) { return readers->glass_n.anywhere(); });
+    if (glass_anywhere) {
+        // Default: not glass (is_glass=0), lossless (KL=0)
+        material_data.row_glass_n.assign(Nrows * Nbands, 0.f);
+        material_data.row_glass_KL.assign(Nrows * Nbands, 0.f);
+        material_data.row_is_glass.assign(Nrows * Nbands, 0);
+    }
+    MaterialPropertyIndexer mat_idx(Nslots, Nrows, Nbands);
+    CameraMaterialIndexer cam_idx(Nslots, Nrows, Nbands, Ncameras);
+    auto glass_idx = [Nbands](size_t row, uint b) { return row * Nbands + b; };
+
+    // The palette entries' rows: the class values, copied for each converted copy (converted below)
+    for (uint slot = 0; slot < Nslots; slot++) {
+        for (size_t entry = 0; entry < Nentries_with_copies; entry++) {
+            const size_t source = entry < Nentries ? entry : copied_from.at(entry - Nentries);
+            const size_t row = material_data.paletteRow(entry);
+            for (uint b = 0; b < Nbands; b++) {
+                material_data.row_reflectivity[mat_idx(slot, row, b)] = palette_rho[palette_idx(slot, source, b)];
+                material_data.row_transmissivity[mat_idx(slot, row, b)] = palette_tau[palette_idx(slot, source, b)];
+                for (uint cam = 0; cam < Ncameras; cam++) {
+                    material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = palette_rho_cam[palette_cam_idx(slot, source, b, cam)];
+                    material_data.row_transmissivity_cam[cam_idx(slot, row, b, cam)] = palette_tau_cam[palette_cam_idx(slot, source, b, cam)];
+                }
+            }
+        }
+    }
+
+    // Values of the optional output primitive data "reflectivity" and "transmissivity" of each primitive row, [row][source][band], as computed before the emission and surface-layer adjustments
+    const bool output_reflectivity = std::find(output_prim_data.begin(), output_prim_data.end(), "reflectivity") != output_prim_data.end();
+    const bool output_transmissivity = std::find(output_prim_data.begin(), output_prim_data.end(), "transmissivity") != output_prim_data.end();
+    std::vector<float> output_rho(output_reflectivity ? Nprimitive_rows * Nsources * Nbands : 0);
+    std::vector<float> output_tau(output_transmissivity ? Nprimitive_rows * Nsources * Nbands : 0);
+
+    for (size_t row = 0; row < Nprimitive_rows; row++) {
+
+        const size_t u = row_representative[row];
+        const uint UUID = geometry_data.primitive_UUIDs.at(u);
+        const uint materialID = primitive_material_IDs[u];
+        material_data.row_surface_model[row] = primitive_surface_model[u];
 
         helios::PrimitiveType type = context->getPrimitiveType(UUID);
 
@@ -3842,13 +4130,9 @@ void RadiationModel::updateRadiativeProperties() {
 
             // Reflectivity
 
-            // check for primitive data of form "reflectivity_spectrum" that can be used to calculate reflectivity
+            // check for material or primitive data of form "reflectivity_spectrum" that can be used to calculate reflectivity
             std::string spectrum_label;
-            if (context->doesPrimitiveDataExist(UUID, "reflectivity_spectrum")) {
-                if (context->getPrimitiveDataType("reflectivity_spectrum") == HELIOS_TYPE_STRING) {
-                    context->getPrimitiveData(UUID, "reflectivity_spectrum", spectrum_label);
-                }
-            }
+            rho_spectrum_reader.get(UUID, materialID, spectrum_label);
 
             uint b = 0;
             for (const auto &band: band_labels) {
@@ -3857,13 +4141,12 @@ void RadiationModel::updateRadiativeProperties() {
                 prop = property_labels.at(b).reflectivity;
 
                 float rho_s = rho_default;
-                const bool has_band_rho = context->doesPrimitiveDataExist(UUID, prop.c_str());
+                const bool has_band_rho = band_readers[b]->reflectivity.get(UUID, materialID, rho_s) != MaterialFirstSource::NONE;
                 if (has_band_rho) {
                     // Where the palette applies, a constant would hide the texture. Elsewhere (bands with emission) rays use the primitive's own values, which a constant may set.
                     if (has_spectral_texture && material_data.palette_band_active.at(b) != 0) {
                         rejectConstantProperty(prop);
                     }
-                    context->getPrimitiveData(UUID, prop.c_str(), rho_s);
                 }
                 const bool rho_from_palette = has_spectral_texture && !has_band_rho;
                 if (rho_from_palette) {
@@ -3881,13 +4164,13 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 for (uint slot = 0; slot < Nslots; slot++) {
-                    float &rho_val = material_data.reflectivity[mat_idx(slot, u, b)];
+                    float &rho_val = material_data.row_reflectivity[mat_idx(slot, row, b)];
                     const uint unique_index = slot == diffuse_slot ? unique_diffuse_index : slot;
 
                     if (rho_from_palette) {
-                        rho_val = paletteMean(u, [&](size_t entry) { return material_data.palette_reflectivity[palette_idx(slot, entry, b)]; });
+                        rho_val = paletteMean(u, [&](size_t entry) { return palette_rho[palette_idx(slot, entry, b)]; });
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.reflectivity_cam[cam_idx(slot, u, b, cam)] = paletteMean(u, [&](size_t entry) { return material_data.palette_reflectivity_cam[palette_cam_idx(slot, entry, b, cam)]; });
+                            material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = paletteMean(u, [&](size_t entry) { return palette_rho_cam[palette_cam_idx(slot, entry, b, cam)]; });
                         }
                     } else if (use_constant_rho) {
                         rho_val = rho_s;
@@ -3895,12 +4178,12 @@ void RadiationModel::updateRadiativeProperties() {
                         // cameras: a constant reflectivity is flat across the band, so each camera sees it weighted by its
                         // response to a white surface, as it would a reflectivity spectrum flat at the same value
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.reflectivity_cam[cam_idx(slot, u, b, cam)] = rho_s * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
+                            material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = rho_s * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
                         }
                     } else {
                         rho_val = rho_unique.at(spectrum_label).at(b).at(unique_index);
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.reflectivity_cam[cam_idx(slot, u, b, cam)] = rho_cam_unique.at(spectrum_label).at(b).at(unique_index).at(cam);
+                            material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = rho_cam_unique.at(spectrum_label).at(b).at(unique_index).at(cam);
                         }
                     }
 
@@ -3915,12 +4198,8 @@ void RadiationModel::updateRadiativeProperties() {
                     if (rho_val != 0) {
                         scattering_iterations_needed.at(band) = true;
                     }
-                    if (slot < Nsources) {
-                        for (auto &odata: output_prim_data) {
-                            if (odata == "reflectivity") {
-                                context->setPrimitiveData(UUID, ("reflectivity_" + std::to_string(slot) + "_" + band).c_str(), rho_val);
-                            }
-                        }
+                    if (slot < Nsources && output_reflectivity) {
+                        output_rho[(row * Nsources + slot) * Nbands + b] = rho_val;
                     }
                 }
                 b++;
@@ -3928,13 +4207,9 @@ void RadiationModel::updateRadiativeProperties() {
 
             // Transmissivity
 
-            // check for primitive data of form "transmissivity_spectrum" that can be used to calculate transmissivity
+            // check for material or primitive data of form "transmissivity_spectrum" that can be used to calculate transmissivity
             spectrum_label.resize(0);
-            if (context->doesPrimitiveDataExist(UUID, "transmissivity_spectrum")) {
-                if (context->getPrimitiveDataType("transmissivity_spectrum") == HELIOS_TYPE_STRING) {
-                    context->getPrimitiveData(UUID, "transmissivity_spectrum", spectrum_label);
-                }
-            }
+            tau_spectrum_reader.get(UUID, materialID, spectrum_label);
 
             b = 0;
             for (const auto &band: band_labels) {
@@ -3943,12 +4218,11 @@ void RadiationModel::updateRadiativeProperties() {
                 prop = property_labels.at(b).transmissivity;
 
                 float tau_s = tau_default;
-                const bool has_band_tau = context->doesPrimitiveDataExist(UUID, prop.c_str());
+                const bool has_band_tau = band_readers[b]->transmissivity.get(UUID, materialID, tau_s) != MaterialFirstSource::NONE;
                 if (has_band_tau) {
                     if (has_spectral_texture && material_data.palette_band_active.at(b) != 0) {
                         rejectConstantProperty(prop);
                     }
-                    context->getPrimitiveData(UUID, prop.c_str(), tau_s);
                 }
                 const bool tau_from_palette = has_spectral_texture && !has_band_tau;
                 if (tau_from_palette) {
@@ -3965,25 +4239,25 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 for (uint slot = 0; slot < Nslots; slot++) {
-                    float &tau_val = material_data.transmissivity[mat_idx(slot, u, b)];
+                    float &tau_val = material_data.row_transmissivity[mat_idx(slot, row, b)];
                     const uint unique_index = slot == diffuse_slot ? unique_diffuse_index : slot;
 
                     if (tau_from_palette) {
-                        tau_val = paletteMean(u, [&](size_t entry) { return material_data.palette_transmissivity[palette_idx(slot, entry, b)]; });
+                        tau_val = paletteMean(u, [&](size_t entry) { return palette_tau[palette_idx(slot, entry, b)]; });
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.transmissivity_cam[cam_idx(slot, u, b, cam)] = paletteMean(u, [&](size_t entry) { return material_data.palette_transmissivity_cam[palette_cam_idx(slot, entry, b, cam)]; });
+                            material_data.row_transmissivity_cam[cam_idx(slot, row, b, cam)] = paletteMean(u, [&](size_t entry) { return palette_tau_cam[palette_cam_idx(slot, entry, b, cam)]; });
                         }
                     } else if (use_constant_tau) {
                         tau_val = tau_s;
 
                         // cameras: a constant transmissivity is flat across the band (see reflectivity above)
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.transmissivity_cam[cam_idx(slot, u, b, cam)] = tau_s * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
+                            material_data.row_transmissivity_cam[cam_idx(slot, row, b, cam)] = tau_s * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
                         }
                     } else {
                         tau_val = tau_unique.at(spectrum_label).at(b).at(unique_index);
                         for (uint cam = 0; cam < Ncameras; cam++) {
-                            material_data.transmissivity_cam[cam_idx(slot, u, b, cam)] = tau_cam_unique.at(spectrum_label).at(b).at(unique_index).at(cam);
+                            material_data.row_transmissivity_cam[cam_idx(slot, row, b, cam)] = tau_cam_unique.at(spectrum_label).at(b).at(unique_index).at(cam);
                         }
                     }
 
@@ -3998,12 +4272,8 @@ void RadiationModel::updateRadiativeProperties() {
                     if (tau_val != 0) {
                         scattering_iterations_needed.at(band) = true;
                     }
-                    if (slot < Nsources) {
-                        for (auto &odata: output_prim_data) {
-                            if (odata == "transmissivity") {
-                                context->setPrimitiveData(UUID, ("transmissivity_" + std::to_string(slot) + "_" + band).c_str(), tau_val);
-                            }
-                        }
+                    if (slot < Nsources && output_transmissivity) {
+                        output_tau[(row * Nsources + slot) * Nbands + b] = tau_val;
                     }
                 }
                 b++;
@@ -4018,16 +4288,14 @@ void RadiationModel::updateRadiativeProperties() {
             for (const auto &band: band_labels) {
 
                 prop = property_labels.at(b).glass_n;
-                if (!context->doesPrimitiveDataExist(UUID, prop.c_str()) || context->getPrimitiveDataType(prop.c_str()) != HELIOS_TYPE_FLOAT) {
+                float n_s = 0.f;
+                if (band_readers[b]->glass_n.get(UUID, materialID, n_s) == MaterialFirstSource::NONE) {
                     b++;
                     continue;
                 }
                 if (has_spectral_texture) {
                     rejectConstantProperty(prop);
                 }
-
-                float n_s = 0.f;
-                context->getPrimitiveData(UUID, prop.c_str(), n_s);
 
                 if (n_s < 1.f) {
                     warnings.addWarning("glass_n_invalid", "Refractive index glass_n_" + band + " must be >= 1. Ignoring glass material for this band.");
@@ -4036,9 +4304,7 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 float KL_s = 0.f;
-                const std::string &KL_prop = property_labels.at(b).glass_KL;
-                if (context->doesPrimitiveDataExist(UUID, KL_prop.c_str()) && context->getPrimitiveDataType(KL_prop.c_str()) == HELIOS_TYPE_FLOAT) {
-                    context->getPrimitiveData(UUID, KL_prop.c_str(), KL_s);
+                if (band_readers[b]->glass_KL.get(UUID, materialID, KL_s) != MaterialFirstSource::NONE) {
                     if (KL_s < 0.f) {
                         KL_s = 0.f;
                         warnings.addWarning("glass_KL_negative_clamped", "Absorption glass_KL_" + band + " cannot be less than 0. Clamping to 0.");
@@ -4046,21 +4312,14 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 // Warn (once) if a constant reflectivity/transmissivity was also set for this band: glass wins.
-                if (context->doesPrimitiveDataExist(UUID, property_labels.at(b).reflectivity.c_str()) || context->doesPrimitiveDataExist(UUID, property_labels.at(b).transmissivity.c_str())) {
+                if (band_readers[b]->reflectivity.exists(UUID) || band_readers[b]->transmissivity.exists(UUID)) {
                     warnings.addWarning("glass_overrides_constant", "Primitive has both glass_n_" + band + " and a constant reflectivity/transmissivity for band " + band +
                                                                             ". The glass (Fresnel+Bouguer) model takes precedence; the constant value is ignored.");
                 }
 
-                // A translucent cover is traced as a flat sheet that rays pass through, so a normal map on it has nothing to act on
-                if (context->getPrimitiveNormalMapKind(UUID) != helios::NORMAL_MAP_NONE) {
-                    helios_runtime_error("ERROR (RadiationModel::updateRadiativeProperties): Primitive UUID " + std::to_string(UUID) + " is a translucent cover (glass_n_" + band + ") and has the normal or bump map '" +
-                                         context->getPrimitiveNormalMapFile(UUID) + "'. Covers are traced as flat sheets, so normal maps are not supported on them; clear the primitive's normal map.");
-                }
-                for (uint slot = 0; slot < Nslots; slot++) {
-                    material_data.is_glass[mat_idx(slot, u, b)] = 1;
-                    material_data.glass_n[mat_idx(slot, u, b)] = n_s;
-                    material_data.glass_KL[mat_idx(slot, u, b)] = KL_s;
-                }
+                material_data.row_is_glass[glass_idx(row, b)] = 1;
+                material_data.row_glass_n[glass_idx(row, b)] = n_s;
+                material_data.row_glass_KL[glass_idx(row, b)] = KL_s;
 
                 // Glass requires the scattering machinery to be active so the diffuse-sky / reflected
                 // bookkeeping runs (the unscattered direct/sky attenuation itself is independent of depth).
@@ -4068,16 +4327,14 @@ void RadiationModel::updateRadiativeProperties() {
                 b++;
             }
 
-            // Emissivity (only for error checking)
+            // Emissivity: checked against the reflectivity and transmissivity, and held per row for the emission (see RayTracingMaterial::row_emissivity)
 
             b = 0;
             for (const auto &band: band_labels) {
 
                 prop = property_labels.at(b).emissivity;
 
-                if (context->doesPrimitiveDataExist(UUID, prop.c_str())) {
-                    context->getPrimitiveData(UUID, prop.c_str(), eps);
-                } else {
+                if (band_readers[b]->emissivity.get(UUID, materialID, eps) == MaterialFirstSource::NONE) {
                     eps = eps_default;
                 }
 
@@ -4091,6 +4348,7 @@ void RadiationModel::updateRadiativeProperties() {
                 if (eps != 1) {
                     scattering_iterations_needed.at(band) = true;
                 }
+                material_data.row_emissivity[row * Nbands + b] = eps;
 
                 assert(doesBandExist(band));
 
@@ -4100,13 +4358,13 @@ void RadiationModel::updateRadiativeProperties() {
                     const std::vector<std::pair<uint16_t, float>> &fractions = spectral_class_fractions.at(u);
                     const size_t first_entry = primitive_palette_offset.at(u) + fractions.front().first - 1;
                     const bool palette_applies = material_data.palette_band_active.at(b) != 0;
-                    const bool rho_from_palette = !context->doesPrimitiveDataExist(UUID, property_labels.at(b).reflectivity.c_str());
-                    const bool tau_from_palette = !context->doesPrimitiveDataExist(UUID, property_labels.at(b).transmissivity.c_str());
+                    const bool rho_from_palette = !band_readers[b]->reflectivity.exists(UUID);
+                    const bool tau_from_palette = !band_readers[b]->transmissivity.exists(UUID);
                     for (const auto &fraction: fractions) {
                         const size_t entry = primitive_palette_offset.at(u) + fraction.first - 1;
                         for (uint slot = 0; slot < Nslots; slot++) {
-                            const float class_rho = material_data.palette_reflectivity[palette_idx(slot, entry, b)];
-                            const float class_tau = material_data.palette_transmissivity[palette_idx(slot, entry, b)];
+                            const float class_rho = palette_rho[palette_idx(slot, entry, b)];
+                            const float class_tau = palette_tau[palette_idx(slot, entry, b)];
                             // Rays use each class's own values where the palette applies, so each class must conserve energy, not only their mean
                             if (palette_applies && class_rho + class_tau > 1.f) {
                                 helios_runtime_error("ERROR (RadiationModel): reflectivity and transmissivity must sum to less than or equal to 1 to ensure energy conservation. Primitive #" + std::to_string(UUID) +
@@ -4116,8 +4374,7 @@ void RadiationModel::updateRadiativeProperties() {
                             // In a band with emission, a primitive emits with one emissivity, which must agree with its reflectivity and transmissivity everywhere
                             // on it, so the classes must not differ in whatever the primitive takes from its palette there (rays then use the primitive's own values)
                             if (!palette_applies && !is_sif_band &&
-                                ((rho_from_palette && class_rho != material_data.palette_reflectivity[palette_idx(slot, first_entry, b)]) ||
-                                 (tau_from_palette && class_tau != material_data.palette_transmissivity[palette_idx(slot, first_entry, b)]))) {
+                                ((rho_from_palette && class_rho != palette_rho[palette_idx(slot, first_entry, b)]) || (tau_from_palette && class_tau != palette_tau[palette_idx(slot, first_entry, b)]))) {
                                 helios_runtime_error(
                                         "ERROR (RadiationModel::runBand): Primitive UUID " + std::to_string(UUID) + " has a spectral texture whose classes " + std::to_string(fractions.front().first) + " and " + std::to_string(fraction.first) +
                                         " have different reflectivity or transmissivity in band " + band +
@@ -4129,12 +4386,12 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 for (uint slot = 0; slot < Nslots; slot++) {
-                    float &rho_val = material_data.reflectivity[mat_idx(slot, u, b)];
-                    float &tau_val = material_data.transmissivity[mat_idx(slot, u, b)];
+                    float &rho_val = material_data.row_reflectivity[mat_idx(slot, row, b)];
+                    float &tau_val = material_data.row_transmissivity[mat_idx(slot, row, b)];
 
                     // Glass primitives compute angle-dependent rho/tau on-device via the Fresnel+Bouguer
                     // model, so the constant ε+ρ+τ=1 conservation constraint does not apply here.
-                    if (material_data.is_glass[mat_idx(slot, u, b)] != 0) {
+                    if (!material_data.row_is_glass.empty() && material_data.row_is_glass[glass_idx(row, b)] != 0) {
                         continue;
                     }
 
@@ -4154,7 +4411,7 @@ void RadiationModel::updateRadiativeProperties() {
                             rho_val = 1.f - eps;
                             // cameras see this reflectivity too, weighted by their response to a white surface as a constant reflectivity is
                             for (uint cam = 0; cam < Ncameras; cam++) {
-                                material_data.reflectivity_cam[cam_idx(slot, u, b, cam)] = rho_val * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
+                                material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = rho_val * material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
                             }
                         } else if (eps + tau_val + rho_val != 1.f && eps > 0.f) {
                             helios_runtime_error("ERROR (RadiationModel): emissivity, transmissivity, and reflectivity must sum to 1 to ensure energy conservation. Band " + band + ", Primitive #" + std::to_string(UUID) + ": eps=" +
@@ -4183,20 +4440,187 @@ void RadiationModel::updateRadiativeProperties() {
             }
             for (uint slot = 0; slot < Nslots; slot++) {
                 for (uint cam = 0; cam < Ncameras; cam++) {
-                    for (size_t u = 0; u < Nprimitives; u++) {
-                        material_data.reflectivity_cam[cam_idx(slot, u, b, cam)] = 0.f;
-                        material_data.transmissivity_cam[cam_idx(slot, u, b, cam)] = 0.f;
-                    }
-                    for (size_t entry = 0; entry < Nentries; entry++) {
-                        material_data.palette_reflectivity_cam[palette_cam_idx(slot, entry, b, cam)] = 0.f;
-                        material_data.palette_transmissivity_cam[palette_cam_idx(slot, entry, b, cam)] = 0.f;
+                    for (size_t row = 0; row < Nrows; row++) {
+                        material_data.row_reflectivity_cam[cam_idx(slot, row, b, cam)] = 0.f;
+                        material_data.row_transmissivity_cam[cam_idx(slot, row, b, cam)] = 0.f;
                     }
                 }
             }
         }
     }
 
-    updateSurfaceLayers(warnings);
+    // Checks of each primitive that its row's properties do not cover. A translucent cover is traced as a flat sheet that rays pass through, so a normal map on it has nothing to act on.
+    if (!material_data.row_is_glass.empty()) {
+        for (size_t u = 0; u < Nprimitives; u++) {
+            const uint UUID = geometry_data.primitive_UUIDs[u];
+            if (context->getPrimitiveNormalMapKind(UUID) == helios::NORMAL_MAP_NONE) {
+                continue;
+            }
+            const size_t row = material_data.row(u);
+            for (uint b = 0; b < Nbands; b++) {
+                if (material_data.row_is_glass[glass_idx(row, b)] != 0) {
+                    helios_runtime_error("ERROR (RadiationModel::updateRadiativeProperties): Primitive UUID " + std::to_string(UUID) + " is a translucent cover (glass_n_" + band_labels.at(b) + ") and has the normal or bump map '" +
+                                         context->getPrimitiveNormalMapFile(UUID) + "'. Covers are traced as flat sheets, so normal maps are not supported on them; clear the primitive's normal map.");
+                }
+            }
+        }
+    }
+
+    // The optional output primitive data, written for every primitive from its row
+    if (output_reflectivity || output_transmissivity) {
+        for (size_t u = 0; u < Nprimitives; u++) {
+            const uint UUID = geometry_data.primitive_UUIDs[u];
+            const size_t row = material_data.row(u);
+            for (uint slot = 0; slot < Nsources; slot++) {
+                for (uint b = 0; b < Nbands; b++) {
+                    if (output_reflectivity) {
+                        context->setPrimitiveData(UUID, ("reflectivity_" + std::to_string(slot) + "_" + band_labels.at(b)).c_str(), output_rho[(row * Nsources + slot) * Nbands + b]);
+                    }
+                    if (output_transmissivity) {
+                        context->setPrimitiveData(UUID, ("transmissivity_" + std::to_string(slot) + "_" + band_labels.at(b)).c_str(), output_tau[(row * Nsources + slot) * Nbands + b]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Surface layers. The reflectivity and transmissivity are the totals at normal incidence. The body's are what remains after the layer, which reflects normal_albedo there:
+    // rho = a(1) + rho_b (1 - a(1)) and tau = tau_b (1 - a(1)). Converts the values of `row` in material slot `slot` and band b. describe() names their owner in an error (it is called
+    // only then, so that no string is built for every row). Values that no ray or camera can read (check false) are converted without being checked.
+    const uint32_t table_size = material_data.surface_layer_table_size;
+    auto convertToBody = [&](size_t row, uint slot, uint b, float normal_albedo, float refractive_index, const std::function<std::string()> &describe, bool check) {
+        float &rho = material_data.row_reflectivity.at(mat_idx(slot, row, b));
+        float &tau = material_data.row_transmissivity.at(mat_idx(slot, row, b));
+        if (check && rho < normal_albedo - 1e-6f) {
+            helios_runtime_error("ERROR (RadiationModel): The reflectivity of " + describe() + " in band '" + band_labels.at(b) + "' is " + std::to_string(rho) + ", less than the " + std::to_string(normal_albedo) +
+                                 " that its specular surface layer (refractive index " + std::to_string(refractive_index) +
+                                 ") alone reflects at normal incidence. The reflectivity is the total reflectance at normal incidence, so it cannot be smaller than that of the surface layer. In an emission band the "
+                                 "emissivity likewise cannot exceed 1 minus that value. Lower the refractive index for this band with specular_n_" +
+                                 band_labels.at(b) + " (1 removes the layer), or raise the reflectivity.");
+        }
+        rho = std::max(0.f, rho - normal_albedo) / (1.f - normal_albedo);
+        tau = tau / (1.f - normal_albedo);
+        for (uint cam = 0; cam < Ncameras; cam++) {
+            // The layer reflects all wavelengths alike, so a camera sees it as it sees a white surface
+            const float white = material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
+            float &rho_cam = material_data.row_reflectivity_cam.at(cam_idx(slot, row, b, cam));
+            float &tau_cam = material_data.row_transmissivity_cam.at(cam_idx(slot, row, b, cam));
+            if (check && rho_cam < normal_albedo * white - 1e-6f) {
+                helios_runtime_error("ERROR (RadiationModel): The reflectivity of " + describe() + " in band '" + band_labels.at(b) + "', weighted by the spectral response of camera #" + std::to_string(cam) +
+                                     ", is less than its specular surface layer alone reflects at normal incidence (" + std::to_string(normal_albedo) +
+                                     "). Its reflectivity spectrum falls below that value within the camera's response; lower the refractive index for this band with specular_n_" + band_labels.at(b) + ".");
+            }
+            rho_cam = std::max(0.f, rho_cam - normal_albedo * white) / (1.f - normal_albedo);
+            tau_cam = tau_cam / (1.f - normal_albedo);
+        }
+    };
+    auto modelTable = [&](uint32_t model, uint b) -> const float * {
+        if (model == 0) {
+            return nullptr;
+        }
+        const uint32_t table = material_data.surface_model_band_table.at((size_t(model) - 1) * Nbands + b);
+        return table == UINT32_MAX ? nullptr : material_data.surface_layer_tables.data() + size_t(table) * (table_size + 3);
+    };
+    material_data.surface_layer_enabled = false;
+    for (size_t row = 0; row < Nprimitive_rows; row++) {
+        const uint32_t model = material_data.row_surface_model[row];
+        if (model == 0) {
+            continue;
+        }
+        const uint UUID = geometry_data.primitive_UUIDs.at(row_representative[row]);
+        for (uint b = 0; b < Nbands; b++) {
+            const float *table = modelTable(model, b);
+            if (table == nullptr) {
+                continue;
+            }
+            // The surface model and the glass are both properties of the row, so this holds for every primitive of the row
+            if (!material_data.row_is_glass.empty() && material_data.row_is_glass[glass_idx(row, b)] != 0) {
+                helios_runtime_error("ERROR (RadiationModel): Primitive #" + std::to_string(UUID) + " is a translucent cover in band '" + band_labels.at(b) + "' (glass_n_" + band_labels.at(b) +
+                                     ") and also has a specular surface layer (specular_roughness). A primitive can have only one of the two.");
+            }
+            material_data.surface_layer_enabled = true;
+            for (uint slot = 0; slot < Nslots; slot++) {
+                auto describe = [&]() { return "primitive #" + std::to_string(UUID); };
+                convertToBody(row, slot, b, table[table_size - 1], table[table_size + 1], describe, true);
+            }
+        }
+    }
+
+    // Classes built to scale the body under a layer (applySpectralClassMaps() with scales="body") hold that layer's albedo at normal incidence in their totals, recorded as the global data
+    // "[palette]_layer_albedo"; a primitive whose layer no longer reflects that much would give its classes the wrong bodies
+    std::map<std::string, float> body_palette_albedo; // per palette label, the recorded albedo, or a negative value for a palette not built that way
+    for (size_t u = 0; u < Nprimitives; u++) {
+        if (primitive_palette_offset.at(u) == UINT32_MAX) {
+            continue;
+        }
+        const uint UUID = geometry_data.primitive_UUIDs.at(u);
+        const std::string palette_label = context->getPrimitiveSpectralPalette(UUID);
+        auto albedo_it = body_palette_albedo.find(palette_label);
+        if (albedo_it == body_palette_albedo.end()) {
+            float recorded = -1.f;
+            const std::string albedo_label = palette_label + "_layer_albedo";
+            radiative_property_global_data_versions[albedo_label]; // the properties hold until this global data changes (see radiativePropertiesAreCurrent())
+            if (context->doesGlobalDataExist(albedo_label.c_str()) && context->getGlobalDataType(albedo_label.c_str()) == HELIOS_TYPE_FLOAT) {
+                context->getGlobalData(albedo_label.c_str(), recorded);
+            }
+            albedo_it = body_palette_albedo.emplace(palette_label, recorded).first;
+        }
+        if (albedo_it->second < 0.f) {
+            continue;
+        }
+        const std::string remedy = " Call RadiationModel::applySpectralClassMaps() again after setting the layer.";
+        const uint32_t model = primitive_surface_model.at(u);
+        if (model == 0) {
+            helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
+                                 " at normal incidence, but primitive #" + std::to_string(UUID) + " has no surface layer." + remedy);
+        }
+        for (uint b = 0; b < Nbands; b++) {
+            const float *table = modelTable(model, b);
+            // A band without scattering has no layer and takes no reflectivity, and a band with thermal emission uses the primitive's own values; elsewhere the classes need their layer
+            if (table == nullptr && radiation_bands.at(band_labels.at(b)).scatteringDepth > 0 && material_data.palette_band_active.at(b) != 0) {
+                helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
+                                     " at normal incidence, but primitive #" + std::to_string(UUID) + " has no layer in band '" + band_labels.at(b) + "' (specular_n_" + band_labels.at(b) + " is 1)." + remedy);
+            }
+            if (table != nullptr && std::fabs(table[table_size - 1] - albedo_it->second) > 1e-5f) {
+                helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
+                                     " at normal incidence, but the layer of primitive #" + std::to_string(UUID) + " reflects " + std::to_string(table[table_size - 1]) + " in band '" + band_labels.at(b) + "'." + remedy);
+            }
+        }
+    }
+
+    // The converted copies of the palette entries hold the classes' bodies under their surface model
+    for (size_t copy = 0; copy < copied_from.size(); copy++) {
+        const size_t row = material_data.paletteRow(Nentries + copy);
+        for (uint b = 0; b < Nbands; b++) {
+            // Where the palette does not apply (bands with thermal emission), rays use the primitive's own values
+            if (material_data.palette_band_active.at(b) == 0) {
+                continue;
+            }
+            const float *table = modelTable(copied_model.at(copy), b);
+            if (table == nullptr) {
+                continue; // no layer in this band
+            }
+            for (uint slot = 0; slot < Nslots; slot++) {
+                auto describe = [&]() { return "class " + std::to_string(copied_class.at(copy)) + " of spectral palette '" + copied_palette.at(copy) + "' (the spectral texture of primitive #" + std::to_string(copied_shown_by.at(copy)) + ")"; };
+                convertToBody(row, slot, b, table[table_size - 1], table[table_size + 1], describe, copied_shown_by.at(copy) != UINT_MAX);
+            }
+        }
+    }
+
+    // A material value takes precedence over the same property set on a primitive using the material
+    for (const auto &shadowed: shadowed_counts) {
+        if (shadowed.second == 0) {
+            continue;
+        }
+        std::string message = std::to_string(shadowed.second) + " primitive(s) have '" + shadowed.first + "' both as primitive data and in their material; the material value is used.";
+        for (const auto &config: spectrum_interpolation_configs) {
+            if (config.target_data_label == shadowed.first) {
+                message += " Spectrum interpolation (interpolateSpectrumFromPrimitiveData() / interpolateSpectrumFromObjectData()) writes this label as primitive data, so it has no effect on primitives whose material sets it.";
+                break;
+            }
+        }
+        warnings.addWarning("material_data_shadows_primitive_data", message);
+    }
 
     // A surface layer reflects a source's direct radiation into its microfacet lobe, which needs the direct flux reaching each
     // primitive with a layer (radiation_specular). Camera flux smoothing needs the same for every smoothed primitive, to evaluate
@@ -4221,11 +4645,12 @@ void RadiationModel::updateRadiativeProperties() {
 }
 
 bool RadiationModel::readSurfaceLayerParameter(uint UUID, const std::string &label, float &value, helios::WarningAggregator *warnings) const {
-    const Material &material = context->getMaterial(context->getPrimitiveMaterialID(UUID));
+    const uint materialID = context->getPrimitiveMaterialID(UUID);
+    const Material &material = context->getMaterial(materialID);
     const bool on_primitive = context->doesPrimitiveDataExist(UUID, label.c_str());
     if (material.doesMaterialDataExist(label.c_str())) {
-        // The default material and the automatically generated ones (labels beginning "__") are shared by every primitive with the same color and texture
-        if (material.label.rfind("__", 0) == 0) {
+        // The default material and the automatically generated ones are shared by every primitive with the same color and texture (see Context::isMaterialAutomatic())
+        if (context->isMaterialAutomatic(materialID)) {
             helios_runtime_error("ERROR (RadiationModel): Surface-layer data '" + label + "' is set on the automatically generated material '" + material.label + "' of primitive #" + std::to_string(UUID) +
                                  ". Automatic and default materials are shared by every primitive with the same color and texture, so the data would apply to unrelated primitives. Assign a named material "
                                  "(Context::addMaterial() and Context::assignMaterialToPrimitive()) and set the data on it, or set it as primitive data.");
@@ -4249,71 +4674,31 @@ bool RadiationModel::readSurfaceLayerParameter(uint UUID, const std::string &lab
     return false;
 }
 
-void RadiationModel::updateSurfaceLayers(helios::WarningAggregator &warnings) {
+std::vector<uint32_t> RadiationModel::assignSurfaceModels(helios::WarningAggregator &warnings) {
 
-    const size_t Nprimitives = context_UUIDs.size();
+    const size_t Nprimitives = geometry_data.primitive_UUIDs.size();
     const uint Nbands = radiation_bands.size();
-    const uint Nslots = radiation_sources.size() + 1;
-    const uint Ncameras = cameras.size();
     const uint32_t table_size = material_data.surface_layer_table_size;
     std::vector<std::string> band_labels;
-    std::vector<BandPropertyLabels> property_labels; // of the primitive and material data read in each band
     for (const auto &band: radiation_bands) {
         band_labels.push_back(band.first);
-        property_labels.emplace_back(band.first);
     }
 
-    material_data.surface_model.assign(Nprimitives, 0);
     material_data.surface_model_band_table.clear();
     material_data.surface_layer_tables.clear();
-    material_data.surface_layer_enabled = false;
+    std::vector<uint32_t> primitive_model(Nprimitives, 0);
 
-    MaterialPropertyIndexer mat_idx(Nslots, Nprimitives, Nbands);
-    CameraMaterialIndexer cam_idx(Nslots, Nprimitives, Nbands, Ncameras);
-
-    // A surface model is a roughness and a refractive index in each band; each distinct (refractive index, roughness) pair has one albedo table
-    std::map<std::vector<float>, uint32_t> model_index;
-    std::map<std::pair<float, float>, uint32_t> table_index;
-
-    auto readParameter = [&](uint UUID, const std::string &label, float &value) { return readSurfaceLayerParameter(UUID, label, value, &warnings); };
-
-    // The reflectivity and transmissivity are the totals at normal incidence. The body's are what remains after the layer, which reflects normal_albedo there:
-    // rho = a(1) + rho_b (1 - a(1)) and tau = tau_b (1 - a(1)). Converts the values at `index` of the band-weighted tables, and at cam_index(camera) of the camera-weighted
-    // ones, of material slot `slot` in band b. describe() names their owner in an error (it is called only then, so that no string is built for every primitive). Values that no ray or
-    // camera can read (check false) are converted without being checked.
-    auto convertToBody = [&](std::vector<float> &rho_table, std::vector<float> &tau_table, size_t index, std::vector<float> &rho_cam_table, std::vector<float> &tau_cam_table, const std::function<size_t(uint)> &cam_index, uint slot, uint b,
-                             float normal_albedo, float refractive_index, const std::function<std::string()> &describe, bool check) {
-        float &rho = rho_table.at(index);
-        float &tau = tau_table.at(index);
-        if (check && rho < normal_albedo - 1e-6f) {
-            helios_runtime_error("ERROR (RadiationModel): The reflectivity of " + describe() + " in band '" + band_labels.at(b) + "' is " + std::to_string(rho) + ", less than the " + std::to_string(normal_albedo) +
-                                 " that its specular surface layer (refractive index " + std::to_string(refractive_index) +
-                                 ") alone reflects at normal incidence. The reflectivity is the total reflectance at normal incidence, so it cannot be smaller than that of the surface layer. In an emission band the "
-                                 "emissivity likewise cannot exceed 1 minus that value. Lower the refractive index for this band with specular_n_" +
-                                 band_labels.at(b) + " (1 removes the layer), or raise the reflectivity.");
+    // The camera-only Blinn-Phong highlight these controlled added energy on top of the diffuse reflection
+    for (const char *legacy_label: {"specular_exponent", "specular_scale"}) {
+        bool on_material = false;
+        for (uint materialID: context->getAllMaterialIDs()) {
+            on_material = on_material || context->getMaterial(materialID).doesMaterialDataExist(legacy_label);
         }
-        rho = std::max(0.f, rho - normal_albedo) / (1.f - normal_albedo);
-        tau = tau / (1.f - normal_albedo);
-        for (uint cam = 0; cam < Ncameras; cam++) {
-            // The layer reflects all wavelengths alike, so a camera sees it as it sees a white surface
-            const float white = material_data.white_reference_cam.at(((size_t) slot * Nbands + b) * Ncameras + cam);
-            float &rho_cam = rho_cam_table.at(cam_index(cam));
-            float &tau_cam = tau_cam_table.at(cam_index(cam));
-            if (check && rho_cam < normal_albedo * white - 1e-6f) {
-                helios_runtime_error("ERROR (RadiationModel): The reflectivity of " + describe() + " in band '" + band_labels.at(b) + "', weighted by the spectral response of camera #" + std::to_string(cam) +
-                                     ", is less than its specular surface layer alone reflects at normal incidence (" + std::to_string(normal_albedo) +
-                                     "). Its reflectivity spectrum falls below that value within the camera's response; lower the refractive index for this band with specular_n_" + band_labels.at(b) + ".");
-            }
-            rho_cam = std::max(0.f, rho_cam - normal_albedo * white) / (1.f - normal_albedo);
-            tau_cam = tau_cam / (1.f - normal_albedo);
+        if (context->getPrimitiveDataLabelCount(legacy_label) == 0 && !on_material) {
+            continue;
         }
-    };
-
-    for (size_t u = 0; u < Nprimitives; u++) {
-        const uint UUID = context_UUIDs.at(u);
-
-        // The camera-only Blinn-Phong highlight these controlled added energy on top of the diffuse reflection
-        for (const char *legacy_label: {"specular_exponent", "specular_scale"}) {
+        for (size_t u = 0; u < Nprimitives; u++) {
+            const uint UUID = geometry_data.primitive_UUIDs.at(u);
             if (context->doesPrimitiveDataExist(UUID, legacy_label) || context->getMaterial(context->getPrimitiveMaterialID(UUID)).doesMaterialDataExist(legacy_label)) {
                 helios_runtime_error("ERROR (RadiationModel): Primitive #" + std::to_string(UUID) + " has '" + std::string(legacy_label) +
                                      "' data, which is no longer supported. Specular reflection is now modelled by a surface layer that conserves energy and appears in the fluxes as well as in "
@@ -4321,9 +4706,29 @@ void RadiationModel::updateSurfaceLayers(helios::WarningAggregator &warnings) {
                                      "(refractive index, default 1.5) instead, and remove the old data.");
             }
         }
+    }
+
+    const char *caller = "RadiationModel";
+    const MaterialFirstDataReader<float> roughness_reader(context, "specular_roughness", caller);
+    if (!roughness_reader.anywhere()) {
+        return primitive_model;
+    }
+    const MaterialFirstDataReader<float> refractive_index_reader(context, "specular_n", caller);
+    std::vector<std::unique_ptr<MaterialFirstDataReader<float>>> band_refractive_index_readers;
+    for (const std::string &band: band_labels) {
+        band_refractive_index_readers.push_back(std::make_unique<MaterialFirstDataReader<float>>(context, BandPropertyLabels(band).specular_n, caller));
+    }
+
+    // A surface model is a roughness and a refractive index in each band; each distinct (refractive index, roughness) pair has one albedo table
+    std::map<std::vector<float>, uint32_t> model_index;
+    std::map<std::pair<float, float>, uint32_t> table_index;
+    std::vector<float> model_key;
+    for (size_t u = 0; u < Nprimitives; u++) {
+        const uint UUID = geometry_data.primitive_UUIDs.at(u);
+        const uint materialID = context->getPrimitiveMaterialID(UUID);
 
         float roughness;
-        if (!readParameter(UUID, "specular_roughness", roughness)) {
+        if (roughness_reader.get(UUID, materialID, roughness) == MaterialFirstSource::NONE) {
             continue;
         }
         // Below this roughness the reflection lobe is so narrow that the rays gathering it are too noisy to be useful
@@ -4331,12 +4736,12 @@ void RadiationModel::updateSurfaceLayers(helios::WarningAggregator &warnings) {
             helios_runtime_error("ERROR (RadiationModel): The specular_roughness of primitive #" + std::to_string(UUID) + " is " + std::to_string(roughness) + ", but it must be between 0.05 and 1.");
         }
         float refractive_index_all = 1.5f;
-        readParameter(UUID, "specular_n", refractive_index_all);
+        refractive_index_reader.get(UUID, materialID, refractive_index_all);
 
-        std::vector<float> model_key{roughness};
+        model_key.assign(1, roughness);
         for (uint b = 0; b < Nbands; b++) {
             float refractive_index = refractive_index_all;
-            readParameter(UUID, property_labels.at(b).specular_n, refractive_index);
+            band_refractive_index_readers[b]->get(UUID, materialID, refractive_index);
             if (!(refractive_index >= 1.f && refractive_index <= 3.f)) {
                 helios_runtime_error("ERROR (RadiationModel): The refractive index of the surface layer of primitive #" + std::to_string(UUID) + " in band '" + band_labels.at(b) + "' is " + std::to_string(refractive_index) +
                                      ", but it must be between 1 (no layer) and 3 (specular_n or specular_n_" + band_labels.at(b) + ").");
@@ -4344,14 +4749,6 @@ void RadiationModel::updateSurfaceLayers(helios::WarningAggregator &warnings) {
             // Without scattering every surface is black, so there is no layer to reflect anything
             if (radiation_bands.at(band_labels.at(b)).scatteringDepth == 0) {
                 refractive_index = 1.f;
-            }
-            if (refractive_index > 1.f) {
-                for (uint slot = 0; slot < Nslots; slot++) {
-                    if (material_data.is_glass.at(mat_idx(slot, u, b)) != 0) {
-                        helios_runtime_error("ERROR (RadiationModel): Primitive #" + std::to_string(UUID) + " is a translucent cover in band '" + band_labels.at(b) + "' (glass_n_" + band_labels.at(b) +
-                                             ") and also has a specular surface layer (specular_roughness). A primitive can have only one of the two.");
-                    }
-                }
             }
             model_key.push_back(refractive_index);
         }
@@ -4377,158 +4774,24 @@ void RadiationModel::updateSurfaceLayers(helios::WarningAggregator &warnings) {
                 material_data.surface_model_band_table.push_back(table_it->second);
             }
         }
-        material_data.surface_model.at(u) = model_it->second + 1;
-
-        // The primitive's own reflectivity and transmissivity become the body's
-        for (uint b = 0; b < Nbands; b++) {
-            const float *table = surfaceLayerTable(u, b);
-            if (table == nullptr) {
-                continue;
-            }
-            material_data.surface_layer_enabled = true;
-            for (uint slot = 0; slot < Nslots; slot++) {
-                auto camera_index = [&](uint cam) { return cam_idx(slot, u, b, cam); };
-                auto describe = [&]() { return "primitive #" + std::to_string(UUID); };
-                convertToBody(material_data.reflectivity, material_data.transmissivity, mat_idx(slot, u, b), material_data.reflectivity_cam, material_data.transmissivity_cam, camera_index, slot, b, table[table_size - 1], model_key.at(b + 1),
-                              describe, true);
-            }
-        }
+        primitive_model[u] = model_it->second + 1;
     }
 
-    // Classes built to scale the body under a layer (applySpectralClassMaps() with scales="body") hold that layer's albedo at normal incidence in their totals, recorded as the global data
-    // "[palette]_layer_albedo"; a primitive whose layer no longer reflects that much would give its classes the wrong bodies
-    std::map<std::string, float> body_palette_albedo; // per palette label, the recorded albedo, or a negative value for a palette not built that way
-    for (size_t u = 0; u < Nprimitives; u++) {
-        if (material_data.palette_offset.at(u) == UINT32_MAX) {
-            continue;
-        }
-        const uint UUID = context_UUIDs.at(u);
-        const std::string palette_label = context->getPrimitiveSpectralPalette(UUID);
-        auto albedo_it = body_palette_albedo.find(palette_label);
-        if (albedo_it == body_palette_albedo.end()) {
-            float recorded = -1.f;
-            const std::string albedo_label = palette_label + "_layer_albedo";
-            radiative_property_global_data_versions[albedo_label]; // the properties hold until this global data changes (see radiativePropertiesAreCurrent())
-            if (context->doesGlobalDataExist(albedo_label.c_str()) && context->getGlobalDataType(albedo_label.c_str()) == HELIOS_TYPE_FLOAT) {
-                context->getGlobalData(albedo_label.c_str(), recorded);
-            }
-            albedo_it = body_palette_albedo.emplace(palette_label, recorded).first;
-        }
-        if (albedo_it->second < 0.f) {
-            continue;
-        }
-        const std::string remedy = " Call RadiationModel::applySpectralClassMaps() again after setting the layer.";
-        if (material_data.surface_model.at(u) == 0) {
-            helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
-                                 " at normal incidence, but primitive #" + std::to_string(UUID) + " has no surface layer." + remedy);
-        }
-        for (uint b = 0; b < Nbands; b++) {
-            const float *table = surfaceLayerTable(u, b);
-            // A band without scattering has no layer and takes no reflectivity, and a band with thermal emission uses the primitive's own values; elsewhere the classes need their layer
-            if (table == nullptr && radiation_bands.at(band_labels.at(b)).scatteringDepth > 0 && material_data.palette_band_active.at(b) != 0) {
-                helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
-                                     " at normal incidence, but primitive #" + std::to_string(UUID) + " has no layer in band '" + band_labels.at(b) + "' (specular_n_" + band_labels.at(b) + " is 1)." + remedy);
-            }
-            if (table != nullptr && std::fabs(table[table_size - 1] - albedo_it->second) > 1e-5f) {
-                helios_runtime_error("ERROR (RadiationModel): The classes of spectral palette '" + palette_label + "' scale the body under a specular surface layer that reflects " + std::to_string(albedo_it->second) +
-                                     " at normal incidence, but the layer of primitive #" + std::to_string(UUID) + " reflects " + std::to_string(table[table_size - 1]) + " in band '" + band_labels.at(b) + "'." + remedy);
-            }
+    // A material value takes precedence over the same parameter set on a primitive using the material
+    std::vector<const MaterialFirstDataReader<float> *> readers = {&roughness_reader, &refractive_index_reader};
+    for (const auto &reader: band_refractive_index_readers) {
+        readers.push_back(reader.get());
+    }
+    for (const auto *reader: readers) {
+        if (reader->shadowedCount() > 0) {
+            warnings.addWarning("surface_layer_data_shadowed", std::to_string(reader->shadowedCount()) + " primitive(s) have '" + reader->getLabel() + "' both as primitive data and in their material; the material value is used.");
         }
     }
-
-    // A primitive with a spectral texture takes its reflectivity and transmissivity from the classes of its palette wherever the palette applies. The classes hold totals at normal
-    // incidence, as a primitive's own values do, so under a layer they too become the body's. Primitives with different layers, or none, can share a palette, so its entries are copied for
-    // each surface model they are used under, converted for that model, and each primitive points to the copy for its own (RayTracingMaterial::palette_offset).
-    const size_t Nentries = material_data.num_palette_entries;
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> converted_palette_offset; // (first entry of a palette, surface model) -> first entry of its converted copy
-    std::vector<uint32_t> copied_from; // for each entry of the copies, the entry it was copied from
-    std::vector<uint32_t> copied_model; // and the surface model it is converted for
-    std::vector<uint32_t> copied_class; // and its class number within its palette
-    std::vector<std::string> copied_palette; // and its palette's label
-    std::vector<uint> copied_shown_by; // and a primitive whose class map shows that class, or UINT_MAX if none does (its values are then never read, and not checked)
-    for (size_t u = 0; u < Nprimitives; u++) {
-        const uint32_t first_entry = material_data.palette_offset.at(u);
-        const uint32_t model = material_data.surface_model.at(u);
-        if (first_entry == UINT32_MAX || model == 0) {
-            continue;
-        }
-        auto copy_it = converted_palette_offset.find({first_entry, model});
-        if (copy_it == converted_palette_offset.end()) {
-            const uint UUID = context_UUIDs.at(u);
-            const std::string palette_label = context->getPrimitiveSpectralPalette(UUID);
-            const size_t palette_size = context->getSpectralPalette(palette_label).size();
-            copy_it = converted_palette_offset.emplace(std::make_pair(first_entry, model), uint32_t(Nentries + copied_from.size())).first;
-            for (size_t k = 0; k < palette_size; k++) {
-                copied_from.push_back(first_entry + uint32_t(k));
-                copied_model.push_back(model);
-                copied_class.push_back(uint32_t(k + 1));
-                copied_palette.push_back(palette_label);
-                copied_shown_by.push_back(UINT_MAX);
-            }
-        }
-        material_data.palette_offset.at(u) = copy_it->second;
-        for (const auto &fraction: spectral_class_fractions.at(u)) {
-            uint &shown_by = copied_shown_by.at(copy_it->second - Nentries + fraction.first - 1);
-            if (shown_by == UINT_MAX) {
-                shown_by = context_UUIDs.at(u);
-            }
-        }
-    }
-    if (copied_from.empty()) {
-        return;
-    }
-
-    // The palette tables are laid out [slot][entry][band](+[camera]), so they are rebuilt for the larger number of entries
-    const size_t Nentries_with_copies = Nentries + copied_from.size();
-    MaterialPropertyIndexer palette_idx(Nslots, Nentries, Nbands);
-    CameraMaterialIndexer palette_cam_idx(Nslots, Nentries, Nbands, Ncameras);
-    MaterialPropertyIndexer extended_idx(Nslots, Nentries_with_copies, Nbands);
-    CameraMaterialIndexer extended_cam_idx(Nslots, Nentries_with_copies, Nbands, Ncameras);
-    std::vector<float> palette_rho(Nslots * Nentries_with_copies * Nbands);
-    std::vector<float> palette_tau(palette_rho.size());
-    std::vector<float> palette_rho_cam(palette_rho.size() * Ncameras);
-    std::vector<float> palette_tau_cam(palette_rho_cam.size());
-    for (uint slot = 0; slot < Nslots; slot++) {
-        for (size_t entry = 0; entry < Nentries_with_copies; entry++) {
-            const size_t source = entry < Nentries ? entry : copied_from.at(entry - Nentries);
-            for (uint b = 0; b < Nbands; b++) {
-                palette_rho.at(extended_idx(slot, entry, b)) = material_data.palette_reflectivity.at(palette_idx(slot, source, b));
-                palette_tau.at(extended_idx(slot, entry, b)) = material_data.palette_transmissivity.at(palette_idx(slot, source, b));
-                for (uint cam = 0; cam < Ncameras; cam++) {
-                    palette_rho_cam.at(extended_cam_idx(slot, entry, b, cam)) = material_data.palette_reflectivity_cam.at(palette_cam_idx(slot, source, b, cam));
-                    palette_tau_cam.at(extended_cam_idx(slot, entry, b, cam)) = material_data.palette_transmissivity_cam.at(palette_cam_idx(slot, source, b, cam));
-                }
-            }
-        }
-    }
-    for (size_t copy = 0; copy < copied_from.size(); copy++) {
-        const size_t entry = Nentries + copy;
-        for (uint b = 0; b < Nbands; b++) {
-            // Where the palette does not apply (bands with thermal emission), rays use the primitive's own values
-            if (material_data.palette_band_active.at(b) == 0) {
-                continue;
-            }
-            const uint32_t table_index = material_data.surface_model_band_table.at((size_t(copied_model.at(copy)) - 1) * Nbands + b);
-            if (table_index == UINT32_MAX) {
-                continue; // no layer in this band
-            }
-            const float *table = material_data.surface_layer_tables.data() + size_t(table_index) * (table_size + 3);
-            for (uint slot = 0; slot < Nslots; slot++) {
-                auto camera_index = [&](uint cam) { return extended_cam_idx(slot, entry, b, cam); };
-                auto describe = [&]() { return "class " + std::to_string(copied_class.at(copy)) + " of spectral palette '" + copied_palette.at(copy) + "' (the spectral texture of primitive #" + std::to_string(copied_shown_by.at(copy)) + ")"; };
-                convertToBody(palette_rho, palette_tau, extended_idx(slot, entry, b), palette_rho_cam, palette_tau_cam, camera_index, slot, b, table[table_size - 1], table[table_size + 1], describe, copied_shown_by.at(copy) != UINT_MAX);
-            }
-        }
-    }
-    material_data.palette_reflectivity = std::move(palette_rho);
-    material_data.palette_transmissivity = std::move(palette_tau);
-    material_data.palette_reflectivity_cam = std::move(palette_rho_cam);
-    material_data.palette_transmissivity_cam = std::move(palette_tau_cam);
-    material_data.num_palette_entries = Nentries_with_copies;
+    return primitive_model;
 }
 
 const float *RadiationModel::surfaceLayerTable(size_t u, size_t b_global) const {
-    const uint32_t model = material_data.surface_model.empty() ? 0 : material_data.surface_model.at(u);
+    const uint32_t model = material_data.surfaceModel(u);
     if (model == 0) {
         return nullptr;
     }
@@ -5608,6 +5871,11 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
     if (needsGeometryRebuild()) {
         updateGeometry();
     }
+    if (cameraflux_smoothing_topology_stale) {
+        helios_runtime_error("ERROR (RadiationModel::runBand): Camera flux smoothing was " + std::string(cameraflux_smoothing_enabled ? "enabled" : "disabled") +
+                             " after the radiation model's geometry was built from a list of primitives (updateGeometry(UUIDs)), and the Context's geometry has changed since that build, so the smoothing "
+                             "topology cannot be updated without rebuilding. Call updateGeometry() again with the primitives to trace before running.");
+    }
 
     // Check that all the bands passed to the runBand() method exist
     for (const std::string &band: label) {
@@ -5722,7 +5990,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
 
     // Get dimensions
     size_t Nobjects = primitiveID.size();
-    size_t Nprimitives = context_UUIDs.size();
+    size_t Nprimitives = geometry_data.primitive_UUIDs.size();
     uint Nsources = radiation_sources.size();
     uint Ncameras = cameras.size();
 
@@ -5881,16 +6149,13 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
         // A ray that passes through an excluded translucent cover would carry a different transmittance in each field
         for (size_t p = 0; p < Nprimitives; p++) {
             if (geometry_data.periodic_excluded.at(p) != 0 && coverInAllLaunchedBands(p, band_launch_flag)) {
-                helios_runtime_error("ERROR (RadiationModel::runBand): Primitive " + std::to_string(context_UUIDs.at(p)) +
+                helios_runtime_error("ERROR (RadiationModel::runBand): Primitive " + std::to_string(geometry_data.primitive_UUIDs.at(p)) +
                                      " is a translucent cover (glass_n_* primitive data) and is excluded from the periodic boundary. Excluded translucent covers are not supported: leave the cover out of the "
                                      "excluded primitives passed to enforcePeriodicBoundary(), or remove its cover properties.");
             }
         }
     }
 
-    std::vector<float> TBS_top, TBS_bottom;
-    TBS_top.resize(Nbands_launch * Nprimitives, 0);
-    TBS_bottom = TBS_top;
 
     std::map<std::string, std::vector<std::vector<float>>> radiation_in_camera;
 
@@ -6272,9 +6537,9 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
     if (scatteringenabled && rundirect) {
         // Get scattered energy from direct rays for primary diffuse/emission
         helios::RayTracingResults scatter_results;
-        backend->getRadiationResults(scatter_results);
-        flux_top = scatter_results.scatter_buff_top;
-        flux_bottom = scatter_results.scatter_buff_bottom;
+        backend->getRadiationResults(scatter_results, RESULT_SCATTER | (Ncameras > 0 ? RESULT_CAMERA_SCATTER : 0u));
+        flux_top = std::move(scatter_results.scatter_buff_top);
+        flux_bottom = std::move(scatter_results.scatter_buff_bottom);
 
         // Accumulate camera scatter from direct rays
         if (Ncameras > 0) {
@@ -6340,11 +6605,10 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
         } else if (band.diffuseRayCount == 0) {
             problem = "its diffuse ray count is 0, so no emission would be traced to balance the absorption of the reference field that is added to every surface (set it with setDiffuseRayCount())";
         } else {
-            MaterialPropertyIndexer cover_mat_idx(Nsources + 1, Nprimitives, Nbands_global);
             const size_t b_global = std::distance(radiation_bands.begin(), radiation_bands.find(band_labels.at(b)));
-            for (size_t u = 0; u < Nprimitives; u++) {
-                if (material_data.is_glass.at(cover_mat_idx(Nsources, u, b_global)) != 0) {
-                    problem = "it contains translucent cover primitives (glass_n_" + band_labels.at(b) + " primitive data, e.g. UUID " + std::to_string(context_UUIDs.at(u)) + "), whose angular emissivity a uniform field does not satisfy";
+            for (size_t u = 0; u < Nprimitives && !material_data.row_is_glass.empty(); u++) {
+                if (material_data.row_is_glass.at(material_data.row(u) * Nbands_global + b_global) != 0) {
+                    problem = "it contains translucent cover primitives (glass_n_" + band_labels.at(b) + " primitive data, e.g. UUID " + std::to_string(geometry_data.primitive_UUIDs.at(u)) + "), whose angular emissivity a uniform field does not satisfy";
                     break;
                 }
             }
@@ -6365,13 +6629,15 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
 
             // Create indexer for emission flux buffers
             RadiationBufferIndexer emission_indexer(Nprimitives, Nbands_launch);
-            MaterialPropertyIndexer reference_mat_idx(Nsources + 1, Nprimitives, Nbands_global);
-            CameraMaterialIndexer reference_cam_idx(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+            MaterialPropertyIndexer reference_mat_idx(Nsources + 1, material_data.num_rows, Nbands_global); // indexed by optical row
+            CameraMaterialIndexer reference_cam_idx(Nsources + 1, material_data.num_rows, Nbands_global, Ncameras);
 
+            if (material_data.row_emissivity.size() != material_data.num_rows * Nbands_global) {
+                helios_runtime_error("ERROR (RadiationModel::runBand): The emissivities describe " + std::to_string(material_data.row_emissivity.size()) + " values, but " + std::to_string(material_data.num_rows) + " optical rows and " +
+                                     std::to_string(Nbands_global) + " bands require " + std::to_string(material_data.num_rows * Nbands_global) + ". The materials must be updated before a run.");
+            }
             for (auto b = 0; b < Nbands_launch; b++) {
-                //\todo For emissivity and twosided_flag, this should be done in updateRadiativeProperties() to avoid having to do it on every runBand() call
                 if (radiation_bands.at(band_labels.at(b)).emissionFlag) {
-                    std::string prop = "emissivity_" + band_labels.at(b);
                     // SIF bands: per-primitive source flux comes from computeSIFEmission(), with
                     // separate top/bottom buffers (each face emits Fluspect-B's backward spectrum of its own excitation plus the forward spectrum of the other face's).
                     auto sif_band_it = sif_emission_buffer.find(band_labels.at(b));
@@ -6388,7 +6654,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
                     if (!have_sif_band) {
                         blackbody_power.resize(Nprimitives);
                         for (size_t u = 0; u < Nprimitives; u++) {
-                            uint p = context_UUIDs.at(u);
+                            uint p = geometry_data.primitive_UUIDs.at(u);
                             if (context->doesPrimitiveDataExist(p, "temperature")) {
                                 context->getPrimitiveData(p, "temperature", temperature);
                                 if (temperature < 0) {
@@ -6423,7 +6689,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
                     for (size_t u = 0; u < Nprimitives; u++) {
                         // Use BufferIndexer: [primitive][band]
                         size_t ind = emission_indexer(u, b);
-                        uint p = context_UUIDs.at(u);
+                        uint p = geometry_data.primitive_UUIDs.at(u);
                         float out_top;
                         float sif_bottom_flux = 0.f;  // bottom-face emission (if SIF)
                         bool used_sif = false;
@@ -6447,11 +6713,8 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
                             if (have_sif_band) {
                                 out_top = 0.f;
                             } else {
-                                if (context->doesPrimitiveDataExist(p, prop.c_str())) {
-                                    context->getPrimitiveData(p, prop.c_str(), eps);
-                                } else {
-                                    eps = eps_default;
-                                }
+                                // The emissivity resolved in updateRadiativeProperties() from the material or primitive data (see RayTracingMaterial::row_emissivity)
+                                eps = material_data.row_emissivity[material_data.row(u) * Nbands_global + b_global];
                                 if (scattering_depth.at(b) == 0 && eps != 1.f) {
                                     eps = 1.f;
                                 }
@@ -6506,8 +6769,8 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
                                 const char twosided_flag = geometry_data.twosided_flags.at(u);
                                 const float gathers_top = twosided_flag != 3 ? 1.f : 0.f;
                                 const float gathers_bottom = twosided_flag == 1 ? 1.f : 0.f;
-                                const float rho = material_data.reflectivity.at(reference_mat_idx(Nsources, u, b_global));
-                                const float tau = material_data.transmissivity.at(reference_mat_idx(Nsources, u, b_global));
+                                const float rho = material_data.row_reflectivity.at(reference_mat_idx(Nsources, material_data.row(u), b_global));
+                                const float tau = material_data.row_transmissivity.at(reference_mat_idx(Nsources, material_data.row(u), b_global));
                                 const float body_reference = reference_power * (1.f - mean_albedo);
                                 const float layer_reference = reference_power * mean_albedo;
                                 flux_top.at(slot_ind) += out_top - body_reference * (1.f - rho * gathers_top - tau * gathers_bottom);
@@ -6523,8 +6786,8 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
                                 // reference field each face reflects and transmits (the traced departure from it is added as gathered).
                                 // The surface layer reflects all wavelengths alike, so a camera weights it by its white reference.
                                 for (size_t cam = 0; cam < Ncameras; cam++) {
-                                    const float rho_cam = material_data.reflectivity_cam.at(reference_cam_idx(Nsources, u, b_global, cam));
-                                    const float tau_cam = material_data.transmissivity_cam.at(reference_cam_idx(Nsources, u, b_global, cam));
+                                    const float rho_cam = material_data.row_reflectivity_cam.at(reference_cam_idx(Nsources, material_data.row(u), b_global, cam));
+                                    const float tau_cam = material_data.row_transmissivity_cam.at(reference_cam_idx(Nsources, material_data.row(u), b_global, cam));
                                     scatter_top_cam[cam * camera_scatter_stride + slot_ind] += out_top + body_reference * (rho_cam * gathers_top + tau_cam * gathers_bottom);
                                     scatter_bottom_cam[cam * camera_scatter_stride + slot_ind] += out_bottom + body_reference * (rho_cam * gathers_bottom + tau_cam * gathers_top);
                                     if (outgoing_components == 2) {
@@ -6618,7 +6881,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
         // Retrieve and accumulate camera scatter from primary diffuse
         if (Ncameras > 0) {
             helios::RayTracingResults primary_results;
-            backend->getRadiationResults(primary_results);
+            backend->getRadiationResults(primary_results, RESULT_CAMERA_SCATTER);
             accumulateCameraScatter(primary_results, scatter_top_cam, scatter_bottom_cam, spectral_incident);
             // Zero GPU camera scatter buffers to prevent double-counting on next iteration
             backend->zeroCameraScatterBuffers(Nbands_launch);
@@ -6668,7 +6931,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
 
             // Extract radiation_out to ensure it's uploaded for scattering rays
             helios::RayTracingResults scatter_results;
-            backend->getRadiationResults(scatter_results);
+            backend->getRadiationResults(scatter_results, RESULT_RADIATION_OUT | RESULT_RADIATION_IN);
             std::vector<float> flux_top_scatter = std::move(scatter_results.radiation_out_top);
             std::vector<float> flux_bottom_scatter = std::move(scatter_results.radiation_out_bottom);
             measureOutgoingEnergy(flux_top_scatter, flux_bottom_scatter, launched_power, max_outgoing_flux, launched_power_all_fields);
@@ -6853,7 +7116,7 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
             // Accumulate camera scatter from this scattering iteration
             if (Ncameras > 0) {
                 helios::RayTracingResults post_launch;
-                backend->getRadiationResults(post_launch);
+                backend->getRadiationResults(post_launch, RESULT_CAMERA_SCATTER | RESULT_SCATTER); // the scatter for the cameras' scattering tail
                 accumulateCameraScatter(post_launch, scatter_top_cam, scatter_bottom_cam, spectral_incident);
                 // Zero GPU camera scatter buffers to prevent double-counting on next iteration
                 backend->zeroCameraScatterBuffers(Nbands_launch);
@@ -7406,9 +7669,9 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
 
     // Extract ALL results from backend instead of old OptiX buffers
     helios::RayTracingResults results;
-    backend->getRadiationResults(results);
+    backend->getRadiationResults(results, RESULT_RADIATION_IN | RESULT_SCATTER);
 
-    std::vector<float> radiation_flux_data = results.radiation_in;
+    const std::vector<float> &radiation_flux_data = results.radiation_in;
     std::vector<float> radiation_in_top;
     if (track_face_absorption) {
         backend->getRadiationInTopResults(radiation_in_top);
@@ -7432,8 +7695,8 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
     }
 
     // Extract scatter buffer data from backend results
-    TBS_top = results.scatter_buff_top;
-    TBS_bottom = results.scatter_buff_bottom;
+    std::vector<float> TBS_top = std::move(results.scatter_buff_top);
+    std::vector<float> TBS_bottom = std::move(results.scatter_buff_bottom);
     for (size_t ind = 0; ind < retired_top.size(); ind++) {
         TBS_top.at(ind) += retired_top.at(ind);
         TBS_bottom.at(ind) += retired_bottom.at(ind);
@@ -7457,15 +7720,16 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
         }
     }
 
-    std::vector<uint> UUIDs_context_all = context->getAllUUIDs();
+    // Primitives of the Context that the geometry leaves out get zero flux; listed only when there are any
+    const std::vector<uint> UUIDs_context_all = context->getPrimitiveCount() != Nprimitives ? context->getAllUUIDs() : std::vector<uint>{};
 
     // Create indexer for result extraction
     RadiationBufferIndexer result_indexer(Nprimitives, Nbands_launch);
 
+    std::vector<float> R(Nprimitives);
     for (auto b = 0; b < Nbands_launch; b++) {
 
         std::string prop = "radiation_flux_" + band_labels.at(b);
-        std::vector<float> R(Nprimitives);
         for (size_t u = 0; u < Nprimitives; u++) {
             // Use BufferIndexer: [primitive][band]
             size_t ind = result_indexer(u, b);
@@ -7479,9 +7743,9 @@ void RadiationModel::runBand(const std::vector<std::string> &label) {
             }
             R.at(u) += reference_absorption.at(ind); // absorbed from the reference field, which the gathered flux excludes
         }
-        context->setPrimitiveData(context_UUIDs, prop.c_str(), R);
+        context->setPrimitiveData(geometry_data.primitive_UUIDs, prop.c_str(), R);
 
-        if (UUIDs_context_all.size() != Nprimitives) {
+        if (!UUIDs_context_all.empty()) {
             for (uint UUID: UUIDs_context_all) {
                 if (context->doesPrimitiveExist(UUID) && !context->doesPrimitiveDataExist(UUID, prop.c_str())) {
                     context->setPrimitiveData(UUID, prop.c_str(), 0.f);
@@ -7520,9 +7784,9 @@ std::vector<float> RadiationModel::getTotalAbsorbedFlux() {
 
         std::string label = band.first;
 
-        for (size_t u = 0; u < context_UUIDs.size(); u++) {
+        for (size_t u = 0; u < geometry_data.primitive_UUIDs.size(); u++) {
 
-            uint p = context_UUIDs.at(u);
+            uint p = geometry_data.primitive_UUIDs.at(u);
 
             std::string str = "radiation_flux_" + label;
 
@@ -7545,7 +7809,7 @@ float RadiationModel::calculateGtheta(helios::Context *context, vec3 view_direct
     float total_area = 0;
     for (std::size_t u = 0; u < primitiveID.size(); u++) {
 
-        uint UUID = context_UUIDs.at(primitiveID.at(u));
+        uint UUID = geometry_data.primitive_UUIDs.at(primitiveID.at(u));
 
         vec3 normal = context->getPrimitiveNormal(UUID);
         float area = context->getPrimitiveArea(UUID);
@@ -7819,11 +8083,10 @@ std::string RadiationModel::autoCalibrateCameraImage(const std::string &camera_l
             context->getPrimitiveData(UUID, colorboard_data_label.c_str(), patch_index);
             PatchSamples &samples = patches[{colorboard_type, patch_index}];
             if (samples.spectrum_label.empty()) {
-                if (!context->doesPrimitiveDataExist(UUID, "reflectivity_spectrum")) {
+                if (getMaterialFirstData(context, UUID, "reflectivity_spectrum", samples.spectrum_label, "RadiationModel::autoCalibrateCameraImage") == MaterialFirstSource::NONE) {
                     helios_runtime_error("ERROR (RadiationModel::autoCalibrateCameraImage): Patch " + std::to_string(patch_index) + " of the " + colorboard_type +
                                          " colour board has no \"reflectivity_spectrum\" primitive data, so its reference colour is unknown. Add colour boards with CameraCalibration, which sets it.");
                 }
-                context->getPrimitiveData(UUID, "reflectivity_spectrum", samples.spectrum_label);
             }
             samples.rgb_sum = samples.rgb_sum + make_vec3(red_data[pixel], green_data[pixel], blue_data[pixel]);
             samples.pixel_count++;
@@ -8840,29 +9103,31 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
     // Initialize to UINT_MAX as sentinel - prevents uninitialized entries from matching type==0 (patch)
     geometry_data.primitive_types.resize(Nprimitives, UINT_MAX);
     geometry_data.primitive_UUIDs = primitive_UUIDs_ordered;
-    geometry_data.primitive_IDs.clear();
-    geometry_data.primitive_IDs.resize(Nprimitives); // Will be populated after primitiveID_indices is built
-    geometry_data.object_IDs.clear();
-    geometry_data.object_IDs.resize(Nprimitives);
+    // The per-type lists, object IDs and solid fractions are only made for a backend that reads them; the others would hold them unused
+    const bool per_type_geometry = backend->needsPerTypeGeometry();
+    geometry_data.per_type_geometry = per_type_geometry;
+    std::vector<uint>().swap(geometry_data.object_IDs);
+    if (per_type_geometry) {
+        geometry_data.object_IDs.resize(Nprimitives);
+    }
     geometry_data.object_subdivisions.clear();
     geometry_data.object_subdivisions.resize(Nprimitives);
     geometry_data.twosided_flags.clear();
     geometry_data.twosided_flags.resize(Nprimitives);
-    geometry_data.solid_fractions.clear();
-    geometry_data.solid_fractions.resize(Nprimitives);
+    std::vector<float>().swap(geometry_data.solid_fractions);
+    if (per_type_geometry) {
+        geometry_data.solid_fractions.resize(Nprimitives);
+    }
     geometry_data.primitive_areas = std::move(primitive_areas_ordered);
 
     // Clear type-specific arrays
-    geometry_data.patches.vertices.clear();
-    geometry_data.patches.UUIDs.clear();
-    geometry_data.triangles.vertices.clear();
-    geometry_data.triangles.UUIDs.clear();
+    geometry_data.patches = {};
+    geometry_data.triangles = {};
     geometry_data.disk_centers.clear();
     geometry_data.disk_radii.clear();
     geometry_data.disk_normals.clear();
     geometry_data.disk_UUIDs.clear();
-    geometry_data.tiles.vertices.clear();
-    geometry_data.tiles.UUIDs.clear();
+    geometry_data.tiles = {};
     geometry_data.bboxes.vertices.clear();
     geometry_data.bboxes.UUIDs.clear();
 
@@ -8884,23 +9149,16 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
             last_parentID = parentID;
         }
 
-        geometry_data.object_IDs[u] = current_objID - 1;
+        if (per_type_geometry) {
+            geometry_data.object_IDs[u] = current_objID - 1;
+        }
     }
 
     size_t Nobjects = primitiveID_indices.size();
 
     // Populate primitiveID for runBand() compatibility
-    primitiveID = primitiveID_indices;
+    primitiveID = std::move(primitiveID_indices);
 
-    // For backend: primitiveID[position] must return the UUID for that primitive
-    // Sized by Nprimitives (all primitives including subpatches), not Nobjects (object entries only)
-    std::vector<uint> primitiveID_for_backend(Nprimitives);
-    for (size_t i = 0; i < Nprimitives; i++) {
-        primitiveID_for_backend[i] = primitive_UUIDs_ordered[i];
-    }
-
-    // Copy corrected primitiveID mapping to geometry_data for backend upload
-    geometry_data.primitive_IDs = primitiveID_for_backend;
 
     // Populate geometry for each primitive
     size_t patch_idx = 0, tri_idx = 0, disk_idx = 0, bbox_idx = 0;
@@ -8916,7 +9174,9 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
         helios::PrimitiveType type = context->getPrimitiveType(UUID);
 
         // Solid fraction
-        geometry_data.solid_fractions[prim_idx] = context->getPrimitiveSolidFraction(UUID);
+        if (per_type_geometry) {
+            geometry_data.solid_fractions[prim_idx] = context->getPrimitiveSolidFraction(UUID);
+        }
 
         // Two-sided flag, with its full range of values for the backends (see geometryTwosidedFlag())
         geometry_data.twosided_flags[prim_idx] = geometryTwosidedFlag(UUID);
@@ -8930,13 +9190,16 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
             context->getPrimitiveTransformationMatrix(UUID, m);
             memcpy(&geometry_data.transform_matrices[prim_idx * 16], m, 16 * sizeof(float));
 
-            std::vector<vec3> verts = context->getPrimitiveVertices(UUID);
-            for (const auto &v: verts) {
-                geometry_data.patches.vertices.push_back(v);
+            if (per_type_geometry) {
+                for (const auto &v: context->getPrimitiveVertices(UUID)) {
+                    geometry_data.patches.vertices.push_back(v);
+                }
             }
 
             geometry_data.object_subdivisions[prim_idx] = helios::make_int2(1, 1);
-            geometry_data.patches.UUIDs.push_back(UUID);
+            if (per_type_geometry) {
+                geometry_data.patches.UUIDs.push_back(UUID);
+            }
             patch_idx++;
 
         } else if (type == helios::PRIMITIVE_TYPE_PATCH) {
@@ -8945,15 +9208,18 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
             context->getPrimitiveTransformationMatrix(UUID, m);
             memcpy(&geometry_data.transform_matrices[prim_idx * 16], m, 16 * sizeof(float));
 
-            std::vector<vec3> verts = context->getPrimitiveVertices(UUID);
-            for (const auto &v: verts) {
-                geometry_data.patches.vertices.push_back(v);
+            if (per_type_geometry) {
+                for (const auto &v: context->getPrimitiveVertices(UUID)) {
+                    geometry_data.patches.vertices.push_back(v);
+                }
             }
 
             geometry_data.object_subdivisions[prim_idx] = helios::make_int2(1, 1);
 
             // FIX: Add UUID inline to ensure consistent ordering with vertices
-            geometry_data.patches.UUIDs.push_back(UUID);
+            if (per_type_geometry) {
+                geometry_data.patches.UUIDs.push_back(UUID);
+            }
 
             patch_idx++;
 
@@ -8963,13 +9229,16 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
             context->getPrimitiveTransformationMatrix(UUID, m);
             memcpy(&geometry_data.transform_matrices[prim_idx * 16], m, 16 * sizeof(float));
 
-            std::vector<vec3> verts = context->getPrimitiveVertices(UUID);
-            for (const auto &v: verts) {
-                geometry_data.triangles.vertices.push_back(v);
+            if (per_type_geometry) {
+                for (const auto &v: context->getPrimitiveVertices(UUID)) {
+                    geometry_data.triangles.vertices.push_back(v);
+                }
             }
 
             geometry_data.object_subdivisions[prim_idx] = helios::make_int2(1, 1);
-            geometry_data.triangles.UUIDs.push_back(UUID); // Store actual UUID, not position
+            if (per_type_geometry) {
+                geometry_data.triangles.UUIDs.push_back(UUID);
+            }
             tri_idx++;
         }
     }
@@ -9160,9 +9429,8 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
 
 void RadiationModel::computeSpectralCameraFlux(const std::vector<float> &spectral_incident, const std::vector<float> &emitted_flux, uint camera, const std::vector<char> &band_launch_flag, bool omit_normal_map_direct,
                                                std::vector<uint32_t> &class_flux_offset, std::vector<float> &class_flux) const {
-    const size_t Nprimitives = context_UUIDs.size();
+    const size_t Nprimitives = geometry_data.primitive_UUIDs.size();
     const size_t Nslots = radiation_sources.size() + 1;
-    const size_t Nentries = material_data.num_palette_entries;
     const size_t Ncameras = material_data.num_cameras;
     const size_t Nbands_global = band_launch_flag.size();
     std::vector<size_t> global_band;
@@ -9189,7 +9457,7 @@ void RadiationModel::computeSpectralCameraFlux(const std::vector<float> &spectra
         if (material_data.palette_offset.at(u) == UINT32_MAX) {
             continue;
         }
-        palette_size.at(u) = uint32_t(context->getSpectralPalette(context->getPrimitiveSpectralPalette(context_UUIDs.at(u))).size());
+        palette_size.at(u) = uint32_t(context->getSpectralPalette(context->getPrimitiveSpectralPalette(geometry_data.primitive_UUIDs.at(u))).size());
         class_flux_offset.at(u) = class_flux_slots;
         class_flux_slots += palette_size.at(u);
     }
@@ -9197,7 +9465,7 @@ void RadiationModel::computeSpectralCameraFlux(const std::vector<float> &spectra
     // A class seen on face F sends out what F emits (the same for every class: in a band where the palette applies, only fluorescence),
     // plus what it reflects of the radiation reaching F and transmits of the radiation reaching the other face G, weighted by this camera's
     // response for the slot each arrived in: the camera-weighted scatter a primitive with the class's spectra would accumulate
-    CameraMaterialIndexer palette_cam_idx(Nslots, Nentries, Nbands_global, Ncameras);
+    CameraMaterialIndexer row_cam_idx(Nslots, material_data.num_rows, Nbands_global, Ncameras); // the palette entries are optical rows
     auto incident = [&](size_t face, size_t slot, size_t u, size_t b) { return spectral_incident[((face * Nslots + slot) * Nprimitives + u) * Nbands_launch + b]; };
     class_flux.assign(2 * size_t(class_flux_slots) * Nbands_launch, 0.f);
     for (size_t u = 0; u < Nprimitives; u++) {
@@ -9210,8 +9478,8 @@ void RadiationModel::computeSpectralCameraFlux(const std::vector<float> &spectra
                 double top = emitted_flux[u * Nbands_launch + b];
                 double bottom = emitted_flux[(Nprimitives + u) * Nbands_launch + b];
                 for (size_t slot = first_slot; slot < Nslots; slot++) {
-                    const double rho_cam = material_data.palette_reflectivity_cam.at(palette_cam_idx(slot, entry, global_band.at(b), camera));
-                    const double tau_cam = material_data.palette_transmissivity_cam.at(palette_cam_idx(slot, entry, global_band.at(b), camera));
+                    const double rho_cam = material_data.row_reflectivity_cam.at(row_cam_idx(slot, material_data.paletteRow(entry), global_band.at(b), camera));
+                    const double tau_cam = material_data.row_transmissivity_cam.at(row_cam_idx(slot, material_data.paletteRow(entry), global_band.at(b), camera));
                     top += rho_cam * incident(0, slot, u, b) + tau_cam * incident(1, slot, u, b);
                     bottom += rho_cam * incident(1, slot, u, b) + tau_cam * incident(0, slot, u, b);
                 }
@@ -9247,7 +9515,8 @@ void RadiationModel::buildTextureData() {
     geometry_data.uv_IDs.resize(Nobjects, -1);
     geometry_data.class_map_IDs.clear();
     geometry_data.class_map_IDs.resize(Nobjects, -1);
-    spectral_class_fractions.assign(Nobjects, {});
+    spectral_class_fractions.reset(Nobjects);
+    std::map<const ClassFractionTable::Fractions *, uint32_t> class_fraction_set_index; // index in spectral_class_fractions of each set in used_class_fractions
     spectral_class_map_files.clear();
 
     // Cache to avoid duplicate mask data for primitives using the same texture file
@@ -9437,7 +9706,11 @@ void RadiationModel::buildTextureData() {
                         "ERROR (RadiationModel::updateGeometry): Primitive UUID " + std::to_string(UUID) + " has a spectral texture whose class map '" + class_map_file +
                         "' has only class 0 (transparent texels) within the primitive's (u,v) coordinates, as the radiation model samples it, so the primitive has no class to take its reflectivity and transmissivity from. Check its (u,v) coordinates, or remove the primitive.");
             }
-            spectral_class_fractions[prim_idx] = fraction_it->second;
+            auto set_it = class_fraction_set_index.find(&fraction_it->second);
+            if (set_it == class_fraction_set_index.end()) {
+                set_it = class_fraction_set_index.emplace(&fraction_it->second, spectral_class_fractions.addSet(fraction_it->second)).first;
+            }
+            spectral_class_fractions.assign(prim_idx, set_it->second);
         }
     }
 
@@ -9514,27 +9787,6 @@ size_t RadiationModel::testBuildGeometryData() {
     buildGeometryData(context->getAllUUIDs());
     return geometry_data.primitive_count;
 }
-
-void RadiationModel::buildUUIDMapping() {
-    // Build bidirectional UUID ↔ array position mapping
-    // This enables efficient conversion between UUID values and array indices
-
-    uuid_to_position.clear();
-    position_to_uuid.clear();
-
-    // geometry_data.primitive_UUIDs is already ordered by object
-    // Build mapping from this ordered list
-    for (size_t i = 0; i < geometry_data.primitive_count; i++) {
-        uint UUID = geometry_data.primitive_UUIDs[i];
-        uuid_to_position[UUID] = i;
-        position_to_uuid.push_back(UUID);
-    }
-
-    // Build type-safe mapper (new indexing system)
-    // Provides compile-time safety for UUID/position conversions
-    geometry_data.mapper.build(geometry_data.primitive_UUIDs);
-}
-
 
 void RadiationModel::buildSourceData() {
     // Build backend-agnostic source data from radiation_sources

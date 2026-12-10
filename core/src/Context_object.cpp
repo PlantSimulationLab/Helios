@@ -2648,39 +2648,21 @@ void CompoundObject::rotate(float rotation_radians, const char *rotation_axis_xy
     }
 
     if (strcmp(rotation_axis_xyz_string, "z") == 0) {
-        float Rz[16], Rz_prim[16];
+        float Rz[16];
         makeRotationMatrix(rotation_radians, "z", Rz);
         matmult(Rz, transform, transform);
 
-        for (uint UUID: UUIDs) {
-            if (context->doesPrimitiveExist(UUID)) {
-                context->getPrimitiveTransformationMatrix(UUID, Rz_prim);
-                matmult(Rz, Rz_prim, Rz_prim);
-                context->setPrimitiveTransformationMatrix(UUID, Rz_prim);
-            }
-        }
+        context->transformObjectPrimitives_private(UUIDs, Rz);
     } else if (strcmp(rotation_axis_xyz_string, "y") == 0) {
-        float Ry[16], Ry_prim[16];
+        float Ry[16];
         makeRotationMatrix(rotation_radians, "y", Ry);
         matmult(Ry, transform, transform);
-        for (uint UUID: UUIDs) {
-            if (context->doesPrimitiveExist(UUID)) {
-                context->getPrimitiveTransformationMatrix(UUID, Ry_prim);
-                matmult(Ry, Ry_prim, Ry_prim);
-                context->setPrimitiveTransformationMatrix(UUID, Ry_prim);
-            }
-        }
+        context->transformObjectPrimitives_private(UUIDs, Ry);
     } else if (strcmp(rotation_axis_xyz_string, "x") == 0) {
-        float Rx[16], Rx_prim[16];
+        float Rx[16];
         makeRotationMatrix(rotation_radians, "x", Rx);
         matmult(Rx, transform, transform);
-        for (uint UUID: UUIDs) {
-            if (context->doesPrimitiveExist(UUID)) {
-                context->getPrimitiveTransformationMatrix(UUID, Rx_prim);
-                matmult(Rx, Rx_prim, Rx_prim);
-                context->setPrimitiveTransformationMatrix(UUID, Rx_prim);
-            }
-        }
+        context->transformObjectPrimitives_private(UUIDs, Rx);
     } else {
         helios_runtime_error("ERROR (CompoundObject::rotate): Rotation axis should be one of x, y, or z.");
     }
@@ -2691,17 +2673,11 @@ void CompoundObject::rotate(float rotation_radians, const helios::vec3 &rotation
         return;
     }
 
-    float R[16], R_prim[16];
+    float R[16];
     makeRotationMatrix(rotation_radians, rotation_axis_vector, R);
     matmult(R, transform, transform);
 
-    for (uint UUID: UUIDs) {
-        if (context->doesPrimitiveExist(UUID)) {
-            context->getPrimitiveTransformationMatrix(UUID, R_prim);
-            matmult(R, R_prim, R_prim);
-            context->setPrimitiveTransformationMatrix(UUID, R_prim);
-        }
-    }
+    context->transformObjectPrimitives_private(UUIDs, R);
 }
 
 void CompoundObject::rotate(float rotation_radians, const helios::vec3 &origin, const helios::vec3 &rotation_axis_vector) {
@@ -2709,17 +2685,11 @@ void CompoundObject::rotate(float rotation_radians, const helios::vec3 &origin, 
         return;
     }
 
-    float R[16], R_prim[16];
+    float R[16];
     makeRotationMatrix(rotation_radians, origin, rotation_axis_vector, R);
     matmult(R, transform, transform);
 
-    for (uint UUID: UUIDs) {
-        if (context->doesPrimitiveExist(UUID)) {
-            context->getPrimitiveTransformationMatrix(UUID, R_prim);
-            matmult(R, R_prim, R_prim);
-            context->setPrimitiveTransformationMatrix(UUID, R_prim);
-        }
-    }
+    context->transformObjectPrimitives_private(UUIDs, R);
 }
 
 void CompoundObject::scale(const helios::vec3 &scale) {
@@ -2735,17 +2705,11 @@ void CompoundObject::scaleAboutPoint(const helios::vec3 &scale, const helios::ve
         return;
     }
 
-    float T[16], T_prim[16];
+    float T[16];
     makeScaleMatrix(scale, point, T);
     matmult(T, transform, transform);
 
-    for (uint UUID: UUIDs) {
-        if (context->doesPrimitiveExist(UUID)) {
-            context->getPrimitiveTransformationMatrix(UUID, T_prim);
-            matmult(T, T_prim, T_prim);
-            context->setPrimitiveTransformationMatrix(UUID, T_prim);
-        }
-    }
+    context->transformObjectPrimitives_private(UUIDs, T);
 }
 
 void CompoundObject::getTransformationMatrix(float (&T)[16]) const {
@@ -4334,10 +4298,7 @@ void Polymesh::setTopology(const std::vector<helios::vec3> &a_vertices, const st
     vertex_uv = a_vertex_uv;
     normal_source = a_normal_source;
 
-    UUID_to_face.clear();
-    for (size_t f = 0; f < face_UUIDs.size(); f++) {
-        UUID_to_face[face_UUIDs.at(f)] = f;
-    }
+    rebuildFaceLookup();
 
     invalidateAdjacency();
 }
@@ -4397,13 +4358,34 @@ size_t Polymesh::getFaceCount() const {
     return faces.size();
 }
 
+void Polymesh::rebuildFaceLookup() {
+    face_UUIDs_ascending = std::is_sorted(face_UUIDs.begin(), face_UUIDs.end());
+    std::vector<std::pair<uint, uint>>().swap(face_lookup);
+    if (!face_UUIDs_ascending) {
+        face_lookup.reserve(face_UUIDs.size());
+        for (size_t f = 0; f < face_UUIDs.size(); f++) {
+            face_lookup.emplace_back(face_UUIDs[f], uint(f));
+        }
+        std::sort(face_lookup.begin(), face_lookup.end());
+    }
+}
+
+size_t Polymesh::findFace(uint UUID) const {
+    if (face_UUIDs_ascending) {
+        const auto it = std::lower_bound(face_UUIDs.begin(), face_UUIDs.end(), UUID);
+        return it != face_UUIDs.end() && *it == UUID ? size_t(it - face_UUIDs.begin()) : SIZE_MAX;
+    }
+    const auto it = std::lower_bound(face_lookup.begin(), face_lookup.end(), std::make_pair(UUID, uint(0)));
+    return it != face_lookup.end() && it->first == UUID ? size_t(it->second) : SIZE_MAX;
+}
+
 size_t Polymesh::getFaceIndexForPrimitive(uint UUID) const {
-    auto it = UUID_to_face.find(UUID);
-    if (it == UUID_to_face.end()) {
+    const size_t face = findFace(UUID);
+    if (face == SIZE_MAX) {
         helios_runtime_error("ERROR (Polymesh::getFaceIndexForPrimitive): Primitive UUID " + std::to_string(UUID) + " does not correspond to a face of polymesh object " + std::to_string(OID) +
                              ". Check that the primitive belongs to this object and that the object carries mesh topology.");
     }
-    return it->second;
+    return face;
 }
 
 uint Polymesh::getPrimitiveUUIDForFace(size_t face_index) const {
@@ -4429,29 +4411,41 @@ std::vector<int> Polymesh::getPrimitiveSharedVertexIndices(uint UUID, helios::Ve
 
     // A primitive with no face entry is not described by the mesh - a patch member of a mixed object, or any member of an object assembled from loose primitives. The face table is the authority on which
     // primitives the mesh describes, so an absent entry is reported as "no topology here" rather than raised as an error; getFaceIndexForPrimitive() is the accessor that treats it as a mistake.
-    auto it = UUID_to_face.find(UUID);
-    if (it == UUID_to_face.end()) {
+    const size_t face_index = findFace(UUID);
+    if (face_index == SIZE_MAX) {
         return {};
     }
 
-    const int3 &face = faces.at(it->second);
+    const int3 &face = faces.at(face_index);
     return {face.x, face.y, face.z};
 }
 
 void Polymesh::invalidateAdjacency() const {
     adjacency_valid = false;
-    vertex_to_faces.clear();
+    std::vector<uint32_t>().swap(vertex_face_offsets);
+    std::vector<uint32_t>().swap(vertex_face_indices);
 }
 
 void Polymesh::buildAdjacency() const {
     if (adjacency_valid) {
         return;
     }
-    vertex_to_faces.assign(vertices.size(), {});
+    // Compressed rows: count the faces of each vertex, then fill each vertex's row in face order
+    vertex_face_offsets.assign(vertices.size() + 1, 0);
+    for (const int3 &face: faces) {
+        vertex_face_offsets.at(face.x + 1)++;
+        vertex_face_offsets.at(face.y + 1)++;
+        vertex_face_offsets.at(face.z + 1)++;
+    }
+    for (size_t v = 0; v < vertices.size(); v++) {
+        vertex_face_offsets[v + 1] += vertex_face_offsets[v];
+    }
+    vertex_face_indices.resize(vertex_face_offsets.back());
+    std::vector<uint32_t> fill(vertex_face_offsets.begin(), vertex_face_offsets.end() - 1);
     for (size_t f = 0; f < faces.size(); f++) {
-        vertex_to_faces.at(faces.at(f).x).push_back(f);
-        vertex_to_faces.at(faces.at(f).y).push_back(f);
-        vertex_to_faces.at(faces.at(f).z).push_back(f);
+        vertex_face_indices[fill[faces[f].x]++] = uint32_t(f);
+        vertex_face_indices[fill[faces[f].y]++] = uint32_t(f);
+        vertex_face_indices[fill[faces[f].z]++] = uint32_t(f);
     }
     adjacency_valid = true;
 }
@@ -4503,8 +4497,8 @@ void Polymesh::setVertices(const std::vector<helios::vec3> &vertices_global) {
 }
 
 void Polymesh::syncVerticesFromPrimitive(uint UUID) {
-    auto it = UUID_to_face.find(UUID);
-    if (it == UUID_to_face.end()) {
+    const size_t face_index = findFace(UUID);
+    if (face_index == SIZE_MAX) {
         // The object carries no topology, so there is nothing to keep in sync.
         return;
     }
@@ -4522,7 +4516,7 @@ void Polymesh::syncVerticesFromPrimitive(uint UUID) {
                              "axes.");
     }
 
-    const int3 &face = faces.at(it->second);
+    const int3 &face = faces.at(face_index);
     const int face_corner[3] = {face.x, face.y, face.z};
     for (int i = 0; i < 3; i++) {
         const vec3 shifted = make_vec3(primitive_vertices.at(i).x - transform[3], primitive_vertices.at(i).y - transform[7], primitive_vertices.at(i).z - transform[11]);
@@ -4559,10 +4553,7 @@ void Polymesh::removeFacesAndCompact(const std::vector<bool> &remove_face) {
     faces = faces_kept;
     face_UUIDs = face_UUIDs_kept;
 
-    UUID_to_face.clear();
-    for (size_t f = 0; f < face_UUIDs.size(); f++) {
-        UUID_to_face[face_UUIDs.at(f)] = f;
-    }
+    rebuildFaceLookup();
 
     // Drop any vertex left unreferenced by the surviving faces and reindex the remainder so the topology stays compact and valid.
     std::vector<bool> vertex_is_referenced(vertices.size(), false);
@@ -4609,19 +4600,19 @@ void Polymesh::removeFacesAndCompact(const std::vector<bool> &remove_face) {
 }
 
 void Polymesh::onChildPrimitiveDeleted(uint UUID) {
-    auto it = UUID_to_face.find(UUID);
-    if (it == UUID_to_face.end()) {
+    const size_t face_index = findFace(UUID);
+    if (face_index == SIZE_MAX) {
         // The object carries no topology (e.g. it was created by grouping loose primitives), so there is nothing to repair.
         return;
     }
 
     std::vector<bool> remove_face(faces.size(), false);
-    remove_face.at(it->second) = true;
+    remove_face.at(face_index) = true;
     removeFacesAndCompact(remove_face);
 }
 
 void Polymesh::onChildPrimitivesDeleted(const std::vector<uint> &a_UUIDs) {
-    if (UUID_to_face.empty()) {
+    if (face_UUIDs.empty()) {
         return;
     }
 
@@ -4630,9 +4621,9 @@ void Polymesh::onChildPrimitivesDeleted(const std::vector<uint> &a_UUIDs) {
     std::vector<bool> remove_face(faces.size(), false);
     bool any_removed = false;
     for (uint UUID: a_UUIDs) {
-        auto it = UUID_to_face.find(UUID);
-        if (it != UUID_to_face.end()) {
-            remove_face.at(it->second) = true;
+        const size_t face_index = findFace(UUID);
+        if (face_index != SIZE_MAX) {
+            remove_face.at(face_index) = true;
             any_removed = true;
         }
     }
@@ -4681,7 +4672,7 @@ void Polymesh::computeVertexNormals(float crease_angle_degrees) {
     std::vector<int3> updated_faces = faces;
 
     for (size_t v = 0; v < vertices.size(); v++) {
-        const std::vector<size_t> &incident_faces = vertex_to_faces.at(v);
+        const IncidentFaces incident_faces = incidentFaces(v);
 
         if (incident_faces.empty()) {
             // An unreferenced vertex has no adjacent face to derive a normal from; keep it in place with a zero normal so the vertex array stays parallel to any texture coordinates.
@@ -4802,7 +4793,7 @@ std::vector<std::vector<size_t>> Polymesh::getConnectedComponents() const {
 
             const int3 &face = faces.at(current_face);
             for (int vertex_index: {face.x, face.y, face.z}) {
-                for (size_t neighbor_face: vertex_to_faces.at(vertex_index)) {
+                for (size_t neighbor_face: incidentFaces(size_t(vertex_index))) {
                     if (!face_visited.at(neighbor_face)) {
                         face_visited.at(neighbor_face) = true;
                         pending.push_back(neighbor_face);
@@ -5108,16 +5099,10 @@ void Cone::scaleLength(float S) {
     }
 
     // scale the cone in the z (length) dimension
-    float T[16], T_prim[16];
+    float T[16];
     makeScaleMatrix(make_vec3(1, 1, S), T);
     matmult(T, transform, transform);
-    for (uint UUID: UUIDs) {
-        if (context->doesPrimitiveExist(UUID)) {
-            context->getPrimitiveTransformationMatrix(UUID, T_prim);
-            matmult(T, T_prim, T_prim);
-            context->setPrimitiveTransformationMatrix(UUID, T_prim);
-        }
-    }
+    context->transformObjectPrimitives_private(UUIDs, T);
 
     // rotate back
     if (angle != 0.f) {

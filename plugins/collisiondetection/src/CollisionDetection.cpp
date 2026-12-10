@@ -2725,20 +2725,25 @@ void CollisionDetection::buildGPUGeometrySoA(std::vector<int> &primitive_types, 
                 }
             }
         } else if (ptype == PRIMITIVE_TYPE_VOXEL) {
-            vec3 voxel_min = vertices.empty() ? make_vec3(0, 0, 0) : vertices[0];
-            vec3 voxel_max = voxel_min;
-            for (const auto &vertex: vertices) {
-                voxel_min.x = std::min(voxel_min.x, vertex.x);
-                voxel_min.y = std::min(voxel_min.y, vertex.y);
-                voxel_min.z = std::min(voxel_min.z, vertex.z);
-                voxel_max.x = std::max(voxel_max.x, vertex.x);
-                voxel_max.y = std::max(voxel_max.y, vertex.y);
-                voxel_max.z = std::max(voxel_max.z, vertex.z);
+            // A voxel may be rotated about z, so it is stored as an oriented box, as the CPU intersectCachedPrimitive() reads
+            // it: v0 = vertex 0 and v1 = the opposite corner (vertex 6), and v2, v3 = the unit x and y axes along the edges
+            // from vertex 0 to vertices 1 and 3. The kernel takes z as their cross product. A zero-length edge (a voxel scaled
+            // to nothing) stores a zero axis, which the kernel treats as a voxel that cannot be hit.
+            if (vertices.size() == 8) {
+                auto unitEdge = [](const vec3 &edge) {
+                    const float edge_length = edge.magnitude();
+                    return (edge_length == 0.f) ? make_vec3(0, 0, 0) : make_vec3(edge.x / edge_length, edge.y / edge_length, edge.z / edge_length);
+                };
+                push_vertex(vertices[0]);
+                push_vertex(vertices[6]);
+                push_vertex(unitEdge(vertices[1] - vertices[0]));
+                push_vertex(unitEdge(vertices[3] - vertices[0]));
+            } else {
+                primitive_vertex_warnings.addWarning("voxel_wrong_vertex_count", "Voxel primitive " + std::to_string(primitive_indices[i]) + " has " + std::to_string(vertices.size()) + " vertices");
+                for (int v = 0; v < 4; v++) {
+                    push_zero();
+                }
             }
-            push_vertex(voxel_min); // v0 = min
-            push_vertex(voxel_max); // v1 = max
-            push_zero();
-            push_zero();
         } else {
             for (int v = 0; v < 4; v++) {
                 push_zero();
@@ -4744,10 +4749,32 @@ void CollisionDetection::ensureOptimizedBVH() {
         bvh_nodes_soa.primitive_starts.resize(node_count);
         bvh_nodes_soa.primitive_counts.resize(node_count);
         bvh_nodes_soa.is_leaf_flags.resize(node_count);
+        bvh_nodes_soa.compact_nodes.resize(node_count);
+        if (node_count >= BVHNodesSoA::INVALID_CHILD) {
+            helios_runtime_error("ERROR (CollisionDetection::ensureOptimizedBVH): The BVH has " + std::to_string(node_count) + " nodes, more than the " + std::to_string(BVHNodesSoA::INVALID_CHILD - 1) + " its compact layout can index.");
+        }
 
         // OPTIMIZATION 2: Direct assignment instead of push_back (much faster)
         for (size_t i = 0; i < node_count; ++i) {
             const BVHNode &node = bvh_nodes[i];
+
+            BVHNodesSoA::CompactNode &compact = bvh_nodes_soa.compact_nodes[i];
+            compact.aabb_min[0] = node.aabb_min.x;
+            compact.aabb_min[1] = node.aabb_min.y;
+            compact.aabb_min[2] = node.aabb_min.z;
+            compact.aabb_max[0] = node.aabb_max.x;
+            compact.aabb_max[1] = node.aabb_max.y;
+            compact.aabb_max[2] = node.aabb_max.z;
+            if (node.is_leaf) {
+                if (node.primitive_count >= BVHNodesSoA::LEAF_BIT) {
+                    helios_runtime_error("ERROR (CollisionDetection::ensureOptimizedBVH): A BVH leaf holds " + std::to_string(node.primitive_count) + " primitives, more than its compact layout can count.");
+                }
+                compact.first = node.primitive_start;
+                compact.second = node.primitive_count | BVHNodesSoA::LEAF_BIT;
+            } else {
+                compact.first = node.left_child;
+                compact.second = (node.right_child < node_count) ? node.right_child : BVHNodesSoA::INVALID_CHILD;
+            }
 
             // Hot data: frequently accessed during traversal
             bvh_nodes_soa.aabb_mins[i] = node.aabb_min;

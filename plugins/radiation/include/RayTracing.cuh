@@ -144,13 +144,24 @@ rtBuffer<float, 2> transform_matrix;
 rtBuffer<unsigned int, 1> primitive_type;
 rtBuffer<float, 1> primitive_solid_fraction;
 
+// Optical rows (see RayTracingMaterial::optical_row): the material buffers hold one entry per optical row rather than per primitive. optical_rows_identity is 1 when
+// each primitive's row is its position, and optical_row is then a one-element placeholder.
+rtBuffer<unsigned int, 1> optical_row;
+rtDeclareVariable(unsigned int, Nrows, , );
+rtDeclareVariable(unsigned int, optical_rows_identity, , );
+
+//! Optical row of the primitive at a position
+__device__ __forceinline__ unsigned int d_opticalRow(unsigned int position) {
+    return optical_rows_identity != 0u ? position : optical_row[position];
+}
+
+// Reflectivity and transmissivity [(source * Nrows + row) * Nbands_global + band_global], and their camera-weighted values [((source * Nrows + row) * Nbands_global + band_global) * Ncameras + camera]
 rtBuffer<float, 1> rho, tau;
 rtBuffer<float, 1> rho_cam, tau_cam;
 // Camera-weighted reflectivity of a spectrally flat, perfectly white surface [source * Nbands_global * Ncameras + band_global * Ncameras + camera]
 rtBuffer<float, 1> white_reference_cam;
 
-// Translucent cover (glass/plastic) material. Same layout as rho/tau:
-// [source * Nprimitives * Nbands_global + primitive * Nbands_global + band_global].
+// Translucent cover (glass/plastic) material, [row * Nbands_global + band_global] (glass does not depend on the source).
 // When is_glass != 0 for an entry, the angular transmittance/reflectance is computed on-device from
 // glass_n (refractive index) and glass_KL (Bouguer absorption product K*L) via the Fresnel+Bouguer
 // model, overriding the constant rho/tau for that entry. glass_enabled is a cheap gate: when 0 (no
@@ -158,9 +169,9 @@ rtBuffer<float, 1> white_reference_cam;
 rtBuffer<float, 1> glass_n, glass_KL, is_glass;
 rtDeclareVariable(unsigned int, glass_enabled, , );
 
-// Specular surface layer (see RayTracingMaterial::surface_model). surface_layer_enabled is 0 when no primitive has one; the
+// Specular surface layer (see RayTracingMaterial::row_surface_model). surface_layer_enabled is 0 when no primitive has one; the
 // buffers are then one-element placeholders and the outgoing and scattered buffers hold a single component.
-rtBuffer<unsigned int, 1> surface_model; // [primitive]: 0 = Lambertian, m > 0 = surface model m - 1
+rtBuffer<unsigned int, 1> surface_model; // [optical row]: 0 = Lambertian, m > 0 = surface model m - 1
 rtBuffer<unsigned int, 1> surface_model_band_table; // [(m - 1) * Nbands_global + band]: albedo table, or UINT_MAX for no layer in the band
 rtBuffer<float, 1> surface_layer_tables; // [table * (surface_layer_table_size + 3) + i]: a(mu) at mu = i / (size - 1), then abar, n and alpha
 rtDeclareVariable(unsigned int, surface_layer_enabled, , );
@@ -267,7 +278,7 @@ __device__ __forceinline__ uint d_normalMapOf(uint position) {
 
 //! Whether the primitive at position pos has a specular surface layer
 __device__ __forceinline__ bool d_hasSurfaceLayer(uint position) {
-    return surface_layer_enabled != 0u && surface_model[position] != 0u;
+    return surface_layer_enabled != 0u && surface_model[d_opticalRow(position)] != 0u;
 }
 
 //! Shading normal on the top face of a primitive at canonical point sp (see d_originTextureUV()), about the unit base normal base_top on the side of the facet's top normal: the nearest texel for ray launches, bilinear for cameras
@@ -357,7 +368,8 @@ __device__ float d_spectralClassFlux(uint slot, bool top_face, uint launch_band)
 }
 
 //! Value of camera-weighted palette table `table` (7 reflectivity, 8 transmissivity) for material slot `slot`
-__device__ float d_spectralPaletteValueCam(uint table, uint slot, uint entry, uint b_global, uint camera);
+__device__ float d_spectralPaletteRhoCam(uint slot, uint entry, uint b_global, uint camera);
+__device__ float d_spectralPaletteTauCam(uint slot, uint entry, uint b_global, uint camera);
 
 //! Direction from point to radiation source s: the source's direction for a collimated source or the sun sphere, and toward its centre for a finite source
 __device__ optix::float3 d_directionToSource(uint s, const optix::float3 &point) {
@@ -411,7 +423,7 @@ __device__ float d_spectralSmoothedClassFlux(uint position, uint slot, bool top_
     // The radiation from the sky and other surfaces (the last source slot)
     const float sky_same = d_spectralVertexValue(same_face, 0, launch_band, v, w, field);
     const float sky_other = d_spectralVertexValue(1 - same_face, 0, launch_band, v, w, field);
-    return flux + d_spectralPaletteValueCam(7, Nsources, entry, b_global, camera) * sky_same + d_spectralPaletteValueCam(8, Nsources, entry, b_global, camera) * sky_other;
+    return flux + d_spectralPaletteRhoCam(Nsources, entry, b_global, camera) * sky_same + d_spectralPaletteTauCam(Nsources, entry, b_global, camera) * sky_other;
 }
 
 //! Whether a ray with palette entry `entry` uses the palette in global band `b_global`
@@ -419,14 +431,25 @@ __device__ bool d_spectralPaletteApplies(uint entry, uint b_global) {
     return entry != 0xFFFFFFFFu && spectral_palette[spectral_palette[4] + b_global] != 0u;
 }
 
-//! Value of palette table `table` (5 reflectivity, 6 transmissivity) for material slot `slot`
-__device__ float d_spectralPaletteValue(uint table, uint slot, uint entry, uint b_global) {
-    return __uint_as_float(spectral_palette[spectral_palette[table] + (slot * spectral_palette[0] + entry) * spectral_palette[1] + b_global]);
+//! Index in rho and tau of palette entry `entry` in material slot `slot`: the entry's optical row (spectral_palette[5] is the row of entry 0, [6] the number of rows)
+__device__ __forceinline__ size_t d_spectralPaletteIndex(uint slot, uint entry, uint b_global) {
+    return (size_t(slot) * spectral_palette[6] + spectral_palette[5] + entry) * spectral_palette[1] + b_global;
 }
 
-//! Value of camera-weighted palette table `table` (7 reflectivity, 8 transmissivity) for material slot `slot`
-__device__ float d_spectralPaletteValueCam(uint table, uint slot, uint entry, uint b_global, uint camera) {
-    return __uint_as_float(spectral_palette[spectral_palette[table] + ((slot * spectral_palette[0] + entry) * spectral_palette[1] + b_global) * spectral_palette[2] + camera]);
+//! Reflectivity and transmissivity of palette entry `entry` in material slot `slot`
+__device__ float d_spectralPaletteRho(uint slot, uint entry, uint b_global) {
+    return rho[d_spectralPaletteIndex(slot, entry, b_global)];
+}
+__device__ float d_spectralPaletteTau(uint slot, uint entry, uint b_global) {
+    return tau[d_spectralPaletteIndex(slot, entry, b_global)];
+}
+
+//! Camera-weighted reflectivity and transmissivity of palette entry `entry` in material slot `slot`
+__device__ float d_spectralPaletteRhoCam(uint slot, uint entry, uint b_global, uint camera) {
+    return rho_cam[d_spectralPaletteIndex(slot, entry, b_global) * spectral_palette[2] + camera];
+}
+__device__ float d_spectralPaletteTauCam(uint slot, uint entry, uint b_global, uint camera) {
+    return tau_cam[d_spectralPaletteIndex(slot, entry, b_global) * spectral_palette[2] + camera];
 }
 
 rtDeclareVariable(unsigned int, specular_reflection_enabled, , ); // 1 = this launch evaluates the surface layers' reflection lobe of the direct radiation

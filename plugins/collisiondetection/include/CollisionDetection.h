@@ -423,6 +423,20 @@ public:
      */
     void castRaysSoA(const helios::vec3 *origins, const helios::vec3 *directions, size_t count, float max_distance, float *out_distance, helios::vec3 *out_normal, uint *out_primitive_UUID, RayTracingStats *stats = nullptr);
 
+    //! Whether each ray of a batch meets any primitive within a distance (an occlusion, or shadow-ray, query)
+    /**
+     * The same rays, BVH, transparency and \p max_distance as \ref castRaysSoA, but each ray stops at the first primitive it meets
+     * rather than searching for the nearest, which makes the query faster where most rays are blocked. A ray is occluded exactly when
+     * castRaysSoA() would report a hit for it. On the GPU, which has no early-exit kernel, the nearest hit is found and reduced to yes
+     * or no. A run cancelled through \ref setCancelFlag reports the rays not yet traced as unoccluded.
+     * \param[in] origins Array of ray origins (length \p count).
+     * \param[in] directions Array of ray directions (length \p count; need not be normalized).
+     * \param[in] count Number of rays.
+     * \param[in] max_distance Maximum ray distance in metres shared by all rays (negative = infinite).
+     * \param[out] out_occluded Array (length \p count) receiving 1 for a ray that meets a primitive and 0 for one that does not.
+     */
+    void castOcclusionRaysSoA(const helios::vec3 *origins, const helios::vec3 *directions, size_t count, float max_distance, uint8_t *out_occluded);
+
     //! Coherent (packet) variant of \ref castRaysSoA that exploits intra-packet ray coherence.
     /**
      * Identical inputs, outputs, and closest-hit semantics as \ref castRaysSoA, but the \p count rays are processed in
@@ -1267,6 +1281,22 @@ private:
         std::vector<uint32_t> primitive_counts; //!< Number of primitives per leaf node
         std::vector<uint8_t> is_leaf_flags; //!< Leaf node flags (packed to single bytes)
 
+        //! One node in 32 bytes, so that the per-ray traversal fetches a node in a single memory access
+        struct CompactNode {
+            float aabb_min[3];
+            //! Left child of an internal node, or the first primitive slot of a leaf
+            uint32_t first;
+            float aabb_max[3];
+            //! Right child of an internal node (INVALID_CHILD for none), or the primitive count of a leaf with LEAF_BIT set
+            uint32_t second;
+        };
+        //! Bit of CompactNode::second marking a leaf
+        static constexpr uint32_t LEAF_BIT = 0x80000000u;
+        //! CompactNode::second of an internal node without a valid right child; not below node_count, so it fails the bounds check
+        static constexpr uint32_t INVALID_CHILD = 0x7FFFFFFFu;
+        //! The same nodes as the arrays above, one CompactNode each
+        std::vector<CompactNode> compact_nodes;
+
         // Metadata
         size_t node_count = 0; //!< Total number of nodes
 
@@ -1283,6 +1313,7 @@ private:
             primitive_starts.reserve(capacity);
             primitive_counts.reserve(capacity);
             is_leaf_flags.reserve(capacity);
+            compact_nodes.reserve(capacity);
         }
 
         /**
@@ -1296,6 +1327,7 @@ private:
             primitive_starts.clear();
             primitive_counts.clear();
             is_leaf_flags.clear();
+            compact_nodes.clear();
             node_count = 0;
         }
 
@@ -2122,9 +2154,13 @@ private:
     std::vector<HitResult> castRaysSoA(const std::vector<RayQuery> &ray_queries, RayTracingStats &stats);
 
     /**
-     * \brief Single ray traversal methods for optimized BVH layouts
+     * \brief Traverse the SoA BVH with one ray
+     * \param[in] query Ray to cast (its target list is honored)
+     * \param[in,out] stats Statistics to add to
+     * \param[in] stop_at_first_hit If true, return the first hit found rather than the nearest (for occlusion queries)
+     * \return The nearest hit, or with stop_at_first_hit a hit, or no hit
      */
-    HitResult castRaySoATraversal(const RayQuery &query, RayTracingStats &stats);
+    HitResult castRaySoATraversal(const RayQuery &query, RayTracingStats &stats, bool stop_at_first_hit = false);
 
     /**
      * \brief Raise an error if a CPU BVH traversal since the last call filled its node stack, and clear the flag

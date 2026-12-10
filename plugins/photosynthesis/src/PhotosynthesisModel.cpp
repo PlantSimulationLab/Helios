@@ -919,6 +919,114 @@ FarquharModelCoefficients PhotosynthesisModel::getCoefficientsForPrimitive_Farqu
     return farquharmodelcoeffs;
 }
 
+void PhotosynthesisModel::enableLeafNitrogenScaling(const LeafNitrogenPhotosynthesisScaling &scaling, const std::vector<uint> &UUIDs) {
+    scaling.validate("PhotosynthesisModel::enableLeafNitrogenScaling");
+    for (uint UUID: UUIDs) {
+        if (!context->doesPrimitiveExist(UUID)) {
+            helios_runtime_error("ERROR (PhotosynthesisModel::enableLeafNitrogenScaling): Primitive with UUID " + std::to_string(UUID) + " does not exist.");
+        }
+    }
+    // Forget primitives deleted since scaling was enabled for them (such as shed leaves), which would otherwise accumulate as a plant grows
+    for (auto it = leaf_nitrogen_scaling.begin(); it != leaf_nitrogen_scaling.end();) {
+        it = context->doesPrimitiveExist(it->first) ? std::next(it) : leaf_nitrogen_scaling.erase(it);
+    }
+    for (uint UUID: UUIDs) {
+        leaf_nitrogen_scaling.insert_or_assign(UUID, scaling);
+    }
+}
+
+void PhotosynthesisModel::disableLeafNitrogenScaling(const std::vector<uint> &UUIDs) {
+    for (uint UUID: UUIDs) {
+        leaf_nitrogen_scaling.erase(UUID);
+    }
+}
+
+float PhotosynthesisModel::getLeafNitrogenOfPrimitive(uint UUID) const {
+    constexpr const char *label = "leaf_nitrogen_gN_m2";
+
+    float N_area;
+    if (context->doesPrimitiveDataExist(UUID, label)) {
+        if (context->getPrimitiveDataType(label) != HELIOS_TYPE_FLOAT) {
+            helios_runtime_error("ERROR (PhotosynthesisModel::run): Primitive data \"leaf_nitrogen_gN_m2\" of primitive " + std::to_string(UUID) + " must be of type float (g N/m^2).");
+        }
+        context->getPrimitiveData(UUID, label, N_area);
+    } else {
+        const uint objID = context->getPrimitiveParentObjectID(UUID);
+        if (objID == 0 || !context->doesObjectExist(objID) || !context->doesObjectDataExist(objID, label)) {
+            helios_runtime_error("ERROR (PhotosynthesisModel::run): Primitive " + std::to_string(UUID) +
+                                 " has leaf nitrogen scaling enabled, but neither it nor its parent object has data \"leaf_nitrogen_gN_m2\". The PlantArchitecture nitrogen model writes this object data for each leaf in "
+                                 "initializeNitrogenPools() and at every advanceTime(); otherwise set the primitive data \"leaf_nitrogen_gN_m2\" (g N/m^2), or call disableLeafNitrogenScaling() for primitives that are not leaves.");
+        }
+        if (context->getObjectDataType(label) != HELIOS_TYPE_FLOAT) {
+            helios_runtime_error("ERROR (PhotosynthesisModel::run): Object data \"leaf_nitrogen_gN_m2\" of object " + std::to_string(objID) + " must be of type float (g N/m^2).");
+        }
+        context->getObjectData(objID, label, N_area);
+    }
+
+    if (!std::isfinite(N_area) || N_area < 0.f) {
+        helios_runtime_error("ERROR (PhotosynthesisModel::run): Leaf nitrogen of primitive " + std::to_string(UUID) + " must be finite and non-negative. Received " + std::to_string(N_area) + " g N/m^2.");
+    }
+    return N_area;
+}
+
+bool PhotosynthesisModel::leafNitrogenScalingFactors(uint UUID, WarningAggregator &warnings, float &capacity_factor, float &Jmax_factor) const {
+    const auto scaling_it = leaf_nitrogen_scaling.find(UUID);
+    if (scaling_it == leaf_nitrogen_scaling.end()) {
+        return false;
+    }
+    const LeafNitrogenPhotosynthesisScaling &scaling = scaling_it->second;
+
+    const float N_area = getLeafNitrogenOfPrimitive(UUID);
+    capacity_factor = (N_area - scaling.N_structural_gN_m2) / (scaling.N_reference_gN_m2 - scaling.N_structural_gN_m2);
+    if (capacity_factor <= 0.f) {
+        warnings.addWarning("leaf_nitrogen_at_or_below_structural", "Leaf nitrogen of primitive " + std::to_string(UUID) + " (" + std::to_string(N_area) + " g N/m^2) is at or below N_structural_gN_m2 (" + std::to_string(scaling.N_structural_gN_m2) +
+                                                                            " g N/m^2), so it has no photosynthetic capacity.");
+        capacity_factor = 0.f;
+    }
+    Jmax_factor = std::pow(capacity_factor, scaling.Jmax_exponent);
+    return true;
+}
+
+bool PhotosynthesisModel::applyLeafNitrogenScaling(uint UUID, FarquharModelCoefficients &coeffs, WarningAggregator &warnings) const {
+    float capacity_factor, Jmax_factor;
+    if (!leafNitrogenScalingFactors(UUID, warnings, capacity_factor, Jmax_factor)) {
+        return false;
+    }
+
+    coeffs.VcmaxTempResponse.value_at_25C *= capacity_factor;
+    coeffs.JmaxTempResponse.value_at_25C *= Jmax_factor;
+    coeffs.RdTempResponse.value_at_25C *= capacity_factor;
+    coeffs.TPUTempResponse.value_at_25C *= capacity_factor;
+
+    // A positive value of a deprecated legacy field is used in place of the temperature response above, so it is scaled as well
+    if (coeffs.Vcmax > 0) {
+        coeffs.Vcmax *= capacity_factor;
+    }
+    if (coeffs.Jmax > 0) {
+        coeffs.Jmax *= Jmax_factor;
+    }
+    if (coeffs.Rd > 0) {
+        coeffs.Rd *= capacity_factor;
+    }
+
+    return capacity_factor == 0.f;
+}
+
+bool PhotosynthesisModel::applyLeafNitrogenScaling(uint UUID, C4ModelCoefficients &coeffs, WarningAggregator &warnings) const {
+    float capacity_factor, Jmax_factor;
+    if (!leafNitrogenScalingFactors(UUID, warnings, capacity_factor, Jmax_factor)) {
+        return false;
+    }
+
+    coeffs.VpmaxTempResponse.value_at_25C *= capacity_factor;
+    coeffs.VcmaxTempResponse.value_at_25C *= capacity_factor;
+    coeffs.JmaxTempResponse.value_at_25C *= Jmax_factor;
+    coeffs.RdTempResponse.value_at_25C *= capacity_factor;
+    coeffs.Vpr *= capacity_factor;
+
+    return capacity_factor == 0.f;
+}
+
 void PhotosynthesisModel::setCm(float Cm, const std::vector<uint> &UUIDs) {
     if (Cm < 0.f) {
         helios_runtime_error("ERROR (PhotosynthesisModel::setCm): Cm must be non-negative. Received Cm = " + std::to_string(Cm) + " ubar.");
@@ -1083,21 +1191,27 @@ void PhotosynthesisModel::run(const std::vector<uint> &lUUIDs) {
         int limitation_state, TPU_flag = 0;
         float Cm_c4 = 0.f, Vp_c4 = 0.f; // C4-specific outputs (unused for other models)
 
+        // Coefficients the primitive is evaluated with, after any leaf nitrogen scaling
+        FarquharModelCoefficients farquhar_coeffs;
+        C4ModelCoefficients c4coeffs;
+        bool no_photosynthetic_capacity = false;
+
         if (model == "farquhar") { // Farquhar-von Caemmerer-Berry Model
+
+            farquhar_coeffs = getCoefficientsForPrimitive_Farquhar(UUID);
+            no_photosynthetic_capacity = applyLeafNitrogenScaling(UUID, farquhar_coeffs, warnings);
 
             // Check for manual Ci override first
             if (manual_Ci.find(UUID) != manual_Ci.end()) {
                 // Use manual Ci, bypassing iterative calculation
                 Ci = manual_Ci.at(UUID);
 
-                FarquharModelCoefficients coeffs = getCoefficientsForPrimitive_Farquhar(UUID);
-
                 // Set up variables vector for evaluateCi_Farquhar
                 std::vector<float> variables{CO2, i_PAR, TL, gC, 0.f, 0.f, 0.f, float(TPU_flag), 0.f};
 
                 // Call evaluateCi_Farquhar directly to compute A for the manual Ci
                 // This bypasses the fzero iteration in evaluateFarquharModel
-                evaluateCi_Farquhar(Ci, variables, &coeffs); // Return value (residual) is unused
+                evaluateCi_Farquhar(Ci, variables, &farquhar_coeffs); // Return value (residual) is unused
 
                 // Extract results from variables vector
                 A = variables[4];
@@ -1118,16 +1232,26 @@ void PhotosynthesisModel::run(const std::vector<uint> &lUUIDs) {
                     Ci = CO2 * 0.7f; // Default initial guess (typical Ci/Ca ratio)
                 }
 
-                FarquharModelCoefficients coeffs = getCoefficientsForPrimitive_Farquhar(UUID);
-                A = evaluateFarquharModel(coeffs, i_PAR, TL, CO2, gC, Ci, Gamma, limitation_state, TPU_flag, electron_transport_ratio, warnings);
+                A = evaluateFarquharModel(farquhar_coeffs, i_PAR, TL, CO2, gC, Ci, Gamma, limitation_state, TPU_flag, electron_transport_ratio, warnings);
 
                 // Store computed Ci for next timestep (temporal continuity)
                 previous_Ci[UUID] = Ci;
             }
 
+            // Leaf nitrogen scaling multiplies Vcmax and Rd by the same factor, so the CO2 compensation point does not depend on it. A leaf with no
+            // capacity has Vcmax = Rd = 0, where Farquhar et al. (1980) Eq. 39 is 0/0, and gets the limit as its capacity goes to zero: the
+            // compensation point of its unscaled coefficients.
+            if (no_photosynthetic_capacity) {
+                FarquharModelCoefficients unscaled_coeffs = getCoefficientsForPrimitive_Farquhar(UUID);
+                std::vector<float> variables{CO2, i_PAR, TL, gC, 0.f, 0.f, 0.f, float(TPU_flag), 0.f};
+                evaluateCi_Farquhar(Ci, variables, &unscaled_coeffs); // only the compensation point, variables[6], is used
+                Gamma = variables[6];
+            }
+
         } else if (model == "c4") { // von Caemmerer (2021) C4 Model
 
-            C4ModelCoefficients c4coeffs = getCoefficientsForPrimitive_C4(UUID);
+            c4coeffs = getCoefficientsForPrimitive_C4(UUID);
+            no_photosynthetic_capacity = applyLeafNitrogenScaling(UUID, c4coeffs, warnings);
 
             if (manual_Cm.find(UUID) != manual_Cm.end()) {
                 // Manual Cm path — skip both stomatal iteration and the Cm = Ci - A/gm fixed point.
@@ -1168,12 +1292,16 @@ void PhotosynthesisModel::run(const std::vector<uint> &lUUIDs) {
 
         } else { // Empirical Model
 
+            if (leaf_nitrogen_scaling.find(UUID) != leaf_nitrogen_scaling.end()) {
+                helios_runtime_error("ERROR (PhotosynthesisModel::run): Primitive " + std::to_string(UUID) +
+                                     " has leaf nitrogen scaling enabled, which applies only to the Farquhar and C4 models, but the empirical model is in use. Call disableLeafNitrogenScaling() for it, or use the Farquhar or C4 model.");
+            }
             EmpiricalModelCoefficients coeffs = getCoefficientsForPrimitive_Empirical(UUID);
             A = evaluateEmpiricalModel(coeffs, i_PAR, TL, CO2, gC);
         }
 
         // The empirical model is solved exactly, so an assimilation rate of zero from it is a result (e.g., below T_min and freezing) rather than a failure
-        if (A == 0 && (model == "farquhar" || model == "c4")) {
+        if (A == 0 && (model == "farquhar" || model == "c4") && !no_photosynthetic_capacity) {
             warnings.addWarning("convergence_failure", "Solution did not converge for primitive " + std::to_string(UUID) + ".");
         }
 
@@ -1192,13 +1320,23 @@ void PhotosynthesisModel::run(const std::vector<uint> &lUUIDs) {
                 context->setPrimitiveData(UUID, "Cm", Cm_c4);
             } else if (data == "Vp" && model == "c4") {
                 context->setPrimitiveData(UUID, "Vp", Vp_c4);
+            } else if (data == "Vcmax25" && model == "farquhar") {
+                context->setPrimitiveData(UUID, "Vcmax25", farquhar_coeffs.Vcmax > 0 ? farquhar_coeffs.Vcmax : farquhar_coeffs.VcmaxTempResponse.value_at_25C);
+            } else if (data == "Jmax25" && model == "farquhar") {
+                context->setPrimitiveData(UUID, "Jmax25", farquhar_coeffs.Jmax > 0 ? farquhar_coeffs.Jmax : farquhar_coeffs.JmaxTempResponse.value_at_25C);
+            } else if (data == "Vcmax25" && model == "c4") {
+                context->setPrimitiveData(UUID, "Vcmax25", c4coeffs.VcmaxTempResponse.value_at_25C);
+            } else if (data == "Jmax25" && model == "c4") {
+                context->setPrimitiveData(UUID, "Jmax25", c4coeffs.JmaxTempResponse.value_at_25C);
+            } else if (data == "Vpmax25" && model == "c4") {
+                context->setPrimitiveData(UUID, "Vpmax25", c4coeffs.VpmaxTempResponse.value_at_25C);
             }
         }
 
         if (model == "farquhar" && (write_electron_transport_rate || write_dark_respiration)) {
             double J;
             float Rd;
-            evaluateElectronTransportAndRespiration(getCoefficientsForPrimitive_Farquhar(UUID), i_PAR, TL, J, Rd);
+            evaluateElectronTransportAndRespiration(farquhar_coeffs, i_PAR, TL, J, Rd);
             if (write_electron_transport_rate) {
                 context->setPrimitiveData(UUID, "electron_transport_rate", static_cast<float>(J));
             }
@@ -1279,6 +1417,23 @@ float PhotosynthesisModel::evaluateEmpiricalModel(const EmpiricalModelCoefficien
     return k * Ci - Rd;
 }
 
+namespace {
+    //! Smooth minimum of two rates (umol/m^2/s) used where the Farquhar model passes from one limiting rate to another
+    /**
+     * Blends the two rates over a band of width w around the point where they are equal, lowering the result there by up to w/4. The width is
+     * 0.99 umol/m^2/s for rates of about 10 umol/m^2/s or more, and shrinks in proportion to the larger rate below that, so that rates
+     * near zero, as in a leaf with little or no photosynthetic capacity, are not offset by more than a small fraction of themselves.
+     */
+    float smoothMinimum(float rate_a, float rate_b) {
+        const float width = std::min(0.99f, 0.1f * std::max(std::fabs(rate_a), std::fabs(rate_b)));
+        if (width < 1e-6f) {
+            return std::min(rate_a, rate_b);
+        }
+        const float s = helios::clamp(0.5f + 0.5f * (rate_a - rate_b) / width, 0.0f, 1.0f);
+        return rate_a * (1.f - s) + rate_b * s - width * s * (1.f - s);
+    }
+} // namespace
+
 float PhotosynthesisModel::evaluateCi_Farquhar(float Ci, std::vector<float> &variables, const void *parameters) {
 
     const FarquharModelCoefficients modelcoeffs = *reinterpret_cast<const FarquharModelCoefficients *>(parameters);
@@ -1342,9 +1497,7 @@ float PhotosynthesisModel::evaluateCi_Farquhar(float Ci, std::vector<float> &var
         float Wc = Vcmax * Ci / (Ci + Kco);
         float Wj = J * Ci / (4.f * Ci + 8.f * Gamma_star);
 
-        float smooth_factor = 0.99f;
-        float s = helios::clamp(0.5f + 0.5f * (Wc - Wj) / smooth_factor, 0.0f, 1.0f);
-        float smooth_min = Wc * (1.f - s) + Wj * s - smooth_factor * s * (1.f - s);
+        const float smooth_min = smoothMinimum(Wc, Wj);
 
         A = (1.f - Gamma_star / Ci) * smooth_min - Rd;
 
@@ -1352,10 +1505,8 @@ float PhotosynthesisModel::evaluateCi_Farquhar(float Ci, std::vector<float> &var
         // The Ci-dependent terms in Wp = 3*TPU*Ci/(Ci - Gamma*) cancel with (1 - Gamma*/Ci),
         // so TPU-limited assimilation is simply a constant independent of Ci.
         if (TPUflag == 1) {
-            float A_p = 3.f * TPU - Rd;
-            smooth_factor = 0.99f;
-            s = helios::clamp(0.5f + 0.5f * (A - A_p) / smooth_factor, 0.0f, 1.0f);
-            A = A * (1.f - s) + A_p * s - smooth_factor * s * (1.f - s);
+            const float A_p = 3.f * TPU - Rd;
+            A = smoothMinimum(A, A_p);
         }
 
         if (Wj > Wc) { // Rubisco limited
@@ -1399,19 +1550,14 @@ float PhotosynthesisModel::evaluateCi_Farquhar(float Ci, std::vector<float> &var
         const float c_j = J4 * (Ci - Gamma_star) - Rd * (Ci + 2.f * Gamma_star);
         const float A_j_net = solve_quadratic_min_root(a_j, b_j, c_j);
 
-        // Smooth-min on net A — smaller A wins. s → 0 when A_c_net is smaller (Rubisco
-        // limited); s → 1 when A_j_net is smaller (electron-transport limited).
-        float smooth_factor = 0.99f;
-        float s = helios::clamp(0.5f + 0.5f * (A_c_net - A_j_net) / smooth_factor, 0.0f, 1.0f);
-        A = A_c_net * (1.f - s) + A_j_net * s - smooth_factor * s * (1.f - s);
+        // Smooth minimum on net A: the smaller of the Rubisco- and electron-transport-limited rates wins.
+        A = smoothMinimum(A_c_net, A_j_net);
 
         // TPU limitation: A_p = 3·TPU − Rd is independent of Cc, so it enters the
         // net-A smooth-min unchanged.
         if (TPUflag == 1) {
-            float A_p = 3.f * TPU - Rd;
-            smooth_factor = 0.99f;
-            s = helios::clamp(0.5f + 0.5f * (A - A_p) / smooth_factor, 0.0f, 1.0f);
-            A = A * (1.f - s) + A_p * s - smooth_factor * s * (1.f - s);
+            const float A_p = 3.f * TPU - Rd;
+            A = smoothMinimum(A, A_p);
         }
 
         // Smaller A wins in the finite-gm branch (inequality flips vs. Wj > Wc).
@@ -1787,7 +1933,7 @@ void PhotosynthesisModel::enableMessages() {
 void PhotosynthesisModel::optionalOutputPrimitiveData(const char *label) {
 
     if (strcmp(label, "Ci") == 0 || strcmp(label, "limitation_state") == 0 || strcmp(label, "Gamma_CO2") == 0 || strcmp(label, "electron_transport_ratio") == 0 || strcmp(label, "Cm") == 0 || strcmp(label, "Vp") == 0 ||
-        strcmp(label, "electron_transport_rate") == 0 || strcmp(label, "dark_respiration") == 0) {
+        strcmp(label, "electron_transport_rate") == 0 || strcmp(label, "dark_respiration") == 0 || strcmp(label, "Vcmax25") == 0 || strcmp(label, "Jmax25") == 0 || strcmp(label, "Vpmax25") == 0) {
         output_prim_data.emplace_back(label);
     } else {
         if (message_flag) {

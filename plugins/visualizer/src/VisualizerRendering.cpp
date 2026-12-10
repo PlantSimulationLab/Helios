@@ -24,6 +24,11 @@
 
 #include "Visualizer.h"
 #include "annotation_io.h"
+#include "PathTracer.h"
+#include "NishitaSky.h"
+#include "PathTracerCache.h"
+#include "PathTracerDenoiser.h"
+#include "gpu/PathTracerGPU.h"
 
 #include <algorithm>
 #include <array>
@@ -128,57 +133,7 @@ void Visualizer::printWindow(const char *outfile, const std::string &image_forma
         geometry_handler.deleteGeometry(background_rectangle_ID);
         background_rectangle_ID = 0;
 
-        // Update buffers to reflect the defragmentation
-        transferBufferData();
-
-        // Ensure GPU has finished processing before rendering
-        glFinish();
-
-        // Bind the appropriate framebuffer
-        if (headless && offscreenFramebufferID != 0) {
-            // Render into the multisampled framebuffer when one exists; it is blit-resolved into the
-            // single-sampled color texture before any readback.
-            glBindFramebuffer(GL_FRAMEBUFFER, offscreenMultisampleFramebufferID != 0 ? offscreenMultisampleFramebufferID : offscreenFramebufferID);
-            glViewport(0, 0, Wframebuffer, Hframebuffer);
-        } else {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(0, 0, Wframebuffer, Hframebuffer);
-            // In windowed mode, explicitly set draw buffer to back buffer
-            glDrawBuffer(GL_BACK);
-        }
-
-        // Clear with transparent background
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        // Set up shader and render
-        primaryShader.useShader();
-        updatePerspectiveTransformation();
-        primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
-        primaryShader.setViewMatrix(cameraViewMatrix);
-        primaryShader.setProjectionMatrix(cameraProjectionMatrix);
-        primaryShader.enableTextureMaps();
-        primaryShader.enableTextureMasks();
-        primaryShader.setLightingModel(primaryLightingModel);
-        primaryShader.setLightIntensity(lightintensity);
-        primaryShader.setColorBoost(colorboost);
-        primaryShader.setLinearPipeline(linear_pipeline_enabled);
-        primaryShader.setExposure(exposure);
-        primaryShader.setCameraPositionUniform(camera_eye_location);
-        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-        primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-        primaryShader.setSmoothShading(smooth_shading_enabled);
-        primaryShader.setPhongMaterialTable(phong_material_table_size);
-        primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
-
-        render(false);
-
-        // After re-rendering, the content is in the BACK buffer (not swapped yet)
-        // Force read buffer to BACK for the screenshot
-        if (!headless) {
-            glReadBuffer(GL_BACK);
-        }
-        buffers_swapped_since_render = false;
+        renderOnTransparentBackground();
     }
 
     // Additional safety: ensure all OpenGL commands have completed
@@ -258,6 +213,51 @@ void Visualizer::printWindow(const char *outfile, const std::string &image_forma
     if (gizmo_was_visible) {
         navigation_gizmo_enabled = true;
     }
+}
+
+void Visualizer::renderOnTransparentBackground() {
+    // Update buffers to reflect any geometry deleted or hidden
+    transferBufferData();
+
+    // Ensure GPU has finished processing before rendering
+    glFinish();
+
+    // Bind the appropriate framebuffer
+    if (headless && offscreenFramebufferID != 0) {
+        // Render into the multisampled framebuffer when one exists; it is blit-resolved into the
+        // single-sampled color texture before any readback.
+        glBindFramebuffer(GL_FRAMEBUFFER, offscreenMultisampleFramebufferID != 0 ? offscreenMultisampleFramebufferID : offscreenFramebufferID);
+        glViewport(0, 0, Wframebuffer, Hframebuffer);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, Wframebuffer, Hframebuffer);
+        // In windowed mode, explicitly set draw buffer to back buffer
+        glDrawBuffer(GL_BACK);
+    }
+
+    // Clear with transparent background
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // Set up shader and render
+    primaryShader.useShader();
+    updatePerspectiveTransformation();
+    primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
+    primaryShader.setViewMatrix(cameraViewMatrix);
+    primaryShader.setProjectionMatrix(cameraProjectionMatrix);
+    primaryShader.enableTextureMaps();
+    primaryShader.enableTextureMasks();
+    uploadFrameUniforms(primaryShader);
+
+    renderDepthPrepass();
+    render(false);
+
+    // After re-rendering, the content is in the BACK buffer (not swapped yet)
+    // Force read buffer to BACK for the screenshot
+    if (!headless) {
+        glReadBuffer(GL_BACK);
+    }
+    buffers_swapped_since_render = false;
 }
 
 helios::vec4 Visualizer::buildImageDisplayGeometry(const std::vector<unsigned char> &pixel_data, uint width_pixels, uint height_pixels) {
@@ -547,8 +547,14 @@ void Visualizer::getWindowPixelsRGB(uint *buffer) const {
 
     glFinish();
 
-    for (size_t i = 0; i < size_t(3) * size_t(Wframebuffer) * size_t(Hframebuffer); i++) {
-        buffer[i] = (unsigned int) buff[i];
+    // glReadPixels returns the rows bottom-up. They are returned top-down, row 0 at the top of the image, the orientation of an image saved by printWindow(),
+    // of getPixelUUIDs() and getDepthImage(), and of radiation camera images, so that the same (row, column) is the same pixel in all of them.
+    const size_t row_length = size_t(3) * size_t(Wframebuffer);
+    for (size_t row = 0; row < size_t(Hframebuffer); row++) {
+        const size_t source_row = size_t(Hframebuffer) - 1 - row;
+        for (size_t i = 0; i < row_length; i++) {
+            buffer[row * row_length + i] = (unsigned int) buff[source_row * row_length + i];
+        }
     }
 }
 
@@ -566,6 +572,8 @@ void Visualizer::getWindowPixelsRGB(std::vector<uint> &pixel_data, uint &width_p
 }
 
 void Visualizer::getDepthMap(float *buffer) {
+    makeContextCurrent("Visualizer::getDepthMap");
+
     // The caller sizes this buffer from the window dimensions, but the depth image has the dimensions of the framebuffer. Where the two differ the image does not fit, and copying the part that does would
     // hand back rows of the wrong length.
     if (Wframebuffer != Wdisplay || Hframebuffer != Hdisplay) {
@@ -602,10 +610,15 @@ void Visualizer::getDepthMap(std::vector<float> &depth_pixels, uint &width_pixel
             depth_max = depth;
         }
     }
-    for (size_t i = 0; i < depth_pixels.size(); i++) {
-        float value = std::round((depth_buffer_data.at(i) - depth_min) / (depth_max - depth_min) * 255);
-        value = clamp(value, 0.f, 255.f);
-        depth_pixels.at(i) = 255.f - value;
+    // The depth buffer holds the rows bottom-up, as OpenGL reads them. They are returned top-down, row 0 at the top of the image, the orientation of
+    // getWindowPixelsRGB(), getPixelUUIDs(), getDepthImage() and an image saved by printWindow(), so that the same (row, column) is the same pixel in all of them.
+    for (size_t row = 0; row < size_t(Hframebuffer); row++) {
+        const size_t source_row = size_t(Hframebuffer) - 1 - row;
+        for (size_t column = 0; column < size_t(Wframebuffer); column++) {
+            float value = std::round((depth_buffer_data.at(source_row * Wframebuffer + column) - depth_min) / (depth_max - depth_min) * 255);
+            value = clamp(value, 0.f, 255.f);
+            depth_pixels.at(row * Wframebuffer + column) = 255.f - value;
+        }
     }
 }
 
@@ -705,6 +718,7 @@ std::vector<helios::vec3> Visualizer::plotInteractive() {
         if (shadow_flag) {
             assert(checkerrors());
             renderShadowCascades();
+            renderLightSourceShadowMaps();
         }
 
         // Render to the screen
@@ -723,8 +737,6 @@ std::vector<helios::vec3> Visualizer::plotInteractive() {
 
         updatePerspectiveTransformation();
 
-        setShadowCascadeUniforms(primaryShader);
-
         primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
         primaryShader.setViewMatrix(cameraViewMatrix);
         primaryShader.setProjectionMatrix(cameraProjectionMatrix);
@@ -732,21 +744,12 @@ std::vector<helios::vec3> Visualizer::plotInteractive() {
         primaryShader.enableTextureMaps();
         primaryShader.enableTextureMasks();
 
-        primaryShader.setLightingModel(primaryLightingModel);
-        primaryShader.setLightIntensity(lightintensity);
-        primaryShader.setColorBoost(colorboost);
-        primaryShader.setLinearPipeline(linear_pipeline_enabled);
-        primaryShader.setExposure(exposure);
-        primaryShader.setCameraPositionUniform(camera_eye_location);
-        primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-        primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-        primaryShader.setSmoothShading(smooth_shading_enabled);
-        primaryShader.setPhongMaterialTable(phong_material_table_size);
-        primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+        uploadFrameUniforms(primaryShader);
 
         bindShadowMap();
 
         buffers_swapped_since_render = false;
+        renderDepthPrepass();
         render(false);
 
         assert(checkerrors());
@@ -813,6 +816,7 @@ void Visualizer::plotOnce(bool getKeystrokes) {
 
     if (shadow_flag) {
         renderShadowCascades();
+        renderLightSourceShadowMaps();
     }
 
     assert(checkerrors());
@@ -842,8 +846,6 @@ void Visualizer::plotOnce(bool getKeystrokes) {
 
     updatePerspectiveTransformation();
 
-    setShadowCascadeUniforms(primaryShader);
-
     primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
     primaryShader.setViewMatrix(cameraViewMatrix);
     primaryShader.setProjectionMatrix(cameraProjectionMatrix);
@@ -851,22 +853,13 @@ void Visualizer::plotOnce(bool getKeystrokes) {
     primaryShader.enableTextureMaps();
     primaryShader.enableTextureMasks();
 
-    primaryShader.setLightingModel(primaryLightingModel);
-    primaryShader.setLightIntensity(lightintensity);
-    primaryShader.setColorBoost(colorboost);
-    primaryShader.setLinearPipeline(linear_pipeline_enabled);
-    primaryShader.setExposure(exposure);
-    primaryShader.setCameraPositionUniform(camera_eye_location);
-    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-    primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-    primaryShader.setSmoothShading(smooth_shading_enabled);
-    primaryShader.setPhongMaterialTable(phong_material_table_size);
-    primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+    uploadFrameUniforms(primaryShader);
 
     bindShadowMap();
 
     // Set buffer state before rendering (plotOnce doesn't call glfwSwapBuffers)
     buffers_swapped_since_render = false;
+    renderDepthPrepass();
     render(false);
     // The frame on the GPU now reflects the Visualizer's geometry and camera. Anything changed below (the camera moved from the
     // keyboard) makes it out of date again.
@@ -900,6 +893,12 @@ void Visualizer::plotOnce(bool getKeystrokes) {
 
 void Visualizer::transferBufferData() {
     assert(checkerrors());
+
+    if (phong_material_table_upload_pending) {
+        uploadPhongMaterialTable(phong_material_table_data);
+        uploadNormalMapMaterialTable(normal_map_material_table_data);
+        phong_material_table_upload_pending = false;
+    }
     partial_uploads_last_transfer = 0;
 
     const auto &dirty = geometry_handler.getDirtyUUIDs();
@@ -1306,6 +1305,20 @@ void Visualizer::transferNormalMapData() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // Anisotropic filtering, at the largest anisotropy the driver supports. A surface seen at a slant has a pixel footprint much longer along the view than
+    // across it, and trilinear filtering picks the mip level from the long side, so it averages the map across the view as well. A normal map's tilts point
+    // every way and cancel when averaged, so its relief faded to a flat surface over distant or oblique ground however strong the map. Anisotropic filtering
+    // picks the level from the short side and averages only along the long one. It is an OpenGL 4.6 core feature and an extension before that, which
+    // practically every driver offers; a driver without it keeps trilinear filtering, and says so.
+    if (GLEW_ARB_texture_filter_anisotropic || GLEW_EXT_texture_filter_anisotropic) {
+        GLfloat max_anisotropy = 1.f;
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &max_anisotropy);
+        glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, max_anisotropy);
+    } else if (message_flag && !normal_map_layers.empty()) {
+        std::cout << "WARNING (Visualizer::transferNormalMapData): This OpenGL driver does not support anisotropic texture filtering, so normal and bump maps are "
+                     "drawn with trilinear filtering, and their relief fades over distant or obliquely viewed surfaces."
+                  << std::endl;
+    }
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
     normal_map_layers_uploaded = normal_map_layers;
@@ -1315,6 +1328,14 @@ void Visualizer::bindShadowMap() const {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D_ARRAY, depthTexture != 0 ? depthTexture : shadow_map_placeholder_texture);
     glUniform1i(primaryShader.shadowmapUniform, 1);
+    // The samplers of the light source shadow maps are assigned units 14 and 15 when each shader is initialized. Unit 15 reads the same texture as plain
+    // depths, through the sampler object bound to it in initialize().
+    const GLuint light_source_shadows = light_source_shadow_texture != 0 ? light_source_shadow_texture : shadow_map_placeholder_texture;
+    glActiveTexture(GL_TEXTURE14);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, light_source_shadows);
+    glActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, light_source_shadows);
+    glBindSampler(15, light_source_shadow_depth_sampler);
     glActiveTexture(GL_TEXTURE0);
 }
 
@@ -1349,6 +1370,290 @@ void Visualizer::renderShadowCascades() {
 void Visualizer::setShadowCascadeUniforms(const Shader &shader) const {
     const glm::vec3 camera_forward = glm::normalize(glm_vec3(camera_lookat_center) - glm_vec3(camera_eye_location));
     shader.setShadowCascades(shadow_cascade_lookup_matrices.data(), shadow_cascade_far_depths.data(), shadow_cascade_texel_sizes.data(), shadow_cascade_count, camera_forward);
+}
+
+namespace {
+
+    //! Rotate a vector about the x-, y- and then z-axis by angles in radians, each following the right-hand rule
+    /**
+     * This is the convention of the rotation of a rectangle or disk source in the radiation model.
+     */
+    helios::vec3 rotateAboutXYZ(const helios::vec3 &v, const helios::vec3 &rotation_rad) {
+        const float cx = std::cos(rotation_rad.x), sx = std::sin(rotation_rad.x);
+        const float cy = std::cos(rotation_rad.y), sy = std::sin(rotation_rad.y);
+        const float cz = std::cos(rotation_rad.z), sz = std::sin(rotation_rad.z);
+        const helios::vec3 about_x = helios::make_vec3(v.x, cx * v.y - sx * v.z, sx * v.y + cx * v.z);
+        const helios::vec3 about_y = helios::make_vec3(cy * about_x.x + sy * about_x.z, about_x.y, -sy * about_x.x + cy * about_x.z);
+        return helios::make_vec3(cz * about_y.x - sz * about_y.y, sz * about_y.x + cz * about_y.y, about_y.z);
+    }
+
+} // namespace
+
+void Visualizer::renderDepthPrepass() const {
+    if (!depth_prepass_enabled || primaryLightingModel == LIGHTING_NONE) {
+        return;
+    }
+    // Polygon smoothing, where a driver applies it (it is ignored in a multisampled framebuffer), draws the edge of a surface as fragments that are
+    // blended with what is behind them. render(true) below suspends it, and would record depths that hide what those fragments are blended with.
+    GLint sample_buffers = 0;
+    glGetIntegerv(GL_SAMPLE_BUFFERS, &sample_buffers);
+    if (sample_buffers == 0 && glIsEnabled(GL_POLYGON_SMOOTH)) {
+        return;
+    }
+
+    depthPrepassShader.useShader();
+    depthPrepassShader.setTransformationMatrix(perspectiveTransformationMatrix);
+    depthPrepassShader.setViewMatrix(cameraViewMatrix);
+    depthPrepassShader.setProjectionMatrix(cameraProjectionMatrix);
+    depthPrepassShader.enableTextureMaps();
+    depthPrepassShader.enableTextureMasks();
+
+    // Depth only. render(true) draws the triangles and the opaque rectangles, which are what can hide other geometry; the shader leaves out the fragments
+    // of those that the color pass blends.
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    render(true);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    depth_prepass_count++;
+
+    primaryShader.useShader();
+    assert(checkerrors());
+}
+
+void Visualizer::uploadFrameUniforms(const Shader &shader) const {
+    setShadowCascadeUniforms(shader);
+    shader.setLightDirection(light_direction);
+    shader.setLightColor(light_color);
+    shader.setLightingModel(primaryLightingModel);
+    shader.setLightIntensity(lightintensity);
+    shader.setColorBoost(colorboost);
+    shader.setLinearPipeline(linear_pipeline_enabled);
+    shader.setExposure(exposure);
+    shader.setCameraPositionUniform(camera_eye_location);
+    shader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
+    shader.setAmbientColors(ambient_sky_color, ambient_ground_color);
+    shader.setSmoothShading(smooth_shading_enabled);
+    shader.setPhongMaterialTable(phong_material_table_size);
+    shader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+
+    // Light sources that are on, packed as the shader reads them. One that is off is not sent at all. A sphere has no orientation, so its axes are left as
+    // the coordinate axes.
+    std::array<float, 4 * max_light_sources> position_type{};
+    std::array<float, 4 * max_light_sources> axis_u{};
+    std::array<float, 4 * max_light_sources> axis_v{};
+    std::array<float, 3 * max_light_sources> radiance{};
+    size_t light_index = 0;
+    for (const auto &[light_ID, light_source]: light_sources) {
+        if (!light_source.enabled) {
+            continue;
+        }
+        const helios::vec3 rotation = light_source.type == LIGHT_SOURCE_SPHERE ? helios::make_vec3(0, 0, 0) : light_source.rotation;
+        const helios::vec3 local_x = rotateAboutXYZ(helios::make_vec3(1, 0, 0), rotation);
+        const helios::vec3 local_y = rotateAboutXYZ(helios::make_vec3(0, 1, 0), rotation);
+        const helios::vec2 half_extent = light_source.type == LIGHT_SOURCE_RECTANGLE ? 0.5f * light_source.size : helios::make_vec2(light_source.radius, light_source.radius);
+
+        position_type[4 * light_index + 0] = light_source.position.x;
+        position_type[4 * light_index + 1] = light_source.position.y;
+        position_type[4 * light_index + 2] = light_source.position.z;
+        position_type[4 * light_index + 3] = static_cast<float>(light_source.type);
+        axis_u[4 * light_index + 0] = local_x.x;
+        axis_u[4 * light_index + 1] = local_x.y;
+        axis_u[4 * light_index + 2] = local_x.z;
+        axis_u[4 * light_index + 3] = half_extent.x;
+        axis_v[4 * light_index + 0] = local_y.x;
+        axis_v[4 * light_index + 1] = local_y.y;
+        axis_v[4 * light_index + 2] = local_y.z;
+        axis_v[4 * light_index + 3] = half_extent.y;
+        radiance[3 * light_index + 0] = light_source.color.r * light_source.intensity;
+        radiance[3 * light_index + 1] = light_source.color.g * light_source.intensity;
+        radiance[3 * light_index + 2] = light_source.color.b * light_source.intensity;
+        light_index++;
+    }
+    shader.setLightSources(static_cast<int>(light_index), position_type.data(), axis_u.data(), axis_v.data(), radiance.data());
+
+    // Where each of those light sources' shadow maps is, in the same order. A source has none unless shadows are being drawn, it casts them, and its map
+    // has been drawn with something in it.
+    std::array<float, 3 * max_light_sources> shadow_parameters{};
+    light_index = 0;
+    for (const auto &[light_ID, light_source]: light_sources) {
+        if (!light_source.enabled) {
+            continue;
+        }
+        const bool has_shadow_map =
+                primaryLightingModel == LIGHTING_PHONG_SHADOWED && light_source.casts_shadows && light_source_shadow_texture != 0 && light_source.shadow_slot >= 0 && light_source.shadow_map_drawn && light_source.shadow_map_far_distance > 0.f;
+        shadow_parameters[3 * light_index + 0] = has_shadow_map ? static_cast<float>(6 * light_source.shadow_slot) : -1.f;
+        shadow_parameters[3 * light_index + 1] = light_source.shadow_map_far_distance;
+        shadow_parameters[3 * light_index + 2] = light_source_shadow_texture_resolution > 0 ? 2.f / static_cast<float>(light_source_shadow_texture_resolution) : 0.f;
+        light_index++;
+    }
+    shader.setLightSourceShadows(static_cast<int>(light_index), shadow_parameters.data());
+}
+
+void Visualizer::renderLightSourceShadowMaps() {
+
+    // The light sources whose shadow maps are drawn this frame are those that are on and cast shadows. One that casts shadows but is off keeps the place
+    // in the texture that it has, with its map as it was last drawn, so that turning it on again draws nothing if nothing has changed meanwhile.
+    std::vector<LightSource *> shadow_casting_light_sources;
+    uint slots_held_by_disabled_light_sources = 0;
+    for (auto &[light_ID, light_source]: light_sources) {
+        if (!light_source.casts_shadows) {
+            // Gives its slot up for another light source
+            light_source.shadow_slot = -1;
+            light_source.shadow_map_drawn = false;
+        } else if (light_source.enabled) {
+            shadow_casting_light_sources.push_back(&light_source);
+        } else if (light_source.shadow_slot >= 0) {
+            slots_held_by_disabled_light_sources++;
+        }
+    }
+    if (shadow_casting_light_sources.empty()) {
+        return;
+    }
+
+    // The texture has six layers for each light source with a shadow map. It is replaced when there are more of them than it has room for, or when the
+    // resolution asked for has changed, and every map must then be drawn again.
+    const uint slots_needed = static_cast<uint>(shadow_casting_light_sources.size()) + slots_held_by_disabled_light_sources;
+    if (light_source_shadow_texture == 0 || light_source_shadow_slot_count < slots_needed || light_source_shadow_texture_resolution != light_source_shadow_resolution) {
+        createLightSourceShadowFramebuffer(slots_needed); // leaves every light source without a slot or a drawn map
+    }
+
+    // A light source keeps its slot from frame to frame, so that its map need not be drawn again. One without a slot takes the first that is free.
+    std::vector<bool> slot_taken(light_source_shadow_slot_count, false);
+    for (const auto &[light_ID, light_source]: light_sources) {
+        if (light_source.shadow_slot >= 0) {
+            slot_taken.at(light_source.shadow_slot) = true;
+        }
+    }
+    for (LightSource *light_source: shadow_casting_light_sources) {
+        if (light_source->shadow_slot < 0) {
+            const auto free_slot = std::find(slot_taken.begin(), slot_taken.end(), false);
+            if (free_slot == slot_taken.end()) {
+                helios_runtime_error("ERROR (Visualizer::renderLightSourceShadowMaps): No free slot in the light source shadow texture, which has " + std::to_string(light_source_shadow_slot_count) + " for " +
+                                     std::to_string(shadow_casting_light_sources.size()) + " light sources that cast shadows. This is an internal error in the Visualizer plug-in.");
+            }
+            *free_slot = true;
+            light_source->shadow_slot = static_cast<int>(free_slot - slot_taken.begin());
+            light_source->shadow_map_drawn = false;
+        }
+    }
+
+    updateShadowCasterBounds();
+    const std::array<helios::vec3, 8> caster_corners = {
+            helios::make_vec3(shadow_caster_bounds_min.x, shadow_caster_bounds_min.y, shadow_caster_bounds_min.z), helios::make_vec3(shadow_caster_bounds_max.x, shadow_caster_bounds_min.y, shadow_caster_bounds_min.z),
+            helios::make_vec3(shadow_caster_bounds_min.x, shadow_caster_bounds_max.y, shadow_caster_bounds_min.z), helios::make_vec3(shadow_caster_bounds_max.x, shadow_caster_bounds_max.y, shadow_caster_bounds_min.z),
+            helios::make_vec3(shadow_caster_bounds_min.x, shadow_caster_bounds_min.y, shadow_caster_bounds_max.z), helios::make_vec3(shadow_caster_bounds_max.x, shadow_caster_bounds_min.y, shadow_caster_bounds_max.z),
+            helios::make_vec3(shadow_caster_bounds_min.x, shadow_caster_bounds_max.y, shadow_caster_bounds_max.z), helios::make_vec3(shadow_caster_bounds_max.x, shadow_caster_bounds_max.y, shadow_caster_bounds_max.z)};
+
+    const size_t caster_revision = geometry_handler.getShadowCasterRevision();
+    bool pass_is_set_up = false;
+
+    for (LightSource *light_source: shadow_casting_light_sources) {
+        // The map does not depend on the camera: it is current for as long as the light source, the geometry that casts shadows and the textures that may
+        // mask that geometry are what it was drawn from
+        if (light_source->shadow_map_drawn && light_source->shadow_map_shape_revision == light_source->shape_revision && light_source->shadow_map_caster_revision == caster_revision && light_source->shadow_map_texture_revision == texture_revision) {
+            continue;
+        }
+
+        if (!pass_is_set_up) {
+            glBindFramebuffer(GL_FRAMEBUFFER, light_source_shadow_framebuffer);
+            glViewport(0, 0, light_source_shadow_texture_resolution, light_source_shadow_texture_resolution);
+
+            // The shadow maps must not stay bound for sampling while they are being rendered into
+            glActiveTexture(GL_TEXTURE14);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, shadow_map_placeholder_texture);
+            glActiveTexture(GL_TEXTURE15);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, shadow_map_placeholder_texture);
+            glActiveTexture(GL_TEXTURE0);
+
+            lightSourceShadowShader.useShader();
+            lightSourceShadowShader.enableTextureMaps();
+            lightSourceShadowShader.enableTextureMasks();
+            pass_is_set_up = true;
+        }
+
+        const bool is_planar = light_source->type != LIGHT_SOURCE_SPHERE;
+        const helios::vec3 rotation = is_planar ? light_source->rotation : helios::make_vec3(0, 0, 0);
+        const std::array<helios::vec3, 3> local_axes = {rotateAboutXYZ(helios::make_vec3(1, 0, 0), rotation), rotateAboutXYZ(helios::make_vec3(0, 1, 0), rotation), rotateAboutXYZ(helios::make_vec3(0, 0, 1), rotation)};
+        const helios::vec3 &center = light_source->position;
+
+        // A stored depth of 1 stands for a distance just beyond the farthest geometry that casts shadows, so that the range of the map is all used
+        float far_distance = 0.f;
+        if (shadow_caster_bounds_valid) {
+            for (const helios::vec3 &corner: caster_corners) {
+                far_distance = std::max(far_distance, (corner - center).magnitude());
+            }
+            far_distance *= 1.001f;
+        }
+
+        // Geometry inside a sphere, or in or behind the emitting face of a rectangle or disk, casts no shadow (see lightSourceShadow.frag). The margin
+        // takes in geometry drawn to the size of the source itself.
+        float interior_extent;
+        if (light_source->type == LIGHT_SOURCE_SPHERE) {
+            interior_extent = 1.001f * light_source->radius;
+        } else if (light_source->type == LIGHT_SOURCE_DISK) {
+            interior_extent = 1e-3f * light_source->radius;
+        } else {
+            interior_extent = 1e-3f * 0.5f * std::max(light_source->size.x, light_source->size.y);
+        }
+
+        const GLuint program = lightSourceShadowShader.shaderID;
+        glUniform3f(glGetUniformLocation(program, "lightSourcePosition"), center.x, center.y, center.z);
+        glUniform3f(glGetUniformLocation(program, "lightSourceNormal"), local_axes[2].x, local_axes[2].y, local_axes[2].z);
+        glUniform1i(glGetUniformLocation(program, "lightSourceIsPlanar"), is_planar ? 1 : 0);
+        glUniform1f(glGetUniformLocation(program, "lightSourceInteriorExtent"), interior_extent);
+        glUniform1f(glGetUniformLocation(program, "lightSourceFarDistance"), far_distance);
+
+        // The six faces of a cube whose axes are the local axes of the source, in the order +x, -x, +y, -y, +z, -z. The face along one axis is drawn with
+        // the other two axes, in increasing order, as its horizontal and vertical: the fragment shader finds the face and the place on it for a direction
+        // the same way (lightSourceShadowTap() in primaryShader.frag).
+        for (int face = 0; face < 6; face++) {
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, light_source_shadow_texture, 0, 6 * light_source->shadow_slot + face);
+            glClear(GL_DEPTH_BUFFER_BIT); // to a depth of 1: nothing nearer than the far distance
+
+            const int facing_axis = face / 2;
+            const float facing_sign = face % 2 == 0 ? 1.f : -1.f;
+            if (far_distance <= 0.f) {
+                continue; // nothing casts a shadow
+            }
+            if (is_planar && face == 5) {
+                continue; // everything this face sees is behind the emitting face
+            }
+            bool geometry_on_this_side = false;
+            for (const helios::vec3 &corner: caster_corners) {
+                geometry_on_this_side = geometry_on_this_side || facing_sign * ((corner - center) * local_axes[facing_axis]) > 0.f;
+            }
+            if (!geometry_on_this_side) {
+                continue;
+            }
+
+            // Clip coordinates (x, y, 0, w), with w the distance along the facing axis and x and y the distances along the other two, so that x/w and y/w
+            // span -1 to 1 over the quarter-sphere of directions the face covers. The depth is written by the fragment shader, so z is left at zero,
+            // which also keeps geometry of any distance from being clipped.
+            const helios::vec3 &horizontal_axis = local_axes[facing_axis == 0 ? 1 : 0];
+            const helios::vec3 &vertical_axis = local_axes[facing_axis == 2 ? 1 : 2];
+            const helios::vec3 facing = facing_sign * local_axes[facing_axis];
+            glm::mat4 face_matrix(0.f);
+            auto setRowToDistanceAlong = [&](int row, const helios::vec3 &axis) {
+                face_matrix[0][row] = axis.x;
+                face_matrix[1][row] = axis.y;
+                face_matrix[2][row] = axis.z;
+                face_matrix[3][row] = -(axis * center);
+            };
+            setRowToDistanceAlong(0, horizontal_axis);
+            setRowToDistanceAlong(1, vertical_axis);
+            setRowToDistanceAlong(3, facing);
+            lightSourceShadowShader.setTransformationMatrix(face_matrix);
+            render(true);
+            light_source_shadow_faces_drawn++;
+        }
+
+        light_source->shadow_map_far_distance = far_distance;
+        light_source->shadow_map_shape_revision = light_source->shape_revision;
+        light_source->shadow_map_caster_revision = caster_revision;
+        light_source->shadow_map_texture_revision = texture_revision;
+        light_source->shadow_map_drawn = true;
+    }
+
+    assert(checkerrors());
 }
 
 void Visualizer::render(bool shadow) const {
@@ -1615,19 +1920,7 @@ void Visualizer::render(bool shadow) const {
             // Switch to line shader which uses geometry shader for wide lines
             lineShader.useShader();
             lineShader.setTransformationMatrix(perspectiveTransformationMatrix);
-            setShadowCascadeUniforms(lineShader);
-            lineShader.setLightDirection(light_direction);
-            lineShader.setLightingModel(primaryLightingModel);
-            lineShader.setLightIntensity(lightintensity);
-            lineShader.setColorBoost(colorboost);
-            lineShader.setLinearPipeline(linear_pipeline_enabled);
-            lineShader.setExposure(exposure);
-            lineShader.setCameraPositionUniform(camera_eye_location);
-            lineShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-            lineShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-            lineShader.setSmoothShading(smooth_shading_enabled);
-            lineShader.setPhongMaterialTable(phong_material_table_size);
-            lineShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+            uploadFrameUniforms(lineShader);
 
             // Set viewport size for geometry shader
             GLint viewportSizeLoc = glGetUniformLocation(lineShader.shaderID, "viewportSize");
@@ -1721,18 +2014,7 @@ void Visualizer::render(bool shadow) const {
             // Switch back to primary shader for subsequent rendering
             primaryShader.useShader();
             primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
-            setShadowCascadeUniforms(primaryShader);
-            primaryShader.setLightDirection(light_direction);
-            primaryShader.setLightIntensity(lightintensity);
-            primaryShader.setColorBoost(colorboost);
-            primaryShader.setLinearPipeline(linear_pipeline_enabled);
-            primaryShader.setExposure(exposure);
-            primaryShader.setCameraPositionUniform(camera_eye_location);
-            primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-            primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-            primaryShader.setSmoothShading(smooth_shading_enabled);
-            primaryShader.setPhongMaterialTable(phong_material_table_size);
-            primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+            uploadFrameUniforms(primaryShader);
 
             // Rebind texture array and uv_rescale for primary shader
             glActiveTexture(GL_TEXTURE0);
@@ -1843,8 +2125,25 @@ void Visualizer::plotUpdate() {
     plotUpdate(false);
 }
 
+void Visualizer::makeContextCurrent() const {
+    makeContextCurrent("Visualizer::makeContextCurrent");
+}
+
+void Visualizer::prepareContextGeometry() {
+    // Clears the flag first, so that a failure here leaves plotUpdate() to do the work itself
+    context_geometry_prepared = false;
+    buildContextGeometry_private();
+    if (context != nullptr) {
+        prepared_context_geometry_revision = context->getGeometryRevision();
+        context_geometry_prepared = true;
+    }
+}
+
 void Visualizer::plotUpdate(bool hide_window) {
-    plotUpdate_private(hide_window, false);
+    // The work of prepareContextGeometry() still stands if nothing it depends on has changed since
+    const bool context_geometry_is_prepared = context_geometry_prepared && context != nullptr && context->getGeometryRevision() == prepared_context_geometry_revision && !primitiveColorsNeedUpdate && !color_primitive_set_stale;
+    context_geometry_prepared = false;
+    plotUpdate_private(hide_window, context_geometry_is_prepared);
 }
 
 void Visualizer::prepareFrameGeometry() {
@@ -1926,6 +2225,7 @@ void Visualizer::plotUpdate_private(bool hide_window, bool context_geometry_is_c
 
     if (shadow_flag) {
         renderShadowCascades();
+        renderLightSourceShadowMaps();
     }
 
     assert(checkerrors());
@@ -1955,8 +2255,6 @@ void Visualizer::plotUpdate_private(bool hide_window, bool context_geometry_is_c
 
     updatePerspectiveTransformation();
 
-    setShadowCascadeUniforms(primaryShader);
-
     primaryShader.setTransformationMatrix(perspectiveTransformationMatrix);
     primaryShader.setViewMatrix(cameraViewMatrix);
     primaryShader.setProjectionMatrix(cameraProjectionMatrix);
@@ -1964,26 +2262,22 @@ void Visualizer::plotUpdate_private(bool hide_window, bool context_geometry_is_c
     primaryShader.enableTextureMaps();
     primaryShader.enableTextureMasks();
 
-    primaryShader.setLightingModel(primaryLightingModel);
-    primaryShader.setLightIntensity(lightintensity);
-    primaryShader.setColorBoost(colorboost);
-    primaryShader.setLinearPipeline(linear_pipeline_enabled);
-    primaryShader.setExposure(exposure);
-    primaryShader.setCameraPositionUniform(camera_eye_location);
-    primaryShader.setPhongMaterial(phong_material.ambient, phong_material.diffuse, phong_material.specular_roughness, phong_material.specular_n);
-    primaryShader.setAmbientColors(ambient_sky_color, ambient_ground_color);
-    primaryShader.setSmoothShading(smooth_shading_enabled);
-    primaryShader.setPhongMaterialTable(phong_material_table_size);
-    primaryShader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
+    uploadFrameUniforms(primaryShader);
 
     bindShadowMap();
 
     buffers_swapped_since_render = false;
+    renderDepthPrepass();
     render(false);
     color_frame_render_count++;
     // The frame on the GPU now reflects the current geometry and camera, so printWindow() can capture it without rendering again.
     // A camera moved from the keyboard below rebuilds the navigation gizmo, whose upload makes the frame out of date again.
     rendered_frame_is_current = true;
+
+    // Start the GPU on this frame now, rather than when it is read back, so that a caller can prepare other work while it runs
+    if (headless) {
+        glFlush();
+    }
 
     // Skip window-specific operations in headless mode
     if (!headless && window != nullptr) {
@@ -2353,6 +2647,370 @@ void Visualizer::getPixelUUIDsAndDepth(std::vector<uint> &pixel_UUIDs, std::vect
     renderAnnotationBuffers(pixel_UUIDs, depth_pixels, width_returned, height_returned, &pixel_window, "Visualizer::getPixelUUIDsAndDepth");
 }
 
+void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<PathTracerPrimitive> &primitives, size_t &skipped_geometry_count) {
+    makeContextCurrent("Visualizer::preparePathTracerView");
+
+    // As for the annotation pass: pick up Context changes and settle the default camera, so that the description matches a saved image
+    buildContextGeometry_private();
+    prepareFrameGeometry();
+
+    camera.position = camera_eye_location;
+    camera.lookat = camera_lookat_center;
+    const glm::vec3 up = cameraUpVector();
+    camera.up = make_vec3(up.x, up.y, up.z);
+    camera.vertical_fov_degrees = camera_FOV;
+    camera.resolution = make_uint2(Wframebuffer, Hframebuffer);
+    camera.principal_point_set = camera_principal_point_set;
+    camera.principal_point = make_vec2(camera_principal_column, camera_principal_row);
+
+    primitives.clear();
+    skipped_geometry_count = 0;
+    std::unordered_map<uint, PathTracerMaterial> material_of_ID;
+    for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
+        if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID) || geometry_handler.isSkyGeometry(geometry_ID)) {
+            continue;
+        }
+        const auto &index_map = geometry_handler.getIndexMap(geometry_ID);
+        if (geometry_handler.getCoordinateFlagData_ptr(index_map.geometry_type)->at(index_map.coordinate_flag_index) == COORDINATES_WINDOW_NORMALIZED) {
+            continue; // an overlay (colorbar, watermark, text, navigation gizmo), not part of the scene
+        }
+        if (!geometry_handler.isContextGeometry(geometry_ID)) {
+            skipped_geometry_count++;
+            continue;
+        }
+        if (GeometryHandler::getContextFaceNumber(geometry_ID) != 0) {
+            continue; // a further face of a voxel, which is listed once through its first face
+        }
+        PathTracerPrimitive primitive;
+        primitive.UUID = GeometryHandler::getContextUUID(geometry_ID);
+        primitive.color = geometry_handler.getColor(geometry_ID);
+        // Texture flag 1: the texture gives the color; 2: the color is used and the texture's alpha cuts out the shape; 0: plain color.
+        // GeometryHandler::useTextureColor() sets flag 1 without checking for a texture, so a color texture is required as well.
+        primitive.use_texture_color = geometry_handler.getTextureFlagData_ptr(index_map.geometry_type)->at(index_map.texture_flag_index) == 1 && !context->getPrimitiveColorTextureFile(primitive.UUID).empty();
+        // Read once per material (its labels are looked up by name); PathTracer::setScene() checks each primitive against its material
+        const uint material_ID = context->getPrimitiveMaterialID(primitive.UUID);
+        auto material = material_of_ID.find(material_ID);
+        if (material == material_of_ID.end()) {
+            material = material_of_ID.emplace(material_ID, pathTracerMaterialFromContext(context, primitive.UUID)).first;
+        }
+        primitive.material = material->second;
+        primitive.use_normal_map = normal_maps_enabled; // as the OpenGL view (enableNormalMaps(), disableNormalMaps())
+        primitive.use_smooth_normals = smooth_shading_enabled; // as the OpenGL view (enableSmoothShading(), disableSmoothShading())
+        primitives.push_back(primitive);
+    }
+
+    if (skipped_geometry_count > 0 && message_flag) {
+        std::cerr << "WARNING (Visualizer path tracer): " << skipped_geometry_count
+                  << " visible geometry element(s) were added directly to the Visualizer rather than to the Context (rectangles, triangles, points or lines in 3D). They are not path traced and do not appear in the rendered image." << std::endl;
+    }
+}
+
+std::vector<RGBAcolor> Visualizer::renderOverlayLayer() {
+    makeContextCurrent("Visualizer::renderOverlayLayer");
+
+    // Hide everything but the overlays: the 3D scene, the sky, the background rectangle and the navigation gizmo (which printWindow() leaves out too)
+    const std::set<size_t> gizmo(navigation_gizmo_IDs.begin(), navigation_gizmo_IDs.end());
+    std::vector<size_t> hidden;
+    size_t overlay_count = 0;
+    for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
+        if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID)) {
+            continue;
+        }
+        const auto &index_map = geometry_handler.getIndexMap(geometry_ID);
+        const bool window_normalized = geometry_handler.getCoordinateFlagData_ptr(index_map.geometry_type)->at(index_map.coordinate_flag_index) == COORDINATES_WINDOW_NORMALIZED;
+        const bool background = geometry_ID == background_rectangle_ID || geometry_handler.isSkyGeometry(geometry_ID) || gizmo.count(geometry_ID) > 0;
+        if (window_normalized && !background) {
+            overlay_count++;
+            continue;
+        }
+        geometry_handler.setVisibility(geometry_ID, false);
+        hidden.push_back(geometry_ID);
+    }
+
+    std::vector<RGBAcolor> pixels;
+    if (overlay_count > 0) {
+        // Over a transparent background, color blends as usual but alpha accumulates as "over" does (1 - (1 - a1)(1 - a2)...), so the
+        // layer comes out with its color premultiplied by a correct alpha
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        renderOnTransparentBackground();
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glFinish();
+        if (headless && offscreenFramebufferID != 0) {
+            pixels = readOffscreenPixelsRGBA(true);
+        } else {
+            std::vector<unsigned char> data(size_t(Wframebuffer) * Hframebuffer * 4);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadBuffer(GL_BACK);
+            glReadPixels(0, 0, GLsizei(Wframebuffer), GLsizei(Hframebuffer), GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+            pixels.reserve(size_t(Wframebuffer) * Hframebuffer);
+            for (int row = int(Hframebuffer) - 1; row >= 0; row--) { // OpenGL rows run from the bottom
+                for (size_t column = 0; column < Wframebuffer; column++) {
+                    const size_t byte = (size_t(row) * Wframebuffer + column) * 4;
+                    pixels.push_back(make_RGBAcolor(data[byte] / 255.f, data[byte + 1] / 255.f, data[byte + 2] / 255.f, data[byte + 3] / 255.f));
+                }
+            }
+        }
+    }
+
+    for (const size_t geometry_ID: hidden) {
+        geometry_handler.setVisibility(geometry_ID, true);
+    }
+    transferBufferData();
+    rendered_frame_is_current = false; // the frame buffer now holds the overlays alone
+    return pixels;
+}
+
+void Visualizer::setPathTraceSkyUniform(const RGBcolor &color, float strength) {
+    if (!(strength >= 0.f) || !std::isfinite(strength)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSkyUniform): The sky strength is " + std::to_string(strength) + "; it must be finite and not negative.");
+    }
+    path_trace_sky_radiance = strength * make_vec3(srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b));
+    path_trace_sky_is_nishita = false;
+}
+
+namespace {
+    //! Parameters of the sky model for the Visualizer's settings and light direction
+    NishitaSkyParameters nishitaParameters(const Visualizer::PathTraceNishitaSky &sky, const vec3 &sun_direction) {
+        NishitaSkyParameters parameters;
+        parameters.sun_direction = sun_direction;
+        parameters.strength = sky.strength;
+        parameters.sun_intensity = sky.sun_intensity;
+        parameters.sun_disc = sky.sun_disc;
+        parameters.sun_angular_diameter_degrees = sky.sun_angular_diameter_degrees;
+        parameters.altitude = sky.altitude;
+        parameters.air_density = sky.air_density;
+        parameters.dust_density = sky.dust_density;
+        parameters.ozone_density = sky.ozone_density;
+        parameters.ground_albedo = make_vec3(srgbToLinear(sky.ground_color.r), srgbToLinear(sky.ground_color.g), srgbToLinear(sky.ground_color.b));
+        return parameters;
+    }
+} // namespace
+
+void Visualizer::setPathTraceSkyNishita(const PathTraceNishitaSky &sky) {
+    // The light direction is checked when rendering, since it may still change
+    validateNishitaSkyParameters(nishitaParameters(sky, make_vec3(0, 0, 1)), "Visualizer::setPathTraceSkyNishita");
+    path_trace_nishita_sky = sky;
+    path_trace_sky_is_nishita = true;
+}
+
+void Visualizer::setPathTraceSkyNishita() {
+    setPathTraceSkyNishita(PathTraceNishitaSky());
+}
+
+void Visualizer::setPathTraceSun(const RGBcolor &color, float irradiance, float angular_diameter_degrees) {
+    if (!(irradiance >= 0.f) || !std::isfinite(irradiance)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSun): The sun irradiance is " + std::to_string(irradiance) + "; it must be finite and not negative.");
+    }
+    if (!(angular_diameter_degrees > 0.f && angular_diameter_degrees < 180.f)) {
+        helios_runtime_error("ERROR (Visualizer::setPathTraceSun): The sun's angular diameter is " + std::to_string(angular_diameter_degrees) + " degrees; it must lie strictly between 0 and 180.");
+    }
+    path_trace_sun_enabled = true;
+    path_trace_sun_irradiance = irradiance * make_vec3(srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b));
+    path_trace_sun_angular_diameter = angular_diameter_degrees;
+}
+
+void Visualizer::disablePathTraceSun() {
+    path_trace_sun_enabled = false;
+}
+
+std::string Visualizer::getLastPathTraceDevice() const {
+    return path_tracer_cache == nullptr ? std::string() : path_tracer_cache->last_device;
+}
+
+void Visualizer::renderPathTraced(const std::string &output_file, const PathTraceSettings &settings) {
+    if (output_file.empty()) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The output file name is empty.");
+    }
+    std::string extension = getFileExtension(output_file);
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" && extension != ".exr") {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The output file '" + output_file + "' must end in .png, .jpg, .jpeg or .exr, which sets the image format.");
+    }
+    if (!std::isfinite(settings.exposure_stops)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The exposure must be finite.");
+    }
+    if (settings.pixel_filter == PathTracePixelFilter::BLACKMAN_HARRIS && (!(settings.filter_width > 0.f) || !std::isfinite(settings.filter_width))) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The filter width is " + std::to_string(settings.filter_width) + " pixels; it must be positive and finite.");
+    }
+    if (!(settings.aperture_diameter >= 0.f) || !std::isfinite(settings.aperture_diameter)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The aperture diameter is " + std::to_string(settings.aperture_diameter) + "; it must be finite and not negative.");
+    }
+    if (!(settings.focus_distance >= 0.f) || !std::isfinite(settings.focus_distance)) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): The focus distance is " + std::to_string(settings.focus_distance) + "; it must be finite and not negative (0 focuses on the look-at point).");
+    }
+    if (settings.write_aovs && extension != ".exr") {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): write_aovs adds channels to an EXR image, but the output file '" + output_file + "' is not an .exr file.");
+    }
+    if (context == nullptr) {
+        helios_runtime_error("ERROR (Visualizer::renderPathTraced): No Context geometry has been given to the Visualizer. Call buildContextGeometry() first.");
+    }
+    if (path_trace_sky_is_nishita && path_trace_sun_enabled) {
+        helios_runtime_error(
+                "ERROR (Visualizer::renderPathTraced): Both a physical sky (setPathTraceSkyNishita), which includes the sun, and a separate sun (setPathTraceSun) are set, which would light the scene with two suns. Call disablePathTraceSun(), "
+                "or use setPathTraceSkyUniform() with the separate sun.");
+    }
+
+    PathTracerCamera camera;
+    std::vector<PathTracerPrimitive> primitives;
+    size_t skipped_geometry_count = 0;
+    preparePathTracerView(camera, primitives, skipped_geometry_count);
+    camera.aperture_diameter = settings.aperture_diameter;
+    if (settings.focus_distance > 0.f) {
+        camera.focus_distance = settings.focus_distance;
+    } else {
+        // The look-at point lies on the optical axis, so its distance is its depth along the view
+        camera.focus_distance = (camera.lookat - camera.position).magnitude();
+    }
+
+    if (path_tracer_cache == nullptr) {
+        path_tracer_cache = std::make_unique<PathTracerCache>();
+    }
+    PathTracerLighting lighting;
+    lighting.sun_direction = light_direction;
+    if (path_trace_sky_is_nishita) {
+        // The sky is computed again only when its settings or the light direction changed
+        const NishitaSkyParameters sky_parameters = nishitaParameters(path_trace_nishita_sky, light_direction);
+        if (!path_tracer_cache->sky_valid || !sameNishitaSkyParameters(sky_parameters, path_tracer_cache->sky_parameters)) {
+            path_tracer_cache->sky_valid = false;
+            path_tracer_cache->sky = computeNishitaSky(sky_parameters);
+            path_tracer_cache->sky_parameters = sky_parameters;
+            path_tracer_cache->sky_valid = true;
+        }
+        const NishitaSky &sky = path_tracer_cache->sky;
+        lighting.sky_map = sky.map;
+        lighting.sun_enabled = sky.sun_irradiance.x > 0.f || sky.sun_irradiance.y > 0.f || sky.sun_irradiance.z > 0.f;
+        lighting.sun_irradiance = sky.sun_irradiance;
+        lighting.sun_angular_diameter_degrees = path_trace_nishita_sky.sun_angular_diameter_degrees;
+        lighting.sun_visible_to_camera = true;
+        lighting.fade_below_horizon_for_camera = path_trace_nishita_sky.fade_ground_in_view;
+    } else {
+        lighting.sky_radiance = path_trace_sky_radiance;
+        lighting.sun_enabled = path_trace_sun_enabled;
+        lighting.sun_irradiance = path_trace_sun_irradiance;
+        lighting.sun_angular_diameter_degrees = path_trace_sun_angular_diameter;
+    }
+    PathTracerRenderSettings render_settings;
+    render_settings.samples_per_pixel = settings.samples_per_pixel;
+    render_settings.max_bounces = settings.max_bounces;
+    render_settings.seed = settings.seed;
+    render_settings.pixel_filter = (settings.pixel_filter == PathTracePixelFilter::BOX) ? PathTracerPixelFilterType::BOX : PathTracerPixelFilterType::BLACKMAN_HARRIS;
+    render_settings.filter_width = settings.filter_width;
+
+    // The backend and the scene builder are kept between renders, so that the acceleration structure is rebuilt only when the scene's
+    // geometry changed; a new device or Context gets a new backend
+    const PathTracerDevice device = (settings.device == PathTraceDevice::CPU) ? PathTracerDevice::CPU : (settings.device == PathTraceDevice::VULKAN ? PathTracerDevice::VULKAN : PathTracerDevice::AUTO);
+    if (path_tracer_cache->tracer_context != context) {
+        path_tracer_cache->backend.reset();
+        path_tracer_cache->scene_builder = std::make_unique<PathTracerSceneBuilder>(context);
+        path_tracer_cache->tracer_context = context;
+    }
+    const PathTracerTraversal traversal = settings.hardware_ray_tracing ? PathTracerTraversal::AUTO : PathTracerTraversal::SOFTWARE;
+    if (path_tracer_cache->backend == nullptr || path_tracer_cache->backend_device != device || path_tracer_cache->backend_traversal != traversal) {
+        path_tracer_cache->backend = PathTracerBackend::create(context, device, traversal);
+        path_tracer_cache->backend_device = device;
+        path_tracer_cache->backend_traversal = traversal;
+        if (message_flag && device == PathTracerDevice::AUTO && path_tracer_cache->backend->name() == "cpu") {
+            std::cout << "No usable GPU was found for path tracing, so it runs on the CPU (" << pathtracer_gpu::probeVulkan().reason << ")" << std::endl;
+        }
+    }
+    if (message_flag) {
+        std::cout << "Path tracing " << camera.resolution.x << " x " << camera.resolution.y << " pixels with " << settings.samples_per_pixel << " samples per pixel on the "
+                  << (path_tracer_cache->backend->name() == "cpu" ? "CPU" : (path_tracer_cache->backend->name() == "vulkan" ? "GPU (Vulkan)" : "GPU (Vulkan, hardware ray tracing)")) << "..." << std::flush;
+    }
+    Timer timer;
+    timer.tic();
+    PathTracerBackend &tracer = *path_tracer_cache->backend;
+    const std::shared_ptr<const PathTracerSceneData> scene_data = std::make_shared<const PathTracerSceneData>(path_tracer_cache->scene_builder->build(primitives));
+    if (scene_data->unusable_vertex_normal_count > 0) {
+        std::cerr << "WARNING (Visualizer::renderPathTraced): " << scene_data->unusable_vertex_normal_count << " vertex normal(s) of smooth-shaded triangles, the first of primitive " << scene_data->first_unusable_vertex_normal_UUID
+                  << ", are zero or not finite. Those vertices are shaded with the normal of their triangle instead." << std::endl;
+    }
+    tracer.setSceneData(scene_data);
+    path_tracer_cache->last_device = tracer.name();
+    std::vector<vec3> radiance;
+    if (settings.denoise) {
+        PathTracerFeatures features;
+        tracer.renderRadiance(camera, lighting, render_settings, radiance, &features);
+        denoisePathTracerFeatures(camera.resolution.x, camera.resolution.y, features, PathTracerDenoiseSettings());
+        radiance = features.radiance();
+    } else {
+        tracer.renderRadiance(camera, lighting, render_settings, radiance);
+    }
+
+    const uint width = camera.resolution.x;
+    const uint height = camera.resolution.y;
+    if (extension == ".exr") {
+        std::vector<std::vector<float>> channels(3, std::vector<float>(radiance.size()));
+        std::vector<std::string> names = {"R", "G", "B"};
+        for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
+            channels[0][pixel] = radiance[pixel].x;
+            channels[1][pixel] = radiance[pixel].y;
+            channels[2][pixel] = radiance[pixel].z;
+        }
+        if (settings.write_aovs) {
+            // Of the surface seen through each pixel's centre (with a pinhole, so that they are sharp whatever the aperture)
+            PathTracerCamera pinhole = camera;
+            pinhole.aperture_diameter = 0.f;
+            PathTracerFirstHit first_hit;
+            tracer.renderFirstHit(pinhole, first_hit);
+            const size_t count = radiance.size();
+            std::vector<float> albedo_r(count), albedo_g(count), albedo_b(count), normal_x(count), normal_y(count), normal_z(count), primitive(count);
+            for (size_t pixel = 0; pixel < count; pixel++) {
+                albedo_r[pixel] = first_hit.albedo[pixel].r;
+                albedo_g[pixel] = first_hit.albedo[pixel].g;
+                albedo_b[pixel] = first_hit.albedo[pixel].b;
+                normal_x[pixel] = first_hit.normal[pixel].x;
+                normal_y[pixel] = first_hit.normal[pixel].y;
+                normal_z[pixel] = first_hit.normal[pixel].z;
+                primitive[pixel] = float(first_hit.pixel_UUIDs[pixel]); // exact for UUIDs below 2^24 - 1
+            }
+            for (auto &[name, values]: std::vector<std::pair<std::string, std::vector<float> *>>{
+                         {"albedo.R", &albedo_r}, {"albedo.G", &albedo_g}, {"albedo.B", &albedo_b}, {"N.X", &normal_x}, {"N.Y", &normal_y}, {"N.Z", &normal_z}, {"Z", &first_hit.depth}, {"primitive", &primitive}}) {
+                names.push_back(name);
+                channels.push_back(std::move(*values));
+            }
+        }
+        writeEXR(output_file, width, height, channels, names);
+    } else {
+        const PathTracerViewTransform transform = (settings.view_transform == PathTraceViewTransform::AGX) ? PathTracerViewTransform::AGX : PathTracerViewTransform::STANDARD;
+        std::vector<RGBcolor> pixels(radiance.size());
+        for (size_t pixel = 0; pixel < radiance.size(); pixel++) {
+            const vec3 display = pathTracerDisplayColor(radiance[pixel], transform, settings.exposure_stops);
+            pixels[pixel] = make_RGBcolor(display.x, display.y, display.z);
+        }
+        if (settings.draw_overlays) {
+            // The overlays come premultiplied by their alpha, and are laid over the displayed image as the window lays them over the scene
+            const std::vector<RGBAcolor> overlay = renderOverlayLayer();
+            if (!overlay.empty()) {
+                if (overlay.size() != pixels.size()) {
+                    helios_runtime_error("ERROR (Visualizer::renderPathTraced): The overlay layer has " + std::to_string(overlay.size()) + " pixels but the image has " + std::to_string(pixels.size()) + ". This is a bug in the Visualizer.");
+                }
+                for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+                    const float transparency = 1.f - overlay[pixel].a;
+                    pixels[pixel] = make_RGBcolor(overlay[pixel].r + transparency * pixels[pixel].r, overlay[pixel].g + transparency * pixels[pixel].g, overlay[pixel].b + transparency * pixels[pixel].b);
+                }
+            }
+        }
+        if (extension == ".png") {
+            std::vector<RGBAcolor> rgba(pixels.size());
+            for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+                rgba[pixel] = make_RGBAcolor(pixels[pixel], 1.f);
+            }
+            writePNG(output_file, width, height, rgba);
+        } else {
+            // writeJPEG() takes its rows bottom-up, whereas the image here has row 0 at the top
+            std::vector<RGBcolor> bottom_up(pixels.size());
+            for (uint row = 0; row < height; row++) {
+                std::copy(pixels.begin() + size_t(row) * width, pixels.begin() + size_t(row + 1) * width, bottom_up.begin() + size_t(height - 1 - row) * width);
+            }
+            writeJPEG(output_file, width, height, bottom_up);
+        }
+    }
+    if (message_flag) {
+        std::cout << "done (" << timer.toc("mute") << " s). Wrote " << output_file << std::endl;
+    }
+}
+
 void Visualizer::writeImageBoundingBoxes(const std::string &primitive_data_label, uint object_class_ID, const std::string &image_file, const std::string &classes_txt_file, const std::string &image_path) {
     writeImageBoundingBoxes(std::vector<std::string>{primitive_data_label}, std::vector<uint>{object_class_ID}, image_file, classes_txt_file, image_path);
 }
@@ -2710,6 +3368,30 @@ void Shader::initialize(const char *vertex_shader_file, const char *fragment_sha
     lightIntensityUniform = glGetUniformLocation(shaderID, "lightIntensity");
     glUniform1f(lightIntensityUniform, 1.f);
 
+    // Color of the directional light. Default matches Visualizer::light_color.
+    lightColorUniform = glGetUniformLocation(shaderID, "lightColor");
+    glUniform3f(lightColorUniform, 1.f, 0.9f, 0.8f);
+
+    // Sphere, rectangle and disk light sources
+    lightSourceCountUniform = glGetUniformLocation(shaderID, "lightSourceCount");
+    glUniform1i(lightSourceCountUniform, 0); // Default is none
+    lightSourcePositionTypeUniform = glGetUniformLocation(shaderID, "lightSourcePositionType");
+    lightSourceAxisUUniform = glGetUniformLocation(shaderID, "lightSourceAxisU");
+    lightSourceAxisVUniform = glGetUniformLocation(shaderID, "lightSourceAxisV");
+    lightSourceRadianceUniform = glGetUniformLocation(shaderID, "lightSourceRadiance");
+
+    // Shadow maps of the light sources, on unit 14. A sampler left on unit 0 would share it with a sampler of another type, which strict drivers refuse to
+    // draw with.
+    lightSourceShadowMapUniform = glGetUniformLocation(shaderID, "lightSourceShadowMap");
+    if (lightSourceShadowMapUniform >= 0) {
+        glUniform1i(lightSourceShadowMapUniform, 14);
+    }
+    lightSourceShadowDepthUniform = glGetUniformLocation(shaderID, "lightSourceShadowDepth");
+    if (lightSourceShadowDepthUniform >= 0) {
+        glUniform1i(lightSourceShadowDepthUniform, 15);
+    }
+    lightSourceShadowParametersUniform = glGetUniformLocation(shaderID, "lightSourceShadowParameters");
+
     // Multiplier applied to vertex-interpolated primitive colors
     colorBoostUniform = glGetUniformLocation(shaderID, "colorBoost");
     glUniform1f(colorBoostUniform, 1.5f); // Default brightens ordinary renders
@@ -2866,6 +3548,26 @@ void Shader::setLightingModel(uint lightingmodel) const {
 
 void Shader::setLightIntensity(float lightintensity) const {
     glUniform1f(lightIntensityUniform, lightintensity);
+}
+
+void Shader::setLightColor(const helios::RGBcolor &color) const {
+    glUniform3f(lightColorUniform, color.r, color.g, color.b);
+}
+
+void Shader::setLightSources(int light_count, const float *position_type, const float *axis_u, const float *axis_v, const float *radiance) const {
+    glUniform1i(lightSourceCountUniform, light_count);
+    if (light_count > 0) {
+        glUniform4fv(lightSourcePositionTypeUniform, light_count, position_type);
+        glUniform4fv(lightSourceAxisUUniform, light_count, axis_u);
+        glUniform4fv(lightSourceAxisVUniform, light_count, axis_v);
+        glUniform3fv(lightSourceRadianceUniform, light_count, radiance);
+    }
+}
+
+void Shader::setLightSourceShadows(int light_count, const float *shadow_parameters) const {
+    if (light_count > 0) {
+        glUniform3fv(lightSourceShadowParametersUniform, light_count, shadow_parameters);
+    }
 }
 
 void Shader::setLinearPipeline(bool enabled) const {

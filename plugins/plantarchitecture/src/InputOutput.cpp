@@ -773,6 +773,35 @@ void PlantArchitecture::writePlantStructureXML(uint plantID, const std::string &
                     output_xml << "\t\t\t\t\t\t\t<peduncle_swing_angle>" << rad2deg(fbud.contact_swing_angle) << "</peduncle_swing_angle>" << std::endl;
                 }
 
+                // A peduncle whose centerline is kept through the bud's changes of state, being prescribed or carrying prescribed flowers or fruit, cannot be rebuilt from the parameters above, so its
+                // nodes are recorded as they stand (see FloralPlacement)
+                if (fbud.peduncle_placement != FloralPlacement::GROWN) {
+                    if (fbud.contact_swing_angle != 0.f) {
+                        helios_runtime_error("ERROR (PlantArchitecture::writePlantStructureXML): A floral bud whose peduncle is held as placed has been swung by fruit-branch collision avoidance. This is a bug in the plant architecture plug-in.");
+                    }
+                    const std::vector<vec3> &placed_nodes = phytomer->peduncle_vertices.at(petiole).at(bud);
+                    const std::vector<float> &placed_radii = phytomer->peduncle_radii.at(petiole).at(bud);
+                    const std::streamsize previous_precision = output_xml.precision(std::numeric_limits<float>::max_digits10);
+                    output_xml << "\t\t\t\t\t\t\t<peduncle_placement>" << (fbud.peduncle_placement == FloralPlacement::PRESCRIBED ? "prescribed" : "kept") << "</peduncle_placement>" << std::endl;
+                    output_xml << "\t\t\t\t\t\t\t<placed_peduncle_nodes>";
+                    for (const vec3 &node: placed_nodes) {
+                        output_xml << " " << node.x << " " << node.y << " " << node.z;
+                    }
+                    output_xml << " </placed_peduncle_nodes>" << std::endl;
+                    output_xml << "\t\t\t\t\t\t\t<placed_peduncle_radii>";
+                    for (const float radius: placed_radii) {
+                        output_xml << " " << radius;
+                    }
+                    output_xml << " </placed_peduncle_radii>" << std::endl;
+                    output_xml.precision(previous_precision);
+                }
+                if (fbud.prescribed_flower_count > 0) {
+                    output_xml << "\t\t\t\t\t\t\t<prescribed_flower_count>" << fbud.prescribed_flower_count << "</prescribed_flower_count>" << std::endl;
+                }
+                if (fbud.flower_sizes_prescribed) {
+                    output_xml << "\t\t\t\t\t\t\t<flower_sizes_prescribed>1</flower_sizes_prescribed>" << std::endl;
+                }
+
                 // Write inflorescence parameters
                 output_xml << "\t\t\t\t\t\t\t<inflorescence>" << std::endl;
                 output_xml << "\t\t\t\t\t\t\t\t<flower_offset>" << phytomer->phytomer_parameters.inflorescence.flower_offset.val() << "</flower_offset>" << std::endl;
@@ -800,6 +829,20 @@ void PlantArchitecture::writePlantStructureXML(uint plantID, const std::string &
                     // Save individual base scale for this flower/fruit
                     if (i < fbud.inflorescence_base_scales.size()) {
                         output_xml << "\t\t\t\t\t\t\t\t\t<flower_base_scale>" << fbud.inflorescence_base_scales.at(i) << "</flower_base_scale>" << std::endl;
+                    }
+                    // A flower or fruit placed from measurements is recorded by where it is attached and how it is turned (see setPeduncleFlowerGeometry())
+                    if (i < fbud.inflorescence_rotation.size() && fbud.inflorescence_rotation.at(i).organ_placement != FloralPlacement::GROWN) {
+                        const AxisRotation &rotation = fbud.inflorescence_rotation.at(i);
+                        if (rotation.organ_placement != FloralPlacement::PRESCRIBED || rotation.contact_tilt_angle != 0.f) {
+                            helios_runtime_error("ERROR (PlantArchitecture::writePlantStructureXML): A flower or fruit is held as posed, or a prescribed one has been tilted by fruit-branch collision avoidance, on a plant that is not posed. This is a bug "
+                                                 "in the plant architecture plug-in.");
+                        }
+                        const std::streamsize previous_precision = output_xml.precision(std::numeric_limits<float>::max_digits10);
+                        const vec3 &base = fbud.inflorescence_bases.at(i);
+                        output_xml << "\t\t\t\t\t\t\t\t\t<prescribed_flower_base>" << base.x << " " << base.y << " " << base.z << "</prescribed_flower_base>" << std::endl;
+                        output_xml << "\t\t\t\t\t\t\t\t\t<prescribed_flower_axis>" << rotation.organ_axis.x << " " << rotation.organ_axis.y << " " << rotation.organ_axis.z << "</prescribed_flower_axis>" << std::endl;
+                        output_xml << "\t\t\t\t\t\t\t\t\t<prescribed_flower_normal>" << rotation.organ_normal.x << " " << rotation.organ_normal.y << " " << rotation.organ_normal.z << "</prescribed_flower_normal>" << std::endl;
+                        output_xml.precision(previous_precision);
                     }
                     output_xml << "\t\t\t\t\t\t\t\t</flower>" << std::endl;
                 }
@@ -1031,10 +1074,10 @@ void PlantArchitecture::writePlantStructureXML(uint plantID, const std::string &
                         const auto shape_state = phytomer->leaf_shape_state.find(phytomer->leaf_objIDs.at(petiole).at(leaf));
                         if (shape_state != phytomer->leaf_shape_state.end() && shape_state->second.reshaped) {
                             const LeafShapeValues &shape = shape_state->second.shape;
-                            output_xml << "\t\t\t\t\t\t\t<leaf_shape aspect_ratio=\"" << shape.aspect_ratio << "\" midrib_fold_fraction=\"" << shape.midrib_fold_fraction << "\" longitudinal_curvature=\""
-                                       << shape.longitudinal_curvature << "\" longitudinal_curvature_exponent=\"" << shape.longitudinal_curvature_exponent << "\" lateral_curvature=\"" << shape.lateral_curvature
-                                       << "\" petiole_roll=\"" << shape.petiole_roll << "\" wave_period=\"" << shape.wave_period << "\" wave_amplitude=\"" << shape.wave_amplitude << "\" roll_fraction=\"" << shape.roll_fraction
-                                       << "\" subdivisions_y=\"" << shape.subdivisions_y << "\"/>" << std::endl;
+                            output_xml << "\t\t\t\t\t\t\t<leaf_shape aspect_ratio=\"" << shape.aspect_ratio << "\" midrib_fold_fraction=\"" << shape.midrib_fold_fraction << "\" longitudinal_curvature=\"" << shape.longitudinal_curvature
+                                       << "\" longitudinal_curvature_exponent=\"" << shape.longitudinal_curvature_exponent << "\" lateral_curvature=\"" << shape.lateral_curvature << "\" petiole_roll=\"" << shape.petiole_roll << "\" wave_period=\""
+                                       << shape.wave_period << "\" wave_amplitude=\"" << shape.wave_amplitude << "\" roll_fraction=\"" << shape.roll_fraction << "\" sweep_curvature=\"" << shape.sweep_curvature << "\" subdivisions_y=\""
+                                       << shape.subdivisions_y << "\"/>" << std::endl;
                         }
                     }
                     // Whether the blade droops, where that is not what the reader gives it by default: a copy of a cached prototype droops and a blade built afresh does not (see Phytomer::setLeafDroop()). For a
@@ -1768,6 +1811,17 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                     // Swing of the peduncle out of a branch (zero when absent)
                     vec3 peduncle_swing_axis = make_vec3(0, 0, 1);
                     float peduncle_swing_angle_deg = 0;
+                    // Peduncle centerline held as placed (see FloralPlacement); empty for a grown peduncle
+                    FloralPlacement peduncle_placement = FloralPlacement::GROWN;
+                    std::vector<vec3> placed_peduncle_nodes;
+                    std::vector<float> placed_peduncle_radii;
+                    uint prescribed_flower_count = 0;
+                    bool flower_sizes_prescribed = false;
+                    // For each flower or fruit, whether it was placed from measurements, and where and how
+                    std::vector<bool> flower_prescribed;
+                    std::vector<vec3> prescribed_flower_bases;
+                    std::vector<vec3> prescribed_flower_axes;
+                    std::vector<vec3> prescribed_flower_normals;
                 };
                 std::vector<std::vector<FloralBudData>> floral_bud_data; // first index is petiole within internode; second index is bud within petiole
                 auto readFloralBud = [](const pugi::xml_node &floral_bud) -> FloralBudData {
@@ -1834,6 +1888,49 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A floral bud has a <peduncle_swing_angle> tag but no <peduncle_swing_axis> tag.");
                         }
                         fbud_data.peduncle_swing_axis = parse_xml_tag_vec3(swing_axis_node, "peduncle_swing_axis", "PlantArchitecture::readPlantStructureXML");
+                    }
+
+                    // A peduncle held as placed, with its nodes as they stood; absent for a grown peduncle
+                    if (pugi::xml_node placement_node = floral_bud.child("peduncle_placement")) {
+                        const std::string placement = placement_node.child_value();
+                        if (placement.find("prescribed") != std::string::npos) {
+                            fbud_data.peduncle_placement = FloralPlacement::PRESCRIBED;
+                        } else if (placement.find("kept") != std::string::npos) {
+                            fbud_data.peduncle_placement = FloralPlacement::KEPT;
+                        } else {
+                            helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A <peduncle_placement> tag holds '" + placement + "', which must be 'prescribed' or 'kept'.");
+                        }
+                        pugi::xml_node nodes_node = floral_bud.child("placed_peduncle_nodes");
+                        pugi::xml_node radii_node = floral_bud.child("placed_peduncle_radii");
+                        if (!nodes_node || !radii_node) {
+                            helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A floral bud with a <peduncle_placement> tag is missing its <placed_peduncle_nodes> or <placed_peduncle_radii>.");
+                        }
+                        std::vector<float> node_values;
+                        std::istringstream nodes_stream(nodes_node.child_value());
+                        float value;
+                        while (nodes_stream >> value) {
+                            node_values.push_back(value);
+                        }
+                        if (node_values.size() % 3 != 0 || node_values.size() < 6) {
+                            helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A <placed_peduncle_nodes> tag holds " + std::to_string(node_values.size()) + " values, which must be at least two whole xyz positions.");
+                        }
+                        for (size_t v = 0; v + 2 < node_values.size(); v += 3) {
+                            fbud_data.placed_peduncle_nodes.push_back(make_vec3(node_values.at(v), node_values.at(v + 1), node_values.at(v + 2)));
+                        }
+                        std::istringstream radii_stream(radii_node.child_value());
+                        while (radii_stream >> value) {
+                            fbud_data.placed_peduncle_radii.push_back(value);
+                        }
+                        if (fbud_data.placed_peduncle_radii.size() != fbud_data.placed_peduncle_nodes.size()) {
+                            helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A placed peduncle has " + std::to_string(fbud_data.placed_peduncle_nodes.size()) + " node positions but " +
+                                                 std::to_string(fbud_data.placed_peduncle_radii.size()) + " radii.");
+                        }
+                    }
+                    if (pugi::xml_node count_node = floral_bud.child("prescribed_flower_count")) {
+                        fbud_data.prescribed_flower_count = static_cast<uint>(parse_xml_tag_int(count_node, "prescribed_flower_count", "PlantArchitecture::readPlantStructureXML"));
+                    }
+                    if (pugi::xml_node sizes_node = floral_bud.child("flower_sizes_prescribed")) {
+                        fbud_data.flower_sizes_prescribed = parse_xml_tag_int(sizes_node, "flower_sizes_prescribed", "PlantArchitecture::readPlantStructureXML") != 0;
                     }
 
                     // Read inflorescence parameters and flower positions (if present)
@@ -1903,6 +2000,29 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             }
 
                             fbud_data.flower_rotations.push_back(rotation);
+
+                            // A flower or fruit placed from measurements; absent for one placed by the model
+                            pugi::xml_node prescribed_base_node = flower.child("prescribed_flower_base");
+                            fbud_data.flower_prescribed.push_back(bool(prescribed_base_node));
+                            if (prescribed_base_node) {
+                                pugi::xml_node prescribed_axis_node = flower.child("prescribed_flower_axis");
+                                pugi::xml_node prescribed_normal_node = flower.child("prescribed_flower_normal");
+                                if (!prescribed_axis_node || !prescribed_normal_node) {
+                                    helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A flower with a <prescribed_flower_base> tag is missing its <prescribed_flower_axis> or <prescribed_flower_normal>.");
+                                }
+                                fbud_data.prescribed_flower_bases.push_back(parse_xml_tag_vec3(prescribed_base_node, "prescribed_flower_base", "PlantArchitecture::readPlantStructureXML"));
+                                fbud_data.prescribed_flower_axes.push_back(parse_xml_tag_vec3(prescribed_axis_node, "prescribed_flower_axis", "PlantArchitecture::readPlantStructureXML"));
+                                fbud_data.prescribed_flower_normals.push_back(parse_xml_tag_vec3(prescribed_normal_node, "prescribed_flower_normal", "PlantArchitecture::readPlantStructureXML"));
+                                const vec3 &prescribed_axis = fbud_data.prescribed_flower_axes.back();
+                                const vec3 &prescribed_normal = fbud_data.prescribed_flower_normals.back();
+                                if (prescribed_axis.magnitude() < 1e-6f || prescribed_normal.magnitude() < 1e-6f || cross(normalize(prescribed_axis), normalize(prescribed_normal)).magnitude() < 1e-3f) {
+                                    helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A flower's <prescribed_flower_axis> and <prescribed_flower_normal> must be two non-zero directions that are not parallel.");
+                                }
+                            } else {
+                                fbud_data.prescribed_flower_bases.push_back(make_vec3(0, 0, 0));
+                                fbud_data.prescribed_flower_axes.push_back(make_vec3(1, 0, 0));
+                                fbud_data.prescribed_flower_normals.push_back(make_vec3(0, 0, 1));
+                            }
 
                             // Read individual base scale for this flower/fruit
                             pugi::xml_node scale_node = flower.child("flower_base_scale");
@@ -2155,6 +2275,10 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             reshaped_shape.wave_period = shapeAttribute("wave_period");
                             reshaped_shape.wave_amplitude = shapeAttribute("wave_amplitude");
                             reshaped_shape.roll_fraction = shapeAttribute("roll_fraction");
+                            // Optional: absent from files written before blades could be swept, whose blades are unswept
+                            if (shape_node.attribute("sweep_curvature")) {
+                                reshaped_shape.sweep_curvature = shapeAttribute("sweep_curvature");
+                            }
                             reshaped_shape.subdivisions_y = uint(shapeAttribute("subdivisions_y"));
                         }
                         leaf_reshaped.back().push_back(bool(shape_node));
@@ -3175,6 +3299,7 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                 this->recordLeafPrototypeRestGeometry(phytomer_ptr->phytomer_parameters.leaf.prototype, leaves_per_petiole, prototype, objID_leaf, phytomer_ptr->leaf_flexibility);
                                 std::string leaf_material_name = plant_instances.at(plantID).plant_name + "_" + shoot_type_label + "_leaf";
                                 nameOrganMaterials(objID_leaf, leaf_material_name);
+                                setLeafRenderingDefaults(objID_leaf);
                                 phytomer_ptr->assignPetioluleMaterial(objID_leaf);
                                 context_ptr->hideObject(objID_leaf);
                             }
@@ -3250,6 +3375,7 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             if (phytomer_ptr->phytomer_parameters.leaf.prototype.unique_prototypes > 0) {
                                 phytomer_ptr->labelLeafPrototype(objID_leaf);
                                 nameOrganMaterials(objID_leaf, plant_instances.at(plantID).plant_name + "_" + shoot_type_label + "_leaf");
+                                setLeafRenderingDefaults(objID_leaf);
                             }
                         }
 
@@ -3330,6 +3456,7 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                             shape.wave_period = saved_shape.wave_period;
                             shape.wave_amplitude = saved_shape.wave_amplitude;
                             shape.roll_fraction = saved_shape.roll_fraction;
+                            shape.sweep_curvature = saved_shape.sweep_curvature;
                             shape.subdivisions_y = saved_shape.subdivisions_y;
                             phytomer_ptr->reshapeLeaf(uint(petiole), uint(leaf), shape);
                         }
@@ -3862,6 +3989,41 @@ std::vector<uint> PlantArchitecture::readPlantStructureXML(const std::string &fi
                                         }
                                     }
                                 }
+
+                                // A peduncle held as placed, and flowers or fruit placed from measurements, are put back as they were recorded. The plant's reconstructed stem need not put the bud
+                                // exactly where it was when the file was written, so the recorded geometry is moved with the bud.
+                                FloralBud &restored_fbud = phytomer_ptr->floral_buds.at(petiole).at(bud);
+                                if (fbud_data.peduncle_placement != FloralPlacement::GROWN || fbud_data.prescribed_flower_count > 0) {
+                                    if (!phytomer_ptr->peduncleHasJoint(uint(petiole), uint(bud))) {
+                                        helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A floral bud recorded with a placed peduncle or a prescribed number of flowers has no peduncle once rebuilt. The shoot type's "
+                                                             "flower or fruit prototype may be missing.");
+                                    }
+                                }
+                                vec3 placement_shift = nullorigin;
+                                if (fbud_data.peduncle_placement != FloralPlacement::GROWN) {
+                                    placement_shift = restored_fbud.base_position - fbud_data.placed_peduncle_nodes.front();
+                                    std::vector<vec3> placed_nodes = fbud_data.placed_peduncle_nodes;
+                                    for (vec3 &node: placed_nodes) {
+                                        node = node + placement_shift;
+                                    }
+                                    phytomer_ptr->replacePeduncleCenterline(restored_fbud, placed_nodes, fbud_data.placed_peduncle_radii);
+                                    restored_fbud.peduncle_placement = fbud_data.peduncle_placement;
+                                }
+                                restored_fbud.prescribed_flower_count = fbud_data.prescribed_flower_count;
+                                for (size_t i = 0; i < fbud_data.flower_prescribed.size(); i++) {
+                                    if (!fbud_data.flower_prescribed.at(i)) {
+                                        continue;
+                                    }
+                                    if (i >= restored_fbud.inflorescence_objIDs.size()) {
+                                        helios_runtime_error("ERROR (PlantArchitecture::readPlantStructureXML): A prescribed flower or fruit was recorded for a floral bud that was rebuilt with fewer flowers or fruit.");
+                                    }
+                                    phytomer_ptr->moveFloralOrganToFrame(restored_fbud, i, fbud_data.prescribed_flower_bases.at(i) + placement_shift, fbud_data.prescribed_flower_axes.at(i), fbud_data.prescribed_flower_normals.at(i), 1.f);
+                                    AxisRotation &organ_rotation = restored_fbud.inflorescence_rotation.at(i);
+                                    organ_rotation.organ_placement = FloralPlacement::PRESCRIBED;
+                                    organ_rotation.gravity_fraction = 0;
+                                    organ_rotation.peduncle_axis = polylineTangentAtClosestPoint(phytomer_ptr->peduncle_vertices.at(petiole).at(bud), restored_fbud.inflorescence_bases.at(i));
+                                }
+                                restored_fbud.flower_sizes_prescribed = fbud_data.flower_sizes_prescribed;
                             } else {
                                 // For states that don't create geometry (DORMANT, DEAD, ACTIVE), just set the state
                                 fbud.state = desired_state;
@@ -4955,10 +5117,15 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         USDLink link;
                         link.name = "S" + std::to_string(shoot->ID) + "_P" + std::to_string(phytomer_idx) + "_Ped" + std::to_string(petiole_idx) + "_B" + std::to_string(bud_idx) + "_" + organ_label + std::to_string(inf_idx);
                         link.organ_type = (fbud.state == BUD_FRUITING) ? ARTICULATION_LINK_FRUIT : ARTICULATION_LINK_FLOWER;
-                        // A flower or fruit is carried by its peduncle, or by the internode when the peduncle was not built
+                        // A flower or fruit is carried by its own pedicel joint, or by its peduncle, or by the internode when the peduncle was not built
                         link.joint.shootID = shoot->ID;
                         link.joint.node_index = phytomer_idx;
-                        if (phytomer->peduncleHasJoint(petiole_idx, bud_idx)) {
+                        if (phytomer->pedicelHasJoint(petiole_idx, bud_idx, inf_idx)) {
+                            link.joint.type = PLANT_JOINT_PEDICEL;
+                            link.joint.petiole_index = petiole_idx;
+                            link.joint.bud_index = bud_idx;
+                            link.joint.flower_index = inf_idx;
+                        } else if (phytomer->peduncleHasJoint(petiole_idx, bud_idx)) {
                             link.joint.type = PLANT_JOINT_PEDUNCLE;
                             link.joint.petiole_index = petiole_idx;
                             link.joint.bud_index = bud_idx;

@@ -56,6 +56,8 @@
     <tr><td>leaf_area</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Total leaf area associated with the shoot (m²).</td></tr>
     <tr><td>nitrogen_stress_factor</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Nitrogen stress factor (0-1) calculated by the nitrogen model. Written to plant objects. 1.0 = no stress, 0.0 = severe stress. Only present when nitrogen model is enabled.</td></tr>
     <tr><td>leaf_nitrogen_gN_m2</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Leaf nitrogen content per unit area (g N/m²). Written to leaf objects. Only present when nitrogen model is enabled.</td></tr>
+    <tr><td>leaf_nitrogen_target_gN_m2</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Light-dependent nitrogen target of the leaf (g N/m²). Written to leaf objects. Only present when the nitrogen model is enabled with NitrogenParameters::light_dependent_leaf_N (see \ref NitroLight).</td></tr>
+    <tr><td>leaf_mean_daily_PAR_mol_m2_d</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly</td><td>Running mean of the PAR the leaf absorbs per day (mol/m²/day), which sets its nitrogen target. Written to leaf objects. Only present when the nitrogen model is enabled with NitrogenParameters::light_dependent_leaf_N (see \ref NitroLight).</td></tr>
     <tr><td>leaf_texture_stage</td><td>\htmlonly<span style="font-family: Courier, monospace; color: green;">uint</span>\endhtmlonly</td><td>Which image of LeafPrototype::leaf_texture_series the leaf currently uses, starting from 0 (see \ref LeafTextureStages). It is 0 for a shoot type without stages. Used by LeafOptics::runFromObjectData() to give leaves the optical properties of their stage.</td></tr>
 </table>
 
@@ -656,7 +658,7 @@ When enabling hard boundary collision avoidance, users can optionally enable fru
 
 \subsubsection PlantArchFruitBranchCollision Fruit-Branch Collision Avoidance
 
-Nothing in the growth model otherwise keeps a fruit out of the branches of its own plant: an apple hanging from a 2.5 cm pedicel is wider than the pedicel is long and swings back into the spur it grows from, and a grape cluster hanging from a shoot reaches the cordon or a neighbouring shoot. \ref PlantArchitecture::enableFruitBranchCollisionAvoidance() switches on a check that runs on every time step of \ref PlantArchitecture::advanceTime() for every fruiting floral bud. It is independent of the soft and hard collision avoidance above and does not build a collision BVH.
+Nothing in the growth model otherwise keeps a fruit out of the branches of its own plant: an apple hanging from a 4 cm pedicel is wider than the pedicel is long and swings back into the spur it grows from, and a grape cluster hanging from a shoot reaches the cordon or a neighbouring shoot. \ref PlantArchitecture::enableFruitBranchCollisionAvoidance() switches on a check that runs on every time step of \ref PlantArchitecture::advanceTime() for every fruiting floral bud. It is independent of the soft and hard collision avoidance above and does not build a collision BVH.
 
 ~~~~~~{.cpp}
 PlantArchitecture plantarchitecture(&context);
@@ -667,13 +669,15 @@ uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0
 plantarchitecture.advanceTime(120);
 ~~~~~~
 
-**What it does.** When a fruit is found inside an internode it is moved out at one of two hinges: the peduncle swings rigidly about the node it grows from, with everything it carries, or the fruit tilts about its own attachment point on the peduncle -- the way a pedicel bends and a fruit leans when it comes to rest against a limb. At each step the hinge that moves the deepest contact out with the smaller rotation is used (a grape cluster hanging from an 8 cm peduncle mostly swings; an 8 cm apple on a 2.5 cm pedicel resting against the shoot it grows from mostly tilts, since no swing of so short a pedicel can lift its shoulder off the shoot). The rotation is the smallest that moves the contact out along the direction from the branch axis to the fruit's center, taken in steps of at most 5 degrees, and it accumulates from one time step to the next as the fruit grows, so a fruit that is already clear is not moved again. A fruit that cannot be cleared within the allowed rotation at either hinge (default 90 degrees each, see \ref PlantArchitecture::setFruitBranchCollisionParameters()), for example one wedged between spurs, is left at the least-penetrating pose reached and is not retried until it has grown.
+**What it does.** When a fruit is found inside an internode it is moved out at one of two hinges: the peduncle swings rigidly about the node it grows from, with everything it carries, or the fruit tilts about its own attachment point on the peduncle -- the way a pedicel bends and a fruit leans when it comes to rest against a limb. At each step the hinge that moves the deepest contact out with the smaller rotation is used (a grape cluster hanging from an 8 cm peduncle mostly swings; a 7 cm apple on a 4 cm pedicel resting against the shoot it grows from mostly tilts, since no swing of so short a pedicel can lift its shoulder off the shoot). The rotation is the smallest that moves the contact out along the direction from the branch axis to the fruit's center, taken in steps of at most 5 degrees, and it accumulates from one time step to the next as the fruit grows, so a fruit that is already clear is not moved again. A fruit that cannot be cleared within the allowed rotation at either hinge (default 90 degrees each, see \ref PlantArchitecture::setFruitBranchCollisionParameters()), for example one wedged between spurs, is left at the least-penetrating pose reached and is not retried until it has grown.
 
 **Settling back.** The grown pose, with the fruit hanging as the gravity term left it, is the pose a fruit returns to when nothing holds it away. On every time step, a swung peduncle or tilted fruit that is clear of every branch is turned back toward that pose by up to \c settle_rate_deg_per_day (default 10 degrees per day, 0 to disable), at each hinge separately, and only as far as it stays clear: the step is tried at full, half and quarter size against the proxies and the first one that leaves the fruit clear is kept. A fruit resting against a limb therefore stays resting against it, while one whose branch has grown away, or that was pushed further than it needed, swings back over a few days. A fruit found unable to settle is not tried again until it has grown or its bud's list of nearby segments is rebuilt. Swings are chosen by geometry alone, as the smallest rotation that moves the deepest contact out along the direction from the branch axis to the fruit's center; their axis can point anywhere, so a fruit pushed sideways around a cordon or lifted off a spur is as normal as one swung in the vertical plane. Gravity enters only through this settling. Only the internodes of the fruit's own plant are considered; leaves, petioles, flowers, other plants and user obstacles are not (the latter are handled by the hard boundary fruit adjustment above).
 
 **How fruit are tested.** Fruit meshes are never used as collision primitives. Each fruit object is given, on its first check, an analytic proxy built from its mesh: the sphere enclosing it, a chain of spheres along its axis (one for a round fruit, several for an elongated cluster) and, for meshes of at most 1000 primitives, the triangles themselves. Because triangles only see a branch where it reaches the fruit's surface, the ends of each segment are also tested against the chain spheres, so a short internode lying wholly inside a fruit is found too; this errs toward counting an end just outside the fruit as a contact. Branches are the capsules of the plant's internode skeleton (see \ref PlantArchSkeleton). The proxy lives in the frame of the fruit's attachment point, so it follows the fruit's growth, which is a scaling about that point, and its swing without being rebuilt. Each bud keeps a list of the internode segments within reach of its node, rebuilt every \c candidate_refresh_days or when the plant gains or loses shoots; a shoot that appears between refreshes is only seen at the next one. The per-step cost is one sphere-capsule test per candidate segment for a fruit that is clear, and a few iterations of triangle-capsule or sphere-capsule tests for one that is not -- a small fraction of a growth step.
 
-**Persistence.** The swing of each peduncle is stored on its floral bud and written by \ref PlantArchitecture::writePlantStructureXML() as the tags \c peduncle_swing_axis and \c peduncle_swing_angle (degrees), and the tilt of each fruit as \c flower_contact_tilt_axis and \c flower_contact_tilt_angle; \ref PlantArchitecture::readPlantStructureXML() applies them after rebuilding the peduncle and its fruit. A bud whose peduncle is rebuilt (a new flowering, harvest) starts unswung again.
+**Persistence.** The swing of each peduncle is stored on its floral bud and written by \ref PlantArchitecture::writePlantStructureXML() as the tags \c peduncle_swing_axis and \c peduncle_swing_angle (degrees), and the tilt of each fruit as \c flower_contact_tilt_axis and \c flower_contact_tilt_angle; \ref PlantArchitecture::readPlantStructureXML() applies them after rebuilding the peduncle and its fruit. A bud whose peduncle is rebuilt (a new flowering, harvest) starts unswung again; one whose peduncle was posed keeps the posed peduncle without the swing (see \ref PlantArchPoseSetting).
+
+**Prescribed buds.** A floral bud whose peduncle, flowers or fruit were placed from measurements (\ref PlantArchReconstructionFloral) is left where it was put: it is neither swung, tilted nor settled.
 
 \subsubsection PlantArchCollisionConfig Collision Detection Configuration
 
@@ -917,6 +921,7 @@ The built-in function for procedural leaf generation generates leaf geometries b
 | longitudinal_curvature_exponent | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 4.0 | How the longitudinal curvature is distributed along the blade: the midrib has turned through longitudinal_curvature * x^exponent at a fraction x along it. A larger value keeps the inner blade straight and bends it near the tip; a value near 2 arcs it along its whole length. |
 | lateral_curvature | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Curvature factor along y-direction (widthwise). (+curves upward, -curved downward) The cross-section bends without stretching, so the blade keeps its area. |
 | roll_fraction | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Roll of the blade about its midrib toward its upper side, as a fraction of a closed tube (=0 flat, =1 edges meeting). The blade keeps its area while its projected area falls. See \ref PlantArch_leafroll. |
+| sweep_curvature | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Angle in radians through which the blade sweeps sideways within its own plane, from base to tip (+ to its left seen from its upper side, - to its right), spread evenly along the blade. The midrib keeps its length and the blade its area. A distribution centred on 0 sweeps leaves to both sides. See \ref PlantArch_leafsweep. |
 | wave_period | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Period factor of leaf waves/wrinkles. |
 | wave_amplitude | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Amplitude of leaf waves/wrinkles. |
 | flexibility | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Droopiness of the fully-grown leaf blade under its own weight. The leaf points along its growing direction when small and bends over as it expands. =0 gives a rigid leaf that keeps its prototype shape at every size. |
@@ -1347,7 +1352,7 @@ texture (including the transparency that gives its outline), while the area it p
 half-angle &theta;, which is 2/&pi; = 0.64 at a roll fraction of 0.5. A blade that narrows toward its ends loses a little less, since its narrow parts span a smaller part of the arc.
 
 The blade shape terms are composed in a fixed order. The midrib fold, the lateral curvature and the roll together give the shape of each cross-section, which is laid out along its arc length from the midrib so
-that it never stretches. That cross-section is then bent along the blade by the longitudinal curvature, given its waves, and finally deflected under the blade's own weight (\ref PlantArch_leafdroop).
+that it never stretches. That cross-section is then bent along the blade by the longitudinal curvature and the sweep (\ref PlantArch_leafsweep), given its waves, and finally deflected under the blade's own weight (\ref PlantArch_leafdroop).
 
 To roll the leaves of a plant that already exists - the usual case, since rolling responds to the plant's water status as it grows - use
 \htmlonly<span style="font-family: Courier, monospace; color: blue;">PlantArchitecture::setPetioleLeafRoll()</span>\endhtmlonly for one petiole or \htmlonly<span style="font-family: Courier, monospace; color: blue;">PlantArchitecture::setPlantLeafRoll()</span>\endhtmlonly for a whole plant:
@@ -1365,6 +1370,32 @@ only two; such a blade is re-meshed finer the first time it is rolled. The leaf 
 whose part of the texture it covers. Later changes to the roll then move the existing vertices only. \htmlonly<span style="font-family: Courier, monospace; color: blue;">PlantArchitecture::setPetioleLeafShape()</span>\endhtmlonly reshapes leaves in place in the same way, and the
 shape a leaf was given by either setter is recorded by \htmlonly<span style="font-family: Courier, monospace; color: blue;">writePlantStructureXML()</span>\endhtmlonly and restored by \htmlonly<span style="font-family: Courier, monospace; color: blue;">readPlantStructureXML()</span>\endhtmlonly. Only leaves built by the procedural leaf prototype can
 be reshaped; an OBJ-loaded leaf, or one built by a custom prototype function, raises an error.
+
+\subsection PlantArch_leafsweep Sweeping a Blade Sideways
+
+The longitudinal curvature bends a blade out of its own plane, so seen square-on to its upper surface every blade it shapes is a straight line. Field blades of grasses also sweep sideways, like a sabre,
+and a canopy of straight blades reads from above as a regular herringbone where the field reads as crossing arcs. The leaf prototype parameter \htmlonly<span style="font-family: Courier, monospace; color: blue;">sweep_curvature</span>\endhtmlonly bends the midrib within the
+blade's own plane: its tangent turns through \htmlonly<span style="font-family: Courier, monospace; color: blue;">sweep_curvature</span>\endhtmlonly radians in all about the blade's normal, evenly along the blade, so a blade with no other curvature has a midrib that is a
+circular arc. A positive value turns the blade to its left as seen from its upper side looking from base to tip (counter-clockwise seen from above a level leaf) and a negative value to its right, so a
+distribution centred on zero sweeps leaves to both sides:
+
+~~~~~~{.cpp}
+std::map<std::string, ShootParameters> shoot_parameters = plantarchitecture.getCurrentShootParameters();
+LeafPrototype &prototype = shoot_parameters.at("mainstem").phytomer_parameters.leaf.prototype;
+prototype.sweep_curvature.normalDistribution(0.f, 0.3f); // radians
+plantarchitecture.updateCurrentShootParameters(shoot_parameters);
+~~~~~~
+
+Like the other blade-shape parameters, the sweep is drawn once per unique prototype (\ref LeafPrototype::unique_prototypes), so a shoot has as many different sweeps as it has unique prototypes. To sweep the
+leaves of a plant that already exists, use \htmlonly<span style="font-family: Courier, monospace; color: blue;">PlantArchitecture::setPetioleLeafSweep()</span>\endhtmlonly, which reshapes the leaves of one petiole in place, as \htmlonly<span style="font-family: Courier, monospace; color: blue;">setPetioleLeafRoll()</span>\endhtmlonly does, and is recorded by
+\htmlonly<span style="font-family: Courier, monospace; color: blue;">writePlantStructureXML()</span>\endhtmlonly.
+
+<ul>
+<li><b>Two curvatures of one midrib.</b> With a longitudinal curvature as well, the midrib turns by the sweep about the blade's normal and by the longitudinal curvature about its lateral axis, each measured in the blade's own moving frame, so a blade that curls over still sweeps across its own surface rather than about a fixed vertical. Each cross-section, with its fold, lateral curvature, roll and waves, rides rigidly on the swept midrib.</li>
+<li><b>What is kept, and what cannot be.</b> The midrib keeps the blade's length, every cross-section its width, and the blade its area. A flat strip cannot be bent within its own plane without stretching, though: the outer edge of a swept blade is longer than the flat blade's and the inner edge shorter, by a fraction of about \htmlonly<span style="font-family: Courier, monospace; color: blue;">sweep_curvature</span>\endhtmlonly &times; \htmlonly<span style="font-family: Courier, monospace; color: blue;">leaf_aspect_ratio</span>\endhtmlonly / 2 (2.5% for a sweep of 0.5 rad on a blade of aspect ratio 0.1), and the texture is drawn compressed along the inner edge by as much. A sweep sharp enough to fold the inner edge back over itself, |\htmlonly<span style="font-family: Courier, monospace; color: blue;">sweep_curvature</span>\endhtmlonly| &times; \htmlonly<span style="font-family: Courier, monospace; color: blue;">leaf_aspect_ratio</span>\endhtmlonly / 2 &ge; 1, raises an error.</li>
+<li><b>Droop.</b> A swept blade droops under its own weight (\ref PlantArch_leafdroop) and keeps its sweep seen from above: each station drops about its own horizontal axis across its heading. Its weight acts through the straight distance to the mass beyond each station, which is shorter than the distance along the curved midrib, so a swept blade droops a little less than the same blade straight. The blade is carried along its drooped midrib without twisting about its length, and a strip turned and bent at once without twisting tilts across its width, so the rows across a swept blade tilt from level as it droops, where an unswept blade's stay level. Its weight is not taken to twist it.</li>
+<li><b>A prescribed midrib takes its place.</b> A blade laid along a midrib with \ref PlantArchitecture::setLeafMidrib() follows that midrib whatever its own sweep, and its sweep cannot be changed until the midrib is cleared (\ref PlantArch_blademidrib).</li>
+</ul>
 
 \subsection PlantArch_leafdroop Leaf Droop Under Self-Weight
 
@@ -1600,6 +1631,8 @@ Petioles are governed by \htmlonly<span style="font-family: Courier, monospace; 
 \subsubsection ShootParam_girth_area_factor girth_area_factor
 
 When the shoot is created, the internode radius is set to the value of the phytomer parameter \htmlonly<span style="font-family: Courier, monospace; color: blue;">internode.radius_initial</span>\endhtmlonly. The girth of the internode will increase over time based on the amount of leaf area downstream of the internode. The girth of the internode is determined by the parameter \htmlonly<span style="font-family: Courier, monospace; color: blue;">girth_area_factor</span>\endhtmlonly, which is the cross-sectional area of the internode (girth) in cm^2 per m^2 of downstream leaf area. The girth will only increase and does not decrease if leaves are lost. Set this factor to 0 to prevent girth scaling. On a herbaceous plant that bears a terminal inflorescence at the apex of its stem, such as a sorghum panicle or a maize tassel, the area of that inflorescence is counted alongside the leaf area, since the stem has to carry it. A lateral flower cluster, and any inflorescence on a woody stem, does not contribute to girth.
+
+Phytomers a shoot grows at its apex are built at <span style="font-family: Courier, monospace;">internode.radius_initial</span>, except where one of the following limits is smaller. A lateral shoot that breaks from a bud, and every phytomer it grows afterwards, is no thicker than the phytomer bearing it was when that phytomer was created; an epicormic shoot is no thicker than its bearing internode's radius when it emerges. A shoot built by hand with more than one node and a positive <span style="font-family: Courier, monospace;">radius_taper</span> (\ref PlantArchitecture::addBaseStemShoot(), \ref PlantArchitecture::appendShoot(), \ref PlantArchitecture::addChildShoot(), \ref PlantArchitecture::addEpicormicShoot()) grows at its apex no thicker than the last phytomer it was built with, so that its taper is continued rather than reversed. An untapered shoot built thinner than its shoot type, as library seedling stems are, is not limited this way and later grows at <span style="font-family: Courier, monospace;">internode.radius_initial</span>, and neither is a shoot added from measured node positions with \ref PlantArchitecture::addShootFromNodePositions(). Phytomers added with \ref PlantArchitecture::appendPhytomerToShoot() are built at the radius given.
 
 Downstream leaf area is cumulative: it counts the leaf area of every phytomer ever produced above the internode, and is not reduced when leaves drop or branches are shed. This is the pipe model with disused pipes retained (Shinozaki et al., 1964, Japanese Journal of Ecology 14:97-105; Lehnebach et al., 2018, Annals of Botany 121:773): the pipes serving shed leaves and branches remain in the stem as wood, so old basal wood is thicker than its current canopy alone would require, and a limb tapers as the square root of the leaf area it has supported. Because the total grows every season, perennial species need a much smaller factor than a model driven by the current canopy would.
 
@@ -2074,6 +2107,62 @@ Points worth knowing:
   prototype so that it can be given an absolute orientation. The object label and material are restored;
   any other primitive data a caller has set on that leaf is not.
 
+\subsection PlantArchReconstructionFloral Prescribing Peduncle, Flower and Fruit Placement
+
+The flowers and fruit hanging from a measured plant are prescribed in the same way as its petioles and leaves.
+\ref PlantArchitecture::setPeduncleNodePositions() puts a floral bud's peduncle on a measured centerline,
+\ref PlantArchitecture::setPeduncleFlowerCount() gives the bud the measured number of flowers or fruit, and
+\ref PlantArchitecture::setPeduncleFlowerGeometry() places each of them. A bud is named by the same indices as its
+PLANT_JOINT_PEDUNCLE joint, so take them from \ref PlantArchitecture::getPlantJoints(): for a terminal bud, the petiole index
+is the entry after the phytomer's petioles.
+
+~~~~~~{cpp}
+// The peduncle of the first floral bud on node 6, from the bud outward, as many nodes as the measurement resolves
+std::vector<helios::vec3> peduncle_nodes = { /* measured positions, in world coordinates */ };
+std::vector<float> peduncle_radii = { /* one radius per node */ };
+plantarchitecture.setPeduncleNodePositions(plantID, shootID, 6, 0, 0, peduncle_nodes, peduncle_radii);
+
+// The measured truss carries four fruit
+plantarchitecture.setPeduncleFlowerCount(plantID, shootID, 6, 0, 0, 4);
+
+// Then every fruit, one entry each
+std::vector<helios::vec3> fruit_bases = { /* attachment points on the peduncle */ };
+std::vector<AxisRotation> fruit_rotations = { /* pitch, yaw, roll of each fruit, in radians */ };
+std::vector<float> fruit_sizes = { /* scale of each fruit relative to its prototype */ };
+plantarchitecture.setPeduncleFlowerGeometry(plantID, shootID, 6, 0, 0, fruit_bases, fruit_rotations, fruit_sizes);
+~~~~~~
+
+Points worth knowing:
+
+- <b>Only a flowering or fruiting bud can be prescribed</b>, since only it has a peduncle.
+- <b>Prescribe the peduncle, then the count, then the organs.</b> The peduncle's first node is seated on the bud's base, within a
+  tolerance of 1 mm or twice the internode radius, and the flowers or fruit it carries go with it, each kept at the fraction of the
+  peduncle's length it was attached at. The count rebuilds the organs along the peduncle as the model places them, from new draws of
+  the plant's random parameters. Each attachment point given to setPeduncleFlowerGeometry() must then lie on the peduncle.
+- <b>Orientations are rotations in the organ's rest frame on the peduncle,</b> in the convention used for leaves
+  (\ref PlantArchReconstructionOrgans). The frame is built from the direction \f$t\f$ of the peduncle where the organ is attached,
+  the horizontal direction \f$h\f$ perpendicular to it (world +y when \f$t\f$ is vertical) and \f$n=t\times h\f$. With all three angles
+  zero, the organ's long axis, the +x of its prototype, points along \f$t\f$, and the +z of its prototype along \f$n\f$. Yaw turns the
+  organ about \f$n\f$, pitch raises its tip toward \f$n\f$, and roll turns it about its own axis, in that order: a fruit hanging straight
+  down from a horizontal peduncle has a pitch of -90 degrees. No turn toward hanging under the fruit's weight is added. The angles
+  the model stores for a grown flower or fruit in FloralBud::inflorescence_rotation belong to its own procedural placement and do not
+  reproduce its orientation when prescribed; read a grown organ's orientation from its pedicel joint (\ref PlantArchitecture::getPlantJointFrame()) instead.
+- <b>A size is a scale of the prototype,</b> like PhytomerParameters::inflorescence.fruit_prototype_scale. A prescribed fruit does
+  not grow further. A prescribed flower keeps its size when it opens; when it becomes a fruit it keeps its place and orientation but
+  takes the fruit's size, and grows from there.
+- <b>The placement is kept when the bud changes state.</b> A prescribed peduncle keeps its centerline and radii, and prescribed
+  organs their places and orientations, as the bud goes from flower to fruit; a bud with prescribed organs also keeps their number. Prescribed buds are left alone by fruit-branch collision
+  avoidance (\ref PlantArchFruitBranchCollision) and by the solid-obstacle fruit adjustment.
+- <b>Organs keep their identity.</b> setPeduncleFlowerGeometry() moves and scales each flower or fruit in place, so object IDs,
+  primitive UUIDs and primitive data are kept. setPeduncleNodePositions() rebuilds the peduncle tube, and setPeduncleFlowerCount()
+  rebuilds every flower or fruit of the bud.
+- <b>Prescriptions survive a save and reload.</b> \ref PlantArchitecture::writePlantStructureXML() records a prescribed peduncle's
+  nodes and radii, a prescribed count, and each prescribed organ's attachment point, orientation and size.
+  \ref PlantArchitecture::duplicatePlantInstance() rebuilds a plant from its growth parameters, and so raises an error for a plant
+  with a prescribed bud.
+- <b>Each flower or fruit can then be posed</b> at its own pedicel joint (\ref PlantArchPoseJoints), and the peduncle at its
+  peduncle joint, as for any other organ.
+
 \subsection PlantArch_blademidrib Laying a Blade Along a Measured Midrib
 
 A blade's own shape terms -- its longitudinal curvature, fold, lateral curvature, roll and waves -- and its droop
@@ -2108,7 +2197,7 @@ blade, its width with it.
 <li><b>Each row turns with the midrib segment ending at its station.</b> The rotation is carried out from the blade's base without twisting (a rotation-minimizing frame), so a roll of zero everywhere gives an untwisted blade. The row at the base keeps the orientation the blade has where it leaves its stalk or petiole. Because the frame has no special direction, a blade that leaves its base pointing straight up, as a grass blade leaving its whorl does, is handled like any other.</li>
 <li><b>Rolls and normals.</b> A roll is the blade's twist about the midrib, in radians, right-handed about the direction from base to tip, measured from the untwisted blade. A normal is the direction of the blade's upper surface, ignoring its fold and curvature across the midrib; it is taken perpendicular to the midrib, and one that lies along the midrib is refused. Both are interpolated along the midrib between the points they are given at.</li>
 <li><b>Exact by any path.</b> The call sets the blade's shape, not a change to it, and the midrib, normals and rolls that \ref PlantArchitecture::getLeafMidrib() returns put the blade back as it is. A blade drooped under its own weight reads rolls of zero, and a blade at rest laid along a drooped blade's midrib takes the drooped blade's shape to well under a micrometre, because the droop carries the blade along its midrib in the same way.</li>
-<li><b>The midrib takes the place of the droop and the longitudinal curvature.</b> The droop is turned off while a midrib is prescribed, and \ref PlantArchitecture::setLeafDroop() refuses to turn it back on. \ref Phytomer::reshapeLeaf() lays a new cross-section (fold, lateral curvature, roll, waves) along the same midrib but refuses a change to the longitudinal curvature, which the midrib supersedes. \ref PlantArchitecture::clearLeafMidrib() returns the blade to its own shape at the size it had before, drooping again if it drooped then.</li>
+<li><b>The midrib takes the place of the droop, the longitudinal curvature and the sweep.</b> The droop is turned off while a midrib is prescribed, and \ref PlantArchitecture::setLeafDroop() refuses to turn it back on. A swept blade laid along a midrib takes the midrib's path as an unswept one does (\ref PlantArch_leafsweep). \ref Phytomer::reshapeLeaf() lays a new cross-section (fold, lateral curvature, roll, waves) along the same midrib but refuses a change to the longitudinal curvature or the sweep, which the midrib supersedes. \ref PlantArchitecture::clearLeafMidrib() returns the blade to its own shape at the size it had before, drooping again if it drooped then.</li>
 <li><b>The midrib moves with the leaf.</b> It is held in the leaf's own frame, so a joint pose (\ref PlantArchPose) or \ref PlantArchitecture::setPlantBasePosition() carries the laid blade rigidly. The petiole's growth is pinned as \ref PlantArchitecture::setPetioleLeafGeometry() pins it, so that \ref PlantArchitecture::advanceTime() does not rescale the blade.</li>
 <li><b>Identity and persistence.</b> The leaf keeps its object and primitives. \ref PlantArchitecture::setPetioleLeafGeometry() and \ref PlantArchitecture::setPetioleLeafCount() rebuild the leaf and so discard its midrib. The midrib is recorded by \ref PlantArchitecture::writePlantStructureXML().</li>
 <li><b>Generic blades only.</b> A leaf loaded from an OBJ model or built by a custom prototype function has no lattice to lay along a midrib, and raises an error.</li>
@@ -2163,7 +2252,7 @@ Points worth knowing:
 
 A grown plant can be moved at its joints without being rebuilt: a whole plant turned about its base, a branch
 turned where it is attached, a stem bent at a node, a petiole or a peduncle swung about the node it grows
-from, an internode or a petiole made longer or shorter. This is what fitting a plant to a photograph or a scan needs, and it is also how a shoot is tied to a
+from, an internode, a petiole or a peduncle made longer or shorter, a petiole or a peduncle bent along its length. This is what fitting a plant to a photograph or a scan needs, and it is also how a shoot is tied to a
 trellis wire part-way through a simulation and then left to grow on from there.
 
 Do not turn a plant's objects in the Context instead. The model keeps its own record of where every node,
@@ -2183,10 +2272,18 @@ used throughout the rest of the interface:
 <tr><td>PLANT_JOINT_INTERNODE</td><td>The base of one phytomer's internode</td><td>That internode, the organs at its node, and everything further out along the shoot, including the shoots that grow from those nodes</td></tr>
 <tr><td>PLANT_JOINT_PETIOLE</td><td>The base of a petiole</td><td>The petiole and its leaves</td></tr>
 <tr><td>PLANT_JOINT_PEDUNCLE</td><td>The base of a floral bud's peduncle</td><td>The peduncle and its flowers or fruit</td></tr>
+<tr><td>PLANT_JOINT_PEDICEL</td><td>Where one flower or fruit is attached to its peduncle</td><td>That flower or fruit</td></tr>
 </table>
 
 The base shoot has no PLANT_JOINT_SHOOT, because PLANT_JOINT_ROOT already turns it. A sessile leaf has no
-petiole joint, and only a bud that is flowering or fruiting has a peduncle joint.
+petiole joint, and only a bud that is flowering or fruiting has a peduncle joint, and pedicel joints for its flowers or
+fruit. A pedicel joint is named by its bud's indices and PlantJointID::flower_index, the flower or fruit's place in the bud.
+
+A flower or fruit is turned about its pedicel joint as a leaf would be aimed on its petiole: its pivot is where it is attached,
+its parent axis is the direction of the peduncle there, and its organ axis is the flower or fruit's own long axis (the
+direction its prototype is built along, +x). Pitch tilts it away from the peduncle, yaw carries it around the peduncle, and
+roll turns it about its own axis. A pedicel has no length and no bend of its own, and turning it moves only that flower or
+fruit; turning, stretching or bending the peduncle carries it, with whatever turn its own pedicel has.
 
 \ref PlantArchitecture::getPlantJointFrame() gives a joint's pivot point and its three axes as the plant
 currently stands (\ref PlantJointFrame): the direction of what the organ grows from, the direction of the
@@ -2199,9 +2296,9 @@ A pose is given per joint as a \ref PlantJointPose of three angles in degrees an
 - <b>pitch</b> tilts the organ away from what it grows from (negative values tilt it toward its parent),
 - <b>yaw</b> carries it around what it grows from,
 - <b>roll</b> twists it about its own axis,
-- <b>length_scale</b> makes an internode or a petiole a multiple of the length it grew to. Its centerline is
-  stretched about the joint, keeping its shape, and whatever is attached along it or beyond it is carried to
-  where its point of attachment goes without being stretched itself.
+- <b>length_scale</b> makes an internode, a petiole or a peduncle a multiple of the length it grew to. Its centerline is
+  stretched about the joint, keeping its shape, and whatever is attached along it or beyond it (leaves on a petiole,
+  flowers or fruit on a peduncle) is carried to where its point of attachment goes without being stretched itself.
   \ref PlantArchitecture::setPlantJointLength() sets the same thing as a length in meters, keeping the angles
   the joint already has.
 
@@ -2249,8 +2346,15 @@ Points worth knowing:
   type, with an index left over from its previous use, is refused.
 - <b>A pose that cannot be applied changes nothing.</b> If, say, an internode has no length to turn about, an
   error is raised and the plant keeps the poses it had.
-- <b>A posed peduncle lasts until its bud next changes state.</b> Flowers and fruit are rebuilt from the bud
-  when it goes from flower to fruit, which puts the peduncle back where the model builds it.
+- <b>A posed peduncle, flower or fruit is kept when its bud changes state.</b> A bud's peduncle and its flowers or
+  fruit are rebuilt whenever the bud changes state, from closed flower to open, or from flower to fruit. A posed peduncle
+  keeps its centerline through that, and the organs on it keep where they are attached and how they are turned. A flower
+  posed at its pedicel joint keeps its place and orientation, and the peduncle it is on keeps its centerline as well, so that
+  the peduncle no longer takes a new length or curvature from the model; the flowers beside it that were not posed are placed
+  afresh along the kept peduncle. A bud holding a posed flower or fruit keeps its number of flowers or fruit, rather than taking
+  the number the shoot type would draw. Kept fruit are not turned toward hanging under their weight, since their orientation is
+  what was posed. Turns given by collision avoidance, fruit-branch (\ref PlantArchFruitBranchCollision) or solid-obstacle, are
+  not kept.
 - <b>A petiole or stem that leaves its parent almost in line with it has a nearly arbitrary pitch axis.</b>
   Read the axis from \ref PlantArchitecture::getPlantJointFrame() rather than assuming which way a pitch
   tilts the organ.
@@ -2301,15 +2405,16 @@ reached by a pitch away from, and a yaw around, the internode before it, and tha
 its leaves end up facing.
 
 Removing organs from a posed plant, or adding to it by hand, likewise makes its pose permanent the next
-time a pose is set. Flowers and fruit are the exception to "existing organs stay where they were posed":
-they are rebuilt whenever their bud changes state.
+time a pose is set. A peduncle, flower or fruit whose pose has been made permanent is kept as it was posed when its bud
+changes state, which rebuilds it; one that was posed only by turning the stem or branch it grows from is rebuilt where the
+model builds it on the posed stem.
 
 \note A plant that is posed, or whose pose has been made permanent, cannot yet be written with
 \ref PlantArchitecture::writePlantStructureXML() or copied with \ref PlantArchitecture::duplicatePlantInstance().
 Both rebuild a plant from its growth parameters, which do not describe a pose, and so raise an error rather
 than write a plant that would be read back in a different shape.
 
-\subsection PlantArchPoseBend Bending a Petiole
+\subsection PlantArchPoseBend Bending a Petiole or a Peduncle
 
 The pitch, yaw and roll of a petiole joint turn the petiole rigidly about its base. To push or pull a petiole into a
 new shape without putting a kink in it, a petiole joint can also be bent along its length:
@@ -2342,7 +2447,34 @@ A bend is part of the joint's pose like its angles and its length: it is an offs
 applied to the petiole as it grew and about the joint's axes as it grew, before the joint is turned, so the same pose
 gives the same petiole by any path and \ref PlantArchitecture::resetPlantPose() undoes it exactly. Object IDs and
 primitive UUIDs are kept. A petiole that bends under the weight of its leaves (\ref PlantArch_petioledroop) settles from
-its bent shape. Only a petiole joint can be bent.
+its bent shape.
+
+A peduncle joint (PLANT_JOINT_PEDUNCLE) is bent, and made longer or shorter, in exactly the same way. Each flower or fruit
+is carried rigidly to where its point of attachment on the peduncle goes and turned with the peduncle there, so the flowers
+nearer the tip of a bent peduncle turn further than those near its base, and \ref PlantArchitecture::setPeduncleTipPosition()
+drags the tip of a peduncle to a point as \ref PlantArchitecture::setPetioleTipPosition() does for a petiole:
+
+~~~~~~{cpp}
+PlantJointID peduncle_joint;
+peduncle_joint.type = PLANT_JOINT_PEDUNCLE;
+peduncle_joint.shootID = shootID;
+peduncle_joint.node_index = 6;
+peduncle_joint.petiole_index = 0;
+peduncle_joint.bud_index = 0;
+
+PlantJointPose pose;
+pose.length_scale = 1.3f;     // 30% longer than it grew...
+pose.bend_degrees = 40;       // ...and arched further away from the stem
+plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+
+// Or drag its tip to a measured point, keeping the joint's pitch, yaw and roll
+plantarchitecture.setPeduncleTipPosition(plantID, shootID, 6, 0, 0, measured_peduncle_tip);
+~~~~~~
+
+Many shoot types in the plant library build their peduncles from a single segment (PeduncleParameters::length_segments
+of 1), as many grass models do their petioles. Such a peduncle can be turned and made longer or shorter, but not bent.
+For a terminal bud, the petiole index in the joint identifier is the entry after the phytomer's petioles; take the
+identifier from \ref PlantArchitecture::getPlantJoints() rather than building it from the bud's own indices.
 
 \ref PlantArchitecture::setPetioleTipPosition() solves for the two bends and the length scale that put the tip of the
 petiole's centerline on a given point. A petiole that bends under the weight of its leaves is aimed again until its
@@ -2597,6 +2729,26 @@ for (const std::vector<uint> &fragment : fragments) {
 The detached objects keep their object data (such as "plantID" and "age") and primitive data (such as "object_label"), but the plant no longer refers to them: later growth, \ref PlantArchitecture::deletePlantInstance() and the other plant queries and operations do not include them, and deleting them is up to the caller.
 
 The cut is tested against the centerlines the plug-in already stores for each organ rather than against the primitive geometry, so it costs little compared with building or growing the plants.
+
+\subsection PlantArchSelfIntersection Removing Branches That Pass Through One Another
+
+The branches of a grown plant can pass through one another, which some applications cannot accept. \ref PlantArchitecture::pruneSelfIntersectingShoots() removes these crossings by pruning: for each internode that passes through another internode of the same plant, one of the two shoots is cut with \ref PlantArchitecture::pruneBranch() at the node where it meets the other.
+
+~~~~~~
+uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 120);
+uint cuts = plantarchitecture.pruneSelfIntersectingShoots(plantID);          // internodes that only touch are kept
+plantarchitecture.pruneSelfIntersectingShoots(plantID, 0.002f);              // or require a 2 mm gap between internode surfaces
+~~~~~~
+
+Every segment of every internode tube is treated as a capsule whose radius tapers between its two tube nodes. A plant is built with overlap of its own that is not counted as an intersection:
+
+- <b>Along a shoot.</b> Consecutive internodes overlap where they meet. A shoot intersects itself only where it leaves its earlier internodes and later comes back into them, as a shoot curling back on itself does.
+- <b>At junctions.</b> A shoot starts inside the tube of the stem that bears it, and as it emerges it may also lie inside a sibling that emerges close by, or inside an ancestor. Overlap that begins at the base of a shoot, or while the shoot is still in contact with its parent at a point of another shoot that lies in the parent's wood too, is left alone for as long as it continues unbroken, however long that is; overlap after the two have separated is an intersection. A shoot that never separates from a stem it emerges among, such as tillers that run up inside one another, is therefore kept. A branch that only passes by a junction, clear of the parent, does intersect a shoot emerging there.
+- <b>Buried wood.</b> An internode lying entirely inside earlier wood of its own shoot, such as the node some models double back inside the top of a stem to seat child shoots on, is not an intersection.
+
+Each intersection can be removed by cutting either of its two shoots where they meet (a shoot that runs into itself is cut at the internode farther from its base), and one cut often removes several intersections. The cuts are chosen to remove every intersection with as little internode wood as possible, measured by volume, and of equally good choices with fewer cuts: a small branch is cut back rather than the limb it crosses removed, whatever their ranks. Intersections fall into independent groups linked by the cuts that could remove them; a group with up to 16 possible cuts is solved exactly. A larger group, as the crown of a tree usually is, gets the best of three plans: cuts chosen one at a time by the wood they remove for each intersection still left; the cheaper of each intersection's two cuts, cheapest first; and, at each intersection, the cut of the shoot of higher rank or else the thinner. The cuts made therefore never take more wood than cutting the shoot of higher rank, or the thinner, at each intersection would. Shoots of rank 0 are never cut, so crossings between or within main stems remain. Only internodes are tested: leaves, petioles, flowers and fruit, and other plants, are not, so this does not remove a leaf that passes through a branch. The plant is changed only when the function is called.
+
+Intersections are found once, on the plant as it is when the call is made. Every intersection found is removed, so a second call finds a new one only where a cut has taken away wood through which another shoot's junction overlap was traced, which then counts as an intersection.
 
 \subsection PlantArchCallbackEdits Structural Edits from Phytomer Callbacks
 

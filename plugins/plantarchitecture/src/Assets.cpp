@@ -102,6 +102,16 @@ namespace {
             }
         }
 
+        // A midrib whose heading changes along it - a blade swept within its own plane - bends each station about a different axis, so the moment at a station has to sum the weight beyond it about that
+        // station's own axis. The running scalar sum below adds each segment's contribution about the axis of the station where it is added instead, which is exact only while every station shares one axis:
+        // on a swept blade it measured the lever arms along the curved midrib rather than straight across to the weight, and the blade drooped as much as if it were straight. Where the headings differ the
+        // moment is therefore carried as a vector and resolved onto each station's own axis. A midrib that keeps one line of heading, as every unswept blade does, keeps the scalar sum and droops exactly as
+        // it always has.
+        bool heading_varies = false;
+        for (uint i = 1; i <= n && !heading_varies; i++) {
+            heading_varies = std::fabs(station_heading.at(i).x * station_heading.at(0).y - station_heading.at(i).y * station_heading.at(0).x) > 1e-6f;
+        }
+
         // ---- 3. Iterate the moment balance ----
 
         // The bending moment at a station is the weight of everything distal to it acting through its lever arm. That lever arm depends on the DEFLECTED shape, not the rest shape, so the balance is solved by
@@ -158,10 +168,19 @@ namespace {
             // further out through the extra lever arm, so the running distal mass is carried along rather than re-summed at each station - the difference between an O(n) sweep and an O(n^2) one.
             moment.assign(n + 1, 0.f);
             float distal_mass = 0.f;
+            vec3 distal_moment = nullorigin;
             for (int i = int(n) - 1; i >= 0; i--) {
                 const uint i_outer = uint(i) + 1;
                 const float segment_mass = widths.at(i_outer) * ds.at(i_outer) * scale * scale;
                 const vec3 lever = deflected_midrib.at(i_outer) - deflected_midrib.at(uint(i));
+                if (heading_varies) {
+                    // Everything beyond the station acts through this segment's full lever and the segment's own weight through half of it, as below, but summed as moment vectors and only then resolved
+                    // onto this station's axis.
+                    distal_moment = distal_moment + (distal_mass + 0.5f * segment_mass) * cross(lever, gravity_direction);
+                    moment.at(uint(i)) = distal_moment * station_axis.at(uint(i));
+                    distal_mass += segment_mass;
+                    continue;
+                }
                 // The weight's moment about the station's bending axis, signed so that a positive arm bends the blade toward gravity. Under the frame's -z this is the horizontal lever arm along the heading.
                 const float lever_arm = cross(lever, gravity_direction) * station_axis.at(uint(i));
 
@@ -307,9 +326,11 @@ std::vector<helios::vec3> deformLeafLattice(const std::vector<helios::vec3> &res
     // ---- 4. Carry the lattice with the deflected midrib ----
 
     // Each lattice row is rigidly attached to its midrib station and turned by how much that station's tangent turned, which keeps the blade's width and its cross-sectional shape (the midrib fold, the
-    // lateral curvature, the waves) intact while the leaf as a whole bends - the difference between bending and stretching. Each station turns in the vertical plane of its own rest heading, so the turn is
-    // about the horizontal axis perpendicular to the heading and the blade tips forward and down rather than twisting about its own length. That is the untwisted carry of layLeafLatticeAlongMidrib(), which
-    // is shared with a blade laid along a prescribed midrib so that a blade given a drooped blade's midrib takes the drooped blade's shape.
+    // lateral curvature, the waves) intact while the leaf as a whole bends - the difference between bending and stretching. Each row is carried from the one before it by the least rotation that takes the
+    // rest midrib's direction to the drooped one's, so the blade bends without twisting about its own length. On a blade whose rest midrib keeps one heading every station turns about the same horizontal
+    // axis and the rows stay level across the blade. On one swept within its plane the stations turn about different axes, and a strip both turned and bent without twisting tilts across its width, so a
+    // swept blade's rows tilt as it droops. That is the untwisted carry of layLeafLatticeAlongMidrib(), which is shared with a blade laid along a prescribed midrib so that a blade given a drooped blade's
+    // midrib takes the drooped blade's shape.
     return layLeafLatticeAlongMidrib(rest_vertices, Nx, Ny, deflected_midrib, {}, scale);
 }
 
@@ -546,6 +567,52 @@ std::vector<helios::vec3> bendPetioleCenterline(const std::vector<helios::vec3> 
     return bent;
 }
 
+namespace {
+
+    //! 3x3 rotation in row-major order, in double precision so that composing one per midrib station does not drift
+    struct MidribRotation {
+        double m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+        [[nodiscard]] vec3 apply(const vec3 &v) const {
+            return make_vec3(float(m[0] * v.x + m[1] * v.y + m[2] * v.z), float(m[3] * v.x + m[4] * v.y + m[5] * v.z), float(m[6] * v.x + m[7] * v.y + m[8] * v.z));
+        }
+
+        [[nodiscard]] MidribRotation after(const MidribRotation &first) const {
+            MidribRotation product;
+            for (int row = 0; row < 3; row++) {
+                for (int column = 0; column < 3; column++) {
+                    product.m[row * 3 + column] = m[row * 3] * first.m[column] + m[row * 3 + 1] * first.m[3 + column] + m[row * 3 + 2] * first.m[6 + column];
+                }
+            }
+            return product;
+        }
+    };
+
+    //! Rotation by an angle about a unit axis (x, y, z), given in double precision (Rodrigues' formula)
+    MidribRotation midribAxisRotation(double x, double y, double z, double angle) {
+        const double c = std::cos(angle);
+        const double s = std::sin(angle);
+        const double v = 1.0 - c;
+        MidribRotation r;
+        r.m[0] = c + x * x * v;
+        r.m[1] = x * y * v - z * s;
+        r.m[2] = x * z * v + y * s;
+        r.m[3] = y * x * v + z * s;
+        r.m[4] = c + y * y * v;
+        r.m[5] = y * z * v - x * s;
+        r.m[6] = z * x * v - y * s;
+        r.m[7] = z * y * v + x * s;
+        r.m[8] = c + z * z * v;
+        return r;
+    }
+
+    //! Rotation by an angle about a unit axis (Rodrigues' formula)
+    MidribRotation midribAxisRotation(const vec3 &axis, double angle) {
+        return midribAxisRotation(axis.x, axis.y, axis.z, angle);
+    }
+
+} // namespace
+
 std::vector<helios::vec3> buildLeafBladeLattice(const LeafShapeValues &shape) {
 
     const uint Nx = shape.subdivisions_x;
@@ -566,12 +633,19 @@ std::vector<helios::vec3> buildLeafBladeLattice(const LeafShapeValues &shape) {
                                                           {"midrib_fold_fraction", shape.midrib_fold_fraction},
                                                           {"petiole_roll", shape.petiole_roll},
                                                           {"wave_period", shape.wave_period},
-                                                          {"wave_amplitude", shape.wave_amplitude}};
+                                                          {"wave_amplitude", shape.wave_amplitude},
+                                                          {"sweep_curvature", shape.sweep_curvature}};
     for (const auto &term: shape_terms) {
         if (!std::isfinite(term.second)) {
             helios_runtime_error(std::string("ERROR (buildLeafBladeLattice): The leaf shape value ") + term.first + " must be a finite number, but " + std::to_string(term.second) +
                                  " was given. Check the leaf prototype's parameter of that name, or the distribution it was sampled from.");
         }
+    }
+
+    // Swept evenly, the midrib is an arc of radius 1 / sweep_curvature, and the inner edge of a blade wider than twice that would pass through the arc's centre and fold back over itself
+    if (std::fabs(shape.sweep_curvature) * 0.5f * shape.aspect_ratio >= 1.f) {
+        helios_runtime_error("ERROR (buildLeafBladeLattice): A sweep_curvature of " + std::to_string(shape.sweep_curvature) + " rad on a blade of aspect ratio " + std::to_string(shape.aspect_ratio) +
+                             " would fold the inner edge of the blade back over itself; the sweep must be less than 2 / aspect ratio = " + std::to_string(2.f / shape.aspect_ratio) + " rad in magnitude.");
     }
 
     const float aspect_ratio = shape.aspect_ratio;
@@ -619,7 +693,37 @@ std::vector<helios::vec3> buildLeafBladeLattice(const LeafShapeValues &shape) {
     const bool longitudinally_curved = shape.longitudinal_curvature != 0.f;
     std::vector<float> midrib_angle(Nx + 1, 0.f);
     std::vector<vec3> midrib_station(Nx + 1, nullorigin);
-    if (longitudinally_curved) {
+
+    // Sweep bends the midrib within the blade's own plane, again without stretching it. With a sweep the midrib has two curvatures, so it is laid by carrying a frame out from the base - its columns the
+    // midrib's tangent, the blade's lateral axis and its normal - and turning it at each station about its own normal by the sweep's share and about its own lateral axis by the longitudinal curvature's
+    // share, both at once as a single rotation so that neither is applied first. Each segment is laid dx long along the frame turned half way through its station's turn, the mean tangent over the segment,
+    // and each cross-section is carried rigidly with the frame, so the fold, lateral curvature, roll, petiole roll and waves ride on the swept midrib unchanged. The sweep is spread evenly along the blade,
+    // making the midrib of a blade with no longitudinal curvature a circular arc. A blade without a sweep keeps the paths above and below, which build it exactly as they always have.
+    const bool swept = shape.sweep_curvature != 0.f;
+    std::vector<MidribRotation> station_frame;
+    if (swept) {
+        const float curvature_exponent = fmaxf(1.f, shape.longitudinal_curvature_exponent);
+        const double sweep_turn = double(shape.sweep_curvature) * double(dx);
+        station_frame.assign(Nx + 1, MidribRotation());
+        double station_x = 0.0;
+        double station_y = 0.0;
+        double station_z = 0.0;
+        for (uint i = 1; i <= Nx; i++) {
+            const float x = float(i) * dx;
+            // The same share of the longitudinal curvature, with the same sign, as the path below gives this station
+            const double bend_turn = longitudinally_curved ? -double(atanf(curvature_exponent * shape.longitudinal_curvature * powf(x, curvature_exponent - 1.f) * dx)) : 0.0;
+            const double turn = std::sqrt(sweep_turn * sweep_turn + bend_turn * bend_turn);
+            // In the frame's own axes the normal is z and the lateral axis y. The axis is kept in double precision, since it is composed into the frame once per station.
+            const double axis_y = bend_turn / turn;
+            const double axis_z = sweep_turn / turn;
+            const MidribRotation half_turned = station_frame.at(i - 1).after(midribAxisRotation(0.0, axis_y, axis_z, 0.5 * turn));
+            station_x += double(dx) * half_turned.m[0];
+            station_y += double(dx) * half_turned.m[3];
+            station_z += double(dx) * half_turned.m[6];
+            midrib_station.at(i) = make_vec3(float(station_x), float(station_y), float(station_z));
+            station_frame.at(i) = station_frame.at(i - 1).after(midribAxisRotation(0.0, axis_y, axis_z, turn));
+        }
+    } else if (longitudinally_curved) {
         const float curvature_exponent = fmaxf(1.f, shape.longitudinal_curvature_exponent);
         double station_x = 0.0;
         double station_z = 0.0;
@@ -676,6 +780,14 @@ std::vector<helios::vec3> buildLeafBladeLattice(const LeafShapeValues &shape) {
                 z_wave = 2.f * fabs(y) * shape.wave_amplitude * sinf(wave_phase);
             }
 
+            if (swept) {
+                // The cross-section offset and the wave displacement, both carried with the frame at this station
+                const MidribRotation &frame = station_frame.at(i);
+                const vec3 swept_vertex = midrib_station.at(i) + frame.apply(make_vec3(0.f, y_section, z_section + z_petiole)) + z_wave * frame.apply(make_vec3(0.f, 0.f, 1.f));
+                lattice.at(size_t(j) * (Nx + 1) + size_t(i)) = swept_vertex + shape.lattice_offset;
+                continue;
+            }
+
             vec3 vertex = make_vec3(x, y_section, z_section + z_petiole);
 
             float rot_angle = 0.f;
@@ -700,46 +812,6 @@ std::vector<helios::vec3> buildLeafBladeLattice(const LeafShapeValues &shape) {
 }
 
 namespace {
-
-    //! 3x3 rotation in row-major order, in double precision so that composing one per midrib station does not drift
-    struct MidribRotation {
-        double m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-
-        [[nodiscard]] vec3 apply(const vec3 &v) const {
-            return make_vec3(float(m[0] * v.x + m[1] * v.y + m[2] * v.z), float(m[3] * v.x + m[4] * v.y + m[5] * v.z), float(m[6] * v.x + m[7] * v.y + m[8] * v.z));
-        }
-
-        [[nodiscard]] MidribRotation after(const MidribRotation &first) const {
-            MidribRotation product;
-            for (int row = 0; row < 3; row++) {
-                for (int column = 0; column < 3; column++) {
-                    product.m[row * 3 + column] = m[row * 3] * first.m[column] + m[row * 3 + 1] * first.m[3 + column] + m[row * 3 + 2] * first.m[6 + column];
-                }
-            }
-            return product;
-        }
-    };
-
-    //! Rotation by an angle about a unit axis (Rodrigues' formula)
-    MidribRotation midribAxisRotation(const vec3 &axis, double angle) {
-        const double x = axis.x;
-        const double y = axis.y;
-        const double z = axis.z;
-        const double c = std::cos(angle);
-        const double s = std::sin(angle);
-        const double v = 1.0 - c;
-        MidribRotation r;
-        r.m[0] = c + x * x * v;
-        r.m[1] = x * y * v - z * s;
-        r.m[2] = x * z * v + y * s;
-        r.m[3] = y * x * v + z * s;
-        r.m[4] = c + y * y * v;
-        r.m[5] = y * z * v - x * s;
-        r.m[6] = z * x * v - y * s;
-        r.m[7] = z * y * v + x * s;
-        r.m[8] = c + z * z * v;
-        return r;
-    }
 
     //! Least rotation that takes unit vector a to unit vector b: I + K + K^2 / (1 + a.b), with K the cross-product matrix of a x b
     MidribRotation midribLeastRotation(const vec3 &a, const vec3 &b, const char *caller) {
@@ -1075,11 +1147,17 @@ std::vector<helios::vec3> leafMidribStationNormals(const std::vector<helios::vec
     checkMidribRolls(station_rolls, station_positions.size(), caller);
 
     const std::vector<vec3> new_directions = midribStationDirections(station_positions, caller);
-    const std::vector<MidribRotation> rotations = twistedMidribRotations(latticeMidrib(rest_vertices, Nx, Ny), station_positions, station_rolls, caller);
+    const std::vector<vec3> rest_midrib = latticeMidrib(rest_vertices, Nx, Ny);
+    const std::vector<MidribRotation> rotations = twistedMidribRotations(rest_midrib, station_positions, station_rolls, caller);
+    // The blade's lateral axis at each station of its rest lattice: the base's, +y, carried along the rest midrib without twisting, as the lattice builder carries each cross-section. On a blade bent
+    // only out of its plane, whose midrib stations all share one lateral coordinate, every turn is about +y and leaves it exactly +y; on one swept within its plane (LeafShapeValues::sweep_curvature) it
+    // turns with the sweep.
+    const std::vector<vec3> rest_directions = midribStationDirections(rest_midrib, caller);
+    const std::vector<MidribRotation> rest_frames = untwistedMidribRotations(std::vector<vec3>(rest_directions.size(), make_vec3(1, 0, 0)), rest_directions, caller);
     std::vector<vec3> normals(Nx + 1);
     for (uint i = 0; i <= Nx; i++) {
         // The twist is about the midrib, so the twisted lateral axis stays perpendicular to it
-        normals.at(i) = normalize(cross(new_directions.at(i), rotations.at(i).apply(make_vec3(0, 1, 0))));
+        normals.at(i) = normalize(cross(new_directions.at(i), rotations.at(i).apply(rest_frames.at(i).apply(make_vec3(0, 1, 0)))));
     }
     return normals;
 }
@@ -1190,6 +1268,7 @@ uint GenericLeafPrototype(helios::Context *context_ptr, LeafPrototype *prototype
     shape.wave_period = prototype_parameters->wave_period.val();
     shape.wave_amplitude = prototype_parameters->wave_amplitude.val();
     shape.roll_fraction = prototype_parameters->roll_fraction.val();
+    shape.sweep_curvature = prototype_parameters->sweep_curvature.val();
     shape.subdivisions_x = Nx;
     shape.subdivisions_y = Ny;
     // Built at the origin; the offsets are applied to the primitives below, and recorded in the shape once they are known.
@@ -1369,6 +1448,8 @@ uint GenericLeafPrototype(helios::Context *context_ptr, LeafPrototype *prototype
     prototype_parameters->last_built_shape_valid = true;
     prototype_parameters->wave_period.resample();
     prototype_parameters->wave_amplitude.resample();
+    // Last, so that giving the sweep a distribution does not shift the draws of the shape terms before it
+    prototype_parameters->sweep_curvature.resample();
 
 
     const uint objID = context_ptr->addPolymeshObject(UUIDs);

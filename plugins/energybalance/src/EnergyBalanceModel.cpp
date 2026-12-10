@@ -1684,6 +1684,8 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
         std::string label;
         std::string emissivity_label;
         bool emissivity_given = false;
+        //! The band's emissivity, which may be set on a primitive's material or as primitive data (see helios::MaterialFirstDataReader)
+        std::shared_ptr<const helios::MaterialFirstDataReader<float>> emissivity_reader;
         // The RadiationModel treats surfaces as black in an emission band whose scattering depth is 0, emitting sigma*T^4 regardless of the emissivity
         bool emits_as_blackbody = false;
         bool has_wavelength_bounds = false;
@@ -1708,7 +1710,8 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
                 EmissionBand emission_band;
                 emission_band.label = band;
                 emission_band.emissivity_label = "emissivity_" + band;
-                emission_band.emissivity_given = isPrimitiveDataLabelOfType(emission_band.emissivity_label, helios::HELIOS_TYPE_FLOAT);
+                emission_band.emissivity_reader = std::make_shared<const helios::MaterialFirstDataReader<float>>(context, emission_band.emissivity_label, "EnergyBalanceModel::run");
+                emission_band.emissivity_given = emission_band.emissivity_reader->anywhere();
                 std::string scattering_depth_label = "scattering_depth_" + band;
                 requireGlobalDataType(scattering_depth_label, helios::HELIOS_TYPE_UINT, "uint");
                 if (context->doesGlobalDataExist(scattering_depth_label.c_str())) {
@@ -1745,12 +1748,12 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
     constexpr float max_blackbody_fraction_sum = 1.01f;
 
     // Without emission-enabled information: emissivity labels of all bands, in band order, that some primitive defines as a float
-    std::vector<std::string> emissivity_labels;
+    std::vector<std::unique_ptr<const helios::MaterialFirstDataReader<float>>> emissivity_readers;
     if (!emission_info_available) {
         for (const auto &band: radiation_bands) {
-            std::string emissivity_label = "emissivity_" + band;
-            if (isPrimitiveDataLabelOfType(emissivity_label, helios::HELIOS_TYPE_FLOAT)) {
-                emissivity_labels.push_back(emissivity_label);
+            auto reader = std::make_unique<const helios::MaterialFirstDataReader<float>>(context, "emissivity_" + band, "EnergyBalanceModel::run");
+            if (reader->anywhere()) {
+                emissivity_readers.push_back(std::move(reader));
             }
         }
     }
@@ -2013,9 +2016,7 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
                             // A band that emits as a blackbody keeps an emissivity of 1; the RadiationModel already warns that its radiative properties are ignored without scattering
                             float emissivity = 1.f;
                             if (!emission_band.emits_as_blackbody) {
-                                if (emission_band.emissivity_given && context->doesPrimitiveDataExist(p, emission_band.emissivity_label.c_str())) {
-                                    context->getPrimitiveData(p, emission_band.emissivity_label.c_str(), emissivity);
-                                } else {
+                                if (!emission_band.emissivity_given || emission_band.emissivity_reader->get(p, emissivity) == helios::MaterialFirstSource::NONE) {
                                     emissivity_missing = true;
                                 }
                             }
@@ -2056,10 +2057,11 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
                 } else {
                     // Without emission-enabled information, use the first band that defines an emissivity for this primitive.
                     int emissivity_defined_count = 0;
-                    for (const auto &emissivity_label: emissivity_labels) {
-                        if (context->doesPrimitiveDataExist(p, emissivity_label.c_str())) {
+                    for (const auto &emissivity_reader: emissivity_readers) {
+                        float emissivity;
+                        if (emissivity_reader->get(p, emissivity) != helios::MaterialFirstSource::NONE) {
                             if (emissivity_defined_count == 0) {
-                                context->getPrimitiveData(p, emissivity_label.c_str(), inputs.eps[u]);
+                                inputs.eps[u] = emissivity;
                             }
                             emissivity_defined_count++;
                         }

@@ -28,6 +28,11 @@ uniform mat4 MVP;
 uniform mat4 view;
 uniform mat4 projection;
 
+//The depth pre-pass (depthPrepass.frag) draws the scene with this vertex shader ahead of the color pass, and the color pass keeps
+//a fragment only where its depth is no greater than the one drawn then. The two programs must therefore arrive at the same
+//position for a vertex to the last bit.
+invariant gl_Position;
+
 out vec2 texcoord;
 out vec2 uv_scale;
 

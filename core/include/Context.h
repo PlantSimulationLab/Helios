@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "global.h"
+#include "DataStore.h"
 
 //! Timeseries-related functions
 /** \defgroup timeseries Timeseries */
@@ -41,36 +42,6 @@ namespace helios {
         PRIMITIVE_TYPE_TRIANGLE = 1,
         //! Rectangular prism primitive
         PRIMITIVE_TYPE_VOXEL = 2
-    };
-
-    //! Data types
-    enum HeliosDataType {
-        //! integer data type
-        HELIOS_TYPE_INT = 0,
-        //! unsigned integer data type
-        HELIOS_TYPE_UINT = 1,
-        //! floating point data type
-        HELIOS_TYPE_FLOAT = 2,
-        //! double data type
-        HELIOS_TYPE_DOUBLE = 3,
-        //! helios::vec2 data type
-        HELIOS_TYPE_VEC2 = 4,
-        //! helios::vec3 data type
-        HELIOS_TYPE_VEC3 = 5,
-        //! helios::vec4 data type
-        HELIOS_TYPE_VEC4 = 6,
-        //! helios::int2 data type
-        HELIOS_TYPE_INT2 = 7,
-        //! helios::int3 data type
-        HELIOS_TYPE_INT3 = 8,
-        //! helios::int4 data type
-        HELIOS_TYPE_INT4 = 9,
-        //! std::string data type
-        HELIOS_TYPE_STRING = 10,
-        //! bool data type
-        HELIOS_TYPE_BOOL = 11,
-        //! unknown/uninitialized data type (used for registry queries)
-        HELIOS_TYPE_UNKNOWN = 12,
     };
 
     //! Texture map data structure
@@ -121,6 +92,17 @@ namespace helios {
         [[nodiscard]] float computeSolidFraction(const std::vector<vec2> &uvs) const;
     };
 
+    //! Raise the error for a failed read of primitive, object or material data
+    /**
+     * \param[in] function Name of the function reporting the error
+     * \param[in] owner Kind of element the data belong to ("primitive", "object" or "material")
+     * \param[in] owner_id UUID, object ID or material ID of the element
+     * \param[in] label Label of the data
+     * \param[in] status Why the read failed
+     * \param[in] requested_type Name of the type that was requested
+     */
+    [[noreturn]] void throwDataReadError(const char *function, const char *owner, uint owner_id, const char *label, DataStore::Status status, const char *requested_type);
+
     //! Material data structure
     /** \brief Structure to store surface rendering properties that can be shared across multiple primitives.
      *
@@ -170,32 +152,8 @@ namespace helios {
         /** Used for efficient copy-on-write material sharing */
         mutable uint reference_count;
 
-        //! Material primitive data storage - type registry
-        std::map<std::string, HeliosDataType> material_data_types;
-        //! Material primitive data storage - integer data
-        std::map<std::string, std::vector<int>> material_data_int;
-        //! Material primitive data storage - unsigned integer data
-        std::map<std::string, std::vector<uint>> material_data_uint;
-        //! Material primitive data storage - float data
-        std::map<std::string, std::vector<float>> material_data_float;
-        //! Material primitive data storage - double data
-        std::map<std::string, std::vector<double>> material_data_double;
-        //! Material primitive data storage - vec2 data
-        std::map<std::string, std::vector<vec2>> material_data_vec2;
-        //! Material primitive data storage - vec3 data
-        std::map<std::string, std::vector<vec3>> material_data_vec3;
-        //! Material primitive data storage - vec4 data
-        std::map<std::string, std::vector<vec4>> material_data_vec4;
-        //! Material primitive data storage - int2 data
-        std::map<std::string, std::vector<int2>> material_data_int2;
-        //! Material primitive data storage - int3 data
-        std::map<std::string, std::vector<int3>> material_data_int3;
-        //! Material primitive data storage - int4 data
-        std::map<std::string, std::vector<int4>> material_data_int4;
-        //! Material primitive data storage - string data
-        std::map<std::string, std::vector<std::string>> material_data_string;
-        //! Material primitive data storage - bool data
-        std::map<std::string, std::vector<bool>> material_data_bool;
+        //! Named data of the material (see Context::setMaterialData()), empty unless data have been set
+        DataStore material_data;
 
         //! Default constructor
         Material() : materialID(0), label(""), color(make_RGBAcolor(0, 0, 0, 1)), texture_file(""), texture_color_overridden(false), twosided_flag(1), reference_count(0) {
@@ -208,7 +166,7 @@ namespace helios {
 
         //-------- Material Data Methods ---------- //
 
-        //! Add scalar data value associated with this material
+        //! Add data value associated with this material
         /**
          * \tparam T Material data type
          * \param[in] label Name/label associated with data
@@ -216,44 +174,19 @@ namespace helios {
          */
         template<typename T>
         void setMaterialData(const char *label, const T &data) {
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Material::setMaterialData() was called with an unsupported type.");
+            setMaterialDataByID(DataLabelRegistry::intern(label), data);
+        }
 
-            if constexpr (std::is_same_v<T, int>) {
-                material_data_int[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                material_data_uint[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                material_data_float[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                material_data_double[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                material_data_vec2[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                material_data_vec3[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                material_data_vec4[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                material_data_int2[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                material_data_int3[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                material_data_int4[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                material_data_string[label] = {data};
-                material_data_types[label] = HELIOS_TYPE_STRING;
-            }
+        //! Add data value associated with this material, given the identifier of its interned label (see DataLabelRegistry)
+        /**
+         * \tparam T Material data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Material data value (scalar)
+         */
+        template<typename T>
+        void setMaterialDataByID(DataLabelID label, const T &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "Material::setMaterialData() was called with an unsupported type.");
+            material_data.set(label, data);
         }
 
         //! Add vector data associated with this material
@@ -264,129 +197,33 @@ namespace helios {
          */
         template<typename T>
         void setMaterialData(const char *label, const std::vector<T> &data) {
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Material::setMaterialData() was called with an unsupported type.");
-
-            if constexpr (std::is_same_v<T, int>) {
-                material_data_int[label] = data;
-                material_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                material_data_uint[label] = data;
-                material_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                material_data_float[label] = data;
-                material_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                material_data_double[label] = data;
-                material_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                material_data_vec2[label] = data;
-                material_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                material_data_vec3[label] = data;
-                material_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                material_data_vec4[label] = data;
-                material_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                material_data_int2[label] = data;
-                material_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                material_data_int3[label] = data;
-                material_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                material_data_int4[label] = data;
-                material_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                material_data_string[label] = data;
-                material_data_types[label] = HELIOS_TYPE_STRING;
-            }
+            setMaterialDataByID(DataLabelRegistry::intern(label), data);
         }
 
-        //! Get scalar data associated with this material
+        //! Add vector data associated with this material, given the identifier of its interned label (see DataLabelRegistry)
+        /**
+         * \tparam T Material data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Material data (vector)
+         */
+        template<typename T>
+        void setMaterialDataByID(DataLabelID label, const std::vector<T> &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "Material::setMaterialData() was called with an unsupported type.");
+            material_data.set(label, data);
+        }
+
+        //! Get data associated with this material
         /**
          * \tparam T Material data type
          * \param[in] label Name/label associated with data
-         * \param[out] data Material data structure
+         * \param[out] data Material data (scalar, or the first value of an array)
          */
         template<typename T>
         void getMaterialData(const char *label, T &data) const {
-            if (!doesMaterialDataExist(label)) {
-                helios_runtime_error("ERROR (Material::getMaterialData): Material data " + std::string(label) + " does not exist for material " + std::to_string(materialID));
-            }
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Material::getMaterialData() was called with an unsupported type.");
-
-            HeliosDataType type = material_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = material_data_int.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = material_data_uint.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type uint, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = material_data_float.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type float, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = material_data_double.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type double, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = material_data_vec2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec2, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = material_data_vec3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec3, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = material_data_vec4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec4, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = material_data_int2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int2, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = material_data_int3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int3, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = material_data_int4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int4, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = material_data_string.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type string, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type string.");
-                }
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "Material::getMaterialData() was called with an unsupported type.");
+            const DataStore::Status status = material_data.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("Material::getMaterialData", "material", materialID, label, status, detail::dataTypeNameOf<T>());
             }
         }
 
@@ -394,87 +231,17 @@ namespace helios {
         /**
          * \tparam T Material data type
          * \param[in] label Name/label associated with data
-         * \param[out] data Material data structure
+         * \param[out] data Material data (vector)
          */
         template<typename T>
         void getMaterialData(const char *label, std::vector<T> &data) const {
-            if (!doesMaterialDataExist(label)) {
-                helios_runtime_error("ERROR (Material::getMaterialData): Material data " + std::string(label) + " does not exist for material " + std::to_string(materialID));
-            }
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Material::getMaterialData() was called with an unsupported type.");
-
-            HeliosDataType type = material_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = material_data_int.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = material_data_uint.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type uint, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = material_data_float.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type float, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = material_data_double.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type double, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = material_data_vec2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec2, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = material_data_vec3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec3, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = material_data_vec4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type vec4, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = material_data_int2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int2, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = material_data_int3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int3, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = material_data_int4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type int4, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = material_data_string.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Material::getMaterialData): Attempted to get data for type string, but data " + std::string(label) + " for material " + std::to_string(materialID) + " does not have type string.");
-                }
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "Material::getMaterialData() was called with an unsupported type.");
+            const DataStore::Status status = material_data.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("Material::getMaterialData", "material", materialID, label, status, detail::dataTypeNameOf<T>());
             }
         }
+
 
         //! Check if material data 'label' exists
         /**
@@ -482,7 +249,7 @@ namespace helios {
          * \return True if data exists, false otherwise
          */
         bool doesMaterialDataExist(const char *label) const {
-            return material_data_types.find(label) != material_data_types.end();
+            return material_data.exists(DataLabelRegistry::find(label));
         }
 
         //! Get the Helios data type of material data
@@ -492,10 +259,11 @@ namespace helios {
          * \sa HeliosDataType
          */
         HeliosDataType getMaterialDataType(const char *label) const {
-            if (!doesMaterialDataExist(label)) {
+            const HeliosDataType type = material_data.type(DataLabelRegistry::find(label));
+            if (type == HELIOS_TYPE_UNKNOWN) {
                 helios_runtime_error("ERROR (Material::getMaterialDataType): Material data " + std::string(label) + " does not exist for material " + std::to_string(materialID));
             }
-            return material_data_types.at(label);
+            return type;
         }
 
         //! Get the size/length of material data
@@ -504,34 +272,11 @@ namespace helios {
          * \return Size/length of material data array
          */
         uint getMaterialDataSize(const char *label) const {
-            if (!doesMaterialDataExist(label)) {
+            const DataLabelID id = DataLabelRegistry::find(label);
+            if (!material_data.exists(id)) {
                 helios_runtime_error("ERROR (Material::getMaterialDataSize): Material data " + std::string(label) + " does not exist for material " + std::to_string(materialID));
             }
-            HeliosDataType type = material_data_types.at(label);
-            if (type == HELIOS_TYPE_INT) {
-                return material_data_int.at(label).size();
-            } else if (type == HELIOS_TYPE_UINT) {
-                return material_data_uint.at(label).size();
-            } else if (type == HELIOS_TYPE_FLOAT) {
-                return material_data_float.at(label).size();
-            } else if (type == HELIOS_TYPE_DOUBLE) {
-                return material_data_double.at(label).size();
-            } else if (type == HELIOS_TYPE_VEC2) {
-                return material_data_vec2.at(label).size();
-            } else if (type == HELIOS_TYPE_VEC3) {
-                return material_data_vec3.at(label).size();
-            } else if (type == HELIOS_TYPE_VEC4) {
-                return material_data_vec4.at(label).size();
-            } else if (type == HELIOS_TYPE_INT2) {
-                return material_data_int2.at(label).size();
-            } else if (type == HELIOS_TYPE_INT3) {
-                return material_data_int3.at(label).size();
-            } else if (type == HELIOS_TYPE_INT4) {
-                return material_data_int4.at(label).size();
-            } else if (type == HELIOS_TYPE_STRING) {
-                return material_data_string.at(label).size();
-            }
-            return 0;
+            return material_data.size(id);
         }
 
         //! Clear the material data for this material
@@ -539,44 +284,14 @@ namespace helios {
          * \param[in] label Name/label associated with data
          */
         void clearMaterialData(const char *label) {
-            if (!doesMaterialDataExist(label)) {
+            if (!material_data.erase(DataLabelRegistry::find(label))) {
                 helios_runtime_error("ERROR (Material::clearMaterialData): Material data " + std::string(label) + " does not exist for material " + std::to_string(materialID));
             }
-            HeliosDataType type = material_data_types.at(label);
-            if (type == HELIOS_TYPE_INT) {
-                material_data_int.erase(label);
-            } else if (type == HELIOS_TYPE_UINT) {
-                material_data_uint.erase(label);
-            } else if (type == HELIOS_TYPE_FLOAT) {
-                material_data_float.erase(label);
-            } else if (type == HELIOS_TYPE_DOUBLE) {
-                material_data_double.erase(label);
-            } else if (type == HELIOS_TYPE_VEC2) {
-                material_data_vec2.erase(label);
-            } else if (type == HELIOS_TYPE_VEC3) {
-                material_data_vec3.erase(label);
-            } else if (type == HELIOS_TYPE_VEC4) {
-                material_data_vec4.erase(label);
-            } else if (type == HELIOS_TYPE_INT2) {
-                material_data_int2.erase(label);
-            } else if (type == HELIOS_TYPE_INT3) {
-                material_data_int3.erase(label);
-            } else if (type == HELIOS_TYPE_INT4) {
-                material_data_int4.erase(label);
-            } else if (type == HELIOS_TYPE_STRING) {
-                material_data_string.erase(label);
-            }
-            material_data_types.erase(label);
         }
 
-        //! Return labels for all material data for this particular material
+        //! Return labels for all material data for this particular material, sorted alphabetically
         std::vector<std::string> listMaterialData() const {
-            std::vector<std::string> data_labels;
-            data_labels.reserve(material_data_types.size());
-            for (const auto &data: material_data_types) {
-                data_labels.push_back(data.first);
-            }
-            return data_labels;
+            return material_data.sortedLabels();
         }
     };
 
@@ -923,274 +638,79 @@ namespace helios {
 
         //-------- Object Data Methods ---------- //
 
-        //! Add data value associated with a compound object
+        //! Add data value associated with this object
         /**
          * \tparam T Object data type
          * \param[in] label Name/label associated with data
-         * \param[in] data Primitive data value (scalar)
+         * \param[in] data Object data value (scalar)
          */
         template<typename T>
         void setObjectData(const char *label, const T &data) {
-
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "CompoundObject::setObjectData() was called with an unsupported type.");
-
-            if constexpr (std::is_same_v<T, int>) {
-                object_data_int[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                object_data_uint[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                object_data_float[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                object_data_double[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                object_data_vec2[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                object_data_vec3[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                object_data_vec4[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                object_data_int2[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                object_data_int3[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                object_data_int4[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                object_data_string[label] = {data};
-                object_data_types[label] = HELIOS_TYPE_STRING;
-            }
+            setObjectDataByID(DataLabelRegistry::intern(label), data);
         }
 
-        //! Add data value associated with a compound object
+        //! Add data value associated with this object, given the identifier of its interned label (see DataLabelRegistry)
+        /**
+         * \tparam T Object data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Object data value (scalar)
+         */
+        template<typename T>
+        void setObjectDataByID(DataLabelID label, const T &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "CompoundObject::setObjectData() was called with an unsupported type.");
+            object_data.set(label, data);
+        }
+
+        //! Add vector data associated with this object
         /**
          * \tparam T Object data type
          * \param[in] label Name/label associated with data
-         * \param[in] data Primitive data value (vector)
+         * \param[in] data Object data (vector)
          */
         template<typename T>
         void setObjectData(const char *label, const std::vector<T> &data) {
-
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "CompoundObject::setObjectData() was called with an unsupported type.");
-
-            if constexpr (std::is_same_v<T, int>) {
-                object_data_int[label] = data;
-                object_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                object_data_uint[label] = data;
-                object_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                object_data_float[label] = data;
-                object_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                object_data_double[label] = data;
-                object_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                object_data_vec2[label] = data;
-                object_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                object_data_vec3[label] = data;
-                object_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                object_data_vec4[label] = data;
-                object_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                object_data_int2[label] = data;
-                object_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                object_data_int3[label] = data;
-                object_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                object_data_int4[label] = data;
-                object_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                object_data_string[label] = data;
-                object_data_types[label] = HELIOS_TYPE_STRING;
-            }
+            setObjectDataByID(DataLabelRegistry::intern(label), data);
         }
 
-        //! Get data associated with a compound object
+        //! Add vector data associated with this object, given the identifier of its interned label (see DataLabelRegistry)
         /**
-         * \param[in] label Name/label associated with data
-         * \param[out] data Primitive data structure
+         * \tparam T Object data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Object data (vector)
          */
         template<typename T>
-        void getObjectData(const char *label, T &data) const {
-#ifdef HELIOS_DEBUG
-            if (!doesObjectDataExist(label)) {
-                helios_runtime_error("ERROR (CompoundObject::getObjectData): Object data " + std::string(label) + " does not exist for primitive " + std::to_string(OID));
-            }
-#endif
-
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "CompoundObject::getObjectData() was called with an unsupported type.");
-
-            HeliosDataType type = object_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = object_data_int.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = object_data_uint.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type uint, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = object_data_float.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type float, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = object_data_double.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type double, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = object_data_vec2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec2, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = object_data_vec3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec3, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = object_data_vec4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec4, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = object_data_int2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int2, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = object_data_int3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int3, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = object_data_int4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int4, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = object_data_string.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type string, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type string.");
-                }
-            }
+        void setObjectDataByID(DataLabelID label, const std::vector<T> &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "CompoundObject::setObjectData() was called with an unsupported type.");
+            object_data.set(label, data);
         }
 
-        //! Get vector data associated with a compound object
+        //! Get data associated with this object
         /**
          * \tparam T Object data type
          * \param[in] label Name/label associated with data
-         * \param[out] data Primitive data structure
+         * \param[out] data Object data (scalar, or the first value of an array)
+         */
+        template<typename T>
+        void getObjectData(const char *label, T &data) const {
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "CompoundObject::getObjectData() was called with an unsupported type.");
+            const DataStore::Status status = object_data.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("CompoundObject::getObjectData", "object", OID, label, status, detail::dataTypeNameOf<T>());
+            }
+        }
+
+        //! Get vector data associated with this object
+        /**
+         * \tparam T Object data type
+         * \param[in] label Name/label associated with data
+         * \param[out] data Object data (vector)
          */
         template<typename T>
         void getObjectData(const char *label, std::vector<T> &data) const {
-#ifdef HELIOS_DEBUG
-            if (!doesObjectDataExist(label)) {
-                helios_runtime_error("ERROR (CompoundObject::getObjectData): Object data " + std::string(label) + " does not exist for object " + std::to_string(OID));
-            }
-#endif
-
-            HeliosDataType type = object_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = object_data_int.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = object_data_uint.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type uint, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = object_data_float.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type float, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = object_data_double.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type double, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = object_data_vec2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec2, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = object_data_vec3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec3, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = object_data_vec4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type vec4, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = object_data_int2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int2, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = object_data_int3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int3, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = object_data_int4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type int4, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = object_data_string.at(label);
-                } else {
-                    helios_runtime_error("ERROR (CompoundObject::getObjectData): Attempted to get data for type string, but data " + std::string(label) + " for object " + std::to_string(OID) + " does not have type string.");
-                }
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "CompoundObject::getObjectData() was called with an unsupported type.");
+            const DataStore::Status status = object_data.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("CompoundObject::getObjectData", "object", OID, label, status, detail::dataTypeNameOf<T>());
             }
         }
 
@@ -1271,19 +791,8 @@ namespace helios {
         //! Flag to indicate whether all object primitives are intact. If any primitives have been deleted, this flag will be set to false.
         bool primitivesarecomplete = true;
 
-        std::map<std::string, HeliosDataType> object_data_types;
-        std::map<std::string, std::vector<int>> object_data_int;
-        std::map<std::string, std::vector<uint>> object_data_uint;
-        std::map<std::string, std::vector<float>> object_data_float;
-        std::map<std::string, std::vector<double>> object_data_double;
-        std::map<std::string, std::vector<vec2>> object_data_vec2;
-        std::map<std::string, std::vector<vec3>> object_data_vec3;
-        std::map<std::string, std::vector<vec4>> object_data_vec4;
-        std::map<std::string, std::vector<int2>> object_data_int2;
-        std::map<std::string, std::vector<int3>> object_data_int3;
-        std::map<std::string, std::vector<int4>> object_data_int4;
-        std::map<std::string, std::vector<std::string>> object_data_string;
-        std::map<std::string, std::vector<bool>> object_data_bool;
+        //! Named data of the object (see Context::setObjectData()), empty unless data have been set
+        DataStore object_data;
 
         bool ishidden = false;
 
@@ -2154,17 +1663,49 @@ namespace helios {
         //! UUID of the primitive corresponding to each face (parallel to `faces`)
         std::vector<uint> face_UUIDs;
 
-        //! Map from member primitive UUID to its index in `faces`
-        std::unordered_map<uint, size_t> UUID_to_face;
+        //! Whether `face_UUIDs` is in ascending order, as it is for meshes loaded from files and their copies. A face is then found by a binary search of `face_UUIDs` itself.
+        bool face_UUIDs_ascending = true;
+
+        //! (UUID, face index) of every face, sorted by UUID. Built only when `face_UUIDs` is not in ascending order.
+        std::vector<std::pair<uint, uint>> face_lookup;
+
+        //! Rebuild the lookup from member primitive UUID to face index after `face_UUIDs` changes
+        void rebuildFaceLookup();
+
+        //! Index in `faces` of the face of a member primitive, or SIZE_MAX if the primitive has no face
+        [[nodiscard]] size_t findFace(uint UUID) const;
 
         //! Provenance of the values in `vertex_normals`
         helios::VertexNormalSource normal_source = helios::NORMAL_SOURCE_NONE;
 
-        //! Lazily-built adjacency: for each vertex, the indices of the faces referencing it
-        mutable std::vector<std::vector<size_t>> vertex_to_faces;
+        //! Lazily-built adjacency: the faces referencing vertex v are vertex_face_indices[vertex_face_offsets[v]] up to vertex_face_indices[vertex_face_offsets[v+1]] (compressed rows)
+        mutable std::vector<uint32_t> vertex_face_offsets;
 
-        //! Whether `vertex_to_faces` reflects the current face table
+        //! Face indices of the lazily-built adjacency (see `vertex_face_offsets`)
+        mutable std::vector<uint32_t> vertex_face_indices;
+
+        //! Whether the adjacency reflects the current face table
         mutable bool adjacency_valid = false;
+
+        //! The faces referencing one vertex, from the adjacency
+        struct IncidentFaces {
+            const uint32_t *first;
+            const uint32_t *last;
+            [[nodiscard]] const uint32_t *begin() const {
+                return first;
+            }
+            [[nodiscard]] const uint32_t *end() const {
+                return last;
+            }
+            [[nodiscard]] bool empty() const {
+                return first == last;
+            }
+        };
+
+        //! The faces referencing vertex v. buildAdjacency() must have been called.
+        [[nodiscard]] IncidentFaces incidentFaces(size_t v) const {
+            return {vertex_face_indices.data() + vertex_face_offsets[v], vertex_face_indices.data() + vertex_face_offsets[v + 1]};
+        }
 
         friend class CompoundObject;
         friend class Context;
@@ -2352,15 +1893,16 @@ namespace helios {
 
         //! Method to return the Affine transformation matrix of a Primitive
         /**
+         * The matrix maps the primitive's canonical shape onto its current position. A Triangle stores its vertices rather than a matrix, so its matrix is derived from them.
          * \param[out] T 1D vector corresponding to Primitive transformation matrix
          */
-        void getTransformationMatrix(float (&T)[16]) const;
+        virtual void getTransformationMatrix(float (&T)[16]) const = 0;
 
         //! Method to set the Affine transformation matrix of a Primitive
         /**
          * \param[in] T 1D vector corresponding to Primitive transformation matrix
          */
-        void setTransformationMatrix(float (&T)[16]);
+        virtual void setTransformationMatrix(float (&T)[16]) = 0;
 
         //! Method to return the (x,y,z) coordinates of the vertices of a Primitve
         [[nodiscard]] virtual std::vector<helios::vec3> getVertices() const = 0;
@@ -2405,14 +1947,14 @@ namespace helios {
         /**
          *\return 2D vector of u-v texture coordinates
          */
-        [[nodiscard]] std::vector<vec2> getTextureUV();
+        [[nodiscard]] virtual std::vector<vec2> getTextureUV() const;
 
 
         //! Set u-v texture coordinates at primitive vertices
         /**
          *\param[in] uv vector of u-v texture coordinates
          */
-        void setTextureUV(const std::vector<vec2> &uv);
+        virtual void setTextureUV(const std::vector<vec2> &uv);
 
         //! Override the color in the texture map, in which case the primitive will be colored by the constant RGB color, but will apply the transparency channel in the texture to determine its shape
         void overrideTextureColor();
@@ -2484,7 +2026,7 @@ namespace helios {
 
         //-------- Primitive Data Methods ---------- //
 
-        //! Add data value associated with a primitive element
+        //! Add data value associated with this primitive
         /**
          * \tparam T Primitive data type
          * \param[in] label Name/label associated with data
@@ -2492,48 +2034,23 @@ namespace helios {
          */
         template<typename T>
         void setPrimitiveData(const char *label, const T &data) {
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Primitive::setPrimitiveData() was called with an unsupported type.");
+            setPrimitiveDataByID(DataLabelRegistry::intern(label), data);
+        }
 
-            if constexpr (std::is_same_v<T, int>) {
-                primitive_data_int[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                primitive_data_uint[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                primitive_data_float[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                primitive_data_double[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                primitive_data_vec2[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                primitive_data_vec3[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                primitive_data_vec4[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                primitive_data_int2[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                primitive_data_int3[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                primitive_data_int4[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                primitive_data_string[label] = {data};
-                primitive_data_types[label] = HELIOS_TYPE_STRING;
-            }
+        //! Add data value associated with this primitive, given the identifier of its interned label (see DataLabelRegistry)
+        /**
+         * \tparam T Primitive data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Primitive data value (scalar)
+         */
+        template<typename T>
+        void setPrimitiveDataByID(DataLabelID label, const T &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "Primitive::setPrimitiveData() was called with an unsupported type.");
+            data_store.set(label, data);
             markDirty();
         }
 
-        //! Add data value associated with a primitive element
+        //! Add vector data associated with this primitive
         /**
          * \tparam T Primitive data type
          * \param[in] label Name/label associated with data
@@ -2541,220 +2058,49 @@ namespace helios {
          */
         template<typename T>
         void setPrimitiveData(const char *label, const std::vector<T> &data) {
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Primitive::setPrimitiveData() was called with an unsupported type.");
+            setPrimitiveDataByID(DataLabelRegistry::intern(label), data);
+        }
 
-            if constexpr (std::is_same_v<T, int>) {
-                primitive_data_int[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_INT;
-            } else if constexpr (std::is_same_v<T, uint>) {
-                primitive_data_uint[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_UINT;
-            } else if constexpr (std::is_same_v<T, float>) {
-                primitive_data_float[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_FLOAT;
-            } else if constexpr (std::is_same_v<T, double>) {
-                primitive_data_double[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_DOUBLE;
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                primitive_data_vec2[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_VEC2;
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                primitive_data_vec3[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_VEC3;
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                primitive_data_vec4[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_VEC4;
-            } else if constexpr (std::is_same_v<T, int2>) {
-                primitive_data_int2[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_INT2;
-            } else if constexpr (std::is_same_v<T, int3>) {
-                primitive_data_int3[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_INT3;
-            } else if constexpr (std::is_same_v<T, int4>) {
-                primitive_data_int4[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_INT4;
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                primitive_data_string[label] = data;
-                primitive_data_types[label] = HELIOS_TYPE_STRING;
-            }
+        //! Add vector data associated with this primitive, given the identifier of its interned label (see DataLabelRegistry)
+        /**
+         * \tparam T Primitive data type
+         * \param[in] label Identifier of the label, from DataLabelRegistry::intern()
+         * \param[in] data Primitive data (vector)
+         */
+        template<typename T>
+        void setPrimitiveDataByID(DataLabelID label, const std::vector<T> &data) {
+            static_assert(detail::is_numeric_data_v<T> || detail::is_string_data_v<T>, "Primitive::setPrimitiveData() was called with an unsupported type.");
+            data_store.set(label, data);
             markDirty();
         }
 
-        //! Get data associated with a primitive element
+        //! Get data associated with this primitive
         /**
          * \tparam T Primitive data type
          * \param[in] label Name/label associated with data
-         * \param[out] data Primitive data structure
+         * \param[out] data Primitive data (scalar, or the first value of an array)
          */
         template<typename T>
         void getPrimitiveData(const char *label, T &data) const {
-#ifdef HELIOS_DEBUG
-            if (!doesPrimitiveDataExist(label)) {
-                helios_runtime_error("ERROR (Primitive::getPrimitiveData): Primitive data " + std::string(label) + " does not exist for primitive " + std::to_string(UUID));
-            }
-#endif
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Primitive::getPrimitiveData() was called with an unsupported type.");
-
-            HeliosDataType type = primitive_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = primitive_data_int.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = primitive_data_uint.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type uint, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = primitive_data_float.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type float, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = primitive_data_double.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type double, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = primitive_data_vec2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec2, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = primitive_data_vec3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec3, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = primitive_data_vec4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec4, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = primitive_data_int2.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int2, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = primitive_data_int3.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int3, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = primitive_data_int4.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int4, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = primitive_data_string.at(label).front();
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type string, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type string.");
-                }
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "Primitive::getPrimitiveData() was called with an unsupported type.");
+            const DataStore::Status status = data_store.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("Primitive::getPrimitiveData", "primitive", UUID, label, status, detail::dataTypeNameOf<T>());
             }
         }
 
-        //! Get vector data associated with a primitive element
+        //! Get vector data associated with this primitive
         /**
          * \tparam T Primitive data type
          * \param[in] label Name/label associated with data
-         * \param[out] data Primitive data structure
+         * \param[out] data Primitive data (vector)
          */
         template<typename T>
         void getPrimitiveData(const char *label, std::vector<T> &data) const {
-#ifdef HELIOS_DEBUG
-            if (!doesPrimitiveDataExist(label)) {
-                helios_runtime_error("ERROR (Primitive::getPrimitiveData): Primitive data " + std::string(label) + " does not exist for primitive " + std::to_string(UUID));
-            }
-#endif
-            static_assert(std::is_same_v<T, int> || std::is_same_v<T, uint> || std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, vec2> || std::is_same_v<T, vec3> || std::is_same_v<T, vec4> || std::is_same_v<T, int2> ||
-                                  std::is_same_v<T, int3> || std::is_same_v<T, int4> || std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>,
-                          "Primitive::getPrimitiveData() was called with an unsupported type.");
-
-            HeliosDataType type = primitive_data_types.at(label);
-
-            if constexpr (std::is_same_v<T, int>) {
-                if (type == HELIOS_TYPE_INT) {
-                    data = primitive_data_int.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int.");
-                }
-            } else if constexpr (std::is_same_v<T, uint>) {
-                if (type == HELIOS_TYPE_UINT) {
-                    data = primitive_data_uint.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type uint, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type uint.");
-                }
-            } else if constexpr (std::is_same_v<T, float>) {
-                if (type == HELIOS_TYPE_FLOAT) {
-                    data = primitive_data_float.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type float, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type float.");
-                }
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (type == HELIOS_TYPE_DOUBLE) {
-                    data = primitive_data_double.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type double, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type double.");
-                }
-            } else if constexpr (std::is_same_v<T, vec2>) {
-                if (type == HELIOS_TYPE_VEC2) {
-                    data = primitive_data_vec2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec2, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec2.");
-                }
-            } else if constexpr (std::is_same_v<T, vec3>) {
-                if (type == HELIOS_TYPE_VEC3) {
-                    data = primitive_data_vec3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec3, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec3.");
-                }
-            } else if constexpr (std::is_same_v<T, vec4>) {
-                if (type == HELIOS_TYPE_VEC4) {
-                    data = primitive_data_vec4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type vec4, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type vec4.");
-                }
-            } else if constexpr (std::is_same_v<T, int2>) {
-                if (type == HELIOS_TYPE_INT2) {
-                    data = primitive_data_int2.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int2, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int2.");
-                }
-            } else if constexpr (std::is_same_v<T, int3>) {
-                if (type == HELIOS_TYPE_INT3) {
-                    data = primitive_data_int3.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int3, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int3.");
-                }
-            } else if constexpr (std::is_same_v<T, int4>) {
-                if (type == HELIOS_TYPE_INT4) {
-                    data = primitive_data_int4.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type int4, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type int4.");
-                }
-            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<std::decay_t<T>, const char *> || std::is_same_v<std::decay_t<T>, char *>) {
-                if (type == HELIOS_TYPE_STRING) {
-                    data = primitive_data_string.at(label);
-                } else {
-                    helios_runtime_error("ERROR (Primitive::getPrimitiveData): Attempted to get data for type string, but data " + std::string(label) + " for primitive " + std::to_string(UUID) + " does not have type string.");
-                }
+            static_assert(detail::is_numeric_data_v<T> || std::is_same_v<T, std::string>, "Primitive::getPrimitiveData() was called with an unsupported type.");
+            const DataStore::Status status = data_store.get(DataLabelRegistry::find(label), data);
+            if (status != DataStore::Status::OK) {
+                throwDataReadError("Primitive::getPrimitiveData", "primitive", UUID, label, status, detail::dataTypeNameOf<T>());
             }
         }
 
@@ -2816,11 +2162,11 @@ namespace helios {
         //! Pointer to the parent Context (for material access in deprecated member methods)
         Context *context_ptr;
 
-        //! Affine transformation matrix
-        float transform[16];
+        //! Apply an affine transformation to the primitive's geometry, without checking whether its parent object locks it or marking it modified
+        virtual void applyMatrix_unlocked(const float (&T)[16]) = 0;
 
-        //! (u,v) texture coordinates
-        std::vector<vec2> uv;
+        //! Translate the primitive's geometry, without checking whether its parent object locks it or marking it modified
+        virtual void translate_unlocked(const helios::vec3 &shift) = 0;
 
         //! fraction of surface area that is solid material (i.e., non-transparent)
         float solid_fraction;
@@ -2836,6 +2182,9 @@ namespace helios {
 
         //! flag to indicate state of primitive has been changed
         bool dirty_flag;
+
+        //! Whether the primitive is hidden (see Context::hidePrimitive())
+        bool ishidden = false;
 
         //! Process-wide clock that modification stamps are read from (see Context::getModifiedUUIDs())
         /**
@@ -2857,21 +2206,8 @@ namespace helios {
         //! Mark the primitive dirty and also advance the parent Context's shape revision (see Context::getShapeRevision()). Called by mutators that change the primitive's vertices, transform, texture mapping, or solid fraction.
         void markShapeModified();
 
-        std::map<std::string, HeliosDataType> primitive_data_types;
-        std::map<std::string, std::vector<int>> primitive_data_int;
-        std::map<std::string, std::vector<uint>> primitive_data_uint;
-        std::map<std::string, std::vector<float>> primitive_data_float;
-        std::map<std::string, std::vector<double>> primitive_data_double;
-        std::map<std::string, std::vector<vec2>> primitive_data_vec2;
-        std::map<std::string, std::vector<vec3>> primitive_data_vec3;
-        std::map<std::string, std::vector<vec4>> primitive_data_vec4;
-        std::map<std::string, std::vector<int2>> primitive_data_int2;
-        std::map<std::string, std::vector<int3>> primitive_data_int3;
-        std::map<std::string, std::vector<int4>> primitive_data_int4;
-        std::map<std::string, std::vector<std::string>> primitive_data_string;
-        std::map<std::string, std::vector<bool>> primitive_data_bool;
-
-        bool ishidden = false;
+        //! Named data of the primitive (see Context::setPrimitiveData()), empty unless data have been set
+        DataStore data_store;
 
         friend class Context;
     };
@@ -2940,7 +2276,25 @@ namespace helios {
          */
         void rotate(float rotation_radians, const helios::vec3 &origin, const helios::vec3 &rotation_axis_vector) override;
 
+        void getTransformationMatrix(float (&T)[16]) const override;
+
+        void setTransformationMatrix(float (&T)[16]) override;
+
+        [[nodiscard]] std::vector<vec2> getTextureUV() const override;
+
+        void setTextureUV(const std::vector<vec2> &uv) override;
+
     protected:
+        //! Affine transformation matrix mapping the unit square centered at the origin onto the patch
+        float transform[16];
+
+        //! (u,v) texture coordinates of the four vertices, or empty for the default mapping
+        std::vector<vec2> uv;
+
+        void applyMatrix_unlocked(const float (&T)[16]) override;
+
+        void translate_unlocked(const helios::vec3 &shift) override;
+
         //! Patch constructor - colored by RGBcolor
         /**
          * \note This constructor is private and should not be used.
@@ -3048,7 +2402,46 @@ namespace helios {
          */
         void setVertices(const helios::vec3 &vertex0, const helios::vec3 &vertex1, const helios::vec3 &vertex2);
 
+        //! Return the matrix that maps the canonical triangle (0,0,0), (0,1,0), (1,1,0) onto this triangle
+        /**
+         * The triangle stores its vertices, and the matrix is derived from them: its columns are v2-v1, v1-v0, 1-v2 and v0, with a last row of (0,0,0,1).
+         * \param[out] T 1D vector corresponding to the transformation matrix
+         */
+        void getTransformationMatrix(float (&T)[16]) const override;
+
+        //! Move the triangle's vertices to the images of the canonical vertices under a transformation matrix
+        /**
+         * Setting the matrix returned by getTransformationMatrix() leaves the vertices exactly as they were.
+         * \param[in] T 1D vector corresponding to the transformation matrix
+         */
+        void setTransformationMatrix(float (&T)[16]) override;
+
+        [[nodiscard]] std::vector<vec2> getTextureUV() const override;
+
+        //! Set the (u,v) texture coordinates of the three vertices
+        /**
+         * \param[in] uv Three (u,v) coordinates, or an empty vector to remove them.
+         */
+        void setTextureUV(const std::vector<vec2> &uv) override;
+
+    protected:
+        void applyMatrix_unlocked(const float (&T)[16]) override;
+
+        void translate_unlocked(const helios::vec3 &shift) override;
+
     private:
+        //! Positions of the three vertices
+        helios::vec3 vertices[3];
+
+        //! (u,v) texture coordinates of the three vertices, valid when has_uv is true
+        helios::vec2 uv[3];
+
+        //! Whether the triangle has (u,v) texture coordinates
+        bool has_uv = false;
+
+        //! Store (u,v) coordinates passed to a constructor, which may be empty
+        void assignUV(const std::vector<helios::vec2> &a_uv, bool clamp_to_one);
+
         //! Triangle constructor - constant color
         /**
          * \note This constructor is private and should not be used.
@@ -3088,8 +2481,6 @@ namespace helios {
          * \param[in] UUID Unique universal identifier.
          */
         Triangle(const helios::vec3 &vertex0, const helios::vec3 &vertex1, const helios::vec3 &vertex2, const char *texturefile, const std::vector<helios::vec2> &uv, std::map<std::string, Texture> &textures, uint parent_objID, uint UUID);
-
-        void makeTransformationMatrix(const helios::vec3 &vertex0, const helios::vec3 &vertex1, const helios::vec3 &vertex2);
 
         bool edgeFunction(const helios::vec2 &a, const helios::vec2 &b, const helios::vec2 &c);
 
@@ -3162,7 +2553,18 @@ namespace helios {
          */
         void rotate(float rotation_radians, const helios::vec3 &origin, const helios::vec3 &rotation_axis_vector) override;
 
+        void getTransformationMatrix(float (&T)[16]) const override;
+
+        void setTransformationMatrix(float (&T)[16]) override;
+
     protected:
+        //! Affine transformation matrix mapping the unit cube centered at the origin onto the voxel
+        float transform[16];
+
+        void applyMatrix_unlocked(const float (&T)[16]) override;
+
+        void translate_unlocked(const helios::vec3 &shift) override;
+
         //! Voxel constructors
         /**
          * \note This constructor is private and should not be used.
@@ -3381,6 +2783,7 @@ namespace helios {
     class Context {
         friend class Primitive; // Allow Primitive methods to access private material data
         friend class CompoundObject; // Allow CompoundObject to apply bulk transforms to the primitives it owns
+        friend class Cone; // Cone::scaleLength() scales the primitives it owns
 
     private:
 
@@ -3400,6 +2803,9 @@ namespace helios {
          */
         void translateObjectPrimitives_private(const std::vector<uint> &UUIDs, const vec3 &shift);
 
+        //! Apply an affine transformation to the primitives of a compound object, which the object's own transformation locks against individual transformation
+        void transformObjectPrimitives_private(const std::vector<uint> &UUIDs, const float (&T)[16]);
+
         //---------- PRIMITIVE/OBJECT HELIOS::VECTORS ----------------//
 
         //! Get a pointer to a Primitive element from the Context
@@ -3408,6 +2814,10 @@ namespace helios {
          * @private
          */
         [[nodiscard]] Primitive *getPrimitivePointer_private(uint UUID) const;
+
+        //! Add an increment to every value of a primitive data label on each primitive (the body of the incrementPrimitiveData() overloads)
+        template<typename T>
+        void incrementPrimitiveDataValues(const std::vector<uint> &UUIDs, const char *label, T increment, const char *type_name);
 
         //! Get a pointer to a Patch from the Context
         /**
@@ -4828,6 +4238,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as the single-primitive overload does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
             // The primitives that gain the data are counted in the loop that writes it. Counting them in a loop of its own
             // beforehand, which was not parallel, took twice as long as writing the data.
@@ -4836,13 +4248,13 @@ namespace helios {
 #pragma omp parallel for reduction(+ : primitives_gaining_data)
 #endif
             for (int i = 0; i < (int) UUIDs.size(); ++i) {
-                if (!targets[i]->doesPrimitiveDataExist(label)) {
+                if (!targets[i]->data_store.exists(label_id)) {
                     primitives_gaining_data++;
                 }
                 if (cast_to_registered_type) {
                     storeDataWithTypeCasting(UUIDs[i], label, data[i], target_type);
                 } else {
-                    targets[i]->setPrimitiveData(label, data[i]);
+                    targets[i]->setPrimitiveDataByID(label_id, data[i]);
                 }
             }
             if (primitives_gaining_data > 0) {
@@ -4896,6 +4308,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as the single-primitive overload does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
             // The primitives that gain the data are counted in the loop that writes it (see the overload above)
             size_t primitives_gaining_data = 0;
@@ -4903,13 +4317,13 @@ namespace helios {
 #pragma omp parallel for reduction(+ : primitives_gaining_data)
 #endif
             for (int i = 0; i < (int) UUIDs.size(); ++i) {
-                if (!targets[i]->doesPrimitiveDataExist(label)) {
+                if (!targets[i]->data_store.exists(label_id)) {
                     primitives_gaining_data++;
                 }
                 if (cast_to_registered_type) {
                     storeDataWithTypeCasting(UUIDs[i], label, data, target_type);
                 } else {
-                    targets[i]->setPrimitiveData(label, data);
+                    targets[i]->setPrimitiveDataByID(label_id, data);
                 }
             }
             if (primitives_gaining_data > 0) {
@@ -6006,6 +5420,22 @@ namespace helios {
             material_revision.markModified();
         }
 
+        //! Replace the data of a material with a copy of the data of another
+        /**
+         * Arrays and long strings are shared by the two materials until one of them changes, so copying is cheap.
+         * \param[in] source_label Label of the material whose data are copied
+         * \param[in] destination_label Label of the material that receives them; its own data are discarded
+         */
+        void copyMaterialData(const std::string &source_label, const std::string &destination_label);
+
+        //! Check whether two materials hold the same data: the same labels, with the same types and values
+        /**
+         * \param[in] material_label_1 Label of the first material
+         * \param[in] material_label_2 Label of the second material
+         * \return True if the materials' data are identical.
+         */
+        [[nodiscard]] bool doMaterialsHaveSameData(const std::string &material_label_1, const std::string &material_label_2) const;
+
         //! Get scalar data value from a material
         /**
          * \tparam T Data type (int, uint, float, double, vec2, vec3, vec4, int2, int3, int4, string)
@@ -6092,6 +5522,13 @@ namespace helios {
          */
         [[nodiscard]] uint getPrimitiveMaterialID(uint UUID) const;
 
+        //! Get the material IDs of several primitives
+        /**
+         * \param[in] UUIDs Unique universal identifiers of the primitives
+         * \param[out] materialIDs Material ID of each primitive, in the order of UUIDs (resized to match)
+         */
+        void getPrimitiveMaterialIDs(const std::vector<uint> &UUIDs, std::vector<uint> &materialIDs) const;
+
         //! Get material struct by material ID
         /**
          * \param[in] materialID Unique identifier of the material
@@ -6105,6 +5542,25 @@ namespace helios {
          * \return Material ID corresponding to the label
          */
         [[nodiscard]] uint getMaterialIDFromLabel(const std::string &material_label) const;
+
+        //! Get the IDs of every material in the Context, including the default and automatically generated ones, in ascending order
+        [[nodiscard]] std::vector<uint> getAllMaterialIDs() const;
+
+        //! Check whether a material is one Helios creates and shares: the default material, an automatic material, or a copy of one
+        /**
+         * Automatic materials (labels beginning "__auto_", including the copies "__auto_copy_" made of one when a primitive using it changes appearance) are shared by every primitive with the same color and
+         * texture, so data set on them would apply to unrelated primitives. Copies of named materials ("__copy_") are not automatic: they carry the named material's data to the primitive that was given its own copy.
+         * \param[in] materialID Numeric identifier of the material
+         * \return True for the default material and automatic materials.
+         */
+        [[nodiscard]] bool isMaterialAutomatic(uint materialID) const;
+
+        //! Get the number of primitives that hold primitive data with a given label
+        /**
+         * \param[in] label Name/label of the primitive data
+         * \return Number of primitives holding the data, or 0 if none does.
+         */
+        [[nodiscard]] size_t getPrimitiveDataLabelCount(const char *label) const;
 
         //! Get the total number of user-defined materials
         /**
@@ -6287,6 +5743,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as Context::setPrimitiveData() does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
 #ifdef USE_OPENMP
 #pragma omp parallel for
@@ -6295,7 +5753,7 @@ namespace helios {
                 if (cast_to_registered_type) {
                     storeObjectDataWithTypeCasting(objIDs[i], label, data, target_type);
                 } else {
-                    objects.at(objIDs[i])->setObjectData(label, data);
+                    objects.at(objIDs[i])->setObjectDataByID(label_id, data);
                 }
             }
 
@@ -6407,6 +5865,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as Context::setPrimitiveData() does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
 #ifdef USE_OPENMP
 #pragma omp parallel for
@@ -6416,7 +5876,7 @@ namespace helios {
                     if (cast_to_registered_type) {
                         storeObjectDataWithTypeCasting(objIDs[j][i], label, data, target_type);
                     } else {
-                        objects.at(objIDs[j][i])->setObjectData(label, data);
+                        objects.at(objIDs[j][i])->setObjectDataByID(label_id, data);
                     }
                 }
             }
@@ -6537,6 +5997,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as Context::setPrimitiveData() does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
 #ifdef USE_OPENMP
 #pragma omp parallel for
@@ -6548,7 +6010,7 @@ namespace helios {
                         if (cast_to_registered_type) {
                             storeObjectDataWithTypeCasting(objID, label, data, target_type);
                         } else {
-                            objects.at(objID)->setObjectData(label, data);
+                            objects.at(objID)->setObjectDataByID(label_id, data);
                         }
                     }
                 }
@@ -6686,6 +6148,8 @@ namespace helios {
 
             // Cast to the type already registered for this label, as Context::setPrimitiveData() does
             const bool cast_to_registered_type = target_type != data_type && isTypeCastingSupported(data_type, target_type);
+            // Interned once, so the loop does not look the label up for every primitive
+            const DataLabelID label_id = DataLabelRegistry::intern(label);
 
 #ifdef USE_OPENMP
 #pragma omp parallel for
@@ -6694,7 +6158,7 @@ namespace helios {
                 if (cast_to_registered_type) {
                     storeObjectDataWithTypeCasting(objIDs[i], label, data[i], target_type);
                 } else {
-                    objects.at(objIDs[i])->setObjectData(label, data[i]);
+                    objects.at(objIDs[i])->setObjectDataByID(label_id, data[i]);
                 }
             }
         }
@@ -9288,6 +8752,7 @@ namespace helios {
          * order they appear in the file. A patch is written as two triangular faces, so its value appears on two consecutive lines. If any primitive carries "object_label" primitive data, faces are grouped by object
          * label (in order of first appearance in UUIDs) and then by material within each group; otherwise they are grouped by material only.
          * \note Every primitive in UUIDs must have each requested label, with type int, uint, float, double, or string. Otherwise an error is raised before any file is written.
+         * \note A missing output directory is created, together with any missing directories above it. An error is raised if it cannot be created or if an output file cannot be opened for writing.
          */
         void writeOBJ(const std::string &filename, const std::vector<uint> &UUIDs, const std::vector<std::string> &primitive_dat_fields, bool write_normals = false, bool silent = false) const;
 
@@ -10245,5 +9710,6 @@ namespace helios {
 
 } // namespace helios
 
+#include "MaterialFirstData.h"
 
 #endif

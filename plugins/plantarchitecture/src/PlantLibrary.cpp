@@ -2182,8 +2182,8 @@ void PlantArchitecture::initializeAppleTreeShoots() {
     phytomer_parameters_apple.leaf.prototype_scale = 0.09;
     phytomer_parameters_apple.leaf.prototype = leaf_prototype;
 
-    // The peduncle of the model is the pedicel of one apple flower, 2-3 cm long.
-    phytomer_parameters_apple.peduncle.length = 0.025;
+    // The peduncle of the model is the pedicel of one apple flower: 38.9 +/- 3.5 mm long and 2.1 +/- 0.19 mm across at harvest ('Pinova' on M9, n = 30; Horbens et al. 2014, Ann. Bot. 113(1):137-146)
+    phytomer_parameters_apple.peduncle.length = 0.039;
     phytomer_parameters_apple.peduncle.radius = 0.001;
     phytomer_parameters_apple.peduncle.pitch.uniformDistribution(40, 70);
     phytomer_parameters_apple.peduncle.roll = 90;
@@ -2194,8 +2194,8 @@ void PlantArchitecture::initializeAppleTreeShoots() {
     phytomer_parameters_apple.inflorescence.roll = 0;
     phytomer_parameters_apple.inflorescence.flower_prototype_scale = 0.03;
     phytomer_parameters_apple.inflorescence.flower_prototype_function = AppleFlowerPrototype;
-    // An apple about 8 cm across.
-    phytomer_parameters_apple.inflorescence.fruit_prototype_scale = 0.08;
+    // An apple about 71 mm across, as Gala and Honeycrisp are at harvest (about 71 mm and 140-165 g in Michigan State maturity sampling, 2023-2024). The prototype is 0.98 of this scale across.
+    phytomer_parameters_apple.inflorescence.fruit_prototype_scale = 0.0725;
     phytomer_parameters_apple.inflorescence.fruit_prototype_function = AppleFruitPrototype;
     // The fruit's reflectivity spectrum and waxy surface layer are set as primitive data by AppleFruitPrototype(). The class map is the skin's blush pattern, whose classes scale the body under the
     // layer relative to that spectrum (utilities/leaf_class_maps)
@@ -2394,8 +2394,8 @@ void PlantArchitecture::initializeAppleFruitingWallShoots() {
     phytomer_parameters_apple.leaf.prototype_scale = 0.09;
     phytomer_parameters_apple.leaf.prototype = leaf_prototype;
 
-    // The peduncle of the model is the pedicel of one apple flower, 2-3 cm long.
-    phytomer_parameters_apple.peduncle.length = 0.025;
+    // The peduncle of the model is the pedicel of one apple flower: 38.9 +/- 3.5 mm long and 2.1 +/- 0.19 mm across at harvest ('Pinova' on M9, n = 30; Horbens et al. 2014, Ann. Bot. 113(1):137-146)
+    phytomer_parameters_apple.peduncle.length = 0.039;
     phytomer_parameters_apple.peduncle.radius = 0.001;
     phytomer_parameters_apple.peduncle.pitch.uniformDistribution(40, 70);
     phytomer_parameters_apple.peduncle.roll = 90;
@@ -2406,8 +2406,8 @@ void PlantArchitecture::initializeAppleFruitingWallShoots() {
     phytomer_parameters_apple.inflorescence.roll = 0;
     phytomer_parameters_apple.inflorescence.flower_prototype_scale = 0.03;
     phytomer_parameters_apple.inflorescence.flower_prototype_function = AppleFlowerPrototype;
-    // An apple about 8 cm across.
-    phytomer_parameters_apple.inflorescence.fruit_prototype_scale = 0.08;
+    // An apple about 71 mm across, as Gala and Honeycrisp are at harvest (about 71 mm and 140-165 g in Michigan State maturity sampling, 2023-2024). The prototype is 0.98 of this scale across.
+    phytomer_parameters_apple.inflorescence.fruit_prototype_scale = 0.0725;
     phytomer_parameters_apple.inflorescence.fruit_prototype_function = AppleFruitPrototype;
     // The fruit's reflectivity spectrum and waxy surface layer are set as primitive data by AppleFruitPrototype(). The class map is the skin's blush pattern, whose classes scale the body under the
     // layer relative to that spectrum (utilities/leaf_class_maps)
@@ -2464,7 +2464,10 @@ void PlantArchitecture::initializeAppleFruitingWallShoots() {
     shoot_parameters_branch.max_nodes_per_season = 10;
     shoot_parameters_branch.phyllochron_min = 2.0;
     shoot_parameters_branch.elongation_rate_max = 0.15;
-    shoot_parameters_branch.girth_area_factor = 0.55f;
+    // Fruiting branches of 5-7 year tall-spindle trees measure 1.4-2.1 cm across on average, 0.3 of the trunk's diameter, and at most
+    // 0.3-0.5 of it (10 'Aztec Fuji' trees, Frontiers in Plant Science 2025, doi:10.3389/fpls.2025.1616611), within the rule of keeping
+    // limbs under half the leader's diameter. This factor gives a median of 1.7 cm and 0.31 of the trunk at six years.
+    shoot_parameters_branch.girth_area_factor = 2.2f;
     shoot_parameters_branch.vegetative_bud_break_probability_max = 0.15;
     shoot_parameters_branch.vegetative_bud_break_probability_min = 0.03;
     shoot_parameters_branch.vegetative_bud_break_probability_decay_rate = 0.03;

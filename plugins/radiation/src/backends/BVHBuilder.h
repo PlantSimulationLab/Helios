@@ -176,6 +176,11 @@ namespace helios {
             return primitive_indices;
         }
 
+        //! Release the primitive indices of the last build (getPrimitiveIndices()) once the caller has used them
+        void releasePrimitiveIndices() {
+            std::vector<uint32_t>().swap(primitive_indices);
+        }
+
         /**
          * @brief Convert BVH2 to CWBVH (Compressed Wide BVH)
          *

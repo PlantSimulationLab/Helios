@@ -646,6 +646,61 @@ void CollisionDetection::castRaysSoA(const helios::vec3 *origins, const helios::
     }
 }
 
+void CollisionDetection::castOcclusionRaysSoA(const helios::vec3 *origins, const helios::vec3 *directions, size_t count, float max_distance, uint8_t *out_occluded) {
+    if (count == 0) {
+        return;
+    }
+    if (origins == nullptr || directions == nullptr || out_occluded == nullptr) {
+        helios_runtime_error("ERROR (CollisionDetection::castOcclusionRaysSoA): The origin, direction and output arrays must not be null.");
+    }
+
+    // Cancelled before it starts: every ray is reported unoccluded, as castRaysSoA() reports a cancelled ray as a miss
+    volatile int *const cancel = cancel_flag;
+    if (cancel != nullptr && *cancel != 0) {
+        std::fill(out_occluded, out_occluded + count, uint8_t(0));
+        return;
+    }
+
+    ensureBVHCurrent();
+
+#ifdef HELIOS_CUDA_AVAILABLE
+    // The GPU kernels have no early-exit query: on the GPU the nearest hit answers whether there is any
+    if (shouldUseGPU(count)) {
+        std::vector<float> distance(count);
+        std::vector<vec3> normal(count);
+        std::vector<uint> UUID(count);
+        castRaysSoA(origins, directions, count, max_distance, distance.data(), normal.data(), UUID.data());
+        for (size_t i = 0; i < count; i++) {
+            out_occluded[i] = (UUID[i] != 0xFFFFFFFFu) ? 1 : 0;
+        }
+        return;
+    }
+#endif
+
+    ensureOptimizedBVH();
+    ensurePrimitiveCacheCurrent();
+
+    if (bvh_nodes_soa.node_count == 0) {
+        std::fill(out_occluded, out_occluded + count, uint8_t(0));
+        return;
+    }
+
+#pragma omp parallel
+    {
+        RayTracingStats thread_stats = {};
+#pragma omp for schedule(guided, 32)
+        for (long long i = 0; i < static_cast<long long>(count); ++i) {
+            if (cancel != nullptr && *cancel != 0) {
+                out_occluded[i] = 0; // run cancelled - drain remaining indices cheaply
+                continue;
+            }
+            const RayQuery query(origins[i], directions[i], max_distance);
+            out_occluded[i] = castRaySoATraversal(query, thread_stats, true).hit ? 1 : 0;
+        }
+    }
+    throwIfTraversalStackOverflowed("castOcclusionRaysSoA");
+}
+
 void CollisionDetection::castRaysSoA_packets(const helios::vec3 *origins, const helios::vec3 *directions, size_t count, size_t packet_size, float max_distance, float *out_distance, helios::vec3 *out_normal, uint *out_primitive_UUID,
                                              RayTracingStats *stats) {
     constexpr uint MISS_UUID = 0xFFFFFFFFu;
@@ -961,10 +1016,10 @@ void CollisionDetection::throwIfTraversalStackOverflowed(const std::string &call
     }
 }
 
-CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQuery &query, RayTracingStats &stats) {
+CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQuery &query, RayTracingStats &stats, bool stop_at_first_hit) {
     HitResult result;
 
-    if (bvh_nodes_soa.node_count == 0 || bvh_nodes_soa.aabb_mins.empty()) {
+    if (bvh_nodes_soa.node_count == 0 || bvh_nodes_soa.compact_nodes.size() != bvh_nodes_soa.node_count) {
         return result; // No BVH built
     }
 
@@ -975,19 +1030,63 @@ CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQ
     }
     const vec3 ray_direction = query.direction / direction_magnitude;
 
-    // Fixed-size traversal stack (no per-ray heap allocation); see TRAVERSAL_STACK_CAPACITY.
+    // The slab test's per-ray constants, computed once rather than at every node: each axis's inverse direction, or, for an axis the
+    // ray runs parallel to, a flag (the box is then met only if the origin lies within that axis's slab, which sets no limit on t)
+    constexpr float PARALLEL_EPS = 1e-8f;
+    const float origin_xyz[3] = {query.origin.x, query.origin.y, query.origin.z};
+    const float direction_xyz[3] = {ray_direction.x, ray_direction.y, ray_direction.z};
+    float inverse_xyz[3];
+    bool parallel_xyz[3];
+    for (int axis = 0; axis < 3; axis++) {
+        parallel_xyz[axis] = std::abs(direction_xyz[axis]) < PARALLEL_EPS;
+        inverse_xyz[axis] = parallel_xyz[axis] ? 0.f : 1.0f / direction_xyz[axis];
+    }
+    // Distance (clamped to >= 0) at which the ray enters a node's box, or false if it misses the box; the arithmetic of
+    // aabbIntersectSoA() and aabbEntryDistanceSoA(), so that the same nodes are visited in the same order
+    const BVHNodesSoA::CompactNode *const nodes = bvh_nodes_soa.compact_nodes.data();
+    auto boxEntry = [&](uint32_t node, float &entry_distance) {
+        const float *const min_xyz = nodes[node].aabb_min;
+        const float *const max_xyz = nodes[node].aabb_max;
+        float t_near = 0.0f;
+        float t_far = std::numeric_limits<float>::max();
+        for (int axis = 0; axis < 3; axis++) {
+            if (parallel_xyz[axis]) {
+                if (origin_xyz[axis] < min_xyz[axis] || origin_xyz[axis] > max_xyz[axis]) {
+                    return false;
+                }
+                continue;
+            }
+            float t1 = (min_xyz[axis] - origin_xyz[axis]) * inverse_xyz[axis];
+            float t2 = (max_xyz[axis] - origin_xyz[axis]) * inverse_xyz[axis];
+            if (t1 > t2) {
+                std::swap(t1, t2);
+            }
+            t_near = std::max(t_near, t1);
+            t_far = std::min(t_far, t2);
+            if (t_near > t_far) {
+                return false;
+            }
+        }
+        entry_distance = t_near;
+        return true;
+    };
+
+    // Fixed-size traversal stack (no per-ray heap allocation); see TRAVERSAL_STACK_CAPACITY. Each node is pushed with the distance at
+    // which the ray enters its box, so that its box is tested once, when its parent is opened.
     uint32_t node_stack[TRAVERSAL_STACK_CAPACITY];
+    float entry_stack[TRAVERSAL_STACK_CAPACITY];
     int stack_size = 0;
     // A full stack can only come from a malformed tree. Dropping the child would silently lose its primitives, so record the
     // overflow for the caller to raise once the (possibly parallel) traversal is over, as the GPU kernels do.
-    auto pushTraversalNode = [this](uint32_t *stack, int &size, uint32_t node) {
-        if (size < TRAVERSAL_STACK_CAPACITY) {
-            stack[size++] = node;
+    auto pushTraversalNode = [&](uint32_t node, float entry_distance) {
+        if (stack_size < TRAVERSAL_STACK_CAPACITY) {
+            node_stack[stack_size] = node;
+            entry_stack[stack_size] = entry_distance;
+            stack_size++;
         } else {
             traversal_stack_overflowed.store(true, std::memory_order_relaxed);
         }
     };
-    node_stack[stack_size++] = 0; // Start from root
 
     // Dense, BVH-leaf-ordered cache must be in lockstep with the SoA leaves' primitive ranges; fall back to the
     // UUID-keyed path if it has not been built (e.g. legacy callers that bypass buildPrimitiveCache()).
@@ -995,8 +1094,16 @@ CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQ
 
     float closest_distance = (query.max_distance > 0) ? query.max_distance : std::numeric_limits<float>::max();
 
+    float root_entry = 0.f;
+    if (!boxEntry(0, root_entry)) {
+        return result;
+    }
+    pushTraversalNode(0, root_entry); // Start from root
+
     while (stack_size > 0) {
-        uint32_t node_idx = node_stack[--stack_size];
+        stack_size--;
+        const uint32_t node_idx = node_stack[stack_size];
+        const float node_entry = entry_stack[stack_size];
         stats.bvh_nodes_visited++;
 
         // Bounds check for node index
@@ -1004,16 +1111,16 @@ CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQ
             continue;
         }
 
-        // AABB intersection test using SoA layout
-        if (!aabbIntersectSoA(query.origin, ray_direction, closest_distance, node_idx)) {
+        // The ray enters this box beyond the nearest hit found since the node was pushed
+        if (node_entry > closest_distance) {
             continue;
         }
 
-        // Check if leaf node
-        if (bvh_nodes_soa.is_leaf_flags[node_idx]) {
+        const BVHNodesSoA::CompactNode &node = nodes[node_idx];
+        if ((node.second & BVHNodesSoA::LEAF_BIT) != 0) {
             // Process primitives in this leaf
-            uint32_t primitive_start = bvh_nodes_soa.primitive_starts[node_idx];
-            uint32_t primitive_count = bvh_nodes_soa.primitive_counts[node_idx];
+            const uint32_t primitive_start = node.first;
+            const uint32_t primitive_count = node.second & ~BVHNodesSoA::LEAF_BIT;
 
             for (uint32_t i = 0; i < primitive_count; ++i) {
                 const uint32_t slot = primitive_start + i;
@@ -1041,32 +1148,33 @@ CollisionDetection::HitResult CollisionDetection::castRaySoATraversal(const RayQ
                 if (primitive_result.hit && primitive_result.distance < closest_distance && context->doesPrimitiveExist(primitive_id)) {
                     result = primitive_result;
                     closest_distance = primitive_result.distance;
+                    if (stop_at_first_hit) {
+                        return result;
+                    }
                 }
             }
         } else {
-            // Internal node - push children. Descend the nearer child first (pushed last, popped first) so the
-            // farther subtree can be pruned by closest_distance once a near hit is found.
-            uint32_t left_child = bvh_nodes_soa.left_children[node_idx];
-            uint32_t right_child = bvh_nodes_soa.right_children[node_idx];
+            // Internal node - push the children whose boxes the ray enters before the nearest hit so far. Descend the nearer child
+            // first (pushed last, popped first) so the farther subtree can be pruned by closest_distance once a near hit is found.
+            const uint32_t left_child = node.first;
+            const uint32_t right_child = node.second;
 
-            const bool left_valid = (left_child != 0xFFFFFFFF && left_child < bvh_nodes_soa.node_count);
-            const bool right_valid = (right_child != 0xFFFFFFFF && right_child < bvh_nodes_soa.node_count);
+            float t_left = 0.f, t_right = 0.f;
+            const bool left_hit = left_child != 0xFFFFFFFF && left_child < bvh_nodes_soa.node_count && boxEntry(left_child, t_left) && t_left <= closest_distance;
+            const bool right_hit = right_child != 0xFFFFFFFF && right_child < bvh_nodes_soa.node_count && boxEntry(right_child, t_right) && t_right <= closest_distance;
 
-            if (left_valid && right_valid) {
-                // Order by entry distance into each child's AABB so the nearer child is popped first.
-                const float t_left = aabbEntryDistanceSoA(query.origin, ray_direction, left_child);
-                const float t_right = aabbEntryDistanceSoA(query.origin, ray_direction, right_child);
-                uint32_t first = left_child, second = right_child;
+            if (left_hit && right_hit) {
                 if (t_right < t_left) {
-                    first = right_child;
-                    second = left_child;
+                    pushTraversalNode(left_child, t_left); // farther child pushed first (popped last)
+                    pushTraversalNode(right_child, t_right); // nearer child pushed last (popped first)
+                } else {
+                    pushTraversalNode(right_child, t_right);
+                    pushTraversalNode(left_child, t_left);
                 }
-                pushTraversalNode(node_stack, stack_size, second); // farther child pushed first (popped last)
-                pushTraversalNode(node_stack, stack_size, first); // nearer child pushed last (popped first)
-            } else if (left_valid) {
-                pushTraversalNode(node_stack, stack_size, left_child);
-            } else if (right_valid) {
-                pushTraversalNode(node_stack, stack_size, right_child);
+            } else if (left_hit) {
+                pushTraversalNode(left_child, t_left);
+            } else if (right_hit) {
+                pushTraversalNode(right_child, t_right);
             }
         }
     }
@@ -1427,30 +1535,41 @@ CollisionDetection::HitResult CollisionDetection::intersectCachedPrimitive(const
             }
         }
     } else if (cached.type == PRIMITIVE_TYPE_VOXEL && cached.vertices.size() == 8) {
-        // Voxel (AABB) intersection using slab method
-        // Calculate AABB from 8 vertices
-        vec3 aabb_min = cached.vertices[0];
-        vec3 aabb_max = cached.vertices[0];
-
-        for (int i = 1; i < 8; i++) {
-            aabb_min.x = std::min(aabb_min.x, cached.vertices[i].x);
-            aabb_min.y = std::min(aabb_min.y, cached.vertices[i].y);
-            aabb_min.z = std::min(aabb_min.z, cached.vertices[i].z);
-            aabb_max.x = std::max(aabb_max.x, cached.vertices[i].x);
-            aabb_max.y = std::max(aabb_max.y, cached.vertices[i].y);
-            aabb_max.z = std::max(aabb_max.z, cached.vertices[i].z);
+        // Voxel intersection: slab test in the voxel's own (possibly rotated) frame. A voxel is the unit cube transformed by
+        // its transform matrix, with vertices 0-3 the bottom face (-x-y, +x-y, +x+y, -x+y) and 4-7 the top face above them,
+        // so its edges from vertex 0 to vertices 1, 3 and 4 give its axes, and vertices 0 and 6 are opposite corners. Voxels
+        // rotate only about z, so the axes are orthogonal and each pair of faces is perpendicular to one axis. For a voxel
+        // that is not rotated the axes are exactly the world axes and every quantity below equals the plain axis-aligned slab
+        // test bit for bit.
+        const vec3 &lower_corner = cached.vertices[0];
+        const vec3 &upper_corner = cached.vertices[6];
+        const vec3 edges[3] = {cached.vertices[1] - lower_corner, cached.vertices[3] - lower_corner, cached.vertices[4] - lower_corner};
+        vec3 axes[3];
+        for (int axis = 0; axis < 3; axis++) {
+            const float edge_length = edges[axis].magnitude();
+            if (edge_length == 0.f) {
+                return result; // a voxel scaled to zero thickness has no volume to hit
+            }
+            axes[axis] = make_vec3(edges[axis].x / edge_length, edges[axis].y / edge_length, edges[axis].z / edge_length);
         }
 
-        // Ray-AABB intersection using slab method
+        // Slab bounds along each axis, as plane offsets measured along that axis
+        float slab_min[3], slab_max[3];
+        for (int axis = 0; axis < 3; axis++) {
+            const float offset_lower = lower_corner * axes[axis];
+            const float offset_upper = upper_corner * axes[axis];
+            slab_min[axis] = std::min(offset_lower, offset_upper);
+            slab_max[axis] = std::max(offset_lower, offset_upper);
+        }
+
         float t_near = -std::numeric_limits<float>::max();
         float t_far = std::numeric_limits<float>::max();
 
-        // Check intersection with each slab (X, Y, Z)
         for (int axis = 0; axis < 3; axis++) {
-            float ray_dir_component = (axis == 0) ? direction.x : (axis == 1) ? direction.y : direction.z;
-            float ray_orig_component = (axis == 0) ? origin.x : (axis == 1) ? origin.y : origin.z;
-            float aabb_min_component = (axis == 0) ? aabb_min.x : (axis == 1) ? aabb_min.y : aabb_min.z;
-            float aabb_max_component = (axis == 0) ? aabb_max.x : (axis == 1) ? aabb_max.y : aabb_max.z;
+            const float ray_dir_component = direction * axes[axis];
+            const float ray_orig_component = origin * axes[axis];
+            const float aabb_min_component = slab_min[axis];
+            const float aabb_max_component = slab_max[axis];
 
             if (std::abs(ray_dir_component) < 1e-8f) {
                 // Ray is parallel to slab
@@ -1488,31 +1607,28 @@ CollisionDetection::HitResult CollisionDetection::intersectCachedPrimitive(const
                 result.primitive_UUID = cached.UUID;
                 result.intersection_point = origin + direction * intersection_distance;
 
-                // Calculate normal based on which face was hit
-                // Determine which face of the voxel was hit by examining intersection point
-                vec3 hit_point = result.intersection_point;
-                vec3 box_center = (aabb_min + aabb_max) * 0.5f;
-                vec3 box_extent = (aabb_max - aabb_min) * 0.5f;
-
-                // Find which face the hit point is closest to
-                vec3 local_hit = hit_point - box_center;
-                vec3 abs_local_hit = make_vec3(std::abs(local_hit.x), std::abs(local_hit.y), std::abs(local_hit.z));
-
-                // Determine which axis has the largest relative coordinate (closest to face)
-                float rel_x = abs_local_hit.x / box_extent.x;
-                float rel_y = abs_local_hit.y / box_extent.y;
-                float rel_z = abs_local_hit.z / box_extent.z;
-
-                if (rel_x >= rel_y && rel_x >= rel_z) {
-                    // Hit X face
-                    result.normal = make_vec3((local_hit.x > 0) ? 1.0f : -1.0f, 0.0f, 0.0f);
-                } else if (rel_y >= rel_z) {
-                    // Hit Y face
-                    result.normal = make_vec3(0.0f, (local_hit.y > 0) ? 1.0f : -1.0f, 0.0f);
-                } else {
-                    // Hit Z face
-                    result.normal = make_vec3(0.0f, 0.0f, (local_hit.z > 0) ? 1.0f : -1.0f);
+                // Outward normal of the face that was hit: the face whose axis has the largest coordinate of the hit point
+                // relative to the voxel's half-extent along that axis, in the voxel's frame
+                const vec3 box_center = (lower_corner + upper_corner) * 0.5f;
+                const vec3 local_offset = result.intersection_point - box_center;
+                float local_hit[3], relative[3];
+                for (int axis = 0; axis < 3; axis++) {
+                    local_hit[axis] = local_offset * axes[axis];
+                    relative[axis] = std::abs(local_hit[axis]) / ((slab_max[axis] - slab_min[axis]) * 0.5f);
                 }
+                int face_axis;
+                if (relative[0] >= relative[1] && relative[0] >= relative[2]) {
+                    face_axis = 0;
+                } else if (relative[1] >= relative[2]) {
+                    face_axis = 1;
+                } else {
+                    face_axis = 2;
+                }
+                // Adding +0 turns the -0 that negating a zero component gives back into +0, so an unrotated voxel's
+                // normal is written exactly as (+-1, 0, 0) and so on, as it always was
+                const float sign = (local_hit[face_axis] > 0) ? 1.0f : -1.0f;
+                const vec3 &face_axis_direction = axes[face_axis];
+                result.normal = make_vec3(sign * face_axis_direction.x + 0.0f, sign * face_axis_direction.y + 0.0f, sign * face_axis_direction.z + 0.0f);
             }
         }
     }

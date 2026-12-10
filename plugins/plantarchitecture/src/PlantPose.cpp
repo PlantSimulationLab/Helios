@@ -180,14 +180,14 @@ namespace {
         return normalize(cross(rest_frame.organ_axis, rest_frame.pitch_axis));
     }
 
-    //! Whether a petiole's centerline has the two segments of non-zero length before its last that a bend needs (see bendCenterline())
-    bool petioleCenterlineCanBend(const std::vector<vec3> &centerline) {
+    //! Whether a petiole's or peduncle's centerline has the two segments of non-zero length before its last that a bend needs, as bendCenterline requires
+    bool centerlineCanBend(const std::vector<vec3> &centerline) {
         return centerline.size() >= 3 && centerlineLength(std::vector<vec3>(centerline.begin(), centerline.end() - 1)) > 0.f;
     }
 
-    //! Bend of a petiole set by a joint pose, about the axes of its joint as the plant grew
-    PosePetioleBend makePetioleBend(const PlantJointFrame &rest_frame, double bend_radians, double bend_lateral_radians) {
-        PosePetioleBend bend;
+    //! Bend of a petiole or peduncle set by a joint pose, about the axes of its joint as the plant grew
+    PoseCenterlineBend makeCenterlineBend(const PlantJointFrame &rest_frame, double bend_radians, double bend_lateral_radians) {
+        PoseCenterlineBend bend;
         const vec3 lateral_axis = jointLateralAxis(rest_frame);
         const double vector[3] = {bend_radians * rest_frame.pitch_axis.x + bend_lateral_radians * lateral_axis.x, bend_radians * rest_frame.pitch_axis.y + bend_lateral_radians * lateral_axis.y,
                                   bend_radians * rest_frame.pitch_axis.z + bend_lateral_radians * lateral_axis.z};
@@ -202,8 +202,8 @@ namespace {
         return bend;
     }
 
-    PosePetioleBend makePetioleBend(const PlantJointFrame &rest_frame, const PlantJointPose &pose) {
-        return makePetioleBend(rest_frame, deg2rad(double(pose.bend_degrees)), deg2rad(double(pose.bend_lateral_degrees)));
+    PoseCenterlineBend makeCenterlineBend(const PlantJointFrame &rest_frame, const PlantJointPose &pose) {
+        return makeCenterlineBend(rest_frame, deg2rad(double(pose.bend_degrees)), deg2rad(double(pose.bend_lateral_degrees)));
     }
 
     //! A centerline bent along its length, in double precision
@@ -219,7 +219,7 @@ namespace {
         std::vector<double> segment_turn;
     };
 
-    BentCenterline bendCenterline(const std::vector<vec3> &rest_nodes, const PosePetioleBend &bend) {
+    BentCenterline bendCenterline(const std::vector<vec3> &rest_nodes, const PoseCenterlineBend &bend) {
         BentCenterline bent;
         const size_t node_count = rest_nodes.size();
         bent.nodes.resize(node_count);
@@ -261,25 +261,28 @@ namespace {
         return bent;
     }
 
-    //! Bend the stored geometry of a petiole, as the plant grew, in place, and give the rigid motion of each of its leaves
+    //! Where points attached to a bent centerline go
     /**
-     * The centerline, the leaf bases and the bases of placed leaf stalks are moved, each attached point carried with the point of the centerline nearest it and turned with the centerline there. The rest
-     * shape the petiole droops from is bent along with it, so that a flexible petiole settles under gravity from its bent shape. The petiole's axes at its base are unchanged, since the bend leaves the
-     * direction in which it leaves its base alone.
-     * \return The motion of each leaf of the petiole, by leaf index.
+     * Each attached point is carried with the point of the centerline nearest it, as the centerline was before the bend, and turned with the centerline there: by the turn of the segment it lies on,
+     * interpolated between the turns at the segment's two nodes (see bendCenterline()).
      */
-    std::vector<PoseRigidTransform> bendPetioleStoredState(Phytomer &phytomer, uint petiole_index, const PosePetioleBend &bend) {
-        std::vector<vec3> &centerline = phytomer.petiole_vertices.at(petiole_index);
-        const std::vector<vec3> rest_centerline = centerline;
-        const BentCenterline bent = bendCenterline(rest_centerline, bend);
-        const std::vector<float> node_arclength = polylineNodeArclengths(rest_centerline);
-        // Where a point attached to the centerline goes, and the turn it takes with it
-        auto carry = [&](const vec3 &point, double &turn) {
-            const float s = polylineArclengthOfClosestPoint(rest_centerline, node_arclength, point);
+    struct CenterlineCarry {
+        CenterlineCarry(const std::vector<vec3> &rest_centerline, const PoseCenterlineBend &centerline_bend)
+            : rest(rest_centerline), bend(centerline_bend), bent(bendCenterline(rest_centerline, centerline_bend)), node_arclength(polylineNodeArclengths(rest_centerline)) {
+        }
+        //! The centerline before the bend
+        std::vector<vec3> rest;
+        PoseCenterlineBend bend;
+        BentCenterline bent;
+        std::vector<float> node_arclength;
+
+        //! Where an attached point goes, and the turn, in radians about the bend's axis, that it takes with it
+        vec3 carry(const vec3 &point, double &turn) const {
+            const float s = polylineArclengthOfClosestPoint(rest, node_arclength, point);
             const size_t segment = polylineSegmentAtArclength(node_arclength, s);
             const float segment_length = node_arclength.at(segment + 1) - node_arclength.at(segment);
             const double t = segment_length > 0.f ? std::clamp(double(s - node_arclength.at(segment)) / segment_length, 0.0, 1.0) : 0.0;
-            const vec3 on_centerline = rest_centerline.at(segment) + float(t) * (rest_centerline.at(segment + 1) - rest_centerline.at(segment));
+            const vec3 on_centerline = rest.at(segment) + float(t) * (rest.at(segment + 1) - rest.at(segment));
             turn = (1.0 - t) * bent.node_turn.at(segment) + t * bent.node_turn.at(segment + 1);
             double rotation[9];
             makeAxisRotation(bend.axis, turn, rotation);
@@ -291,22 +294,49 @@ namespace {
                 moved[row] = a[row] + t * (b[row] - a[row]) + rotation[row * 3] * from_centerline.x + rotation[row * 3 + 1] * from_centerline.y + rotation[row * 3 + 2] * from_centerline.z;
             }
             return make_vec3(float(moved[0]), float(moved[1]), float(moved[2]));
-        };
+        }
+
+        //! Rigid motion of a body attached to the centerline at \p attachment: turned about its attachment by the turn there, and taken to where the attachment goes
+        PoseRigidTransform motionOfBodyAt(const vec3 &attachment) const {
+            double turn = 0;
+            const vec3 carried = carry(attachment, turn);
+            PoseRigidTransform motion;
+            makeAxisRotation(bend.axis, turn, motion.rotation);
+            // p -> R (p - b) + b'
+            const double carried_attachment[3] = {carried.x, carried.y, carried.z};
+            for (int row = 0; row < 3; row++) {
+                motion.translation[row] = carried_attachment[row] - (motion.rotation[row * 3] * attachment.x + motion.rotation[row * 3 + 1] * attachment.y + motion.rotation[row * 3 + 2] * attachment.z);
+            }
+            return motion;
+        }
+
+        //! The bent centerline, in single precision
+        std::vector<vec3> bentNodes() const {
+            std::vector<vec3> nodes(bent.nodes.size());
+            for (size_t node = 0; node < nodes.size(); node++) {
+                nodes.at(node) = make_vec3(float(bent.nodes.at(node)[0]), float(bent.nodes.at(node)[1]), float(bent.nodes.at(node)[2]));
+            }
+            return nodes;
+        }
+    };
+
+    //! Bend the stored geometry of a petiole, as the plant grew, in place, and give the rigid motion of each of its leaves
+    /**
+     * The centerline, the leaf bases and the bases of placed leaf stalks are moved, each attached point carried with the point of the centerline nearest it and turned with the centerline there. The rest
+     * shape the petiole droops from is bent along with it, so that a flexible petiole settles under gravity from its bent shape. The petiole's axes at its base are unchanged, since the bend leaves the
+     * direction in which it leaves its base alone.
+     * \return The motion of each leaf of the petiole, by leaf index.
+     */
+    std::vector<PoseRigidTransform> bendPetioleStoredState(Phytomer &phytomer, uint petiole_index, const PoseCenterlineBend &bend) {
+        std::vector<vec3> &centerline = phytomer.petiole_vertices.at(petiole_index);
+        const CenterlineCarry carry(centerline, bend);
 
         std::vector<PoseRigidTransform> leaf_motions;
         if (petiole_index < phytomer.leaf_bases.size()) {
             for (vec3 &leaf_base: phytomer.leaf_bases.at(petiole_index)) {
+                leaf_motions.push_back(carry.motionOfBodyAt(leaf_base));
                 double turn = 0;
-                const vec3 rest_base = leaf_base;
-                leaf_base = carry(rest_base, turn);
-                PoseRigidTransform motion;
-                makeAxisRotation(bend.axis, turn, motion.rotation);
-                // The leaf is turned about its base and taken to where the base goes: p -> R (p - b) + b'
-                const double bent_base[3] = {leaf_base.x, leaf_base.y, leaf_base.z};
-                for (int row = 0; row < 3; row++) {
-                    motion.translation[row] = bent_base[row] - (motion.rotation[row * 3] * rest_base.x + motion.rotation[row * 3 + 1] * rest_base.y + motion.rotation[row * 3 + 2] * rest_base.z);
-                }
-                leaf_motions.push_back(motion);
+                leaf_base = carry.carry(leaf_base, turn);
             }
         }
         if (petiole_index < phytomer.leaf_objIDs.size()) {
@@ -314,13 +344,11 @@ namespace {
                 const auto stalk_base = phytomer.leaf_stalk_base_placed.find(leaf_objID);
                 if (stalk_base != phytomer.leaf_stalk_base_placed.end()) {
                     double turn = 0;
-                    stalk_base->second = carry(stalk_base->second, turn);
+                    stalk_base->second = carry.carry(stalk_base->second, turn);
                 }
             }
         }
-        for (size_t node = 0; node < centerline.size(); node++) {
-            centerline.at(node) = make_vec3(float(bent.nodes.at(node)[0]), float(bent.nodes.at(node)[1]), float(bent.nodes.at(node)[2]));
-        }
+        centerline = carry.bentNodes();
         if (petiole_index < phytomer.petiole_rest_offsets.size() && phytomer.petiole_rest_offsets.at(petiole_index).size() >= 2) {
             std::vector<vec3> &rest_offsets = phytomer.petiole_rest_offsets.at(petiole_index);
             const BentCenterline bent_offsets = bendCenterline(rest_offsets, bend);
@@ -329,6 +357,26 @@ namespace {
             }
         }
         return leaf_motions;
+    }
+
+    //! Bend the stored centerline of a peduncle, as the plant grew, in place
+    /**
+     * The direction of the peduncle stored for each flower or fruit where it is attached is turned with the centerline there. The flowers and fruit themselves, and their attachment points, belong to
+     * their own pose groups, which are moved by the motion worked out for them in PlantArchitecture::computeShootPoseTransforms(). Those attachment points have to be as the plant grew when this is
+     * called, since they say where along the peduncle each turn is read.
+     */
+    void bendPeduncleStoredState(Phytomer &phytomer, uint petiole_index, uint bud_index, const PoseCenterlineBend &bend) {
+        std::vector<vec3> &centerline = phytomer.peduncle_vertices.at(petiole_index).at(bud_index);
+        const CenterlineCarry carry(centerline, bend);
+        FloralBud &fbud = phytomer.floral_buds.at(petiole_index).at(bud_index);
+        for (size_t organ = 0; organ < fbud.inflorescence_rotation.size(); organ++) {
+            double turn = 0;
+            carry.carry(fbud.inflorescence_bases.at(organ), turn);
+            PoseRigidTransform turn_rotation;
+            makeAxisRotation(bend.axis, turn, turn_rotation.rotation);
+            fbud.inflorescence_rotation.at(organ).peduncle_axis = turn_rotation.applyToDirection(fbud.inflorescence_rotation.at(organ).peduncle_axis);
+        }
+        centerline = carry.bentNodes();
     }
 
     //! Pose of a joint that carries the chord of its organ, from the joint to the organ's tip, onto another chord
@@ -532,13 +580,38 @@ namespace {
         context_ptr->setObjectTransformationMatrix(objID, matrix_copy);
     }
 
+    // A primitive's geometry is recorded in 16 floats: a triangle's are its three vertices (x, y, z of each, then zeros), because a triangle stores its vertices and setting a matrix would round them; any
+    // other primitive's are its transformation matrix.
+
+    bool isTriangle(const Context *context_ptr, uint UUID) {
+        return context_ptr->getPrimitiveType(UUID) == PRIMITIVE_TYPE_TRIANGLE;
+    }
+
+    //! Whether a record holds a triangle's vertices rather than a transformation matrix: a matrix's last element is 1, and a triangle's record is 0 there. A record is read this way rather than through the
+    //! object's primitives, which may since have changed in number.
+    bool isTriangleRecord(const std::array<float, 16> &record) {
+        return record[15] == 0.f;
+    }
+
     std::vector<std::array<float, 16>> getPrimitiveMatrices(const Context *context_ptr, uint objID) {
         const std::vector<uint> UUIDs = context_ptr->getObjectPrimitiveUUIDs(objID);
         std::vector<std::array<float, 16>> matrices(UUIDs.size());
         float matrix[16];
         for (size_t primitive = 0; primitive < UUIDs.size(); primitive++) {
-            context_ptr->getPrimitiveTransformationMatrix(UUIDs.at(primitive), matrix);
-            std::memcpy(matrices.at(primitive).data(), matrix, sizeof(matrix));
+            const uint UUID = UUIDs.at(primitive);
+            if (isTriangle(context_ptr, UUID)) {
+                std::array<float, 16> &record = matrices.at(primitive);
+                record.fill(0.f);
+                for (uint vertex = 0; vertex < 3; vertex++) {
+                    const vec3 position = context_ptr->getTriangleVertex(UUID, vertex);
+                    record[3 * vertex] = position.x;
+                    record[3 * vertex + 1] = position.y;
+                    record[3 * vertex + 2] = position.z;
+                }
+            } else {
+                context_ptr->getPrimitiveTransformationMatrix(UUID, matrix);
+                std::memcpy(matrices.at(primitive).data(), matrix, sizeof(matrix));
+            }
         }
         return matrices;
     }
@@ -547,9 +620,54 @@ namespace {
         const std::vector<uint> UUIDs = context_ptr->getObjectPrimitiveUUIDs(objID);
         float matrix[16];
         for (size_t primitive = 0; primitive < UUIDs.size(); primitive++) {
-            std::memcpy(matrix, matrices.at(primitive).data(), sizeof(matrix));
-            context_ptr->setPrimitiveTransformationMatrix(UUIDs.at(primitive), matrix);
+            const uint UUID = UUIDs.at(primitive);
+            const std::array<float, 16> &record = matrices.at(primitive);
+            if (isTriangle(context_ptr, UUID)) {
+                context_ptr->setTriangleVertices(UUID, make_vec3(record[0], record[1], record[2]), make_vec3(record[3], record[4], record[5]), make_vec3(record[6], record[7], record[8]));
+            } else {
+                std::memcpy(matrix, record.data(), sizeof(matrix));
+                context_ptr->setPrimitiveTransformationMatrix(UUID, matrix);
+            }
         }
+    }
+
+    //! A primitive's recorded geometry (see getPrimitiveMatrices()) moved by an affine transformation in double precision: its vertices for a triangle, otherwise transform * matrix
+    std::array<float, 16> transformPrimitiveRecord(const std::array<double, 16> &transform, const std::array<float, 16> &record, bool triangle) {
+        std::array<float, 16> moved = record;
+        if (triangle) {
+            for (int vertex = 0; vertex < 3; vertex++) {
+                const double x = record[3 * vertex];
+                const double y = record[3 * vertex + 1];
+                const double z = record[3 * vertex + 2];
+                for (int row = 0; row < 3; row++) {
+                    moved[3 * vertex + row] = static_cast<float>(transform[row * 4] * x + transform[row * 4 + 1] * y + transform[row * 4 + 2] * z + transform[row * 4 + 3]);
+                }
+            }
+            return moved;
+        }
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 4; column++) {
+                double value = transform[row * 4] * record[column] + transform[row * 4 + 1] * record[4 + column] + transform[row * 4 + 2] * record[8 + column];
+                if (column == 3) {
+                    value += transform[row * 4 + 3];
+                }
+                moved[row * 4 + column] = static_cast<float>(value);
+            }
+        }
+        return moved;
+    }
+
+    //! The rigid motion as an affine matrix in double precision
+    std::array<double, 16> toAffine(const PoseRigidTransform &motion) {
+        std::array<double, 16> affine{};
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 3; column++) {
+                affine[row * 4 + column] = motion.rotation[row * 3 + column];
+            }
+            affine[row * 4 + 3] = motion.translation[row];
+        }
+        affine[15] = 1.0;
+        return affine;
     }
 
     //! Hash of a set of transformation matrices (FNV-1a over their bytes), used to notice that an object's primitives have been changed
@@ -601,9 +719,10 @@ namespace {
             }
             context_ptr->setPolymeshObjectVertices(object_state.objID, moved_vertices);
         }
+        const std::array<double, 16> motion_affine = toAffine(motion);
         std::vector<std::array<float, 16>> moved_matrices(object_state.rest_primitive_matrices.size());
         for (size_t primitive = 0; primitive < moved_matrices.size(); primitive++) {
-            moved_matrices.at(primitive) = transformMatrix(motion, object_state.rest_primitive_matrices.at(primitive));
+            moved_matrices.at(primitive) = transformPrimitiveRecord(motion_affine, object_state.rest_primitive_matrices.at(primitive), isTriangleRecord(object_state.rest_primitive_matrices.at(primitive)));
         }
         setPrimitiveMatrices(context_ptr, object_state.objID, moved_matrices);
     }
@@ -786,6 +905,9 @@ namespace {
             case PoseGroupReference::FLORAL_BUD:
                 group.phytomer->visitFloralBudSpatialState(group.petiole_index, group.bud_index, visitor);
                 break;
+            case PoseGroupReference::FLORAL_ORGAN:
+                group.phytomer->visitFloralOrganSpatialState(group.petiole_index, group.bud_index, group.flower_index, visitor);
+                break;
         }
     }
 
@@ -826,10 +948,11 @@ namespace {
                     objects.emplace_back(peduncle_objID, has_stored_centerline && peduncle_objID == fbud.peduncle_objIDs.front(), -1);
                 }
             }
-            for (const uint inflorescence_objID: fbud.inflorescence_objIDs) {
-                if (context_ptr->doesObjectExist(inflorescence_objID)) {
-                    objects.emplace_back(inflorescence_objID, false, -1);
-                }
+        } else if (group.kind == PoseGroupReference::FLORAL_ORGAN) {
+            const FloralBud &fbud = group.phytomer->floral_buds.at(group.petiole_index).at(group.bud_index);
+            const uint organ_objID = fbud.inflorescence_objIDs.at(group.flower_index);
+            if (context_ptr->doesObjectExist(organ_objID)) {
+                objects.emplace_back(organ_objID, false, -1);
             }
         }
         return objects;
@@ -871,6 +994,17 @@ bool Phytomer::peduncleHasJoint(uint petiole_index, uint bud_index) const {
     return centerlineLength(peduncle_vertices.at(petiole_index).at(bud_index)) > 0.f;
 }
 
+bool Phytomer::pedicelHasJoint(uint petiole_index, uint bud_index, uint flower_index) const {
+    if (!peduncleHasJoint(petiole_index, bud_index)) {
+        return false;
+    }
+    const FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
+    if (flower_index >= fbud.inflorescence_objIDs.size() || flower_index >= fbud.inflorescence_bases.size() || flower_index >= fbud.inflorescence_rotation.size()) {
+        return false;
+    }
+    return context_ptr->doesObjectExist(fbud.inflorescence_objIDs.at(flower_index));
+}
+
 Phytomer *PlantArchitecture::validatePlantJoint(uint plantID, const PlantJointID &joint, const std::string &function_name) const {
     if (plant_instances.find(plantID) == plant_instances.end()) {
         helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Plant with ID of " + std::to_string(plantID) + " does not exist.");
@@ -880,12 +1014,13 @@ Phytomer *PlantArchitecture::validatePlantJoint(uint plantID, const PlantJointID
     // An index the joint's type does not use has to be zero. Two identifiers that differ only in such an index would otherwise name the same joint while being told apart wherever poses are kept,
     // and a pose set through one of them would be recorded without moving anything.
     const bool uses_shoot = joint.type != PLANT_JOINT_ROOT;
-    const bool uses_node = joint.type == PLANT_JOINT_INTERNODE || joint.type == PLANT_JOINT_PETIOLE || joint.type == PLANT_JOINT_PEDUNCLE;
-    const bool uses_petiole = joint.type == PLANT_JOINT_PETIOLE || joint.type == PLANT_JOINT_PEDUNCLE;
-    const bool uses_bud = joint.type == PLANT_JOINT_PEDUNCLE;
-    if ((!uses_shoot && joint.shootID != 0) || (!uses_node && joint.node_index != 0) || (!uses_petiole && joint.petiole_index != 0) || (!uses_bud && joint.bud_index != 0)) {
+    const bool uses_node = joint.type == PLANT_JOINT_INTERNODE || joint.type == PLANT_JOINT_PETIOLE || joint.type == PLANT_JOINT_PEDUNCLE || joint.type == PLANT_JOINT_PEDICEL;
+    const bool uses_petiole = joint.type == PLANT_JOINT_PETIOLE || joint.type == PLANT_JOINT_PEDUNCLE || joint.type == PLANT_JOINT_PEDICEL;
+    const bool uses_bud = joint.type == PLANT_JOINT_PEDUNCLE || joint.type == PLANT_JOINT_PEDICEL;
+    const bool uses_flower = joint.type == PLANT_JOINT_PEDICEL;
+    if ((!uses_shoot && joint.shootID != 0) || (!uses_node && joint.node_index != 0) || (!uses_petiole && joint.petiole_index != 0) || (!uses_bud && joint.bud_index != 0) || (!uses_flower && joint.flower_index != 0)) {
         helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): The joint identifier has a non-zero index that its joint type does not use (shootID " + std::to_string(joint.shootID) + ", node_index " +
-                             std::to_string(joint.node_index) + ", petiole_index " + std::to_string(joint.petiole_index) + ", bud_index " + std::to_string(joint.bud_index) +
+                             std::to_string(joint.node_index) + ", petiole_index " + std::to_string(joint.petiole_index) + ", bud_index " + std::to_string(joint.bud_index) + ", flower_index " + std::to_string(joint.flower_index) +
                              "). Indices that do not apply to the joint's type must be zero; this usually means an identifier was reused for a joint of another type without being cleared.");
     }
 
@@ -925,6 +1060,11 @@ Phytomer *PlantArchitecture::validatePlantJoint(uint plantID, const PlantJointID
         if (!phytomer->peduncleHasJoint(joint.petiole_index, joint.bud_index)) {
             helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Node " + std::to_string(joint.node_index) + " of shoot " + std::to_string(joint.shootID) + " has no peduncle for floral bud " + std::to_string(joint.bud_index) +
                                  " of petiole " + std::to_string(joint.petiole_index) + ". Only a bud that is flowering or fruiting has a peduncle joint.");
+        }
+    } else if (joint.type == PLANT_JOINT_PEDICEL) {
+        if (!phytomer->pedicelHasJoint(joint.petiole_index, joint.bud_index, joint.flower_index)) {
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Node " + std::to_string(joint.node_index) + " of shoot " + std::to_string(joint.shootID) + " has no flower or fruit " + std::to_string(joint.flower_index) +
+                                 " on the peduncle of floral bud " + std::to_string(joint.bud_index) + " of petiole " + std::to_string(joint.petiole_index) + ". Only a flower or fruit of a bud that is flowering or fruiting has a pedicel joint.");
         }
     }
     return phytomer;
@@ -987,14 +1127,25 @@ std::vector<PlantJointID> PlantArchitecture::getPlantJoints(uint plantID) const 
             }
         }
 
-        joint.type = PLANT_JOINT_PEDUNCLE;
+        // Each peduncle, followed by the pedicel of each of its flowers or fruit
         for (uint petiole_index = 0; petiole_index < phytomer.floral_buds.size(); petiole_index++) {
             for (uint bud_index = 0; bud_index < phytomer.floral_buds.at(petiole_index).size(); bud_index++) {
-                if (phytomer.peduncleHasJoint(petiole_index, bud_index)) {
-                    joint.petiole_index = petiole_index;
-                    joint.bud_index = bud_index;
-                    joints.push_back(joint);
+                if (!phytomer.peduncleHasJoint(petiole_index, bud_index)) {
+                    continue;
                 }
+                joint.type = PLANT_JOINT_PEDUNCLE;
+                joint.petiole_index = petiole_index;
+                joint.bud_index = bud_index;
+                joint.flower_index = 0;
+                joints.push_back(joint);
+                joint.type = PLANT_JOINT_PEDICEL;
+                for (uint flower_index = 0; flower_index < phytomer.floral_buds.at(petiole_index).at(bud_index).inflorescence_objIDs.size(); flower_index++) {
+                    if (phytomer.pedicelHasJoint(petiole_index, bud_index, flower_index)) {
+                        joint.flower_index = flower_index;
+                        joints.push_back(joint);
+                    }
+                }
+                joint.flower_index = 0;
             }
         }
 
@@ -1068,6 +1219,18 @@ PlantJointFrame PlantArchitecture::getPlantJointFrame(uint plantID, const PlantJ
         frame.parent_axis = centerlineTipAxis(phytomer->getInternodeNodePositions(), "the internode of node " + std::to_string(joint.node_index) + " of shoot " + std::to_string(joint.shootID));
         frame.organ_axis = centerlineBaseAxis(peduncle_nodes, "the peduncle of floral bud " + std::to_string(joint.bud_index));
         frame.length = centerlineLength(peduncle_nodes);
+    } else if (joint.type == PLANT_JOINT_PEDICEL) {
+        // A flower or fruit turns about where it is attached to its peduncle, away from the peduncle there, along its own long axis
+        const FloralBud &fbud = phytomer->floral_buds.at(joint.petiole_index).at(joint.bud_index);
+        const AxisRotation &organ_rotation = fbud.inflorescence_rotation.at(joint.flower_index);
+        const std::string organ_description = "flower or fruit " + std::to_string(joint.flower_index) + " of floral bud " + std::to_string(joint.bud_index);
+        if (organ_rotation.peduncle_axis.magnitude() < 1e-6f || organ_rotation.organ_axis.magnitude() < 1e-6f) {
+            helios_runtime_error("ERROR (PlantArchitecture::getPlantJointFrame): The direction of the peduncle or of the organ itself is not recorded for " + organ_description + ". This is a bug in the plant architecture plug-in.");
+        }
+        frame.pivot = fbud.inflorescence_bases.at(joint.flower_index);
+        frame.parent_axis = normalize(organ_rotation.peduncle_axis);
+        frame.organ_axis = normalize(organ_rotation.organ_axis);
+        frame.length = 0;
     } else {
         helios_runtime_error("ERROR (PlantArchitecture::getPlantJointFrame): Unknown joint type.");
     }
@@ -1179,20 +1342,30 @@ void Phytomer::visitPetioleSpatialState(uint petiole_index, PlantSpatialStateVis
 void Phytomer::visitFloralBudSpatialState(uint petiole_index, uint bud_index, PlantSpatialStateVisitor &visitor) {
     FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
     visitor.point(fbud.base_position);
-    for (vec3 &inflorescence_base: fbud.inflorescence_bases) {
-        visitor.point(inflorescence_base);
-    }
     visitor.direction(fbud.bending_axis);
     visitor.direction(fbud.contact_swing_axis);
+    // The direction of the peduncle where each flower or fruit is attached is the parent axis of that organ's pedicel joint, and turns with the peduncle, not with the organ
     for (AxisRotation &fruit_rotation: fbud.inflorescence_rotation) {
         visitor.direction(fruit_rotation.peduncle_axis);
-        visitor.direction(fruit_rotation.contact_tilt_axis);
     }
     if (petiole_index < peduncle_vertices.size() && bud_index < peduncle_vertices.at(petiole_index).size()) {
         for (vec3 &vertex: peduncle_vertices.at(petiole_index).at(bud_index)) {
             visitor.point(vertex);
         }
     }
+    if (petiole_index < peduncle_length.size() && bud_index < peduncle_length.at(petiole_index).size()) {
+        visitor.length(peduncle_length.at(petiole_index).at(bud_index));
+    }
+}
+
+void Phytomer::visitFloralOrganSpatialState(uint petiole_index, uint bud_index, uint flower_index, PlantSpatialStateVisitor &visitor) {
+    FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
+    visitor.point(fbud.inflorescence_bases.at(flower_index));
+    AxisRotation &organ_rotation = fbud.inflorescence_rotation.at(flower_index);
+    visitor.direction(organ_rotation.contact_tilt_axis);
+    visitor.direction(organ_rotation.collision_turn_axis);
+    visitor.direction(organ_rotation.organ_axis);
+    visitor.direction(organ_rotation.organ_normal);
 }
 
 void Phytomer::visitNodeSpatialState(PlantSpatialStateVisitor &visitor) {
@@ -1357,7 +1530,8 @@ bool PlantArchitecture::forEachPoseGroup(PlantInstance &plant_instance, PlantPos
         callback(group);
 
         const size_t node_count = shoot.phytomers.size();
-        if (!matchSize(shoot_state.internodes, node_count) || !matchSize(shoot_state.nodes, node_count) || !matchSize(shoot_state.petioles, node_count) || !matchSize(shoot_state.floral_buds, node_count)) {
+        if (!matchSize(shoot_state.internodes, node_count) || !matchSize(shoot_state.nodes, node_count) || !matchSize(shoot_state.petioles, node_count) || !matchSize(shoot_state.floral_buds, node_count) ||
+            !matchSize(shoot_state.floral_organs, node_count)) {
             return false;
         }
 
@@ -1388,21 +1562,42 @@ bool PlantArchitecture::forEachPoseGroup(PlantInstance &plant_instance, PlantPos
                 callback(group);
             }
 
-            if (!matchSize(shoot_state.floral_buds.at(node_index), phytomer.floral_buds.size())) {
+            if (!matchSize(shoot_state.floral_buds.at(node_index), phytomer.floral_buds.size()) || !matchSize(shoot_state.floral_organs.at(node_index), phytomer.floral_buds.size())) {
                 return false;
             }
-            group.kind = PoseGroupReference::FLORAL_BUD;
             for (uint petiole_index = 0; petiole_index < phytomer.floral_buds.size(); petiole_index++) {
-                if (!matchSize(shoot_state.floral_buds.at(node_index).at(petiole_index), phytomer.floral_buds.at(petiole_index).size())) {
+                if (!matchSize(shoot_state.floral_buds.at(node_index).at(petiole_index), phytomer.floral_buds.at(petiole_index).size()) ||
+                    !matchSize(shoot_state.floral_organs.at(node_index).at(petiole_index), phytomer.floral_buds.at(petiole_index).size())) {
                     return false;
                 }
                 group.petiole_index = petiole_index;
                 for (uint bud_index = 0; bud_index < phytomer.floral_buds.at(petiole_index).size(); bud_index++) {
                     group.bud_index = bud_index;
+                    group.flower_index = 0;
+                    group.kind = PoseGroupReference::FLORAL_BUD;
                     group.state = &shoot_state.floral_buds.at(node_index).at(petiole_index).at(bud_index);
                     callback(group);
+
+                    // Each flower or fruit after the bud that carries it, so that the bud's peduncle is moved, and bent, before the organs along it
+                    const FloralBud &fbud = phytomer.floral_buds.at(petiole_index).at(bud_index);
+                    const size_t organ_count = fbud.inflorescence_objIDs.size();
+                    if (fbud.inflorescence_bases.size() != organ_count || fbud.inflorescence_rotation.size() != organ_count) {
+                        helios_runtime_error("ERROR (PlantArchitecture::forEachPoseGroup): Floral bud " + std::to_string(bud_index) + " of petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " +
+                                             std::to_string(shootID) + " records " + std::to_string(organ_count) + " flower/fruit objects but " + std::to_string(fbud.inflorescence_bases.size()) + " attachment points and " +
+                                             std::to_string(fbud.inflorescence_rotation.size()) + " orientations. These must be kept in step; this is a bug in the plant architecture plug-in.");
+                    }
+                    if (!matchSize(shoot_state.floral_organs.at(node_index).at(petiole_index).at(bud_index), organ_count)) {
+                        return false;
+                    }
+                    group.kind = PoseGroupReference::FLORAL_ORGAN;
+                    for (uint flower_index = 0; flower_index < organ_count; flower_index++) {
+                        group.flower_index = flower_index;
+                        group.state = &shoot_state.floral_organs.at(node_index).at(petiole_index).at(bud_index).at(flower_index);
+                        callback(group);
+                    }
                 }
             }
+            group.flower_index = 0;
         }
     }
     return true;
@@ -1507,7 +1702,7 @@ bool PlantArchitecture::rebindPlantRestPose(PlantInstance &plant_instance) const
                 object_state.rest_object_matrix = toFloat(multiplyAffine(motion_back_to_rest, toDouble(current_object_matrix)));
                 object_state.rest_primitive_matrices.resize(current_primitive_matrices.size());
                 for (size_t primitive = 0; primitive < current_primitive_matrices.size(); primitive++) {
-                    object_state.rest_primitive_matrices.at(primitive) = toFloat(multiplyAffine(motion_back_to_rest, toDouble(current_primitive_matrices.at(primitive))));
+                    object_state.rest_primitive_matrices.at(primitive) = transformPrimitiveRecord(motion_back_to_rest, current_primitive_matrices.at(primitive), isTriangleRecord(current_primitive_matrices.at(primitive)));
                 }
                 // The droop of a blade is not in its matrix, so what was just recorded is the changed leaf with the droop of its posed orientation. The shared vertices recorded before the change no
                 // longer describe it, and the leaf has to be left to settle wherever the pose next puts it, including back where it grew.
@@ -1588,6 +1783,7 @@ void PlantArchitecture::computeShootPoseTransforms(uint plantID, uint shootID, c
         joint.node_index = node_index;
         joint.petiole_index = 0;
         joint.bud_index = 0;
+        joint.flower_index = 0;
 
         // The internode's own nodes are stretched if its length is posed; the node at its tip, and everything from there on, is carried to where the tip goes
         joint.type = PLANT_JOINT_INTERNODE;
@@ -1604,16 +1800,70 @@ void PlantArchitecture::computeShootPoseTransforms(uint plantID, uint shootID, c
             petiole_state.pending_transform = withJoint(transform, joint, nullorigin, unused_beyond_tip);
             const auto joint_pose = pose_state.joint_poses.find(joint);
             if (joint_pose != pose_state.joint_poses.end() && (joint_pose->second.bend_degrees != 0.f || joint_pose->second.bend_lateral_degrees != 0.f)) {
-                petiole_state.pending_bend = makePetioleBend(getPlantJointFrame(plantID, joint), joint_pose->second);
+                petiole_state.pending_bend = makeCenterlineBend(getPlantJointFrame(plantID, joint), joint_pose->second);
             }
         }
 
-        joint.type = PLANT_JOINT_PEDUNCLE;
+        // A peduncle's flowers and fruit are attached along it, so each is carried by where its own attachment point goes, as a petiole's leaves are
         for (uint petiole_index = 0; petiole_index < phytomer.floral_buds.size(); petiole_index++) {
-            joint.petiole_index = petiole_index;
             for (uint bud_index = 0; bud_index < phytomer.floral_buds.at(petiole_index).size(); bud_index++) {
+                joint.type = PLANT_JOINT_PEDUNCLE;
+                joint.petiole_index = petiole_index;
                 joint.bud_index = bud_index;
-                shoot_state.floral_buds.at(node_index).at(petiole_index).at(bud_index).pending_transform = withJoint(transform, joint, nullorigin, unused_beyond_tip);
+                PoseGroupState &bud_state = shoot_state.floral_buds.at(node_index).at(petiole_index).at(bud_index);
+                bud_state.pending_transform = withJoint(transform, joint, nullorigin, unused_beyond_tip);
+                const auto joint_pose = pose_state.joint_poses.find(joint);
+                const bool is_bent = joint_pose != pose_state.joint_poses.end() && (joint_pose->second.bend_degrees != 0.f || joint_pose->second.bend_lateral_degrees != 0.f);
+                if (is_bent) {
+                    bud_state.pending_bend = makeCenterlineBend(getPlantJointFrame(plantID, joint), joint_pose->second);
+                }
+
+                // A flower or fruit whose own pedicel joint is posed turns about its attachment point before it is carried with the peduncle
+                std::vector<PoseGroupState> &organ_states = shoot_state.floral_organs.at(node_index).at(petiole_index).at(bud_index);
+                std::vector<PoseRigidTransform> pedicel_rotations(organ_states.size());
+                std::vector<bool> has_pedicel_pose(organ_states.size(), false);
+                bool any_pedicel_pose = false;
+                PlantJointID pedicel_joint = joint;
+                pedicel_joint.type = PLANT_JOINT_PEDICEL;
+                for (size_t organ = 0; organ < organ_states.size(); organ++) {
+                    pedicel_joint.flower_index = static_cast<uint>(organ);
+                    const auto pedicel_pose = pose_state.joint_poses.find(pedicel_joint);
+                    if (pedicel_pose != pose_state.joint_poses.end()) {
+                        pedicel_rotations.at(organ) = makeJointRotation(getPlantJointFrame(plantID, pedicel_joint), pedicel_pose->second);
+                        has_pedicel_pose.at(organ) = true;
+                        any_pedicel_pose = true;
+                    }
+                }
+                if (!is_bent && bud_state.pending_transform.scale == 1.0 && !any_pedicel_pose) {
+                    // Every organ moves with the peduncle as one body. Assigned rather than composed with an identity, so that a turned peduncle moves its organs exactly as it always has.
+                    for (PoseGroupState &organ_state: organ_states) {
+                        organ_state.pending_transform = bud_state.pending_transform;
+                    }
+                    continue;
+                }
+                // The attachment points are read from the plant as it grew, which the caller has put back
+                const FloralBud &fbud = phytomer.floral_buds.at(petiole_index).at(bud_index);
+                std::unique_ptr<CenterlineCarry> carry;
+                if (is_bent) {
+                    carry = std::make_unique<CenterlineCarry>(phytomer.peduncle_vertices.at(petiole_index).at(bud_index), bud_state.pending_bend);
+                }
+                for (size_t organ = 0; organ < organ_states.size(); organ++) {
+                    const vec3 attachment = fbud.inflorescence_bases.at(organ);
+                    PoseRigidTransform bend_motion;
+                    vec3 bent_attachment = attachment;
+                    if (is_bent) {
+                        bend_motion = carry->motionOfBodyAt(attachment);
+                        bent_attachment = bend_motion.applyToPoint(attachment);
+                    }
+                    PoseRigidTransform organ_motion = bud_state.pending_transform.rigidMotionOfBodyAt(bent_attachment);
+                    if (is_bent) {
+                        organ_motion = organ_motion.composedWith(bend_motion);
+                    }
+                    if (has_pedicel_pose.at(organ)) {
+                        organ_motion = organ_motion.composedWith(pedicel_rotations.at(organ));
+                    }
+                    organ_states.at(organ).pending_transform = organ_motion;
+                }
             }
         }
 
@@ -1635,7 +1885,7 @@ void PlantArchitecture::computePlantPoseTransforms(uint plantID) {
         RestoreVisitor restore(group.state->rest);
         visitPoseGroup(group, restore);
         group.state->pending_transform = PoseRigidTransform();
-        group.state->pending_bend = PosePetioleBend();
+        group.state->pending_bend = PoseCenterlineBend();
     });
 
     PoseRigidTransform root_transform;
@@ -1675,13 +1925,17 @@ void PlantArchitecture::evaluatePlantPose(uint plantID) {
         const bool is_bent = state.pending_bend.angle != 0.0;
         const bool is_as_grown = state.pending_transform.isIdentity() && !is_bent;
 
-        // A bent petiole is bent as it grew, before it is moved; its leaves are carried with it
+        // A bent petiole or peduncle is bent as it grew, before it is moved. A petiole's leaves are carried with it here; a peduncle's flowers and fruit are parts of their own, whose motion
+        // already includes the bend.
         std::vector<PoseRigidTransform> leaf_bend_motions;
         if (is_bent) {
-            if (group.kind != PoseGroupReference::PETIOLE) {
-                helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPose): A part of the plant other than a petiole is bent, which should not be possible. This is a bug in the plant architecture plug-in.");
+            if (group.kind == PoseGroupReference::PETIOLE) {
+                leaf_bend_motions = bendPetioleStoredState(*group.phytomer, group.petiole_index, state.pending_bend);
+            } else if (group.kind == PoseGroupReference::FLORAL_BUD) {
+                bendPeduncleStoredState(*group.phytomer, group.petiole_index, group.bud_index, state.pending_bend);
+            } else {
+                helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPose): A part of the plant other than a petiole or a peduncle is bent, which should not be possible. This is a bug in the plant architecture plug-in.");
             }
-            leaf_bend_motions = bendPetioleStoredState(*group.phytomer, group.petiole_index, state.pending_bend);
         }
 
         // A leaf is carried by where its base goes. The bases are read here, while the stored geometry is still as the plant grew (bent, if the petiole is bent).
@@ -1693,7 +1947,8 @@ void PlantArchitecture::evaluatePlantPose(uint plantID) {
                     continue;
                 }
                 if (group.kind != PoseGroupReference::PETIOLE || objects.at(object).leaf_index < 0) {
-                    helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPose): An object other than a leaf is attached to an organ whose length is posed, which should not be possible. This is a bug in the plant architecture plug-in.");
+                    helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPose): An object other than a leaf or the organ's own tube moves with an organ whose length is posed, which should not be possible. This is a bug in the "
+                                         "plant architecture plug-in.");
                 }
                 object_motions.at(object) = state.pending_transform.rigidMotionOfBodyAt(group.phytomer->leaf_bases.at(group.petiole_index).at(objects.at(object).leaf_index));
             }
@@ -1815,10 +2070,20 @@ void PlantArchitecture::translatePlantRestPose(PlantInstance &plant_instance, co
         object_state.rest_object_matrix[3] += shift.x;
         object_state.rest_object_matrix[7] += shift.y;
         object_state.rest_object_matrix[11] += shift.z;
-        for (std::array<float, 16> &primitive_matrix: object_state.rest_primitive_matrices) {
-            primitive_matrix[3] += shift.x;
-            primitive_matrix[7] += shift.y;
-            primitive_matrix[11] += shift.z;
+        for (size_t primitive = 0; primitive < object_state.rest_primitive_matrices.size(); primitive++) {
+            std::array<float, 16> &primitive_matrix = object_state.rest_primitive_matrices.at(primitive);
+            if (isTriangleRecord(primitive_matrix)) {
+                // A triangle's record is its vertices (see getPrimitiveMatrices())
+                for (int vertex = 0; vertex < 3; vertex++) {
+                    primitive_matrix[3 * vertex] += shift.x;
+                    primitive_matrix[3 * vertex + 1] += shift.y;
+                    primitive_matrix[3 * vertex + 2] += shift.z;
+                }
+            } else {
+                primitive_matrix[3] += shift.x;
+                primitive_matrix[7] += shift.y;
+                primitive_matrix[11] += shift.z;
+            }
         }
         for (vec3 &shared_vertex: object_state.rest_shared_vertices) {
             shared_vertex = shared_vertex + shift;
@@ -1906,19 +2171,26 @@ void PlantArchitecture::setPlantJointPoses(uint plantID, const std::vector<Plant
         if (!std::isfinite(poses.at(i).bend_degrees) || !std::isfinite(poses.at(i).bend_lateral_degrees)) {
             helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPoses): The pose given for joint " + std::to_string(i) + " has a bend that is not a finite number.");
         }
-        if ((poses.at(i).bend_degrees != 0.f || poses.at(i).bend_lateral_degrees != 0.f) && joints.at(i).type != PLANT_JOINT_PETIOLE) {
+        const bool is_bent = poses.at(i).bend_degrees != 0.f || poses.at(i).bend_lateral_degrees != 0.f;
+        if (is_bent && joints.at(i).type != PLANT_JOINT_PETIOLE && joints.at(i).type != PLANT_JOINT_PEDUNCLE) {
             helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPoses): The pose given for joint " + std::to_string(i) +
-                                 " has a bend, but only a petiole joint (PLANT_JOINT_PETIOLE) can be bent along its length. Turn other joints with their pitch, yaw and roll.");
+                                 " has a bend, but only a petiole or a peduncle joint (PLANT_JOINT_PETIOLE, PLANT_JOINT_PEDUNCLE) can be bent along its length. Turn other joints with their pitch, yaw and roll.");
         }
-        if ((poses.at(i).bend_degrees != 0.f || poses.at(i).bend_lateral_degrees != 0.f) && !petioleCenterlineCanBend(joint_phytomer->petiole_vertices.at(joints.at(i).petiole_index))) {
+        if (is_bent && joints.at(i).type == PLANT_JOINT_PETIOLE && !centerlineCanBend(joint_phytomer->petiole_vertices.at(joints.at(i).petiole_index))) {
             helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPoses): The pose given for joint " + std::to_string(i) + " bends petiole " + std::to_string(joints.at(i).petiole_index) + " of node " +
                                  std::to_string(joints.at(i).node_index) + " of shoot " + std::to_string(joints.at(i).shootID) +
                                  ", but its centerline has a single segment, so its direction is the same at its base and its tip and it cannot be bent. Turn it with pitch_degrees and yaw_degrees instead; a "
                                  "shoot type gives its petioles more segments through PetioleParameters::length_segments.");
         }
-        if (poses.at(i).length_scale != 1.f && joints.at(i).type != PLANT_JOINT_INTERNODE && joints.at(i).type != PLANT_JOINT_PETIOLE) {
+        if (is_bent && joints.at(i).type == PLANT_JOINT_PEDUNCLE && !centerlineCanBend(joint_phytomer->peduncle_vertices.at(joints.at(i).petiole_index).at(joints.at(i).bud_index))) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPoses): The pose given for joint " + std::to_string(i) + " bends the peduncle of floral bud " + std::to_string(joints.at(i).bud_index) + " of petiole " +
+                                 std::to_string(joints.at(i).petiole_index) + " of node " + std::to_string(joints.at(i).node_index) + " of shoot " + std::to_string(joints.at(i).shootID) +
+                                 ", but its centerline has a single segment, so its direction is the same at its base and its tip and it cannot be bent. Turn it with pitch_degrees and yaw_degrees instead; a "
+                                 "shoot type gives its peduncles more segments through PeduncleParameters::length_segments.");
+        }
+        if (poses.at(i).length_scale != 1.f && joints.at(i).type != PLANT_JOINT_INTERNODE && joints.at(i).type != PLANT_JOINT_PETIOLE && joints.at(i).type != PLANT_JOINT_PEDUNCLE) {
             helios_runtime_error("ERROR (PlantArchitecture::setPlantJointPoses): The pose given for joint " + std::to_string(i) + " has a length scale of " + std::to_string(poses.at(i).length_scale) +
-                                 ", but only an internode or a petiole joint (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE) has a length to pose.");
+                                 ", but only an internode, a petiole or a peduncle joint (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE, PLANT_JOINT_PEDUNCLE) has a length to pose.");
         }
     }
 
@@ -2082,8 +2354,8 @@ void PlantArchitecture::setShootNodePositions(uint plantID, uint shootID, const 
 
 void PlantArchitecture::setPlantJointLength(uint plantID, const PlantJointID &joint, float length) {
     validatePlantJoint(plantID, joint, "setPlantJointLength");
-    if (joint.type != PLANT_JOINT_INTERNODE && joint.type != PLANT_JOINT_PETIOLE) {
-        helios_runtime_error("ERROR (PlantArchitecture::setPlantJointLength): Only an internode or a petiole joint (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE) has a length to set.");
+    if (joint.type != PLANT_JOINT_INTERNODE && joint.type != PLANT_JOINT_PETIOLE && joint.type != PLANT_JOINT_PEDUNCLE) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPlantJointLength): Only an internode, a petiole or a peduncle joint (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE, PLANT_JOINT_PEDUNCLE) has a length to set.");
     }
     if (!std::isfinite(length) || length <= 0.f) {
         helios_runtime_error("ERROR (PlantArchitecture::setPlantJointLength): A length of " + std::to_string(length) + " m was given, but it must be a positive number.");
@@ -2099,24 +2371,51 @@ void PlantArchitecture::setPlantJointLength(uint plantID, const PlantJointID &jo
     setPlantJointPose(plantID, joint, pose);
 }
 
-void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint node_index, uint petiole_index, const helios::vec3 &tip_position_requested) {
-    // Copied, since a caller may pass a position the plant stores (such as the petiole's own tip), which is put back as the plant grew while the bend is worked out
-    const vec3 tip_position = tip_position_requested;
+void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint node_index, uint petiole_index, const helios::vec3 &tip_position) {
     PlantJointID joint;
     joint.type = PLANT_JOINT_PETIOLE;
     joint.shootID = shootID;
     joint.node_index = node_index;
     joint.petiole_index = petiole_index;
-    Phytomer *phytomer = validatePlantJoint(plantID, joint, "setPetioleTipPosition");
+    setCenterlineTipPosition(plantID, joint, tip_position, "setPetioleTipPosition");
+}
+
+void PlantArchitecture::setPeduncleTipPosition(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const helios::vec3 &tip_position) {
+    PlantJointID joint;
+    joint.type = PLANT_JOINT_PEDUNCLE;
+    joint.shootID = shootID;
+    joint.node_index = node_index;
+    joint.petiole_index = petiole_index;
+    joint.bud_index = bud_index;
+    setCenterlineTipPosition(plantID, joint, tip_position, "setPeduncleTipPosition");
+}
+
+void PlantArchitecture::setCenterlineTipPosition(uint plantID, const PlantJointID &joint, const helios::vec3 &tip_position_requested, const std::string &function_name) {
+    // Copied, since a caller may pass a position the plant stores (such as the organ's own tip), which is put back as the plant grew while the bend is worked out
+    const vec3 tip_position = tip_position_requested;
+    if (joint.type != PLANT_JOINT_PETIOLE && joint.type != PLANT_JOINT_PEDUNCLE) {
+        helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Only the tip of a petiole or a peduncle can be positioned. This is a bug in the plant architecture plug-in.");
+    }
+    Phytomer *phytomer = validatePlantJoint(plantID, joint, function_name);
+    const bool is_petiole = joint.type == PLANT_JOINT_PETIOLE;
+    const uint shootID = joint.shootID;
+    const uint node_index = joint.node_index;
+    const uint petiole_index = joint.petiole_index;
+    const uint bud_index = joint.bud_index;
+    // The organ's stored centerline, which the plant's stored geometry is put back into as it grew while the bend is worked out, and posed into afterwards
+    auto centerline = [phytomer, is_petiole, petiole_index, bud_index]() -> const std::vector<vec3> & {
+        return is_petiole ? phytomer->petiole_vertices.at(petiole_index) : phytomer->peduncle_vertices.at(petiole_index).at(bud_index);
+    };
+    const std::string organ_description = is_petiole ? "petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " + std::to_string(shootID)
+                                                     : "the peduncle of floral bud " + std::to_string(bud_index) + " of petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " + std::to_string(shootID);
     if (isInsidePhytomerCallback()) {
-        helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): A plant cannot be re-posed inside a phytomer callback. Call it from outside the callback, for example between calls to advanceTime().");
+        helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): A plant cannot be re-posed inside a phytomer callback. Call it from outside the callback, for example between calls to advanceTime().");
     }
     if (!std::isfinite(tip_position.x) || !std::isfinite(tip_position.y) || !std::isfinite(tip_position.z)) {
-        helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): The tip position is not finite.");
+        helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): The tip position is not finite.");
     }
-    if (!petioleCenterlineCanBend(phytomer->petiole_vertices.at(petiole_index))) {
-        helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): Petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " + std::to_string(shootID) +
-                             " has a single segment, so it cannot be bent. Turn it toward the position with the joint's pitch and yaw (setPlantJointPose()) instead.");
+    if (!centerlineCanBend(centerline())) {
+        helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): The centerline of " + organ_description + " has a single segment, so it cannot be bent. Turn it toward the position with the joint's pitch and yaw (setPlantJointPose()) instead.");
     }
 
     PlantInstance &plant_instance = plant_instances.at(plantID);
@@ -2137,21 +2436,21 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
     auto solveForAim = [&](const vec3 &aimed_position) {
         computePlantPoseTransforms(plantID);
         const PlantJointFrame rest_frame = getPlantJointFrame(plantID, joint);
-        const std::vector<vec3> rest_centerline = phytomer->petiole_vertices.at(petiole_index);
+        const std::vector<vec3> rest_centerline = centerline();
 
-        // The aim in the frame of the petiole as it grew: with the motion of everything that carries the petiole, and the joint's own turn, taken back out
+        // The aim in the frame of the organ as it grew: with the motion of everything that carries the organ, and the joint's own turn, taken back out
         const PoseRigidTransform turned = pose_state.shoots.at(shootID).nodes.at(node_index).pending_transform.composedWith(makeJointRotation(rest_frame, pose));
         const vec3 aim_offset = make_vec3(float(double(aimed_position.x) - turned.translation[0]), float(double(aimed_position.y) - turned.translation[1]), float(double(aimed_position.z) - turned.translation[2]));
         const vec3 aim_as_grown = turned.applyInverseToDirection(aim_offset);
         const double target[3] = {double(aim_as_grown.x) - rest_frame.pivot.x, double(aim_as_grown.y) - rest_frame.pivot.y, double(aim_as_grown.z) - rest_frame.pivot.z};
         const double target_distance = std::sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]);
         if (target_distance < 1e-6 * double(rest_frame.length)) {
-            helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): The tip position is at the base of the petiole.");
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): The tip position is at the base of " + organ_description + ".");
         }
 
         // Tip of the bent, stretched centerline relative to the pivot, for a bend about the joint's two axes (radians) and a length scale
         auto tipOffset = [&](double bend, double bend_lateral, double length_scale, double out[3]) {
-            const BentCenterline bent = bendCenterline(rest_centerline, makePetioleBend(rest_frame, bend, bend_lateral));
+            const BentCenterline bent = bendCenterline(rest_centerline, makeCenterlineBend(rest_frame, bend, bend_lateral));
             const std::array<double, 3> &tip = bent.nodes.back();
             out[0] = length_scale * (tip[0] - rest_frame.pivot.x);
             out[1] = length_scale * (tip[1] - rest_frame.pivot.y);
@@ -2206,7 +2505,7 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
                 }
                 delta[unknown] = determinant3(replaced) / determinant;
             }
-            // Limit the step, so that a target far from the petiole is approached rather than overshot, and keep the length positive
+            // Limit the step, so that a target far from the organ is approached rather than overshot, and keep the length positive
             const double bend_step = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1]);
             double damping = bend_step > 0.5 ? 0.5 / bend_step : 1.0;
             while (unknowns[2] + damping * delta[2] <= 0.1 * unknowns[2]) {
@@ -2220,20 +2519,19 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
             }
         }
 
-        const std::string petiole_description = "petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " + std::to_string(shootID);
-        const std::string remedy = " Turn the petiole toward the position first with the joint's pitch and yaw (setPlantJointPose()).";
+        const std::string remedy = " Turn the organ toward the position first with the joint's pitch and yaw (setPlantJointPose()).";
         if (!converged) {
-            helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): No bend and length were found that bring the tip of " + petiole_description + " to the given position." + remedy);
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): No bend and length were found that bring the tip of " + organ_description + " to the given position." + remedy);
         }
         const double bend_degrees_total = rad2deg(std::sqrt(unknowns[0] * unknowns[0] + unknowns[1] * unknowns[1]));
         if (bend_degrees_total > maximum_bend_degrees) {
-            helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): Reaching the given position would bend " + petiole_description + " by " + std::to_string(bend_degrees_total) +
-                                 " degrees from base to tip, more than the " + std::to_string(int(maximum_bend_degrees)) + " allowed." + remedy);
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Reaching the given position would bend " + organ_description + " by " + std::to_string(bend_degrees_total) + " degrees from base to tip, more than the " +
+                                 std::to_string(int(maximum_bend_degrees)) + " allowed." + remedy);
         }
         if (unknowns[2] < minimum_length_scale || unknowns[2] > maximum_length_scale) {
-            helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): Reaching the given position would scale the length of " + petiole_description + " by " + std::to_string(unknowns[2]) +
-                                 ", outside the range " + std::to_string(minimum_length_scale) + " to " + std::to_string(maximum_length_scale) +
-                                 " allowed. Check that the position is in meters and near the petiole; set a length outside this range with setPlantJointLength().");
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): Reaching the given position would scale the length of " + organ_description + " by " + std::to_string(unknowns[2]) + ", outside the range " +
+                                 std::to_string(minimum_length_scale) + " to " + std::to_string(maximum_length_scale) +
+                                 " allowed. Check that the position is in meters and near the organ; set a length outside this range with setPlantJointLength().");
         }
         PlantJointPose solved = pose;
         solved.bend_degrees = static_cast<float>(rad2deg(unknowns[0]));
@@ -2251,7 +2549,7 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
     };
 
     // A petiole that bends under the weight of its leaves settles once it has been posed, which moves its tip away from where the bend put it. The aim is moved by however far the settled tip missed
-    // the target, and the bend worked out again, until the settled tip is on the target. A rigid petiole lands on the first pass.
+    // the target, and the bend worked out again, until the settled tip is on the target. A rigid petiole, and a peduncle, which does not settle, land on the first pass.
     try {
         const float tip_tolerance = std::max(1e-6f, 1e-5f * getPlantJointFrame(plantID, joint).length);
         constexpr int maximum_settling_passes = 50;
@@ -2262,7 +2560,7 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
             pose = solveForAim(aimed_position);
             setJointPose(pose);
             evaluatePlantPose(plantID);
-            const vec3 settled_tip = phytomer->petiole_vertices.at(petiole_index).back();
+            const vec3 settled_tip = centerline().back();
             const vec3 miss_vector = tip_position - settled_tip;
             miss = miss_vector.magnitude();
             if (miss <= tip_tolerance) {
@@ -2272,9 +2570,8 @@ void PlantArchitecture::setPetioleTipPosition(uint plantID, uint shootID, uint n
             aimed_position = aimed_position + miss_vector;
         }
         if (!landed) {
-            helios_runtime_error("ERROR (PlantArchitecture::setPetioleTipPosition): The tip of petiole " + std::to_string(petiole_index) + " of node " + std::to_string(node_index) + " of shoot " + std::to_string(shootID) +
-                                 " still settled " + std::to_string(miss * 1000.f) + " mm from the given position under the weight of its leaves after " + std::to_string(maximum_settling_passes) +
-                                 " attempts to aim it there.");
+            helios_runtime_error("ERROR (PlantArchitecture::" + function_name + "): The tip of " + organ_description + " still settled " + std::to_string(miss * 1000.f) + " mm from the given position under the weight of its leaves after " +
+                                 std::to_string(maximum_settling_passes) + " attempts to aim it there.");
         }
     } catch (...) {
         pose_state.joint_poses = previous_joint_poses;
@@ -2329,6 +2626,10 @@ void PlantArchitecture::bakePlantPose(uint plantID) {
         releasePlantPoseState(plant_instance);
         return;
     }
+    // A posed peduncle, or flower or fruit, keeps its pose when its bud next changes state, which rebuilds it
+    for (const auto &joint_pose: plant_instance.pose_state->joint_poses) {
+        holdFloralGeometryOfPosedJoint(plant_instance, joint_pose.first);
+    }
     // An organ whose length was posed is growing toward a length changed by the same factor, so that the fraction of it that has elongated is what it was and later growth does not undo the pose
     for (const auto &joint_pose: plant_instance.pose_state->joint_poses) {
         const PlantJointID &joint = joint_pose.first;
@@ -2344,4 +2645,74 @@ void PlantArchitecture::bakePlantPose(uint plantID) {
         }
     }
     plant_instance.pose_state.reset();
+}
+
+void PlantArchitecture::holdFloralGeometryOfPosedJoint(PlantInstance &plant_instance, const PlantJointID &joint) const {
+    if (joint.type != PLANT_JOINT_PEDUNCLE && joint.type != PLANT_JOINT_PEDICEL) {
+        return;
+    }
+    if (plant_instance.pose_state == nullptr) {
+        helios_runtime_error("ERROR (PlantArchitecture::holdFloralGeometryOfPosedJoint): The plant is not posed. This is a bug in the plant architecture plug-in.");
+    }
+    const PlantPoseState &pose_state = *plant_instance.pose_state;
+
+    // The joint is matched to the organ it named when the pose was recorded. One that has been removed or rebuilt since is not what was posed, and is left as it is.
+    if (joint.shootID >= plant_instance.shoot_tree.size() || joint.shootID >= pose_state.shoots.size()) {
+        return;
+    }
+    const Shoot &shoot = *plant_instance.shoot_tree.at(joint.shootID);
+    const PoseShootState &shoot_state = pose_state.shoots.at(joint.shootID);
+    if (shoot.isPruned() || joint.node_index >= shoot.phytomers.size() || joint.node_index >= shoot_state.floral_buds.size() || joint.node_index >= shoot_state.floral_organs.size()) {
+        return;
+    }
+    Phytomer &phytomer = *shoot.phytomers.at(joint.node_index);
+    if (!phytomer.peduncleHasJoint(joint.petiole_index, joint.bud_index) || joint.petiole_index >= shoot_state.floral_buds.at(joint.node_index).size() ||
+        joint.bud_index >= shoot_state.floral_buds.at(joint.node_index).at(joint.petiole_index).size()) {
+        return;
+    }
+    FloralBud &fbud = phytomer.floral_buds.at(joint.petiole_index).at(joint.bud_index);
+    auto hold = [](FloralPlacement &placement) {
+        if (placement == FloralPlacement::GROWN) {
+            placement = FloralPlacement::KEPT;
+        }
+    };
+
+    if (joint.type == PLANT_JOINT_PEDUNCLE) {
+        const PoseGroupState &bud_state = shoot_state.floral_buds.at(joint.node_index).at(joint.petiole_index).at(joint.bud_index);
+        if (!bud_state.objects.empty() && (fbud.peduncle_objIDs.empty() || bud_state.objects.front().objID != fbud.peduncle_objIDs.front())) {
+            return;
+        }
+        hold(fbud.peduncle_placement);
+        for (AxisRotation &organ_rotation: fbud.inflorescence_rotation) {
+            hold(organ_rotation.organ_placement);
+        }
+        return;
+    }
+
+    const auto &bud_organs = shoot_state.floral_organs.at(joint.node_index);
+    if (joint.petiole_index >= bud_organs.size() || joint.bud_index >= bud_organs.at(joint.petiole_index).size() || joint.flower_index >= bud_organs.at(joint.petiole_index).at(joint.bud_index).size() ||
+        joint.flower_index >= fbud.inflorescence_objIDs.size() || joint.flower_index >= fbud.inflorescence_rotation.size()) {
+        return;
+    }
+    const PoseGroupState &organ_state = bud_organs.at(joint.petiole_index).at(joint.bud_index).at(joint.flower_index);
+    if (organ_state.objects.empty() || organ_state.objects.front().objID != fbud.inflorescence_objIDs.at(joint.flower_index)) {
+        return;
+    }
+    hold(fbud.inflorescence_rotation.at(joint.flower_index).organ_placement);
+    hold(fbud.peduncle_placement);
+}
+
+void PlantArchitecture::holdFloralBudPosedOnPlant(const Phytomer &phytomer, const FloralBud &fbud) {
+    PlantInstance &plant_instance = plant_instances.at(phytomer.plantID);
+    if (plant_instance.pose_state == nullptr) {
+        return;
+    }
+    const uint2 storage_index = phytomer.getFloralBudStorageIndex(fbud);
+    for (const auto &joint_pose: plant_instance.pose_state->joint_poses) {
+        const PlantJointID &joint = joint_pose.first;
+        if ((joint.type == PLANT_JOINT_PEDUNCLE || joint.type == PLANT_JOINT_PEDICEL) && joint.shootID == phytomer.parent_shoot_ID && joint.node_index == static_cast<uint>(phytomer.shoot_index.x) &&
+            joint.petiole_index == storage_index.x && joint.bud_index == storage_index.y) {
+            holdFloralGeometryOfPosedJoint(plant_instance, joint);
+        }
+    }
 }

@@ -157,10 +157,11 @@ namespace helios {
          * @brief Get radiation simulation results
          *
          * @param[out] results Structure containing radiation_in, radiation_out, scatter buffers, etc.
+         * @param[in] fields The fields to download, a combination of RayTracingResultField values; the others are left empty
          *
          * Retrieves absorbed and emitted radiation for all primitives and bands.
          */
-        virtual void getRadiationResults(RayTracingResults &results) = 0;
+        virtual void getRadiationResults(RayTracingResults &results, uint32_t fields = RESULT_ALL) = 0;
 
         /**
          * @brief Get camera rendering results
@@ -420,6 +421,14 @@ namespace helios {
          * @return Backend name (e.g., "OptiX 6.5", "OptiX 7.7", "Vulkan")
          */
         virtual std::string getBackendName() const = 0;
+
+        //! Whether the backend reads the per-type vertex and UUID lists (RayTracingGeometry::patches, triangles and tiles), RayTracingGeometry::object_IDs and RayTracingGeometry::solid_fractions
+        /**
+         * The others build their geometry from the per-primitive transformation matrices, so the lists, about 60 bytes per primitive, are not made for them.
+         */
+        [[nodiscard]] virtual bool needsPerTypeGeometry() const {
+            return false;
+        }
 
         //! Largest number of rays the caller should submit in one camera or pixel-label launch
         /**

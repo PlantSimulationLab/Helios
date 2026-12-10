@@ -156,7 +156,7 @@ layout(set = 1, binding = 4) readonly buffer SourceFluxesBuffer {
 } source_fluxes_buf;
 
 layout(set = 1, binding = 5) readonly buffer ReflectivityBuffer {
-    float reflectivity[]; // [primitive * band_count + band]
+    float reflectivity[]; // [(slot * optical_row_count() + optical_row(primitive)) * material_band_count + band]
 } reflectivity_buf;
 
 layout(set = 1, binding = 6) readonly buffer TransmissivityBuffer {
@@ -292,6 +292,8 @@ layout(set = 3, binding = 4) readonly buffer SkyRadianceParamsBuffer {
 #include "common/sky_distribution.glsl"
 #include "common/texture_mask.glsl"
 #include "common/surface_layer.glsl"
+#define SPECTRAL_PALETTE_MATERIALS // declared above; see spectral_texture.glsl
+#define SPECTRAL_PALETTE_CAMERA_MATERIALS // declared above; see spectral_texture.glsl
 #include "common/spectral_texture.glsl"
 #include "common/normal_map.glsl"
 
@@ -846,7 +848,7 @@ void main() {
             for (uint band = 0; band < pc.band_count; ++band) {
                 uint global_b = band_map_buf.map[band];
                 uint global_idx = index_prim_band(prim_idx, band, pc.band_count);
-                uint mat_idx = (pc.source_count * pc.primitive_count + prim_idx) * pc.material_band_count + global_b; // diffuse/scatter slot
+                uint mat_idx = (pc.source_count * optical_row_count() + optical_row(prim_idx)) * pc.material_band_count + global_b; // diffuse/scatter slot
                 bool use_palette = spectral_palette_applies(origin_palette_entry, global_b);
                 float rho = use_palette ? spectral_palette_rho(pc.source_count, origin_palette_entry, global_b) : reflectivity_buf.reflectivity[mat_idx];
                 float tau = use_palette ? spectral_palette_tau(pc.source_count, origin_palette_entry, global_b) : transmissivity_buf.transmissivity[mat_idx];
@@ -922,7 +924,7 @@ void main() {
                     if (end_on_surface[0]) {
                         uint end_prim = end_surface[0].prim;
                         float end_cos = end_surface[0].cos_angle;
-                        uint hit_mat_idx = (pc.source_count * pc.primitive_count + end_prim) * pc.material_band_count + global_b; // diffuse/scatter slot
+                        uint hit_mat_idx = (pc.source_count * optical_row_count() + optical_row(end_prim)) * pc.material_band_count + global_b; // diffuse/scatter slot
                         float hit_rescattered = reflectivity_buf.reflectivity[hit_mat_idx] + transmissivity_buf.transmissivity[hit_mat_idx];
                         int hit_layer_fwd = surface_layer_table(end_prim, global_b);
                         if (hit_layer_fwd >= 0) {

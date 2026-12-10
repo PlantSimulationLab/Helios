@@ -3,9 +3,12 @@
 *.h    text eol=lf working-tree-encoding=UTF-8
 *.cu   text eol=lf working-tree-encoding=UTF-8
 *.cuh  text eol=lf working-tree-encoding=UTF-8
+*.comp text eol=lf
+*.glsl text eol=lf
 
 # Everything else – let Git decide or treat as binary
 * text=auto
 *.png binary
 *.jpg binary
 *.jpeg binary
+*.spv binary

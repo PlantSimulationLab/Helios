@@ -1351,6 +1351,55 @@ DOCTEST_TEST_CASE("Material Naming - the one-sided material of a closed fruit ke
     std::filesystem::remove(normal_map_file);
 }
 
+namespace closed_fruit_material_data_test {
+    //! A closed fruit on a named material that carries optical data
+    uint spectralFruit(Context *context_ptr, uint, const std::map<std::string, float> &) {
+        if (!context_ptr->doesMaterialExist("berry_skin")) {
+            context_ptr->addMaterial("berry_skin");
+            context_ptr->setMaterialColor("berry_skin", make_RGBAcolor(0.6f, 0.1f, 0.2f, 1.f));
+            context_ptr->setMaterialData("berry_skin", "reflectivity_spectrum", std::string("berry_reflectivity"));
+        }
+        const uint objID = context_ptr->addSphereObject(10, make_vec3(0, 0, 0), 0.03f, make_RGBcolor(0.6f, 0.1f, 0.2f));
+        context_ptr->assignMaterialToPrimitive(context_ptr->getObjectPrimitiveUUIDs(objID), "berry_skin");
+        return objID;
+    }
+} // namespace closed_fruit_material_data_test
+
+DOCTEST_TEST_CASE("Material Naming - the one-sided material of a closed fruit keeps its named material's data") {
+    // The one-sided copy of a named material takes its data (such as a reflectivity spectrum), so that the fruit's optical properties are unchanged. The copy
+    // of an automatic material takes none (see makeClosedFruitSurfacesOneSided()).
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    std::map<std::string, ShootParameters> shoot_parameters = plantarchitecture.getCurrentShootParameters();
+    for (auto &shoot: shoot_parameters) {
+        shoot.second.phytomer_parameters.inflorescence.unique_prototypes = 0;
+        shoot.second.phytomer_parameters.inflorescence.fruit_prototype_function = closed_fruit_material_data_test::spectralFruit;
+    }
+    plantarchitecture.updateCurrentShootParameters(shoot_parameters);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 600);
+    for (float extra_days = 0; plantarchitecture.getPlantFruitObjectIDs(plantID).empty() && extra_days < 300; extra_days += 10) {
+        plantarchitecture.advanceTime(plantID, 10);
+    }
+    const std::vector<uint> fruit_UUIDs = context.getObjectPrimitiveUUIDs(plantarchitecture.getPlantFruitObjectIDs(plantID));
+    DOCTEST_REQUIRE(!fruit_UUIDs.empty());
+    size_t one_sided = 0, with_spectrum = 0;
+    for (uint UUID: fruit_UUIDs) {
+        const std::string material = context.getPrimitiveMaterialLabel(UUID);
+        one_sided += context.getPrimitiveTwosidedFlag(UUID) == 0 ? 1 : 0;
+        std::string spectrum;
+        if (context.doesMaterialDataExist(material, "reflectivity_spectrum")) {
+            context.getMaterialData(material, "reflectivity_spectrum", spectrum);
+        }
+        with_spectrum += spectrum == "berry_reflectivity" ? 1 : 0;
+    }
+    DOCTEST_CHECK(one_sided == fruit_UUIDs.size());
+    DOCTEST_CHECK(with_spectrum == fruit_UUIDs.size());
+    DOCTEST_CHECK(context.doesMaterialExist("berry_skin_closed"));
+}
+
 DOCTEST_TEST_CASE("Shoot Topology Accessors - getAllShootIDs and getPlantShoot") {
     Context context;
     context.seedRandomGenerator(12345);
@@ -4352,12 +4401,12 @@ DOCTEST_TEST_CASE("Fruit-branch collision avoidance - grape clusters are swung c
 
 DOCTEST_TEST_CASE("Fruit-branch collision avoidance - apples are swung off the spurs they hang from") {
     Context context_off;
-    context_off.seedRandomGenerator(7);
+    context_off.seedRandomGenerator(20);
     PlantArchitecture plantarchitecture_off(&context_off);
     const uint plant_off = growPlantToMatureFruit(plantarchitecture_off, "apple", 600, false);
 
     Context context_on;
-    context_on.seedRandomGenerator(7);
+    context_on.seedRandomGenerator(20);
     PlantArchitecture plantarchitecture_on(&context_on);
     const uint plant_on = growPlantToMatureFruit(plantarchitecture_on, "apple", 600, true);
 
@@ -4366,11 +4415,25 @@ DOCTEST_TEST_CASE("Fruit-branch collision avoidance - apples are swung off the s
     DOCTEST_REQUIRE(fruit_off.size() >= 5);
     DOCTEST_REQUIRE(fruit_on.size() == fruit_off.size());
 
-    // An apple's pedicel is shorter than the apple is wide, so most hang back into their spur without avoidance; with it the count drops by at least half
-    const std::set<uint> overlapping_off = fruitOverlappingBranches(context_off, plantarchitecture_off, plant_off);
-    const std::set<uint> overlapping_on = fruitOverlappingBranches(context_on, plantarchitecture_on, plant_on);
-    DOCTEST_REQUIRE(overlapping_off.size() >= 3);
-    DOCTEST_CHECK(2 * overlapping_on.size() <= overlapping_off.size());
+    // An apple's pedicel is shorter than the apple is wide, so some hang back into their spur without avoidance; with it the count drops by at least half. Any one tree has
+    // only a few such apples, so the counts are summed over several trees, so that the test does not rest on how one seed happens to grow.
+    size_t overlapping_off_count = fruitOverlappingBranches(context_off, plantarchitecture_off, plant_off).size();
+    size_t overlapping_on_count = fruitOverlappingBranches(context_on, plantarchitecture_on, plant_on).size();
+    for (uint seed: {7u, 4u, 5u}) {
+        Context seed_context_off;
+        seed_context_off.seedRandomGenerator(seed);
+        PlantArchitecture seed_plantarchitecture_off(&seed_context_off);
+        const uint seed_plant_off = growPlantToMatureFruit(seed_plantarchitecture_off, "apple", 600, false);
+        overlapping_off_count += fruitOverlappingBranches(seed_context_off, seed_plantarchitecture_off, seed_plant_off).size();
+
+        Context seed_context_on;
+        seed_context_on.seedRandomGenerator(seed);
+        PlantArchitecture seed_plantarchitecture_on(&seed_context_on);
+        const uint seed_plant_on = growPlantToMatureFruit(seed_plantarchitecture_on, "apple", 600, true);
+        overlapping_on_count += fruitOverlappingBranches(seed_context_on, seed_plantarchitecture_on, seed_plant_on).size();
+    }
+    DOCTEST_REQUIRE(overlapping_off_count >= 3);
+    DOCTEST_CHECK(2 * overlapping_on_count <= overlapping_off_count);
 
     uint swung_buds = 0;
     checkFruitingBudsConsistent(context_on, plantarchitecture_on, plant_on, deg2rad(90.f), swung_buds);
@@ -9571,6 +9634,30 @@ DOCTEST_TEST_CASE("Nitrogen Model - Initialization") {
     DOCTEST_CHECK(found_leaf_N);
 }
 
+DOCTEST_TEST_CASE("Nitrogen Model - Initialization Writes Leaf Nitrogen Before the Next Time Step") {
+    // Plug-ins that read leaf nitrogen (LeafOptics, PhotosynthesisModel) must be able to run right after the pools are initialized
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
+    plantarchitecture.advanceTime(plantID, 5.0f);
+
+    const float initial_N_area = 1.2f; // g N/m²
+    plantarchitecture.initializePlantNitrogenPools(plantID, initial_N_area);
+
+    std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_REQUIRE(!leaf_objIDs.empty());
+    for (uint objID: leaf_objIDs) {
+        DOCTEST_REQUIRE(context.doesObjectDataExist(objID, "leaf_nitrogen_gN_m2"));
+        float leaf_N_area;
+        context.getObjectData(objID, "leaf_nitrogen_gN_m2", leaf_N_area);
+        DOCTEST_CHECK(leaf_N_area == doctest::Approx(initial_N_area));
+    }
+}
+
 DOCTEST_TEST_CASE("Nitrogen Model - Application and Pool Splitting") {
     Context context;
     PlantArchitecture plantarchitecture(&context);
@@ -9617,7 +9704,7 @@ DOCTEST_TEST_CASE("Nitrogen Model - Rate Limiting") {
     plantarchitecture.enableNitrogenModel();
     plantarchitecture.loadPlantModelFromLibrary("bean");
     uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0);
-    plantarchitecture.advanceTime(plantID, 5.0f);
+    plantarchitecture.advanceTime(plantID, 20.0f); // old enough to have fully expanded leaves as well as expanding ones
 
     // Initialize with zero nitrogen
     plantarchitecture.initializePlantNitrogenPools(plantID, 0.0f);
@@ -9631,20 +9718,67 @@ DOCTEST_TEST_CASE("Nitrogen Model - Rate Limiting") {
     // Apply large amount of nitrogen
     plantarchitecture.addPlantNitrogen(plantID, 100.0f);
 
+    std::map<uint, float> blade_area_before;
+    for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+        blade_area_before[objID] = plantarchitecture.getLeafBladeArea(objID);
+    }
+
     // Advance time by 1 day
     float dt = 1.0f;
     plantarchitecture.advanceTime(plantID, dt);
 
-    // Check that leaf nitrogen didn't exceed rate limit
-    std::vector<uint> all_objects = plantarchitecture.getAllPlantObjectIDs(plantID);
-    for (uint objID: all_objects) {
-        if (context.doesObjectDataExist(objID, "leaf_nitrogen_gN_m2")) {
-            float leaf_N_area;
-            context.getObjectData(objID, "leaf_nitrogen_gN_m2", leaf_N_area);
-            // Should be at most max_N_accumulation_rate * dt
+    // A mature leaf (one whose blade did not grow) fills no faster than max_N_accumulation_rate; a leaf still expanding takes all it needs
+    // to reach the target on its new area
+    size_t mature_leaves = 0;
+    size_t expanding_leaves = 0;
+    for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+        float leaf_N_area;
+        context.getObjectData(objID, "leaf_nitrogen_gN_m2", leaf_N_area);
+        const auto before = blade_area_before.find(objID);
+        const float area = plantarchitecture.getLeafBladeArea(objID);
+        if (before != blade_area_before.end() && std::fabs(area - before->second) <= 1e-4f * area) {
+            mature_leaves++;
             DOCTEST_CHECK(leaf_N_area <= N_params.max_N_accumulation_rate * dt * 1.01f); // 1% tolerance
+        } else {
+            expanding_leaves++;
+            DOCTEST_CHECK(leaf_N_area == doctest::Approx(N_params.target_leaf_N_area).epsilon(1e-3));
         }
     }
+    DOCTEST_CHECK(mature_leaves > 0);
+    DOCTEST_CHECK(expanding_leaves > 0);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Expanding Leaves Keep Their Nitrogen Up With Plentiful Supply") {
+    // A leaf takes up nitrogen as its blade is built, so with a plentiful supply new and expanding leaves stay near the target rather than
+    // being diluted by their growth and then filling at max_N_accumulation_rate for a week or more.
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 15);
+
+    NitrogenParameters N_params;
+    N_params.target_leaf_N_area = 1.5f;
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, N_params.target_leaf_N_area);
+    plantarchitecture.addPlantNitrogen(plantID, 20.f);
+
+    size_t leaves_at_start = plantarchitecture.getPlantLeafObjectIDs(plantID).size();
+    for (int day = 0; day < 6; day++) {
+        plantarchitecture.advanceTime(plantID, 1.f);
+    }
+    std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_REQUIRE(leaf_objIDs.size() > leaves_at_start); // new leaves appeared
+
+    float lowest_N_area = 1e9f;
+    for (uint objID: leaf_objIDs) {
+        float leaf_N_area;
+        context.getObjectData(objID, "leaf_nitrogen_gN_m2", leaf_N_area);
+        lowest_N_area = std::min(lowest_N_area, leaf_N_area);
+    }
+    DOCTEST_CHECK(lowest_N_area > 0.8f * N_params.target_leaf_N_area);
 }
 
 DOCTEST_TEST_CASE("Nitrogen Model - Advancing One Plant Leaves the Nitrogen of the Others Untouched") {
@@ -10045,7 +10179,8 @@ DOCTEST_TEST_CASE("Nitrogen Model - Leaves Return Nitrogen Gradually as They Sen
     // lifespan it returns leaf_remobilization_efficiency of its nitrogen above minimum_leaf_N_area to the plant,
     // yellowing as it does, and is shed with what is left. With uptake and remobilization both switched off
     // and nitrogen stress not moving the onset, senescence is the only thing that can change a mature leaf's
-    // nitrogen or put nitrogen into the empty available pool.
+    // nitrogen or put nitrogen into the empty available pool. Leaves still expanding take what they need from the pool whatever
+    // max_N_accumulation_rate is, so the nitrogen held by leaves that appear during the test is counted as taken from it.
 
     Context context;
     PlantArchitecture plantarchitecture(&context);
@@ -10108,6 +10243,11 @@ DOCTEST_TEST_CASE("Nitrogen Model - Leaves Return Nitrogen Gradually as They Sen
             shed_with_leaves_gN += end_N_area * state.area;
         } else {
             lost_by_leaves_gN += state.N_area * state.area - current->second.N_area * current->second.area;
+        }
+    }
+    for (const auto &[objID, state]: after) {
+        if (before.find(objID) == before.end()) {
+            lost_by_leaves_gN -= state.N_area * state.area; // a leaf that appeared since, holding nitrogen from the pool
         }
     }
     const float expected_pool_gN = lost_by_leaves_gN - shed_with_leaves_gN;
@@ -10625,6 +10765,684 @@ DOCTEST_TEST_CASE("Nitrogen Model - Enable/Disable") {
         }
     }
     DOCTEST_CHECK_FALSE(found_nitrogen_data); // Should NOT have nitrogen data when disabled
+}
+
+// ==================== Light-Dependent Leaf Nitrogen ==================== //
+
+namespace {
+
+    //! Length of the photoperiod over which the light tests spread a day's absorbed PAR (hours)
+    constexpr float test_photoperiod_hours = 12.f;
+
+    //! Absorbed PAR flux (W/m^2) that, held over the photoperiod, gives a leaf daily_PAR mol/m^2/day, at the 4.57 umol/J PlantArchitecture::accumulateLeafPAR() uses
+    float fluxForDailyPAR(float daily_PAR_mol_m2_d) {
+        return daily_PAR_mol_m2_d / (4.57e-6f * 3600.f * test_photoperiod_hours);
+    }
+
+    //! Give every leaf of a plant one day of absorbed PAR, daily_PAR(leaf objID) mol/m^2/day, as the radiation model would through "radiation_flux_PAR"
+    template<typename DailyPAR>
+    void giveLeavesADayOfLight(Context &context, PlantArchitecture &plantarchitecture, uint plantID, DailyPAR daily_PAR) {
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+            const float flux = fluxForDailyPAR(daily_PAR(objID));
+            for (uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                context.setPrimitiveData(UUID, "radiation_flux_PAR", flux);
+            }
+        }
+        plantarchitecture.accumulateLeafPAR(test_photoperiod_hours);
+    }
+
+    //! The light-dependent nitrogen target the model documents: minimum_leaf_N_area + (target_leaf_N_area - minimum_leaf_N_area) * Q/(Q + K)
+    float documentedLightTarget(const NitrogenParameters &N_params, float mean_daily_PAR) {
+        return N_params.minimum_leaf_N_area + (N_params.target_leaf_N_area - N_params.minimum_leaf_N_area) * mean_daily_PAR / (mean_daily_PAR + N_params.leaf_N_light_half_saturation);
+    }
+
+    NitrogenParameters lightDependentNitrogenParameters() {
+        NitrogenParameters N_params;
+        N_params.light_dependent_leaf_N = true;
+        return N_params;
+    }
+
+    float leafObjectData(Context &context, uint objID, const char *label) {
+        float value = -1.f;
+        if (context.doesObjectDataExist(objID, label)) {
+            context.getObjectData(objID, label, value);
+        }
+        return value;
+    }
+
+    //! All the nitrogen a plant holds: its pools, its fruit, and its leaves (nitrogen per blade area times blade area)
+    double totalPlantNitrogen(Context &context, PlantArchitecture &plantarchitecture, uint plantID) {
+        double total = plantarchitecture.getPlantAvailableNitrogen(plantID) + plantarchitecture.getPlantRootNitrogen(plantID) + plantarchitecture.getPlantFruitNitrogen(plantID);
+        for (const auto &[objID, state]: leafNitrogenStates(context, plantarchitecture, plantID)) {
+            total += double(state.N_area) * state.area;
+        }
+        return total;
+    }
+
+    //! Leaves of a plant whose blade area did not change between two snapshots: fully expanded leaves
+    std::vector<uint> leavesThatDidNotGrow(const std::map<uint, LeafNitrogenState> &before, const std::map<uint, LeafNitrogenState> &after) {
+        std::vector<uint> mature;
+        for (const auto &[objID, state]: after) {
+            const auto previous = before.find(objID);
+            if (previous != before.end() && state.area > 0.f && std::fabs(state.area - previous->second.area) <= 1e-4f * state.area) {
+                mature.push_back(objID);
+            }
+        }
+        return mature;
+    }
+
+    //! Every leaf of a plant just after initializePlantNitrogenPools(), before any advance has written its nitrogen as object data
+    std::map<uint, LeafNitrogenState> initializedLeafStates(PlantArchitecture &plantarchitecture, uint plantID, float initial_N_area) {
+        std::map<uint, LeafNitrogenState> states;
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+            states[objID] = {initial_N_area, plantarchitecture.getLeafBladeArea(objID), 0.f};
+        }
+        return states;
+    }
+
+    //! Daily absorbed PAR of the two groups of leaves in the sun/shade tests, alternating by object ID so both groups span the plant
+    float sunOrShade(uint objID, float sun_PAR, float shade_PAR) {
+        return (objID % 2 == 0) ? sun_PAR : shade_PAR;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Off by Default, Leaf Light Changes Nothing") {
+    // Light-dependent leaf nitrogen is opt-in: a nitrogen model run without it must not depend on whether leaf light is supplied, and must not need it.
+    auto run = [](bool supply_light) {
+        Context context;
+        context.seedRandomGenerator(7);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.enableNitrogenModel();
+        plantarchitecture.loadPlantModelFromLibrary("bean");
+        uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+        plantarchitecture.setPlantNitrogenParameters(plantID, NitrogenParameters());
+        plantarchitecture.initializePlantNitrogenPools(plantID, 1.0f);
+        for (int day = 0; day < 10; day++) {
+            plantarchitecture.addPlantNitrogen(plantID, 0.002f);
+            if (supply_light) {
+                giveLeavesADayOfLight(context, plantarchitecture, plantID, [](uint objID) { return sunOrShade(objID, 30.f, 1.f); });
+            }
+            plantarchitecture.advanceTime(plantID, 1.0f);
+        }
+        std::map<uint, float> leaf_N;
+        for (const auto &[objID, state]: leafNitrogenStates(context, plantarchitecture, plantID)) {
+            leaf_N[objID] = state.N_area;
+            DOCTEST_CHECK_FALSE(context.doesObjectDataExist(objID, "leaf_nitrogen_target_gN_m2"));
+        }
+        return leaf_N;
+    };
+
+    std::map<uint, float> without_light;
+    DOCTEST_CHECK_NOTHROW(without_light = run(false));
+    const std::map<uint, float> with_light = run(true);
+    DOCTEST_REQUIRE(!without_light.empty());
+    DOCTEST_CHECK(without_light == with_light);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Shaded Leaves Level Off at a Lower Nitrogen") {
+    // A shaded leaf builds less photosynthetic protein than a sunlit one, so with nitrogen in ample supply it levels off at a lower nitrogen per area: each leaf settles at
+    // the target its light supports.
+    Context context;
+    context.seedRandomGenerator(11);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.optionalOutputObjectData("age");
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 0.6f);
+
+    const float sun_PAR = 30.f;
+    const float shade_PAR = 2.f;
+    for (int day = 0; day < 50; day++) {
+        plantarchitecture.addPlantNitrogen(plantID, 0.05f); // more than the leaves can take up
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint objID) { return sunOrShade(objID, sun_PAR, shade_PAR); });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    }
+
+    const float sun_target = documentedLightTarget(N_params, sun_PAR);
+    const float shade_target = documentedLightTarget(N_params, shade_PAR);
+    DOCTEST_REQUIRE(shade_target < sun_target);
+    int sun_leaves = 0;
+    int shade_leaves = 0;
+    for (const auto &[objID, state]: leafNitrogenStates(context, plantarchitecture, plantID)) {
+        if (state.age < 30.f) {
+            continue; // long since fully expanded, so it has had time to reach its target
+        }
+        const bool sunlit = sunOrShade(objID, sun_PAR, shade_PAR) == sun_PAR;
+        const float expected_target = sunlit ? sun_target : shade_target;
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(sunlit ? sun_PAR : shade_PAR).epsilon(1e-4));
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_nitrogen_target_gN_m2") == doctest::Approx(expected_target).epsilon(1e-4));
+        DOCTEST_CHECK(state.N_area == doctest::Approx(expected_target).epsilon(0.02));
+        (sunlit ? sun_leaves : shade_leaves)++;
+    }
+    DOCTEST_CHECK(sun_leaves > 0);
+    DOCTEST_CHECK(shade_leaves > 0);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Shaded Leaves Take Up Nitrogen More Slowly") {
+    // Protein synthesis, and with it a leaf's nitrogen uptake, rises with the light the leaf absorbs and saturates: max_N_accumulation_rate * Q/(Q + K) at daily PAR Q.
+    Context context;
+    context.seedRandomGenerator(13);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 25);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 0.6f);
+    plantarchitecture.addPlantNitrogen(plantID, 1.f);
+
+    const float sun_PAR = 30.f;
+    const float shade_PAR = 2.f;
+    const std::map<uint, LeafNitrogenState> before = initializedLeafStates(plantarchitecture, plantID, 0.6f);
+    giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint objID) { return sunOrShade(objID, sun_PAR, shade_PAR); });
+    plantarchitecture.advanceTime(plantID, 1.0f);
+    const std::map<uint, LeafNitrogenState> after = leafNitrogenStates(context, plantarchitecture, plantID);
+
+    const float sun_gain = N_params.max_N_accumulation_rate * sun_PAR / (sun_PAR + N_params.leaf_N_light_half_saturation);
+    const float shade_gain = N_params.max_N_accumulation_rate * shade_PAR / (shade_PAR + N_params.leaf_N_light_half_saturation);
+    DOCTEST_REQUIRE(shade_gain < documentedLightTarget(N_params, shade_PAR) - 0.6f); // the shade leaves are limited by their rate, not their target
+    int checked = 0;
+    for (uint objID: leavesThatDidNotGrow(before, after)) {
+        const float expected_gain = (sunOrShade(objID, sun_PAR, shade_PAR) == sun_PAR) ? sun_gain : shade_gain;
+        DOCTEST_CHECK(after.at(objID).N_area - before.at(objID).N_area == doctest::Approx(expected_gain).epsilon(0.02));
+        checked++;
+    }
+    DOCTEST_CHECK(checked >= 2);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Leaf Light History Is a Running Mean") {
+    // The target follows the light of the past days, not of the last one: a running mean with time constant leaf_light_history_time_constant, so after a step change in
+    // light from Q0 to Q1 it is Q1 + (Q0 - Q1) exp(-t/tau).
+    Context context;
+    context.seedRandomGenerator(17);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 1.f);
+
+    const uint leaf = plantarchitecture.getPlantLeafObjectIDs(plantID).front();
+    const float Q0 = 10.f;
+    const float Q1 = 30.f;
+    for (int day = 0; day < 5; day++) {
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint) { return Q0; });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    }
+    DOCTEST_CHECK(leafObjectData(context, leaf, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(Q0).epsilon(1e-4));
+    for (int day = 1; day <= 6; day++) {
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint) { return Q1; });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+        const float expected = Q1 + (Q0 - Q1) * std::exp(-float(day) / N_params.leaf_light_history_time_constant);
+        DOCTEST_CHECK(leafObjectData(context, leaf, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(expected).epsilon(1e-4));
+    }
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: A Leaf That Becomes Shaded Returns Its Nitrogen") {
+    // A leaf overtopped by newer leaves holds more nitrogen than its light now supports, and returns the excess to the plant gradually, whether or not the plant is short of
+    // nitrogen -- which is what builds the decline of nitrogen down a canopy. The nitrogen is not lost: the plant's budget still adds up.
+    Context context;
+    context.seedRandomGenerator(19);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 1.3f);
+
+    const float sun_PAR = 30.f;
+    const float shade_PAR = 1.f;
+    double added_N = 0;
+    auto day_of = [&](auto daily_PAR) {
+        plantarchitecture.addPlantNitrogen(plantID, 0.02f);
+        added_N += 0.02;
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, daily_PAR);
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    };
+    day_of([&](uint) { return sun_PAR; }); // writes the leaves' nitrogen as object data, from which the budget is counted
+    const double baseline_N = totalPlantNitrogen(context, plantarchitecture, plantID);
+    const double added_before_baseline = added_N;
+    for (int day = 0; day < 29; day++) {
+        day_of([&](uint) { return sun_PAR; });
+    }
+
+    // Shade half of the leaves that are fully expanded and have reached their sun target; every other leaf, including those still to grow, stays in the sun. (A leaf
+    // shaded while still below its target goes on filling slowly until its target, which follows the running mean of its light, has fallen below what it holds.)
+    const std::map<uint, LeafNitrogenState> at_switch = leafNitrogenStates(context, plantarchitecture, plantID);
+    day_of([&](uint) { return sun_PAR; });
+    const std::map<uint, LeafNitrogenState> after_switch_day = leafNitrogenStates(context, plantarchitecture, plantID);
+    const float sun_target = documentedLightTarget(N_params, sun_PAR);
+    std::vector<uint> mature;
+    for (uint objID: leavesThatDidNotGrow(at_switch, after_switch_day)) {
+        if (std::fabs(after_switch_day.at(objID).N_area - sun_target) < 0.01f) {
+            mature.push_back(objID);
+        }
+    }
+    std::set<uint> shaded;
+    for (uint objID: mature) {
+        if (objID % 2 == 0) {
+            shaded.insert(objID);
+        }
+    }
+    DOCTEST_REQUIRE(!shaded.empty());
+    std::map<uint, float> previous_N;
+    for (const auto &[objID, state]: leafNitrogenStates(context, plantarchitecture, plantID)) {
+        previous_N[objID] = state.N_area;
+    }
+    const std::map<uint, float> N_at_switch = previous_N;
+
+    for (int day = 0; day < 30; day++) {
+        day_of([&](uint objID) { return shaded.count(objID) > 0 ? shade_PAR : sun_PAR; });
+        const std::map<uint, LeafNitrogenState> states = leafNitrogenStates(context, plantarchitecture, plantID);
+        for (uint objID: shaded) {
+            DOCTEST_CHECK(states.at(objID).N_area <= previous_N.at(objID) + 1e-5f); // declines steadily
+            previous_N[objID] = states.at(objID).N_area;
+        }
+    }
+
+    const std::map<uint, LeafNitrogenState> final_states = leafNitrogenStates(context, plantarchitecture, plantID);
+    const float shade_target = documentedLightTarget(N_params, shade_PAR);
+    for (uint objID: mature) {
+        if (shaded.count(objID) > 0) {
+            DOCTEST_CHECK(final_states.at(objID).N_area < 0.75f);
+            DOCTEST_CHECK(final_states.at(objID).N_area > shade_target - 1e-3f);
+        } else {
+            DOCTEST_CHECK(final_states.at(objID).N_area >= N_at_switch.at(objID) - 0.01f); // the lit leaves keep theirs
+        }
+    }
+
+    const double expected_N = baseline_N + (added_N - added_before_baseline);
+    DOCTEST_CHECK(std::abs(totalPlantNitrogen(context, plantarchitecture, plantID) - expected_N) < 1e-3 * expected_N);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: A Mature Leaf Cannot Build Beyond the Light It Grew In") {
+    // A leaf's thickness, and so the room it has for chloroplasts, is fixed as it expands: a leaf that expanded in shade and is then lit raises its nitrogen only up to the
+    // target it had when it stopped expanding (Oguchi et al. 2003). A leaf that was already fully expanded when its light was first recorded is not limited: the light it
+    // expanded in is unknown, and its first day of light would be a poor stand-in for it.
+    Context context;
+    context.seedRandomGenerator(23);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 10); // some leaves fully expanded, others still expanding
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 0.5f);
+
+    const float shade_PAR = 1.f;
+    const float sun_PAR = 30.f;
+    auto day_of = [&](float daily_PAR) {
+        plantarchitecture.addPlantNitrogen(plantID, 0.05f);
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint) { return daily_PAR; });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    };
+
+    // The first day of light separates the leaves already fully expanded from those still expanding.
+    const std::map<uint, LeafNitrogenState> at_start = initializedLeafStates(plantarchitecture, plantID, 0.5f);
+    day_of(shade_PAR);
+    const std::map<uint, LeafNitrogenState> after_first_day = leafNitrogenStates(context, plantarchitecture, plantID);
+    const std::vector<uint> mature_at_start = leavesThatDidNotGrow(at_start, after_first_day);
+    for (int day = 0; day < 14; day++) {
+        day_of(shade_PAR);
+    }
+    // Leaves that were expanding on the first day and have finished expanding in the shade since.
+    const std::map<uint, LeafNitrogenState> before_last_shade_day = leafNitrogenStates(context, plantarchitecture, plantID);
+    day_of(shade_PAR);
+    std::vector<uint> expanded_in_shade;
+    for (uint objID: leavesThatDidNotGrow(before_last_shade_day, leafNitrogenStates(context, plantarchitecture, plantID))) {
+        if (at_start.count(objID) > 0 && std::find(mature_at_start.begin(), mature_at_start.end(), objID) == mature_at_start.end()) {
+            expanded_in_shade.push_back(objID);
+        }
+    }
+    DOCTEST_REQUIRE(!mature_at_start.empty());
+    DOCTEST_REQUIRE(!expanded_in_shade.empty());
+
+    for (int day = 0; day < 25; day++) {
+        day_of(sun_PAR);
+    }
+
+    const float shade_cap = documentedLightTarget(N_params, shade_PAR);
+    const std::map<uint, LeafNitrogenState> final_states = leafNitrogenStates(context, plantarchitecture, plantID);
+    for (uint objID: expanded_in_shade) {
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") > 25.f); // its light history has followed the new light...
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_nitrogen_target_gN_m2") == doctest::Approx(shade_cap).epsilon(1e-4)); // ...but not its target
+        DOCTEST_CHECK(final_states.at(objID).N_area <= shade_cap + 1e-4f);
+    }
+    for (uint objID: mature_at_start) {
+        const float mean_PAR = leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d");
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_nitrogen_target_gN_m2") == doctest::Approx(documentedLightTarget(N_params, mean_PAR)).epsilon(1e-4)); // not capped
+        DOCTEST_CHECK(final_states.at(objID).N_area > shade_cap + 0.3f);
+    }
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Stress Factor Is Measured Against Each Leaf's Own Target") {
+    // A shade leaf at the lower nitrogen its light supports is not short of nitrogen. A well-supplied canopy with shaded leaves must report no nitrogen stress, although its
+    // mean nitrogen per area is well below target_leaf_N_area.
+    Context context;
+    context.seedRandomGenerator(29);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("wheat");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 10, {{"tiller_count", 0.f}});
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 0.6f);
+
+    for (int day = 0; day < 70; day++) {
+        plantarchitecture.addPlantNitrogen(plantID, 0.01f);
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [](uint objID) { return sunOrShade(objID, 30.f, 2.f); });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    }
+
+    double leaf_N = 0;
+    double leaf_area = 0;
+    for (const auto &[objID, state]: leafNitrogenStates(context, plantarchitecture, plantID)) {
+        leaf_N += double(state.N_area) * state.area;
+        leaf_area += state.area;
+    }
+    DOCTEST_REQUIRE(leaf_area > 0);
+    DOCTEST_CHECK(leaf_N / leaf_area / N_params.target_leaf_N_area < 0.85); // what the fixed-target ratio would report
+
+    const uint plant_objID = plantarchitecture.getAllPlantObjectIDs(plantID).front();
+    DOCTEST_CHECK(leafObjectData(context, plant_objID, "nitrogen_stress_factor") > 0.97f);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Under Shortage the Most Shaded Leaves Give Up Their Nitrogen First") {
+    // Which leaves a nitrogen-short plant draws on is set by their light relative to the rest of the plant (Pons et al. 2001): with light-dependent leaf nitrogen the most
+    // shaded mature leaves are the first sources, rather than the oldest. The shaded leaves here are the YOUNGEST mature leaves, so drawing on the oldest first would take
+    // nitrogen from the lit leaves instead. Shade export is turned off so that only remobilization moves nitrogen, and every leaf starts at its sun target, so the lit
+    // leaves are not themselves short.
+    Context context;
+    context.seedRandomGenerator(31);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.optionalOutputObjectData("age");
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 25);
+    NitrogenParameters N_params = lightDependentNitrogenParameters();
+    N_params.leaf_N_shade_export_rate = 0.f;
+    // Each source may give up all its nitrogen above the minimum in a day, so the shaded leaves alone can meet the demand of the expanding
+    // leaves and the lit leaves give nothing while they can. With the default first-order rate, the expanding leaves' demand exceeds what
+    // the shaded leaves release in a day and every mature leaf gives up the same fraction.
+    N_params.leaf_remobilization_rate = 1.f;
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    const float sun_PAR = 30.f;
+    const float shade_PAR = 5.f;
+    const float sun_target = documentedLightTarget(N_params, sun_PAR);
+    plantarchitecture.initializePlantNitrogenPools(plantID, sun_target); // nothing in the available pool, and none added: new leaves must be fed by remobilization
+
+    const std::map<uint, LeafNitrogenState> at_start = initializedLeafStates(plantarchitecture, plantID, sun_target);
+    giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint) { return sun_PAR; });
+    plantarchitecture.advanceTime(plantID, 1.0f);
+    const std::map<uint, LeafNitrogenState> after_first_day = leafNitrogenStates(context, plantarchitecture, plantID);
+
+    // The fully expanded leaves, youngest first; the younger half is shaded from now on.
+    std::vector<uint> mature = leavesThatDidNotGrow(at_start, after_first_day);
+    std::stable_sort(mature.begin(), mature.end(), [&](uint a, uint b) { return after_first_day.at(a).age < after_first_day.at(b).age; });
+    DOCTEST_REQUIRE(mature.size() >= 4);
+    const std::set<uint> shaded(mature.begin(), mature.begin() + mature.size() / 2);
+    DOCTEST_REQUIRE(after_first_day.at(*std::max_element(shaded.begin(), shaded.end(), [&](uint a, uint b) { return after_first_day.at(a).age < after_first_day.at(b).age; })).age <=
+                    after_first_day.at(mature.back()).age);
+
+    for (int day = 0; day < 10; day++) {
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [&](uint objID) { return shaded.count(objID) > 0 ? shade_PAR : sun_PAR; });
+        plantarchitecture.advanceTime(plantID, 1.0f);
+    }
+    const std::map<uint, LeafNitrogenState> end = leafNitrogenStates(context, plantarchitecture, plantID);
+
+    double shaded_change = 0;
+    double lit_change = 0;
+    for (uint objID: mature) {
+        const double change = double(end.at(objID).N_area) - double(after_first_day.at(objID).N_area);
+        (shaded.count(objID) > 0 ? shaded_change : lit_change) += change;
+    }
+    shaded_change /= double(shaded.size());
+    lit_change /= double(mature.size() - shaded.size());
+    DOCTEST_CHECK(shaded_change < -0.01);
+    DOCTEST_CHECK(shaded_change < lit_change - 0.01);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Advances of Several Days or Part of a Day") {
+    // The light collected over an advance is divided by its length, and the uptake it drives is spread over the advance's sub-steps: one advance of three days, or two of half
+    // a day, must give the same daily light and the same uptake per day as advances of one day.
+    Context context;
+    context.seedRandomGenerator(37);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 25);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 0.6f);
+    plantarchitecture.addPlantNitrogen(plantID, 1.f);
+
+    const float sun_PAR = 30.f;
+    const float shade_PAR = 2.f;
+    auto set_flux = [&]() {
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+            const float flux = fluxForDailyPAR(sunOrShade(objID, sun_PAR, shade_PAR));
+            for (uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                context.setPrimitiveData(UUID, "radiation_flux_PAR", flux);
+            }
+        }
+    };
+    auto daily_gain = [&](float daily_PAR) { return N_params.max_N_accumulation_rate * daily_PAR / (daily_PAR + N_params.leaf_N_light_half_saturation); };
+
+    // Three days in one advance: three photoperiods of light, then advanceTime(3).
+    const std::map<uint, LeafNitrogenState> before = initializedLeafStates(plantarchitecture, plantID, 0.6f);
+    set_flux();
+    plantarchitecture.accumulateLeafPAR(3.f * test_photoperiod_hours);
+    plantarchitecture.advanceTime(plantID, 3.0f);
+    const std::map<uint, LeafNitrogenState> after_three_days = leafNitrogenStates(context, plantarchitecture, plantID);
+    int checked = 0;
+    for (uint objID: leavesThatDidNotGrow(before, after_three_days)) {
+        const float daily_PAR = sunOrShade(objID, sun_PAR, shade_PAR);
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(daily_PAR).epsilon(1e-4));
+        DOCTEST_CHECK(after_three_days.at(objID).N_area - before.at(objID).N_area == doctest::Approx(3.f * daily_gain(daily_PAR)).epsilon(0.02));
+        checked++;
+    }
+    DOCTEST_CHECK(checked >= 2);
+
+    // One day in two half-day advances, each with half a photoperiod of light.
+    for (int half = 0; half < 2; half++) {
+        set_flux();
+        plantarchitecture.accumulateLeafPAR(0.5f * test_photoperiod_hours);
+        plantarchitecture.advanceTime(plantID, 0.5f);
+    }
+    const std::map<uint, LeafNitrogenState> after_one_more_day = leafNitrogenStates(context, plantarchitecture, plantID);
+    checked = 0;
+    for (uint objID: leavesThatDidNotGrow(after_three_days, after_one_more_day)) {
+        const float daily_PAR = sunOrShade(objID, sun_PAR, shade_PAR);
+        const float headroom = documentedLightTarget(N_params, daily_PAR) - after_three_days.at(objID).N_area;
+        if (headroom < 1.5f * daily_gain(daily_PAR)) {
+            continue; // close enough to its target that the target, not the rate, limits it
+        }
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(daily_PAR).epsilon(1e-4));
+        DOCTEST_CHECK(after_one_more_day.at(objID).N_area - after_three_days.at(objID).N_area == doctest::Approx(daily_gain(daily_PAR)).epsilon(0.02));
+        checked++;
+    }
+    DOCTEST_CHECK(checked >= 2);
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Plants Advanced Separately Count Their Own Light") {
+    // accumulateLeafPAR() collects light for every plant, but each plant turns what it has collected into daily light only when it is advanced, over the time since its own last
+    // advance. A plant advanced once over two days must see the same daily light as one advanced each day.
+    Context context;
+    context.seedRandomGenerator(41);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    const uint daily_plant = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const uint late_plant = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(1, 0, 0), 20);
+    plantarchitecture.setPlantNitrogenParameters({daily_plant, late_plant}, lightDependentNitrogenParameters());
+    plantarchitecture.initializeNitrogenPools(1.f);
+
+    const float daily_PAR = 15.f;
+    for (int day = 0; day < 2; day++) {
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(std::vector<uint>{daily_plant, late_plant})) {
+            for (uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                context.setPrimitiveData(UUID, "radiation_flux_PAR", fluxForDailyPAR(daily_PAR));
+            }
+        }
+        plantarchitecture.accumulateLeafPAR(test_photoperiod_hours);
+        plantarchitecture.advanceTime(daily_plant, 1.0f);
+    }
+    plantarchitecture.advanceTime(late_plant, 2.0f);
+
+    for (uint plantID: {daily_plant, late_plant}) {
+        int checked = 0;
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+            if (context.doesObjectDataExist(objID, "leaf_mean_daily_PAR_mol_m2_d")) {
+                DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(daily_PAR).epsilon(1e-4));
+                checked++;
+            }
+        }
+        DOCTEST_CHECK(checked > 0);
+    }
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Leaves Without Light Data Take the Plant's Light") {
+    // A leaf none of whose primitives carries "radiation_flux_PAR" -- typically one grown since the radiation geometry was last updated -- takes the plant's area-weighted
+    // mean light if it has no light history, and keeps its own running mean if it has one.
+    Context context;
+    context.seedRandomGenerator(43);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const NitrogenParameters N_params = lightDependentNitrogenParameters();
+    plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+    plantarchitecture.initializePlantNitrogenPools(plantID, 1.f);
+
+    const std::vector<uint> leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    std::vector<uint> lit, unlit;
+    for (uint objID: leaves) {
+        (objID % 2 == 0 ? lit : unlit).push_back(objID);
+    }
+    DOCTEST_REQUIRE(!lit.empty());
+    DOCTEST_REQUIRE(!unlit.empty());
+    auto light_only = [&](const std::vector<uint> &objIDs, float daily_PAR) {
+        for (uint objID: objIDs) {
+            for (uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                context.setPrimitiveData(UUID, "radiation_flux_PAR", fluxForDailyPAR(daily_PAR));
+            }
+        }
+        plantarchitecture.accumulateLeafPAR(test_photoperiod_hours);
+    };
+
+    light_only(lit, 20.f); // the unlit leaves carry no light data at all
+    plantarchitecture.advanceTime(plantID, 1.0f);
+    for (uint objID: unlit) {
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(20.f).epsilon(1e-4));
+    }
+
+    light_only(lit, 10.f); // the unlit leaves still carry none, but now have a history of their own
+    plantarchitecture.advanceTime(plantID, 1.0f);
+    const float lit_mean = 20.f + (10.f - 20.f) * (1.f - std::exp(-1.f / N_params.leaf_light_history_time_constant));
+    for (uint objID: lit) {
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(lit_mean).epsilon(1e-4));
+    }
+    for (uint objID: unlit) {
+        DOCTEST_CHECK(leafObjectData(context, objID, "leaf_mean_daily_PAR_mol_m2_d") == doctest::Approx(20.f).epsilon(1e-4));
+    }
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: A Leafless Plant Needs No Light") {
+    // A plant with no leaves, such as a deciduous plant in winter, absorbs no light and needs none collected to be advanced.
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.enableNitrogenModel();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    plantarchitecture.setPlantNitrogenParameters(plantID, lightDependentNitrogenParameters());
+    plantarchitecture.initializePlantNitrogenPools(plantID, 1.f);
+    giveLeavesADayOfLight(context, plantarchitecture, plantID, [](uint) { return 10.f; });
+    plantarchitecture.advanceTime(plantID, 1.0f);
+
+    plantarchitecture.removePlantLeaves(plantID);
+    DOCTEST_REQUIRE(plantarchitecture.getPlantLeafObjectIDs(plantID).empty());
+    DOCTEST_CHECK_NOTHROW(plantarchitecture.advanceTime(plantID, 1.0f));
+}
+
+DOCTEST_TEST_CASE("Nitrogen Model - Light: Missing Light and Invalid Parameters Are Errors") {
+    auto make_plant = [](Context &context, PlantArchitecture &plantarchitecture, const NitrogenParameters &N_params) {
+        plantarchitecture.disableMessages();
+        plantarchitecture.enableNitrogenModel();
+        plantarchitecture.loadPlantModelFromLibrary("bean");
+        uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 15);
+        plantarchitecture.setPlantNitrogenParameters(plantID, N_params);
+        plantarchitecture.initializePlantNitrogenPools(plantID, 1.f);
+        return plantID;
+    };
+
+    // Advancing a light-dependent plant without collecting its light would silently drive every leaf to the dark target.
+    {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        uint plantID = make_plant(context, plantarchitecture, lightDependentNitrogenParameters());
+        DOCTEST_CHECK_THROWS(plantarchitecture.advanceTime(plantID, 1.f));
+    }
+    // Collecting light when no leaf carries any.
+    {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        make_plant(context, plantarchitecture, lightDependentNitrogenParameters());
+        DOCTEST_CHECK_THROWS(plantarchitecture.accumulateLeafPAR(1.f));
+    }
+    // A non-positive interval.
+    {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        uint plantID = make_plant(context, plantarchitecture, lightDependentNitrogenParameters());
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [](uint) { return 10.f; });
+        DOCTEST_CHECK_THROWS(plantarchitecture.accumulateLeafPAR(0.f));
+        DOCTEST_CHECK_THROWS(plantarchitecture.accumulateLeafPAR(-1.f));
+        DOCTEST_CHECK_NOTHROW(plantarchitecture.advanceTime(plantID, 1.f));
+    }
+    // Parameters that cannot describe a leaf.
+    auto bad_parameters_throw = [&](const NitrogenParameters &N_params) {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        uint plantID = make_plant(context, plantarchitecture, N_params);
+        giveLeavesADayOfLight(context, plantarchitecture, plantID, [](uint) { return 10.f; });
+        bool threw = false;
+        try {
+            plantarchitecture.advanceTime(plantID, 1.f);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        return threw;
+    };
+    NitrogenParameters N_params = lightDependentNitrogenParameters();
+    N_params.leaf_N_light_half_saturation = 0.f;
+    DOCTEST_CHECK(bad_parameters_throw(N_params));
+    N_params = lightDependentNitrogenParameters();
+    N_params.leaf_light_history_time_constant = -1.f;
+    DOCTEST_CHECK(bad_parameters_throw(N_params));
+    N_params = lightDependentNitrogenParameters();
+    N_params.leaf_N_shade_export_rate = -0.1f;
+    DOCTEST_CHECK(bad_parameters_throw(N_params));
+    N_params = lightDependentNitrogenParameters();
+    N_params.target_leaf_N_area = 0.4f; // below minimum_leaf_N_area
+    DOCTEST_CHECK(bad_parameters_throw(N_params));
 }
 
 // ===== Tests for listShootTypeLabels() methods =====
@@ -11177,6 +11995,11 @@ DOCTEST_TEST_CASE("getPlantJoints lists every joint after the joints that carry 
             carrier.shootID = joint.shootID;
             carrier.node_index = joint.node_index;
             DOCTEST_CHECK(joints_seen.count(carrier) == 1);
+        } else if (joint.type == PLANT_JOINT_PEDICEL) {
+            PlantJointID carrier = joint;
+            carrier.type = PLANT_JOINT_PEDUNCLE;
+            carrier.flower_index = 0;
+            DOCTEST_CHECK(joints_seen.count(carrier) == 1);
         }
         joints_seen.insert(joint);
     }
@@ -11193,6 +12016,8 @@ DOCTEST_TEST_CASE("getPlantJoints lists every joint after the joints that carry 
             DOCTEST_CHECK(link.joint.type == PLANT_JOINT_INTERNODE);
         } else if (link.type == ARTICULATION_LINK_PETIOLE) {
             DOCTEST_CHECK(link.joint.type == PLANT_JOINT_PETIOLE);
+        } else if (link.type == ARTICULATION_LINK_FLOWER || link.type == ARTICULATION_LINK_FRUIT) {
+            DOCTEST_CHECK(link.joint.type == PLANT_JOINT_PEDICEL);
         }
     }
 
@@ -11213,7 +12038,7 @@ DOCTEST_TEST_CASE("getPlantJointFrame agrees with the plant's stored geometry") 
 
     const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
 
-    uint frames_checked_by_type[5] = {0, 0, 0, 0, 0};
+    uint frames_checked_by_type[6] = {0, 0, 0, 0, 0, 0};
     for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
         const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, joint);
         frames_checked_by_type[joint.type]++;
@@ -12646,6 +13471,16 @@ DOCTEST_TEST_CASE("A joint identifier carrying an index its joint type does not 
     petiole_joint.bud_index = 2;
     DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, petiole_joint, pose));
 
+    // A flower index left behind from a pedicel joint
+    PlantJointID peduncle_joint;
+    peduncle_joint.type = PLANT_JOINT_PEDUNCLE;
+    peduncle_joint.flower_index = 1;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose));
+    PlantJointID shoot_joint;
+    shoot_joint.type = PLANT_JOINT_INTERNODE;
+    shoot_joint.flower_index = 3;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantJointFrame(plantID, shoot_joint)));
+
     // Nothing was posed by any of them
     DOCTEST_CHECK(!plantarchitecture.isPlantPosed(plantID));
 }
@@ -13284,6 +14119,1820 @@ DOCTEST_TEST_CASE("A bend is refused for a joint other than a petiole, for a pet
         }
     }
     DOCTEST_CHECK(found_single_segment);
+}
+
+namespace {
+
+    //! The longest peduncle joint of a plant whose bud carries at least \p minimum_organs flowers or fruit on a centerline of at least \p minimum_segments segments
+    bool findPeduncleJoint(const PlantArchitecture &plantarchitecture, uint plantID, size_t minimum_organs, size_t minimum_segments, PlantJointID &peduncle_joint) {
+        const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+        float longest = 0;
+        bool found = false;
+        for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+            if (joint.type != PLANT_JOINT_PEDUNCLE) {
+                continue;
+            }
+            const Phytomer &phytomer = *shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index);
+            const FloralBud &fbud = phytomer.floral_buds.at(joint.petiole_index).at(joint.bud_index);
+            if (fbud.inflorescence_objIDs.size() < minimum_organs || phytomer.peduncle_vertices.at(joint.petiole_index).at(joint.bud_index).size() < minimum_segments + 1) {
+                continue;
+            }
+            const float length = plantarchitecture.getPlantJointFrame(plantID, joint).length;
+            if (length > longest) {
+                longest = length;
+                peduncle_joint = joint;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    //! A tomato plant grown until one of its peduncles carries several flowers or fruit
+    uint buildTomatoWithMultiFlowerPeduncle(Context &context, PlantArchitecture &plantarchitecture, PlantJointID &peduncle_joint) {
+        plantarchitecture.loadPlantModelFromLibrary("tomato");
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0.1f, -0.2f, 0.05f), 50);
+        for (int step = 0; step < 20 && !findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint); step++) {
+            plantarchitecture.advanceTime(plantID, 5);
+        }
+        return plantID;
+    }
+
+    //! Primitive vertices of every flower or fruit of a floral bud, one list per organ
+    std::vector<std::vector<vec3>> floralOrganVertices(const Context &context, const FloralBud &fbud) {
+        std::vector<std::vector<vec3>> vertices;
+        for (const uint objID: fbud.inflorescence_objIDs) {
+            std::vector<vec3> organ_vertices;
+            for (const uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                const std::vector<vec3> primitive_vertices = context.getPrimitiveVertices(UUID);
+                organ_vertices.insert(organ_vertices.end(), primitive_vertices.begin(), primitive_vertices.end());
+            }
+            vertices.push_back(organ_vertices);
+        }
+        return vertices;
+    }
+
+    //! Turn, in radians, that a bend of \p angle spread along a centerline gives a point attached to it at arclength \p s, as documented for PlantJointPose::bend_degrees: each segment is turned by the
+    //! share of the bend lying before its first node, and an attached point takes the mean of the turns of the segments meeting at a node, interpolated linearly between nodes
+    double documentedBendTurnAt(const std::vector<vec3> &centerline, double angle, float s) {
+        std::vector<double> arclength(centerline.size(), 0.0);
+        for (size_t node = 1; node < centerline.size(); node++) {
+            arclength.at(node) = arclength.at(node - 1) + (centerline.at(node) - centerline.at(node - 1)).magnitude();
+        }
+        const double bend_length = arclength.at(centerline.size() - 2);
+        std::vector<double> segment_turn(centerline.size() - 1);
+        for (size_t segment = 0; segment + 1 < centerline.size(); segment++) {
+            segment_turn.at(segment) = angle * arclength.at(segment) / bend_length;
+        }
+        std::vector<double> node_turn(centerline.size());
+        node_turn.front() = segment_turn.front();
+        node_turn.back() = segment_turn.back();
+        for (size_t node = 1; node + 1 < centerline.size(); node++) {
+            node_turn.at(node) = 0.5 * (segment_turn.at(node - 1) + segment_turn.at(node));
+        }
+        for (size_t segment = 0; segment + 1 < centerline.size(); segment++) {
+            if (s <= arclength.at(segment + 1) || segment + 2 == centerline.size()) {
+                const double segment_length = arclength.at(segment + 1) - arclength.at(segment);
+                const double t = segment_length > 0 ? std::clamp((s - arclength.at(segment)) / segment_length, 0.0, 1.0) : 0.0;
+                return (1.0 - t) * node_turn.at(segment) + t * node_turn.at(segment + 1);
+            }
+        }
+        return node_turn.back();
+    }
+
+    //! Arclength along a centerline of the point of the centerline nearest \p point
+    float arclengthOfNearestPoint(const std::vector<vec3> &centerline, const vec3 &point) {
+        float best_distance = 1e30f;
+        float best_arclength = 0;
+        float arclength = 0;
+        for (size_t segment = 0; segment + 1 < centerline.size(); segment++) {
+            const vec3 a = centerline.at(segment);
+            const vec3 d = centerline.at(segment + 1) - a;
+            const float length = d.magnitude();
+            const float t = length > 0 ? std::clamp(((point - a) * d) / (length * length), 0.f, 1.f) : 0.f;
+            const float distance = (a + t * d - point).magnitude();
+            if (distance < best_distance) {
+                best_distance = distance;
+                best_arclength = arclength + t * length;
+            }
+            arclength += length;
+        }
+        return best_arclength;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("A peduncle joint length scale stretches the peduncle about its base and carries each flower or fruit rigidly with its attachment point") {
+    Context context;
+    context.seedRandomGenerator(21);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const std::vector<vec3> nodes_grown = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::vector<vec3> bases_grown = fbud.inflorescence_bases;
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    const std::vector<uint> objIDs_grown = plantarchitecture.getAllPlantObjectIDs(plantID);
+    const float grown_stored_length = phytomer.peduncle_length.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    constexpr float stretch = 1.6f;
+    PlantJointPose pose;
+    pose.length_scale = stretch;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+
+    // No organ was rebuilt
+    DOCTEST_CHECK(plantarchitecture.getAllPlantObjectIDs(plantID) == objIDs_grown);
+
+    // The centerline is stretched about the pivot, keeping its shape, and the tube is drawn on it
+    const std::vector<vec3> &nodes_posed = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    DOCTEST_REQUIRE(nodes_posed.size() == nodes_grown.size());
+    for (size_t node = 0; node < nodes_grown.size(); node++) {
+        DOCTEST_CHECK((nodes_posed.at(node) - (frame.pivot + stretch * (nodes_grown.at(node) - frame.pivot))).magnitude() < 1e-6f);
+    }
+    const std::vector<vec3> tube_nodes = context.getTubeObjectNodes(fbud.peduncle_objIDs.front());
+    DOCTEST_CHECK(largestPointDifference(tube_nodes, nodes_posed) < 1e-6f);
+    DOCTEST_CHECK(plantarchitecture.getPlantJointFrame(plantID, peduncle_joint).length == doctest::Approx(stretch * frame.length).epsilon(1e-5));
+    DOCTEST_CHECK(phytomer.peduncle_length.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index) == doctest::Approx(stretch * grown_stored_length).epsilon(1e-5));
+
+    // Each flower or fruit is translated, unturned and unstretched, to where its attachment point goes
+    const std::vector<std::vector<vec3>> organs_posed = floralOrganVertices(context, fbud);
+    DOCTEST_REQUIRE(organs_posed.size() == organs_grown.size());
+    for (size_t organ = 0; organ < organs_grown.size(); organ++) {
+        const vec3 base_expected = frame.pivot + stretch * (bases_grown.at(organ) - frame.pivot);
+        DOCTEST_CHECK((fbud.inflorescence_bases.at(organ) - base_expected).magnitude() < 1e-6f);
+        const vec3 shift = base_expected - bases_grown.at(organ);
+        for (size_t v = 0; v < organs_grown.at(organ).size(); v++) {
+            DOCTEST_CHECK((organs_posed.at(organ).at(v) - (organs_grown.at(organ).at(v) + shift)).magnitude() < 2e-6f);
+        }
+    }
+
+    // A length from setPlantJointLength() is in meters, and keeps the angles the joint already has
+    PlantJointPose turned;
+    turned.pitch_degrees = 12;
+    turned.length_scale = stretch;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, turned);
+    plantarchitecture.setPlantJointLength(plantID, peduncle_joint, 0.5f * frame.length);
+    DOCTEST_CHECK(plantarchitecture.getPlantJointFrame(plantID, peduncle_joint).length == doctest::Approx(0.5f * frame.length).epsilon(1e-5));
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, peduncle_joint).pitch_degrees == 12.f);
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, peduncle_joint).length_scale == doctest::Approx(0.5f).epsilon(1e-5));
+
+    // Undone exactly
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+    DOCTEST_CHECK(largestPointDifference(phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index), nodes_grown) == 0.f);
+    DOCTEST_CHECK(phytomer.peduncle_length.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index) == grown_stored_length);
+}
+
+DOCTEST_TEST_CASE("A peduncle joint bend curves the peduncle without a kink and turns each flower or fruit with the peduncle where it is attached") {
+    Context context;
+    context.seedRandomGenerator(22);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    // Tilt one organ as fruit-branch collision avoidance would, so that the tilt axis it stores is seen to turn with it
+    phytomer.applyFruitContactTilt(fbud, 0, make_vec3(0.3f, 0.2f, 0.9f).normalize(), 0.2f);
+
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const std::vector<vec3> nodes_grown = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::vector<vec3> bases_grown = fbud.inflorescence_bases;
+    std::vector<vec3> peduncle_axes_grown, tilt_axes_grown;
+    for (const AxisRotation &rotation: fbud.inflorescence_rotation) {
+        peduncle_axes_grown.push_back(rotation.peduncle_axis);
+        tilt_axes_grown.push_back(rotation.contact_tilt_axis);
+    }
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    PlantJointPose bend;
+    bend.bend_degrees = 28;
+    bend.bend_lateral_degrees = -12;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, bend);
+    const std::vector<vec3> nodes_bent = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    DOCTEST_REQUIRE(nodes_bent.size() == nodes_grown.size());
+    DOCTEST_CHECK(largestPointDifference(context.getTubeObjectNodes(fbud.peduncle_objIDs.front()), nodes_bent) < 1e-6f);
+
+    // The two bends are one bend about the axis that combines them
+    const vec3 lateral_axis = normalize(cross(frame.organ_axis, frame.pitch_axis));
+    vec3 bend_vector = deg2rad(28.f) * frame.pitch_axis + deg2rad(-12.f) * lateral_axis;
+    const float bend_angle = bend_vector.magnitude();
+    const vec3 bend_axis = bend_vector / bend_angle;
+
+    // The base stays put, the first segment keeps its direction, no segment is stretched, and segment k is turned by the share of the bend before it
+    DOCTEST_CHECK((nodes_bent.front() - nodes_grown.front()).magnitude() < 1e-7f);
+    std::vector<float> arclength(nodes_grown.size(), 0.f);
+    for (size_t node = 1; node < nodes_grown.size(); node++) {
+        arclength.at(node) = arclength.at(node - 1) + (nodes_grown.at(node) - nodes_grown.at(node - 1)).magnitude();
+        DOCTEST_CHECK(std::fabs((nodes_bent.at(node) - nodes_bent.at(node - 1)).magnitude() - (nodes_grown.at(node) - nodes_grown.at(node - 1)).magnitude()) < 1e-6f);
+    }
+    for (size_t segment = 0; segment + 1 < nodes_grown.size(); segment++) {
+        const vec3 grown_direction = normalize(nodes_grown.at(segment + 1) - nodes_grown.at(segment));
+        const vec3 expected = rotatePointAboutLine(grown_direction, nullorigin, bend_axis, bend_angle * arclength.at(segment) / arclength.at(nodes_grown.size() - 2));
+        DOCTEST_CHECK(directionAngleDegrees(normalize(nodes_bent.at(segment + 1) - nodes_bent.at(segment)), expected) < 1e-3f);
+    }
+
+    // Each flower or fruit is carried rigidly to where its attachment point goes and turned with the centerline there, so organs nearer the tip turn more; what it stores turns by its own turn
+    const std::vector<std::vector<vec3>> organs_bent = floralOrganVertices(context, fbud);
+    for (size_t organ = 0; organ < organs_grown.size(); organ++) {
+        const float s = arclengthOfNearestPoint(nodes_grown, bases_grown.at(organ));
+        const double turn = documentedBendTurnAt(nodes_grown, bend_angle, s);
+        const vec3 base_bent = fbud.inflorescence_bases.at(organ);
+        for (size_t v = 0; v < organs_grown.at(organ).size(); v++) {
+            const vec3 expected = base_bent + rotatePointAboutLine(organs_grown.at(organ).at(v) - bases_grown.at(organ), nullorigin, bend_axis, float(turn));
+            DOCTEST_CHECK((organs_bent.at(organ).at(v) - expected).magnitude() < 3e-6f);
+        }
+        DOCTEST_CHECK(directionAngleDegrees(fbud.inflorescence_rotation.at(organ).peduncle_axis, rotatePointAboutLine(peduncle_axes_grown.at(organ), nullorigin, bend_axis, float(turn))) < 1e-3f);
+        if (organ == 0) {
+            DOCTEST_CHECK(directionAngleDegrees(fbud.inflorescence_rotation.at(organ).contact_tilt_axis, rotatePointAboutLine(tilt_axes_grown.at(organ), nullorigin, bend_axis, float(turn))) < 1e-3f);
+        }
+        // The attachment point stays on the bent centerline at the arclength it had
+        DOCTEST_CHECK(std::fabs(arclengthOfNearestPoint(nodes_bent, base_bent) - s) < 1e-5f);
+    }
+
+    // Absolute, the same by any path, and undone exactly
+    const std::map<uint, std::vector<vec3>> vertices_bent = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    PlantJointPose other;
+    other.pitch_degrees = -20;
+    other.length_scale = 0.7f;
+    other.bend_degrees = -40;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, other);
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, bend);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_bent) == 0.f);
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+    DOCTEST_CHECK(largestPointDifference(phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index), nodes_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("Turning a peduncle joint moves its peduncle, flowers and fruit rigidly about the bud's base") {
+    Context context;
+    context.seedRandomGenerator(23);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const std::vector<vec3> nodes_grown = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    PlantJointPose pose;
+    pose.pitch_degrees = 25;
+    pose.yaw_degrees = -40;
+    pose.roll_degrees = 15;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+
+    const std::vector<std::vector<vec3>> organs_posed = floralOrganVertices(context, fbud);
+    for (size_t organ = 0; organ < organs_grown.size(); organ++) {
+        for (size_t v = 0; v < organs_grown.at(organ).size(); v++) {
+            DOCTEST_CHECK((organs_posed.at(organ).at(v) - expectedPosedPoint(organs_grown.at(organ).at(v), frame, pose)).magnitude() < 2e-6f);
+        }
+    }
+    const std::vector<vec3> &nodes_posed = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    for (size_t node = 0; node < nodes_grown.size(); node++) {
+        DOCTEST_CHECK((nodes_posed.at(node) - expectedPosedPoint(nodes_grown.at(node), frame, pose)).magnitude() < 2e-6f);
+    }
+
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("setPeduncleTipPosition bends and stretches a peduncle so that its tip reaches a point, keeping the joint's angles") {
+    Context context;
+    context.seedRandomGenerator(24);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    PlantJointPose pitched;
+    pitched.pitch_degrees = 10;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pitched);
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const std::vector<vec3> &nodes = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const vec3 sideways = normalize(cross(frame.organ_axis, frame.pitch_axis));
+    const vec3 target = nodes.back() + 0.25f * frame.length * sideways + 0.1f * frame.length * frame.organ_axis;
+
+    plantarchitecture.setPeduncleTipPosition(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, target);
+    DOCTEST_CHECK((nodes.back() - target).magnitude() < 1e-5f * frame.length + 1e-6f);
+    const PlantJointPose solved = plantarchitecture.getPlantJointPose(plantID, peduncle_joint);
+    DOCTEST_CHECK(solved.pitch_degrees == 10.f);
+    DOCTEST_CHECK(solved.yaw_degrees == 0.f);
+    DOCTEST_CHECK(solved.roll_degrees == 0.f);
+    DOCTEST_CHECK((solved.bend_degrees != 0.f || solved.bend_lateral_degrees != 0.f));
+    // The peduncle still leaves its base in the direction the pitched joint gives it
+    DOCTEST_CHECK(directionAngleDegrees(nodes.at(1) - nodes.at(0), frame.organ_axis) < 1e-2f);
+
+    // Refused, leaving the plant as it was: a target that is not finite, a bud with no peduncle, and a target out of reach
+    const std::map<uint, std::vector<vec3>> vertices_reached = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleTipPosition(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, make_vec3(NAN, 0, 0)));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleTipPosition(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index + 50, target));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleTipPosition(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, frame.pivot + 20.f * frame.length * frame.organ_axis));
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_reached) == 0.f);
+
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("A peduncle of one segment cannot be bent, and a flower-bearing joint other than a peduncle or petiole takes no length") {
+    Context context;
+    context.seedRandomGenerator(25);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 500);
+    PlantJointID peduncle_joint;
+    bool found = false;
+    for (int step = 0; step < 30 && !found; step++) {
+        found = findPeduncleJoint(plantarchitecture, plantID, 1, 1, peduncle_joint);
+        if (!found) {
+            plantarchitecture.advanceTime(plantID, 10);
+        }
+    }
+    DOCTEST_REQUIRE(found);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    DOCTEST_REQUIRE(phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index).size() == 2);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    PlantJointPose bend;
+    bend.bend_degrees = 20;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, peduncle_joint, bend));
+    const vec3 tip = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index).back();
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleTipPosition(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, tip + make_vec3(0, 0, 0.001f)));
+
+    // A single-segment peduncle can still be stretched
+    PlantJointPose stretch;
+    stretch.length_scale = 1.3f;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, stretch);
+    DOCTEST_CHECK(plantarchitecture.isPlantPosed(plantID));
+
+    // The root and a shoot have no length
+    PlantJointID root_joint;
+    root_joint.type = PLANT_JOINT_ROOT;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, root_joint, stretch));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointLength(plantID, root_joint, 0.1f));
+
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("A peduncle's stored centerline starts at its bud's base, for axillary and terminal buds") {
+    for (const std::string &model: {std::string("tomato"), std::string("sorghum")}) {
+        Context context;
+        context.seedRandomGenerator(26);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary(model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), model == "sorghum" ? 80 : 70);
+        plantarchitecture.advanceTime(plantID, 20);
+        const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+        uint peduncle_joints = 0;
+        for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+            if (joint.type != PLANT_JOINT_PEDUNCLE) {
+                continue;
+            }
+            peduncle_joints++;
+            const Phytomer &phytomer = *shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index);
+            const vec3 base = phytomer.floral_buds.at(joint.petiole_index).at(joint.bud_index).base_position;
+            DOCTEST_CHECK_MESSAGE((phytomer.peduncle_vertices.at(joint.petiole_index).at(joint.bud_index).front() - base).magnitude() < 1e-6f, model << ": a peduncle starts away from its bud");
+        }
+        DOCTEST_CHECK_MESSAGE(peduncle_joints > 0, model << " has no peduncle joints");
+    }
+}
+
+DOCTEST_TEST_CASE("A peduncle length that was posed is kept as the plant grows on") {
+    Context context;
+    context.seedRandomGenerator(27);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const BudState state_before = fbud.state;
+    const float grown_length = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint).length;
+
+    plantarchitecture.setPlantJointLength(plantID, peduncle_joint, 1.5f * grown_length);
+    plantarchitecture.advanceTime(plantID, 1);
+    DOCTEST_REQUIRE(fbud.state == state_before);
+    DOCTEST_CHECK(!plantarchitecture.isPlantPosed(plantID));
+    DOCTEST_CHECK(plantarchitecture.getPlantJointFrame(plantID, peduncle_joint).length == doctest::Approx(1.5f * grown_length).epsilon(1e-4));
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, peduncle_joint).length_scale == 1.f);
+}
+
+// A flower or fruit prototype that is a single triangle with corners at the origin, on +x and on +z, so that where the prototype's axes have gone can be read from its vertices
+static uint axisMarkerFruitPrototype(helios::Context *context_ptr, uint, const std::map<std::string, float> &) {
+    const uint UUID = context_ptr->addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0, 0, 0.5f));
+    return context_ptr->addPolymeshObject({UUID});
+}
+static uint axisMarkerFlowerPrototype(helios::Context *context_ptr, uint subdivisions, bool, const std::map<std::string, float> &build_parameters) {
+    return axisMarkerFruitPrototype(context_ptr, subdivisions, build_parameters);
+}
+
+namespace {
+
+    //! Where the prototype's +x and +z have gone, read from the vertices of an axis-marker flower or fruit
+    void markerOrganAxes(const Context &context, uint objID, vec3 &axis, vec3 &normal) {
+        const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(objID);
+        const std::vector<vec3> corners = context.getPrimitiveVertices(UUIDs.front());
+        axis = normalize(corners.at(1) - corners.at(0));
+        normal = normalize(corners.at(2) - corners.at(0));
+    }
+
+    //! Largest angle in degrees between the orientation a floral bud records for each of its flowers or fruit and the orientation of the marker mesh
+    float largestRecordedOrientationError(const Context &context, const FloralBud &fbud) {
+        float largest = 0;
+        for (size_t organ = 0; organ < fbud.inflorescence_objIDs.size(); organ++) {
+            vec3 axis, normal;
+            markerOrganAxes(context, fbud.inflorescence_objIDs.at(organ), axis, normal);
+            largest = std::max(largest, directionAngleDegrees(axis, fbud.inflorescence_rotation.at(organ).organ_axis));
+            largest = std::max(largest, directionAngleDegrees(normal, fbud.inflorescence_rotation.at(organ).organ_normal));
+        }
+        return largest;
+    }
+
+    //! Rotation that carries one orthonormal frame, given by two of its axes, onto another
+    void frameRotation(const vec3 &axis_from, const vec3 &normal_from, const vec3 &axis_to, const vec3 &normal_to, float rotation[9]) {
+        const vec3 from[3] = {axis_from, normal_from, cross(axis_from, normal_from)};
+        const vec3 to[3] = {axis_to, normal_to, cross(axis_to, normal_to)};
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 3; column++) {
+                float value = 0;
+                for (int k = 0; k < 3; k++) {
+                    const float to_component = row == 0 ? to[k].x : (row == 1 ? to[k].y : to[k].z);
+                    const float from_component = column == 0 ? from[k].x : (column == 1 ? from[k].y : from[k].z);
+                    value += to_component * from_component;
+                }
+                rotation[row * 3 + column] = value;
+            }
+        }
+    }
+
+    vec3 applyRotation(const float rotation[9], const vec3 &v) {
+        return make_vec3(rotation[0] * v.x + rotation[1] * v.y + rotation[2] * v.z, rotation[3] * v.x + rotation[4] * v.y + rotation[5] * v.z, rotation[6] * v.x + rotation[7] * v.y + rotation[8] * v.z);
+    }
+
+    //! A cherry tomato whose flowers and fruit are axis markers, grown until one of its buds is fruiting with several fruit
+    uint buildCherryTomatoWithMarkerFruit(Context &context, PlantArchitecture &plantarchitecture, PlantJointID &peduncle_joint) {
+        plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+        std::map<std::string, ShootParameters> shoot_types = plantarchitecture.getCurrentShootParameters();
+        for (auto &[label, shoot_parameters]: shoot_types) {
+            shoot_parameters.phytomer_parameters.inflorescence.fruit_prototype_function = axisMarkerFruitPrototype;
+            shoot_parameters.phytomer_parameters.inflorescence.flower_prototype_function = axisMarkerFlowerPrototype;
+        }
+        plantarchitecture.updateCurrentShootParameters(shoot_types);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 60);
+        const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+        auto findFruiting = [&]() {
+            float longest = 0;
+            bool found = false;
+            for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+                if (joint.type != PLANT_JOINT_PEDUNCLE) {
+                    continue;
+                }
+                const Phytomer &phytomer = *shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index);
+                const FloralBud &fbud = phytomer.floral_buds.at(joint.petiole_index).at(joint.bud_index);
+                if (fbud.state != BUD_FRUITING || fbud.inflorescence_objIDs.size() < 3) {
+                    continue;
+                }
+                const float length = plantarchitecture.getPlantJointFrame(plantID, joint).length;
+                if (length > longest) {
+                    longest = length;
+                    peduncle_joint = joint;
+                    found = true;
+                }
+            }
+            return found;
+        };
+        for (int step = 0; step < 30 && !findFruiting(); step++) {
+            plantarchitecture.advanceTime(plantID, 5);
+        }
+        return plantID;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("getPlantJoints lists a pedicel joint for every flower or fruit, right after the peduncle that carries it") {
+    Context context;
+    context.seedRandomGenerator(31);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+
+    const std::vector<PlantJointID> joints = plantarchitecture.getPlantJoints(plantID);
+    uint pedicel_joints = 0;
+    uint expected_pedicel_joints = 0;
+    for (size_t j = 0; j < joints.size(); j++) {
+        const PlantJointID &joint = joints.at(j);
+        if (joint.type == PLANT_JOINT_PEDUNCLE) {
+            const FloralBud &fbud = shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index)->floral_buds.at(joint.petiole_index).at(joint.bud_index);
+            expected_pedicel_joints += fbud.inflorescence_objIDs.size();
+            // The bud's pedicels follow it directly, in order
+            for (uint organ = 0; organ < fbud.inflorescence_objIDs.size(); organ++) {
+                DOCTEST_REQUIRE(j + 1 + organ < joints.size());
+                PlantJointID expected = joint;
+                expected.type = PLANT_JOINT_PEDICEL;
+                expected.flower_index = organ;
+                DOCTEST_CHECK(joints.at(j + 1 + organ) == expected);
+            }
+        } else if (joint.type == PLANT_JOINT_PEDICEL) {
+            pedicel_joints++;
+            const FloralBud &fbud = shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index)->floral_buds.at(joint.petiole_index).at(joint.bud_index);
+            const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, joint);
+            DOCTEST_CHECK(frame.pivot == fbud.inflorescence_bases.at(joint.flower_index));
+            DOCTEST_CHECK(frame.length == 0.f);
+            DOCTEST_CHECK(std::fabs(frame.parent_axis.magnitude() - 1.f) < 1e-5f);
+            DOCTEST_CHECK(std::fabs(frame.organ_axis.magnitude() - 1.f) < 1e-5f);
+            DOCTEST_CHECK(std::fabs(frame.pitch_axis * frame.parent_axis) < 1e-4f);
+        }
+    }
+    DOCTEST_CHECK(pedicel_joints > 0);
+    DOCTEST_CHECK(pedicel_joints == expected_pedicel_joints);
+
+    // A flower index past the end of the bud is refused
+    PlantJointID missing = peduncle_joint;
+    missing.type = PLANT_JOINT_PEDICEL;
+    missing.flower_index = 999;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantJointFrame(plantID, missing)));
+
+    // Every flower and fruit link of the articulation names its own pedicel joint
+    const std::set<PlantJointID> joint_set(joints.begin(), joints.end());
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID).links) {
+        DOCTEST_CHECK(joint_set.count(link.joint) == 1);
+        if (link.type == ARTICULATION_LINK_FLOWER || link.type == ARTICULATION_LINK_FRUIT) {
+            DOCTEST_CHECK(link.joint.type == PLANT_JOINT_PEDICEL);
+            const FloralBud &fbud = shoot_tree.at(link.joint.shootID)->phytomers.at(link.joint.node_index)->floral_buds.at(link.joint.petiole_index).at(link.joint.bud_index);
+            DOCTEST_CHECK(fbud.inflorescence_objIDs.at(link.joint.flower_index) == link.source_objID);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("The orientation recorded for each flower or fruit follows it through gravity, collision tilts and swings, poses and growth") {
+    Context context;
+    context.seedRandomGenerator(32);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+
+    // As built, for every flower and fruit of the plant, including fruit turned toward hanging under their own weight
+    uint organs_checked = 0;
+    bool any_gravity_turn = false;
+    for (const auto &shoot: shoot_tree) {
+        for (const auto &phytomer: shoot->phytomers) {
+            for (const auto &petiole_buds: phytomer->floral_buds) {
+                for (const FloralBud &fbud: petiole_buds) {
+                    if (fbud.inflorescence_objIDs.empty()) {
+                        continue;
+                    }
+                    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+                    organs_checked += fbud.inflorescence_objIDs.size();
+                    for (const AxisRotation &rotation: fbud.inflorescence_rotation) {
+                        any_gravity_turn = any_gravity_turn || rotation.gravity_fraction > 0.f;
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_CHECK(organs_checked > 0);
+    DOCTEST_CHECK(any_gravity_turn);
+
+    // Through a collision tilt and swing, a peduncle bend and a pedicel pose
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    phytomer.applyFruitContactTilt(fbud, 1, make_vec3(0.2f, -0.7f, 0.4f), 0.4f);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    phytomer.applyPeduncleSwing(fbud, make_vec3(-0.5f, 0.1f, 0.6f), -0.3f);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+
+    PlantJointPose bend;
+    bend.bend_degrees = 35;
+    bend.length_scale = 1.2f;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, bend);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    pedicel_joint.flower_index = 0;
+    PlantJointPose turn;
+    turn.pitch_degrees = 50;
+    turn.roll_degrees = 30;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, turn);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+
+    // Made permanent, and grown on
+    const BudState state = fbud.state;
+    plantarchitecture.advanceTime(plantID, 2);
+    DOCTEST_REQUIRE(fbud.state == state);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+}
+
+DOCTEST_TEST_CASE("A pedicel pose turns one flower or fruit rigidly about its attachment and moves nothing else") {
+    Context context;
+    context.seedRandomGenerator(33);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildTomatoWithMultiFlowerPeduncle(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(findPeduncleJoint(plantarchitecture, plantID, 3, 3, peduncle_joint));
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const FloralBud &fbud = shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index)->floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    pedicel_joint.flower_index = 1;
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, pedicel_joint);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const std::vector<uint> objIDs_grown = plantarchitecture.getAllPlantObjectIDs(plantID);
+    const vec3 base_grown = fbud.inflorescence_bases.at(1);
+
+    PlantJointPose pose;
+    pose.pitch_degrees = 30;
+    pose.yaw_degrees = -20;
+    pose.roll_degrees = 45;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, pose);
+    DOCTEST_CHECK(plantarchitecture.getAllPlantObjectIDs(plantID) == objIDs_grown);
+
+    // The posed organ is turned about its attachment point, which stays where it is
+    const std::vector<std::vector<vec3>> organs_posed = floralOrganVertices(context, fbud);
+    for (size_t v = 0; v < organs_grown.at(1).size(); v++) {
+        DOCTEST_CHECK((organs_posed.at(1).at(v) - expectedPosedPoint(organs_grown.at(1).at(v), frame, pose)).magnitude() < 2e-6f);
+    }
+    DOCTEST_CHECK(fbud.inflorescence_bases.at(1) == base_grown);
+
+    // Every other primitive of the plant is exactly where it was
+    const std::set<uint> posed_UUIDs = [&]() {
+        const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.at(1));
+        return std::set<uint>(UUIDs.begin(), UUIDs.end());
+    }();
+    float largest_other_change = 0;
+    for (const auto &entry: plantPrimitiveVertices(context, plantarchitecture, plantID)) {
+        if (posed_UUIDs.count(entry.first) > 0) {
+            continue;
+        }
+        for (size_t v = 0; v < entry.second.size(); v++) {
+            largest_other_change = std::max(largest_other_change, (entry.second.at(v) - vertices_grown.at(entry.first).at(v)).magnitude());
+        }
+    }
+    DOCTEST_CHECK(largest_other_change == 0.f);
+
+    // A pedicel has no length and cannot be bent
+    PlantJointPose stretch;
+    stretch.length_scale = 1.2f;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, pedicel_joint, stretch));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointLength(plantID, pedicel_joint, 0.01f));
+    PlantJointPose bend;
+    bend.bend_degrees = 10;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, pedicel_joint, bend));
+    PlantJointID missing = pedicel_joint;
+    missing.flower_index = 999;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPlantJointPose(plantID, missing, pose));
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, pedicel_joint).pitch_degrees == 30.f);
+
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("A pedicel pose composes with its peduncle's turn, stretch and bend, the same by any path") {
+    Context context;
+    context.seedRandomGenerator(34);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const FloralBud &fbud = shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index)->floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::map<uint, std::vector<vec3>> vertices_grown = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    pedicel_joint.flower_index = static_cast<uint>(fbud.inflorescence_objIDs.size() - 1);
+    const uint organ = pedicel_joint.flower_index;
+    const PlantJointFrame pedicel_frame = plantarchitecture.getPlantJointFrame(plantID, pedicel_joint);
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const vec3 base_grown = fbud.inflorescence_bases.at(organ);
+    const vec3 axis_grown = fbud.inflorescence_rotation.at(organ).organ_axis;
+    const vec3 normal_grown = fbud.inflorescence_rotation.at(organ).organ_normal;
+
+    PlantJointPose peduncle_pose;
+    peduncle_pose.pitch_degrees = 15;
+    peduncle_pose.length_scale = 1.3f;
+    peduncle_pose.bend_degrees = 25;
+    PlantJointPose pedicel_pose;
+    pedicel_pose.pitch_degrees = -35;
+    pedicel_pose.yaw_degrees = 20;
+
+    // The motion the peduncle alone gives the organ, read from where it carries the organ's attachment point and recorded orientation
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, peduncle_pose);
+    const vec3 base_carried = fbud.inflorescence_bases.at(organ);
+    float carried_rotation[9];
+    frameRotation(axis_grown, normal_grown, fbud.inflorescence_rotation.at(organ).organ_axis, fbud.inflorescence_rotation.at(organ).organ_normal, carried_rotation);
+
+    // Both together: the organ is turned about its attachment as it grew, then carried by the peduncle
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, pedicel_pose);
+    const std::map<uint, std::vector<vec3>> vertices_both = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    const std::vector<std::vector<vec3>> organs_both = floralOrganVertices(context, fbud);
+    for (size_t v = 0; v < organs_grown.at(organ).size(); v++) {
+        const vec3 turned = expectedPosedPoint(organs_grown.at(organ).at(v), pedicel_frame, pedicel_pose);
+        const vec3 expected = base_carried + applyRotation(carried_rotation, turned - base_grown);
+        DOCTEST_CHECK((organs_both.at(organ).at(v) - expected).magnitude() < 5e-6f);
+    }
+
+    // The same by any path
+    plantarchitecture.resetPlantPose(plantID);
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, pedicel_pose);
+    PlantJointPose detour;
+    detour.yaw_degrees = 70;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, detour);
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, peduncle_pose);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_both) == 0.f);
+    plantarchitecture.resetPlantPose(plantID);
+    plantarchitecture.setPlantJointPoses(plantID, {peduncle_joint, pedicel_joint}, {peduncle_pose, pedicel_pose});
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_both) == 0.f);
+
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_grown) == 0.f);
+}
+
+DOCTEST_TEST_CASE("A posed pedicel is made permanent by advanceTime and the fruit keeps its pose as it grows") {
+    Context context;
+    context.seedRandomGenerator(35);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const FloralBud &fbud = shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index)->floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    PlantJointPose pose;
+    pose.pitch_degrees = 60;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, pose);
+    const vec3 axis_posed = fbud.inflorescence_rotation.at(0).organ_axis;
+    const vec3 normal_posed = fbud.inflorescence_rotation.at(0).organ_normal;
+    const uint objID = fbud.inflorescence_objIDs.at(0);
+    const float scale_posed = fbud.current_fruit_scale_factor;
+
+    plantarchitecture.advanceTime(plantID, 3);
+    DOCTEST_REQUIRE(fbud.state == BUD_FRUITING);
+    DOCTEST_REQUIRE(fbud.inflorescence_objIDs.at(0) == objID);
+    DOCTEST_CHECK(!plantarchitecture.isPlantPosed(plantID));
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, pedicel_joint).pitch_degrees == 0.f);
+    vec3 axis_now, normal_now;
+    markerOrganAxes(context, objID, axis_now, normal_now);
+    DOCTEST_CHECK(directionAngleDegrees(axis_now, axis_posed) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(normal_now, normal_posed) < 0.01f);
+    // The fruit went on growing
+    DOCTEST_CHECK(fbud.current_fruit_scale_factor >= scale_posed);
+}
+
+namespace {
+
+    //! A cherry tomato whose flowers and fruit are axis markers, grown until one of its buds is flowering with several flowers on a peduncle of several segments
+    uint buildCherryTomatoWithMarkerFlowers(Context &context, PlantArchitecture &plantarchitecture, PlantJointID &peduncle_joint) {
+        plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+        std::map<std::string, ShootParameters> shoot_types = plantarchitecture.getCurrentShootParameters();
+        for (auto &[label, shoot_parameters]: shoot_types) {
+            shoot_parameters.phytomer_parameters.inflorescence.fruit_prototype_function = axisMarkerFruitPrototype;
+            shoot_parameters.phytomer_parameters.inflorescence.flower_prototype_function = axisMarkerFlowerPrototype;
+        }
+        plantarchitecture.updateCurrentShootParameters(shoot_types);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+        const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+        auto findFlowering = [&]() {
+            for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+                if (joint.type != PLANT_JOINT_PEDUNCLE) {
+                    continue;
+                }
+                const Phytomer &phytomer = *shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index);
+                const FloralBud &fbud = phytomer.floral_buds.at(joint.petiole_index).at(joint.bud_index);
+                if ((fbud.state == BUD_FLOWER_CLOSED || fbud.state == BUD_FLOWER_OPEN) && fbud.inflorescence_objIDs.size() >= 3 && phytomer.peduncle_vertices.at(joint.petiole_index).at(joint.bud_index).size() >= 4) {
+                    peduncle_joint = joint;
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (int step = 0; step < 40 && !findFlowering(); step++) {
+            plantarchitecture.advanceTime(plantID, 2);
+        }
+        return plantID;
+    }
+
+    //! What a floral bud's geometry is: its stored peduncle centerline, and the attachment point and marker orientation of each flower or fruit
+    struct FloralBudGeometry {
+        std::vector<vec3> centerline;
+        std::vector<vec3> bases, axes, normals;
+    };
+
+    FloralBudGeometry floralBudGeometry(const Context &context, const Phytomer &phytomer, const PlantJointID &peduncle_joint) {
+        FloralBudGeometry geometry;
+        const FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+        geometry.centerline = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+        for (size_t organ = 0; organ < fbud.inflorescence_objIDs.size(); organ++) {
+            vec3 axis, normal;
+            markerOrganAxes(context, fbud.inflorescence_objIDs.at(organ), axis, normal);
+            geometry.bases.push_back(fbud.inflorescence_bases.at(organ));
+            geometry.axes.push_back(axis);
+            geometry.normals.push_back(normal);
+        }
+        return geometry;
+    }
+
+    //! Distance from a point to the nearest point of a polyline
+    float distanceToPolyline(const std::vector<vec3> &polyline, const vec3 &point) {
+        float nearest = 1e30f;
+        for (size_t segment = 0; segment + 1 < polyline.size(); segment++) {
+            const vec3 d = polyline.at(segment + 1) - polyline.at(segment);
+            const float t = std::clamp(((point - polyline.at(segment)) * d) / (d * d), 0.f, 1.f);
+            nearest = std::min(nearest, (polyline.at(segment) + t * d - point).magnitude());
+        }
+        return nearest;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("A posed peduncle keeps its centerline, and its flowers keep their places and orientations, when its bud opens and when it sets fruit") {
+    Context context;
+    context.seedRandomGenerator(41);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointPose pose;
+    pose.pitch_degrees = 25;
+    pose.length_scale = 1.3f;
+    pose.bend_degrees = 20;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+    plantarchitecture.bakePlantPose(plantID);
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+
+    std::vector<BudState> transitions;
+    if (fbud.state == BUD_FLOWER_CLOSED) {
+        transitions.push_back(BUD_FLOWER_OPEN);
+    }
+    transitions.push_back(BUD_FRUITING);
+    for (const BudState next_state: transitions) {
+        DOCTEST_CAPTURE(int(next_state));
+        phytomer.setFloralBudState(next_state, fbud);
+        DOCTEST_REQUIRE(fbud.state == next_state);
+        const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+        DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-6f);
+        if (!fbud.peduncle_objIDs.empty()) {
+            DOCTEST_CHECK(largestPointDifference(context.getTubeObjectNodes(fbud.peduncle_objIDs.front()), posed.centerline) < 1e-6f);
+        }
+        DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+        for (size_t organ = 0; organ < posed.bases.size(); organ++) {
+            DOCTEST_CHECK((rebuilt.bases.at(organ) - posed.bases.at(organ)).magnitude() < 1e-6f);
+            DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(organ), posed.axes.at(organ)) < 0.01f);
+            DOCTEST_CHECK(directionAngleDegrees(rebuilt.normals.at(organ), posed.normals.at(organ)) < 0.01f);
+            DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::KEPT);
+        }
+        DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+        DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    }
+    // The kept fruit can be posed again at their pedicels
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    PlantJointPose turn;
+    turn.yaw_degrees = 30;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, turn);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+}
+
+DOCTEST_TEST_CASE("A posed flower keeps its place and orientation when it becomes a fruit, while its siblings are placed by the model along the kept peduncle") {
+    Context context;
+    context.seedRandomGenerator(42);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    pedicel_joint.flower_index = 1;
+    PlantJointPose pose;
+    pose.pitch_degrees = 70;
+    pose.roll_degrees = 40;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, pose);
+    plantarchitecture.bakePlantPose(plantID);
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+    DOCTEST_CHECK(fbud.inflorescence_rotation.at(1).organ_placement == FloralPlacement::KEPT);
+    DOCTEST_CHECK(fbud.inflorescence_rotation.at(0).organ_placement == FloralPlacement::GROWN);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-6f);
+    DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+    DOCTEST_CHECK((rebuilt.bases.at(1) - posed.bases.at(1)).magnitude() < 1e-6f);
+    DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(1), posed.axes.at(1)) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(rebuilt.normals.at(1), posed.normals.at(1)) < 0.01f);
+    for (size_t organ = 0; organ < rebuilt.bases.size(); organ++) {
+        DOCTEST_CHECK(distanceToPolyline(rebuilt.centerline, rebuilt.bases.at(organ)) < 1e-5f);
+        if (organ != 1) {
+            DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::GROWN);
+        }
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+}
+
+DOCTEST_TEST_CASE("A bud holding posed flowers keeps their number when the shoot type would draw another, while a bud holding only its peduncle takes the new number") {
+    Context context;
+    context.seedRandomGenerator(43);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    // A posed peduncle holds every flower on it
+    PlantJointPose pose;
+    pose.yaw_degrees = 45;
+    pose.bend_lateral_degrees = 30;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+    plantarchitecture.bakePlantPose(plantID);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_REQUIRE(posed.bases.size() > 2);
+
+    // The shoot type now draws 2 flowers per peduncle, but the bud keeps the flowers it was posed with
+    phytomer.phytomer_parameters.inflorescence.flowers_per_peduncle = 2;
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-6f);
+    DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+    for (size_t organ = 0; organ < posed.bases.size(); organ++) {
+        DOCTEST_CHECK((rebuilt.bases.at(organ) - posed.bases.at(organ)).magnitude() < 1e-6f);
+        DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(organ), posed.axes.at(organ)) < 0.01f);
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::KEPT);
+    }
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+
+    // A bud whose peduncle was prescribed but whose flowers were not takes the number the shoot type draws, placed along the kept peduncle
+    Context context_other;
+    context_other.seedRandomGenerator(48);
+    PlantArchitecture plants_other(&context_other);
+    plants_other.disableMessages();
+    PlantJointID other_joint;
+    const uint other_plantID = buildCherryTomatoWithMarkerFlowers(context_other, plants_other, other_joint);
+    DOCTEST_REQUIRE(other_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &other_tree = PlantArchitectureTestHelper::getShootTree(plants_other, other_plantID);
+    Phytomer &other_phytomer = *other_tree.at(other_joint.shootID)->phytomers.at(other_joint.node_index);
+    FloralBud &other = other_phytomer.floral_buds.at(other_joint.petiole_index).at(other_joint.bud_index);
+    const std::vector<vec3> other_centerline = other_phytomer.peduncle_vertices.at(other_joint.petiole_index).at(other_joint.bud_index);
+    plants_other.setPeduncleNodePositions(other_plantID, other_joint.shootID, other_joint.node_index, other_joint.petiole_index, other_joint.bud_index, other_centerline,
+                                               std::vector<float>(other_centerline.size(), 0.001f));
+    other_phytomer.phytomer_parameters.inflorescence.flowers_per_peduncle = 2;
+    other_phytomer.setFloralBudState(BUD_FRUITING, other);
+    DOCTEST_REQUIRE(other.inflorescence_objIDs.size() == 2);
+    for (size_t organ = 0; organ < 2; organ++) {
+        DOCTEST_CHECK(distanceToPolyline(other_centerline, other.inflorescence_bases.at(organ)) < 1e-5f);
+        DOCTEST_CHECK(other.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::GROWN);
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context_other, other) < 0.01f);
+}
+
+DOCTEST_TEST_CASE("A posed terminal floral bud keeps its peduncle and flowers when it changes state") {
+    Context context;
+    context.seedRandomGenerator(47);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID unused_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, unused_joint);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+
+    // A terminal flower bud added to the tip of the main stem, held after the phytomer's per-petiole entries
+    Shoot &shoot = *shoot_tree.front();
+    Phytomer &phytomer = *shoot.phytomers.back();
+    const size_t petiole_entries = phytomer.floral_buds.size();
+    shoot.shoot_parameters.max_terminal_floral_buds = 1;
+    shoot.addTerminalFloralBud();
+    DOCTEST_REQUIRE(phytomer.floral_buds.size() == petiole_entries + 1);
+    phytomer.setFloralBudState(BUD_FLOWER_CLOSED, phytomer.floral_buds.back().front());
+    FloralBud &fbud = phytomer.floral_buds.back().front();
+    DOCTEST_REQUIRE(fbud.isterminal);
+    DOCTEST_REQUIRE(fbud.inflorescence_objIDs.size() >= 2);
+    DOCTEST_REQUIRE(phytomer.getFloralBudStorageIndex(fbud).x == petiole_entries);
+
+    PlantJointID peduncle_joint;
+    peduncle_joint.type = PLANT_JOINT_PEDUNCLE;
+    peduncle_joint.shootID = static_cast<uint>(shoot.ID);
+    peduncle_joint.node_index = static_cast<uint>(shoot.phytomers.size() - 1);
+    peduncle_joint.petiole_index = static_cast<uint>(petiole_entries);
+    peduncle_joint.bud_index = 0;
+    const std::vector<PlantJointID> joints = plantarchitecture.getPlantJoints(plantID);
+    DOCTEST_REQUIRE(std::find(joints.begin(), joints.end(), peduncle_joint) != joints.end());
+
+    PlantJointPose pose;
+    pose.pitch_degrees = 35;
+    pose.length_scale = 1.5f;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    pedicel_joint.flower_index = 1;
+    PlantJointPose turn;
+    turn.yaw_degrees = 50;
+    plantarchitecture.setPlantJointPose(plantID, pedicel_joint, turn);
+    plantarchitecture.bakePlantPose(plantID);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+
+    for (const BudState next_state: {BUD_FLOWER_OPEN, BUD_FRUITING}) {
+        phytomer.setFloralBudState(next_state, fbud);
+        const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+        DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-6f);
+        DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+        for (size_t organ = 0; organ < posed.bases.size(); organ++) {
+            DOCTEST_CHECK((rebuilt.bases.at(organ) - posed.bases.at(organ)).magnitude() < 1e-6f);
+            DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(organ), posed.axes.at(organ)) < 0.01f);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("A posed bud swung out of a branch keeps its pose without the swing when it changes state") {
+    Context context;
+    context.seedRandomGenerator(44);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointPose pose;
+    pose.pitch_degrees = -20;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+    plantarchitecture.bakePlantPose(plantID);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+
+    phytomer.applyFruitContactTilt(fbud, 0, make_vec3(0.1f, 0.9f, 0.2f), 0.5f);
+    phytomer.applyPeduncleSwing(fbud, make_vec3(0.7f, -0.2f, 0.3f), 0.4f);
+    phytomer.applyFruitContactTilt(fbud, 2, make_vec3(-0.6f, 0.1f, 0.5f), -0.3f);
+    DOCTEST_REQUIRE(largestPointDifference(floralBudGeometry(context, phytomer, peduncle_joint).centerline, posed.centerline) > 1e-4f);
+
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-5f);
+    DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+    for (size_t organ = 0; organ < posed.bases.size(); organ++) {
+        DOCTEST_CHECK((rebuilt.bases.at(organ) - posed.bases.at(organ)).magnitude() < 1e-5f);
+        DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(organ), posed.axes.at(organ)) < 0.01f);
+        DOCTEST_CHECK(directionAngleDegrees(rebuilt.normals.at(organ), posed.normals.at(organ)) < 0.01f);
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).contact_tilt_angle == 0.f);
+    }
+    DOCTEST_CHECK(fbud.contact_swing_angle == 0.f);
+}
+
+DOCTEST_TEST_CASE("A peduncle posed on a plant whose pose is not yet permanent is kept when its bud changes state, and the pose then becomes permanent") {
+    Context context;
+    context.seedRandomGenerator(45);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointPose pose;
+    pose.pitch_degrees = 35;
+    plantarchitecture.setPlantJointPose(plantID, peduncle_joint, pose);
+    const FloralBudGeometry posed = floralBudGeometry(context, phytomer, peduncle_joint);
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    const FloralBudGeometry rebuilt = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(largestPointDifference(rebuilt.centerline, posed.centerline) < 1e-6f);
+    DOCTEST_REQUIRE(rebuilt.bases.size() == posed.bases.size());
+    for (size_t organ = 0; organ < posed.bases.size(); organ++) {
+        DOCTEST_CHECK(directionAngleDegrees(rebuilt.axes.at(organ), posed.axes.at(organ)) < 0.01f);
+    }
+
+    // The plant's structure changed while it was posed, so the pose can no longer be undone; setting another pose makes it permanent
+    DOCTEST_CHECK_THROWS(plantarchitecture.resetPlantPose(plantID));
+    PlantJointID root_joint;
+    root_joint.type = PLANT_JOINT_ROOT;
+    PlantJointPose lean;
+    lean.pitch_degrees = 5;
+    plantarchitecture.setPlantJointPose(plantID, root_joint, lean);
+    DOCTEST_CHECK(plantarchitecture.getPlantJointPose(plantID, peduncle_joint).pitch_degrees == 0.f);
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestPointDifference(floralBudGeometry(context, phytomer, peduncle_joint).centerline, posed.centerline) < 1e-6f);
+}
+
+DOCTEST_TEST_CASE("Keeping a posed bud through its changes of state leaves the rest of the plant and the random sequence as they would have been") {
+    // Two identical plants grown side by side in two Contexts with the same seed. One of A's buds is posed and the pose made permanent; B is left alone.
+    Context context_a, context_b;
+    context_a.seedRandomGenerator(46);
+    context_b.seedRandomGenerator(46);
+    PlantArchitecture plants_a(&context_a), plants_b(&context_b);
+    plants_a.disableMessages();
+    plants_b.disableMessages();
+    PlantJointID peduncle_joint, peduncle_joint_b;
+    const uint plantID_a = buildCherryTomatoWithMarkerFlowers(context_a, plants_a, peduncle_joint);
+    const uint plantID_b = buildCherryTomatoWithMarkerFlowers(context_b, plants_b, peduncle_joint_b);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    DOCTEST_REQUIRE(peduncle_joint == peduncle_joint_b);
+    DOCTEST_REQUIRE(largestVertexDifference(plantPrimitiveVertices(context_a, plants_a, plantID_a), plantPrimitiveVertices(context_b, plants_b, plantID_b)) == 0.f);
+
+    // A pose that is undone changes nothing
+    PlantJointID pedicel_joint = peduncle_joint;
+    pedicel_joint.type = PLANT_JOINT_PEDICEL;
+    PlantJointPose turn;
+    turn.pitch_degrees = 40;
+    plants_a.setPlantJointPose(plantID_a, pedicel_joint, turn);
+    plants_a.resetPlantPose(plantID_a);
+
+    // The bud's peduncle is posed, and the pose is made permanent by the next step of growth
+    PlantJointPose pose;
+    pose.pitch_degrees = 30;
+    pose.bend_degrees = -15;
+    plants_a.setPlantJointPose(plantID_a, peduncle_joint, pose);
+
+    const auto &shoot_tree_a = PlantArchitectureTestHelper::getShootTree(plants_a, plantID_a);
+    const FloralBud &fbud_a = shoot_tree_a.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index)->floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const BudState state_posed = fbud_a.state;
+    for (int day = 0; day < 40 && fbud_a.state == state_posed; day += 2) {
+        plants_a.advanceTime(plantID_a, 2);
+        plants_b.advanceTime(plantID_b, 2);
+    }
+    DOCTEST_REQUIRE(fbud_a.state != state_posed);
+    DOCTEST_CHECK(fbud_a.peduncle_placement == FloralPlacement::KEPT);
+
+    // The plants have the same objects, and every leaf of the main stem is exactly where it is on the plant that was never posed. (Branches are compared only by their objects: a plant whose pose
+    // has been made permanent keeps each branch on the side of its parent where it stands, which can seat a branch differently from a plant that was never posed.)
+    DOCTEST_CHECK(plants_a.getAllPlantObjectIDs(plantID_a) == plants_b.getAllPlantObjectIDs(plantID_b));
+    const auto &shoot_tree_b = PlantArchitectureTestHelper::getShootTree(plants_b, plantID_b);
+    float largest_difference = 0;
+    uint leaves_compared = 0;
+    for (size_t node = 0; node < shoot_tree_a.front()->phytomers.size(); node++) {
+        const std::vector<uint> leaves_a = flatten(shoot_tree_a.front()->phytomers.at(node)->leaf_objIDs);
+        const std::vector<uint> leaves_b = flatten(shoot_tree_b.front()->phytomers.at(node)->leaf_objIDs);
+        DOCTEST_REQUIRE(leaves_a == leaves_b);
+        for (const uint objID: leaves_a) {
+            for (const uint UUID: context_a.getObjectPrimitiveUUIDs(objID)) {
+                const std::vector<vec3> va = context_a.getPrimitiveVertices(UUID);
+                const std::vector<vec3> vb = context_b.getPrimitiveVertices(UUID);
+                for (size_t v = 0; v < va.size(); v++) {
+                    largest_difference = std::max(largest_difference, (va.at(v) - vb.at(v)).magnitude());
+                }
+            }
+            leaves_compared++;
+        }
+    }
+    DOCTEST_CHECK(leaves_compared > 0);
+    DOCTEST_CHECK(largest_difference == 0.f);
+    // Every other floral bud of the main stem, its peduncle and its flowers or fruit, is built exactly as on the plant that was never posed
+    float largest_bud_difference = 0;
+    uint buds_compared = 0;
+    for (size_t node = 0; node < shoot_tree_a.front()->phytomers.size(); node++) {
+        const Phytomer &phytomer_a = *shoot_tree_a.front()->phytomers.at(node);
+        const Phytomer &phytomer_b = *shoot_tree_b.front()->phytomers.at(node);
+        DOCTEST_REQUIRE(phytomer_a.floral_buds.size() == phytomer_b.floral_buds.size());
+        for (size_t petiole = 0; petiole < phytomer_a.floral_buds.size(); petiole++) {
+            for (size_t bud = 0; bud < phytomer_a.floral_buds.at(petiole).size(); bud++) {
+                if (peduncle_joint.shootID == 0 && peduncle_joint.node_index == node && peduncle_joint.petiole_index == petiole && peduncle_joint.bud_index == bud) {
+                    continue;
+                }
+                const FloralBud &bud_a = phytomer_a.floral_buds.at(petiole).at(bud);
+                const FloralBud &bud_b = phytomer_b.floral_buds.at(petiole).at(bud);
+                std::vector<uint> objIDs_a = bud_a.inflorescence_objIDs;
+                std::vector<uint> objIDs_b = bud_b.inflorescence_objIDs;
+                objIDs_a.insert(objIDs_a.end(), bud_a.peduncle_objIDs.begin(), bud_a.peduncle_objIDs.end());
+                objIDs_b.insert(objIDs_b.end(), bud_b.peduncle_objIDs.begin(), bud_b.peduncle_objIDs.end());
+                DOCTEST_REQUIRE(objIDs_a == objIDs_b);
+                for (const uint objID: objIDs_a) {
+                    for (const uint UUID: context_a.getObjectPrimitiveUUIDs(objID)) {
+                        const std::vector<vec3> va = context_a.getPrimitiveVertices(UUID);
+                        const std::vector<vec3> vb = context_b.getPrimitiveVertices(UUID);
+                        for (size_t v = 0; v < va.size(); v++) {
+                            largest_bud_difference = std::max(largest_bud_difference, (va.at(v) - vb.at(v)).magnitude());
+                        }
+                    }
+                }
+                buds_compared += objIDs_a.empty() ? 0 : 1;
+            }
+        }
+    }
+    DOCTEST_CHECK(buds_compared > 0);
+    DOCTEST_CHECK(largest_bud_difference == 0.f);
+    // And the random sequence is where it would have been
+    DOCTEST_CHECK(context_a.randu() == context_b.randu());
+}
+
+namespace {
+
+    //! A measured-looking peduncle path from a bud's base: the given number of nodes along an arc of the given length that leaves the base along \p direction and curls about \p bend_axis
+    std::vector<vec3> arcPeduncleNodes(const vec3 &base, vec3 direction, const vec3 &bend_axis, float length, float total_turn_radians, size_t node_count) {
+        std::vector<vec3> nodes = {base};
+        direction.normalize();
+        const float segment_length = length / float(node_count - 1);
+        for (size_t node = 1; node < node_count; node++) {
+            nodes.push_back(nodes.back() + segment_length * direction);
+            direction = rotatePointAboutLine(direction, nullorigin, bend_axis, total_turn_radians / float(node_count - 2));
+        }
+        return nodes;
+    }
+
+} // namespace
+
+DOCTEST_TEST_CASE("setPeduncleNodePositions puts the peduncle on a measured centerline, carries its flowers along it, and holds it as the plant grows and as its bud sets fruit") {
+    Context context;
+    context.seedRandomGenerator(51);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::vector<vec3> &stored_nodes = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::vector<vec3> grown_nodes = stored_nodes;
+    const std::vector<std::vector<vec3>> organs_grown = floralOrganVertices(context, fbud);
+    const std::vector<uint> organ_objIDs = fbud.inflorescence_objIDs;
+
+    // Arclength fraction at which each organ is attached
+    float grown_length = 0;
+    for (size_t node = 1; node < grown_nodes.size(); node++) {
+        grown_length += (grown_nodes.at(node) - grown_nodes.at(node - 1)).magnitude();
+    }
+    std::vector<float> fractions;
+    for (const vec3 &base: fbud.inflorescence_bases) {
+        fractions.push_back(arclengthOfNearestPoint(grown_nodes, base) / grown_length);
+    }
+
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const float measured_length = 1.4f * grown_length;
+    const std::vector<vec3> measured = arcPeduncleNodes(fbud.base_position, frame.organ_axis + 0.5f * frame.pitch_axis, frame.pitch_axis, measured_length, deg2rad(70.f), 8);
+    const std::vector<float> radii(measured.size(), 0.0012f);
+    plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, measured, radii);
+
+    DOCTEST_CHECK(largestPointDifference(stored_nodes, measured) == 0.f);
+    DOCTEST_REQUIRE(!fbud.peduncle_objIDs.empty());
+    DOCTEST_CHECK(largestPointDifference(context.getTubeObjectNodes(fbud.peduncle_objIDs.front()), measured) < 1e-6f);
+    DOCTEST_CHECK(context.getTubeObjectNodeRadii(fbud.peduncle_objIDs.front()) == radii);
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::PRESCRIBED);
+    DOCTEST_CHECK(plantarchitecture.getPlantJointFrame(plantID, peduncle_joint).length == doctest::Approx(measured_length).epsilon(1e-4));
+    // The flowers keep their objects, stay at the fraction of the length they were at, and are moved rigidly
+    DOCTEST_CHECK(fbud.inflorescence_objIDs == organ_objIDs);
+    const std::vector<std::vector<vec3>> organs_carried = floralOrganVertices(context, fbud);
+    for (size_t organ = 0; organ < organ_objIDs.size(); organ++) {
+        DOCTEST_CHECK(arclengthOfNearestPoint(measured, fbud.inflorescence_bases.at(organ)) == doctest::Approx(fractions.at(organ) * measured_length).epsilon(1e-3));
+        DOCTEST_CHECK(distanceToPolyline(measured, fbud.inflorescence_bases.at(organ)) < 1e-5f);
+        DOCTEST_CHECK(largestRigidityError(organs_grown.at(organ), organs_carried.at(organ)) < 2e-6f);
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+
+    // Held as the plant grows, and kept with its radii when the bud sets fruit
+    const BudState state = fbud.state;
+    plantarchitecture.advanceTime(plantID, 1);
+    DOCTEST_REQUIRE(fbud.state == state);
+    DOCTEST_CHECK(largestPointDifference(stored_nodes, measured) < 1e-6f);
+    DOCTEST_CHECK(context.getTubeObjectNodeRadii(fbud.peduncle_objIDs.front()) == radii);
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    DOCTEST_CHECK(largestPointDifference(stored_nodes, measured) < 1e-6f);
+    DOCTEST_CHECK(context.getTubeObjectNodeRadii(fbud.peduncle_objIDs.front()) == radii);
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::PRESCRIBED);
+    for (const vec3 &base: fbud.inflorescence_bases) {
+        DOCTEST_CHECK(distanceToPolyline(measured, base) < 1e-5f);
+    }
+
+    // Refused, changing nothing
+    const std::vector<vec3> nodes_before = stored_nodes;
+    std::vector<vec3> detached = measured;
+    for (vec3 &node: detached) {
+        node = node + make_vec3(0, 0, 0.05f);
+    }
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, detached, radii));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, {measured.front()}, {0.001f}));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, measured, {0.001f}));
+    std::vector<float> zero_radii = radii;
+    zero_radii.at(2) = 0;
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, measured, zero_radii));
+    std::vector<vec3> coincident = measured;
+    coincident.at(3) = coincident.at(2);
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, coincident, radii));
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index + 40, measured, radii));
+    DOCTEST_CHECK(largestPointDifference(stored_nodes, nodes_before) == 0.f);
+
+    // A plant carrying a prescription cannot be copied, since a copy is rebuilt from growth parameters
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.duplicatePlantInstance(plantID, make_vec3(1, 0, 0), make_AxisRotation(0, 0, 0), 60)));
+}
+
+DOCTEST_TEST_CASE("Prescribed flower angles are rotations in the flower's rest frame on the peduncle, and prescribed sizes are scales of the prototype") {
+    Context context;
+    context.seedRandomGenerator(52);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const size_t organ_count = fbud.inflorescence_objIDs.size();
+    DOCTEST_REQUIRE(organ_count >= 3);
+    auto prescribe = [&](const std::vector<vec3> &bases, const std::vector<AxisRotation> &rotations, const std::vector<float> &sizes) {
+        plantarchitecture.setPeduncleFlowerGeometry(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, bases, rotations, sizes);
+    };
+    auto organAxes = [&](size_t organ, vec3 &axis, vec3 &normal, float &size) {
+        const std::vector<vec3> corners = context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.at(organ)).front());
+        axis = normalize(corners.at(1) - corners.at(0));
+        normal = normalize(corners.at(2) - corners.at(0));
+        size = (corners.at(1) - corners.at(0)).magnitude();
+    };
+
+    // A horizontal peduncle along +x: t = +x, h = +y, n = t x h = +z
+    const vec3 base = fbud.base_position;
+    std::vector<vec3> horizontal;
+    for (int node = 0; node < 6; node++) {
+        horizontal.push_back(base + make_vec3(0.01f * float(node), 0, 0));
+    }
+    plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, horizontal, std::vector<float>(horizontal.size(), 0.001f));
+    std::vector<vec3> bases;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        bases.push_back(base + make_vec3(0.01f + 0.04f * float(organ) / float(organ_count), 0, 0));
+    }
+    std::vector<AxisRotation> rotations(organ_count, make_AxisRotation(0, 0, 0));
+    rotations.at(1) = make_AxisRotation(-0.5f * PI_F, 0, 0); // pitch -90: hangs straight down
+    rotations.at(2) = make_AxisRotation(0, 0.5f * PI_F, 0);  // yaw 90: turned about n from t toward h
+    if (organ_count > 3) {
+        rotations.at(3) = make_AxisRotation(0, 0, 0.5f * PI_F); // roll 90: +z turned about the organ's own axis
+    }
+    std::vector<float> sizes;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        sizes.push_back(0.01f + 0.002f * float(organ));
+    }
+    const std::vector<uint> objIDs_before = fbud.inflorescence_objIDs;
+    prescribe(bases, rotations, sizes);
+    DOCTEST_CHECK(fbud.inflorescence_objIDs == objIDs_before);
+
+    vec3 axis, normal;
+    float size;
+    organAxes(0, axis, normal, size);
+    DOCTEST_CHECK(directionAngleDegrees(axis, make_vec3(1, 0, 0)) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(normal, make_vec3(0, 0, 1)) < 0.01f);
+    DOCTEST_CHECK(size == doctest::Approx(sizes.at(0)).epsilon(1e-4));
+    DOCTEST_CHECK((context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.at(0)).front()).at(0) - bases.at(0)).magnitude() < 1e-6f);
+    organAxes(1, axis, normal, size);
+    DOCTEST_CHECK(directionAngleDegrees(axis, make_vec3(0, 0, -1)) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(normal, make_vec3(1, 0, 0)) < 0.01f);
+    organAxes(2, axis, normal, size);
+    DOCTEST_CHECK(directionAngleDegrees(axis, make_vec3(0, 1, 0)) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(normal, make_vec3(0, 0, 1)) < 0.01f);
+    if (organ_count > 3) {
+        organAxes(3, axis, normal, size);
+        DOCTEST_CHECK(directionAngleDegrees(axis, make_vec3(1, 0, 0)) < 0.01f);
+        DOCTEST_CHECK(directionAngleDegrees(normal, make_vec3(0, -1, 0)) < 0.01f);
+    }
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::PRESCRIBED);
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+
+    // A vertical peduncle: t = +z, h = +y, n = t x h = -x
+    std::vector<vec3> vertical;
+    for (int node = 0; node < 6; node++) {
+        vertical.push_back(base + make_vec3(0, 0, 0.01f * float(node)));
+    }
+    plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, vertical, std::vector<float>(vertical.size(), 0.001f));
+    std::vector<vec3> vertical_bases;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        vertical_bases.push_back(base + make_vec3(0, 0, 0.01f + 0.04f * float(organ) / float(organ_count)));
+    }
+    prescribe(vertical_bases, std::vector<AxisRotation>(organ_count, make_AxisRotation(0, 0, 0)), sizes);
+    organAxes(0, axis, normal, size);
+    DOCTEST_CHECK(directionAngleDegrees(axis, make_vec3(0, 0, 1)) < 0.01f);
+    DOCTEST_CHECK(directionAngleDegrees(normal, make_vec3(-1, 0, 0)) < 0.01f);
+    DOCTEST_CHECK(size == doctest::Approx(sizes.at(0)).epsilon(1e-4));
+
+    // Refused, changing nothing
+    const std::map<uint, std::vector<vec3>> vertices_before = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    std::vector<vec3> off_peduncle = vertical_bases;
+    off_peduncle.at(1) = off_peduncle.at(1) + make_vec3(0.05f, 0, 0);
+    DOCTEST_CHECK_THROWS(prescribe(off_peduncle, std::vector<AxisRotation>(organ_count, make_AxisRotation(0, 0, 0)), sizes));
+    DOCTEST_CHECK_THROWS(prescribe(std::vector<vec3>(vertical_bases.begin(), vertical_bases.end() - 1), std::vector<AxisRotation>(organ_count - 1, make_AxisRotation(0, 0, 0)), std::vector<float>(sizes.begin(), sizes.end() - 1)));
+    std::vector<float> bad_sizes = sizes;
+    bad_sizes.at(0) = 0;
+    DOCTEST_CHECK_THROWS(prescribe(vertical_bases, std::vector<AxisRotation>(organ_count, make_AxisRotation(0, 0, 0)), bad_sizes));
+    std::vector<AxisRotation> bad_rotations(organ_count, make_AxisRotation(0, 0, 0));
+    bad_rotations.at(0).pitch = NAN;
+    DOCTEST_CHECK_THROWS(prescribe(vertical_bases, bad_rotations, sizes));
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_before) == 0.f);
+}
+
+DOCTEST_TEST_CASE("A prescribed flower keeps its place and orientation when it becomes a fruit, and a prescribed fruit keeps its size as the plant grows") {
+    Context context;
+    context.seedRandomGenerator(53);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const size_t organ_count = fbud.inflorescence_objIDs.size();
+
+    // Every flower placed at its present attachment point, turned in its rest frame
+    std::vector<AxisRotation> rotations;
+    std::vector<float> sizes;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        rotations.push_back(make_AxisRotation(deg2rad(-30.f + 10.f * float(organ)), deg2rad(15.f * float(organ)), deg2rad(5.f)));
+        sizes.push_back(0.012f);
+    }
+    const std::vector<vec3> bases = fbud.inflorescence_bases;
+    plantarchitecture.setPeduncleFlowerGeometry(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, bases, rotations, sizes);
+    const FloralBudGeometry prescribed = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+
+    if (fbud.state == BUD_FLOWER_CLOSED) {
+        phytomer.setFloralBudState(BUD_FLOWER_OPEN, fbud);
+        // Still a flower, so its size is kept too
+        for (size_t organ = 0; organ < organ_count; organ++) {
+            const std::vector<vec3> corners = context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.at(organ)).front());
+            DOCTEST_CHECK((corners.at(1) - corners.at(0)).magnitude() == doctest::Approx(sizes.at(organ)).epsilon(1e-4));
+        }
+    }
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    const FloralBudGeometry as_fruit = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(largestPointDifference(as_fruit.centerline, prescribed.centerline) < 1e-6f);
+    DOCTEST_REQUIRE(as_fruit.bases.size() == organ_count);
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        DOCTEST_CHECK((as_fruit.bases.at(organ) - prescribed.bases.at(organ)).magnitude() < 1e-6f);
+        DOCTEST_CHECK(directionAngleDegrees(as_fruit.axes.at(organ), prescribed.axes.at(organ)) < 0.01f);
+        DOCTEST_CHECK(directionAngleDegrees(as_fruit.normals.at(organ), prescribed.normals.at(organ)) < 0.01f);
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::PRESCRIBED);
+    }
+    // A flower that became a fruit takes the fruit's size and grows
+    DOCTEST_CHECK(!fbud.flower_sizes_prescribed);
+    const float young_scale = fbud.current_fruit_scale_factor;
+    plantarchitecture.advanceTime(plantID, 4);
+    DOCTEST_CHECK(fbud.current_fruit_scale_factor > young_scale);
+
+    // Prescribed again, as fruit: the sizes are now held
+    const std::vector<vec3> fruit_bases = fbud.inflorescence_bases;
+    std::vector<float> fruit_sizes(organ_count, 0.02f);
+    plantarchitecture.setPeduncleFlowerGeometry(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, fruit_bases, rotations, fruit_sizes);
+    const FloralBudGeometry fruit_prescribed = floralBudGeometry(context, phytomer, peduncle_joint);
+    plantarchitecture.advanceTime(plantID, 4);
+    DOCTEST_REQUIRE(fbud.state == BUD_FRUITING);
+    const FloralBudGeometry grown_on = floralBudGeometry(context, phytomer, peduncle_joint);
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        const std::vector<vec3> corners = context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.at(organ)).front());
+        DOCTEST_CHECK((corners.at(1) - corners.at(0)).magnitude() == doctest::Approx(0.02f).epsilon(1e-4));
+        DOCTEST_CHECK(directionAngleDegrees(grown_on.axes.at(organ), fruit_prescribed.axes.at(organ)) < 0.01f);
+    }
+}
+
+DOCTEST_TEST_CASE("setPeduncleFlowerCount rebuilds the given number of flowers along the peduncle and keeps it through the bud's changes of state") {
+    Context context;
+    context.seedRandomGenerator(54);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    const std::vector<vec3> centerline = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    plantarchitecture.setPeduncleFlowerCount(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, 2);
+    DOCTEST_CHECK(fbud.inflorescence_objIDs.size() == 2);
+    DOCTEST_CHECK(fbud.prescribed_flower_count == 2);
+    DOCTEST_CHECK(largestPointDifference(phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index), centerline) < 1e-6f);
+    for (const vec3 &base: fbud.inflorescence_bases) {
+        DOCTEST_CHECK(distanceToPolyline(centerline, base) < 1e-5f);
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    // The pedicel joints follow the new count
+    uint pedicels = 0;
+    for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+        if (joint.type == PLANT_JOINT_PEDICEL && joint.shootID == peduncle_joint.shootID && joint.node_index == peduncle_joint.node_index && joint.petiole_index == peduncle_joint.petiole_index &&
+            joint.bud_index == peduncle_joint.bud_index) {
+            pedicels++;
+        }
+    }
+    DOCTEST_CHECK(pedicels == 2);
+
+    phytomer.setFloralBudState(BUD_FRUITING, fbud);
+    DOCTEST_CHECK(fbud.inflorescence_objIDs.size() == 2);
+    DOCTEST_CHECK(largestPointDifference(phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index), centerline) < 1e-6f);
+
+    DOCTEST_CHECK_THROWS(plantarchitecture.setPeduncleFlowerCount(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, 0));
+
+    // A bud with a prescribed number of flowers keeps its peduncle, so the plant cannot be copied from its growth parameters
+    DOCTEST_CHECK(fbud.peduncle_placement == FloralPlacement::KEPT);
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.duplicatePlantInstance(plantID, make_vec3(1, 0, 0), make_AxisRotation(0, 0, 0), 60)));
+}
+
+DOCTEST_TEST_CASE("Prescribing one floral bud leaves the rest of the plant alone, and prescribed fruit are left alone by fruit-branch collision avoidance") {
+    Context context;
+    context.seedRandomGenerator(55);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    const std::map<uint, std::vector<vec3>> vertices_before = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    const std::vector<vec3> centerline = phytomer.peduncle_vertices.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    std::vector<vec3> measured = centerline;
+    for (size_t node = 1; node < measured.size(); node++) {
+        measured.at(node) = measured.at(node) + make_vec3(0, 0, 0.002f * float(node));
+    }
+    plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, measured, std::vector<float>(measured.size(), 0.001f));
+
+    // Nothing but the prescribed bud moved
+    std::set<uint> bud_UUIDs;
+    for (const uint objID: fbud.inflorescence_objIDs) {
+        for (const uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+            bud_UUIDs.insert(UUID);
+        }
+    }
+    const std::map<uint, std::vector<vec3>> vertices_after = plantPrimitiveVertices(context, plantarchitecture, plantID);
+    float largest_other_change = 0;
+    for (const auto &entry: vertices_before) {
+        if (bud_UUIDs.count(entry.first) > 0) {
+            continue;
+        }
+        const auto after = vertices_after.find(entry.first);
+        if (after == vertices_after.end()) {
+            continue; // the old peduncle tube, replaced
+        }
+        for (size_t v = 0; v < entry.second.size(); v++) {
+            largest_other_change = std::max(largest_other_change, (entry.second.at(v) - after->second.at(v)).magnitude());
+        }
+    }
+    DOCTEST_CHECK(largest_other_change == 0.f);
+
+    // With collision avoidance pushing every fruit away from the stems, the prescribed bud stays as it was put
+    plantarchitecture.enableFruitBranchCollisionAvoidance();
+    plantarchitecture.setFruitBranchCollisionParameters(90, 1, 0.3f, 0);
+    const FloralBudGeometry prescribed = floralBudGeometry(context, phytomer, peduncle_joint);
+    plantarchitecture.advanceTime(plantID, 2);
+    DOCTEST_REQUIRE(fbud.state == BUD_FRUITING);
+    const FloralBudGeometry after_collision = floralBudGeometry(context, phytomer, peduncle_joint);
+    DOCTEST_CHECK(fbud.contact_swing_angle == 0.f);
+    DOCTEST_CHECK(largestPointDifference(after_collision.centerline, prescribed.centerline) < 1e-6f);
+    for (size_t organ = 0; organ < prescribed.axes.size(); organ++) {
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).contact_tilt_angle == 0.f);
+        DOCTEST_CHECK(directionAngleDegrees(after_collision.axes.at(organ), prescribed.axes.at(organ)) < 0.01f);
+    }
+    // Some other bud was moved, so the avoidance was acting
+    bool any_moved = false;
+    for (const auto &shoot: shoot_tree) {
+        for (const auto &other_phytomer: shoot->phytomers) {
+            for (const auto &petiole_buds: other_phytomer->floral_buds) {
+                for (const FloralBud &other: petiole_buds) {
+                    any_moved = any_moved || other.contact_swing_angle != 0.f || std::any_of(other.inflorescence_rotation.begin(), other.inflorescence_rotation.end(), [](const AxisRotation &r) { return r.contact_tilt_angle != 0.f; });
+                }
+            }
+        }
+    }
+    DOCTEST_CHECK(any_moved);
+}
+
+DOCTEST_TEST_CASE("The solid-obstacle fruit adjustment records the turns it gives a fruit, and leaves prescribed fruit alone") {
+    Context context;
+    context.seedRandomGenerator(57);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+
+    // Two fruiting buds: one left as grown, one whose fruit are prescribed where they are
+    PlantJointID prescribed_joint;
+    bool found_second = false;
+    for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+        if (joint.type == PLANT_JOINT_PEDUNCLE && joint != peduncle_joint &&
+            shoot_tree.at(joint.shootID)->phytomers.at(joint.node_index)->floral_buds.at(joint.petiole_index).at(joint.bud_index).state == BUD_FRUITING) {
+            prescribed_joint = joint;
+            found_second = true;
+            break;
+        }
+    }
+    DOCTEST_REQUIRE(found_second);
+    FloralBud &grown = shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index)->floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    FloralBud &prescribed = shoot_tree.at(prescribed_joint.shootID)->phytomers.at(prescribed_joint.node_index)->floral_buds.at(prescribed_joint.petiole_index).at(prescribed_joint.bud_index);
+    const size_t prescribed_count = prescribed.inflorescence_objIDs.size();
+    std::vector<float> sizes(prescribed_count, 0.015f);
+    plantarchitecture.setPeduncleFlowerGeometry(plantID, prescribed_joint.shootID, prescribed_joint.node_index, prescribed_joint.petiole_index, prescribed_joint.bud_index, prescribed.inflorescence_bases,
+                                                std::vector<AxisRotation>(prescribed_count, make_AxisRotation(0, 0, 0)), sizes);
+
+    // A wall through the middle of the first fruit of each bud, across the fruit's own axis, which the fruit is turned out of
+    std::vector<uint> obstacle_UUIDs;
+    auto addWall = [&](const FloralBud &fbud) {
+        const std::vector<vec3> corners = context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(fbud.inflorescence_objIDs.front()).front());
+        const vec3 axis = normalize(corners.at(1) - corners.at(0));
+        const vec3 middle = 0.5f * (corners.at(0) + corners.at(1));
+        const vec3 u = normalize(cross(axis, std::fabs(axis.z) < 0.9f ? make_vec3(0, 0, 1) : make_vec3(1, 0, 0)));
+        const vec3 v = cross(axis, u);
+        const float half = 0.01f;
+        obstacle_UUIDs.push_back(context.addTriangle(middle - half * u - half * v, middle + half * u - half * v, middle + half * u + half * v));
+        obstacle_UUIDs.push_back(context.addTriangle(middle - half * u - half * v, middle + half * u + half * v, middle - half * u + half * v));
+    };
+    addWall(grown);
+    addWall(prescribed);
+    plantarchitecture.enableSolidObstacleAvoidance(obstacle_UUIDs, 0.05f, true);
+    const FloralBudGeometry prescribed_before = floralBudGeometry(context, *shoot_tree.at(prescribed_joint.shootID)->phytomers.at(prescribed_joint.node_index), prescribed_joint);
+
+    plantarchitecture.advanceTime(plantID, 1);
+    DOCTEST_REQUIRE(grown.state == BUD_FRUITING);
+    DOCTEST_REQUIRE(prescribed.state == BUD_FRUITING);
+
+    // The grown fruit was turned, and the turn was recorded with it
+    DOCTEST_CHECK(grown.inflorescence_rotation.front().collision_turn_angle > 0.f);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, grown) < 0.01f);
+    // The prescribed fruit were left where they were put
+    const FloralBudGeometry prescribed_after = floralBudGeometry(context, *shoot_tree.at(prescribed_joint.shootID)->phytomers.at(prescribed_joint.node_index), prescribed_joint);
+    for (size_t organ = 0; organ < prescribed_count; organ++) {
+        DOCTEST_CHECK(prescribed.inflorescence_rotation.at(organ).collision_turn_angle == 0.f);
+        DOCTEST_CHECK(directionAngleDegrees(prescribed_after.axes.at(organ), prescribed_before.axes.at(organ)) < 0.01f);
+    }
+}
+
+DOCTEST_TEST_CASE("Flowers prescribed on a plant that is posed elsewhere become part of the plant the pose is measured from") {
+    Context context;
+    context.seedRandomGenerator(58);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFlowers(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    PlantJointID root_joint;
+    root_joint.type = PLANT_JOINT_ROOT;
+    PlantJointPose lean;
+    lean.pitch_degrees = 15;
+    lean.yaw_degrees = 30;
+    plantarchitecture.setPlantJointPose(plantID, root_joint, lean);
+
+    const size_t organ_count = fbud.inflorescence_objIDs.size();
+    std::vector<AxisRotation> rotations;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        rotations.push_back(make_AxisRotation(deg2rad(-40.f), deg2rad(10.f * float(organ)), 0));
+    }
+    plantarchitecture.setPeduncleFlowerGeometry(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, fbud.inflorescence_bases, rotations,
+                                                std::vector<float>(organ_count, 0.012f));
+    const FloralBudGeometry prescribed_posed = floralBudGeometry(context, phytomer, peduncle_joint);
+    const std::map<uint, std::vector<vec3>> vertices_prescribed_posed = plantPrimitiveVertices(context, plantarchitecture, plantID);
+
+    // Undoing the lean carries the prescribed flowers back with the rest of the plant, rigidly, and leaning again puts them back where they were prescribed
+    plantarchitecture.resetPlantPose(plantID);
+    DOCTEST_CHECK(largestRecordedOrientationError(context, fbud) < 0.01f);
+    const FloralBudGeometry prescribed_unposed = floralBudGeometry(context, phytomer, peduncle_joint);
+    for (size_t organ = 0; organ + 1 < organ_count; organ++) {
+        const float spacing_posed = (prescribed_posed.bases.at(organ + 1) - prescribed_posed.bases.at(organ)).magnitude();
+        const float spacing_unposed = (prescribed_unposed.bases.at(organ + 1) - prescribed_unposed.bases.at(organ)).magnitude();
+        DOCTEST_CHECK(std::fabs(spacing_posed - spacing_unposed) < 1e-6f);
+    }
+    plantarchitecture.setPlantJointPose(plantID, root_joint, lean);
+    DOCTEST_CHECK(largestVertexDifference(plantPrimitiveVertices(context, plantarchitecture, plantID), vertices_prescribed_posed) < 2e-6f);
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        DOCTEST_CHECK(fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::PRESCRIBED);
+    }
+}
+
+DOCTEST_TEST_CASE("readPlantStructureXML restores prescribed peduncles, prescribed flowers and fruit, and prescribed counts") {
+    Context context;
+    context.seedRandomGenerator(56);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    PlantJointID peduncle_joint;
+    const uint plantID = buildCherryTomatoWithMarkerFruit(context, plantarchitecture, peduncle_joint);
+    DOCTEST_REQUIRE(peduncle_joint.type == PLANT_JOINT_PEDUNCLE);
+    const auto &shoot_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    Phytomer &phytomer = *shoot_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    FloralBud &fbud = phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+
+    const PlantJointFrame frame = plantarchitecture.getPlantJointFrame(plantID, peduncle_joint);
+    const std::vector<vec3> measured = arcPeduncleNodes(fbud.base_position, frame.organ_axis, frame.pitch_axis, frame.length, deg2rad(40.f), 7);
+    std::vector<float> radii;
+    for (size_t node = 0; node < measured.size(); node++) {
+        radii.push_back(0.0015f - 0.0001f * float(node));
+    }
+    plantarchitecture.setPeduncleNodePositions(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, measured, radii);
+    std::vector<AxisRotation> rotations;
+    std::vector<float> sizes;
+    for (size_t organ = 0; organ < fbud.inflorescence_objIDs.size(); organ++) {
+        rotations.push_back(make_AxisRotation(deg2rad(-60.f), deg2rad(20.f * float(organ)), deg2rad(-10.f)));
+        sizes.push_back(0.015f + 0.001f * float(organ));
+    }
+    const std::vector<vec3> bases = fbud.inflorescence_bases;
+    plantarchitecture.setPeduncleFlowerGeometry(plantID, peduncle_joint.shootID, peduncle_joint.node_index, peduncle_joint.petiole_index, peduncle_joint.bud_index, bases, rotations, sizes);
+    const FloralBudGeometry saved = floralBudGeometry(context, phytomer, peduncle_joint);
+
+    const std::string xml_filename = "test_prescribed_floral_bud.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    const std::vector<uint> plantIDs_read = plantarchitecture.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+
+    const auto &read_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantIDs_read.front());
+    const Phytomer &read_phytomer = *read_tree.at(peduncle_joint.shootID)->phytomers.at(peduncle_joint.node_index);
+    const FloralBud &read_fbud = read_phytomer.floral_buds.at(peduncle_joint.petiole_index).at(peduncle_joint.bud_index);
+    DOCTEST_CHECK(read_fbud.peduncle_placement == FloralPlacement::PRESCRIBED);
+    DOCTEST_CHECK(read_fbud.flower_sizes_prescribed);
+    const FloralBudGeometry restored = floralBudGeometry(context, read_phytomer, peduncle_joint);
+    // The plant comes back where its stem is rebuilt, so the bud is compared from its own base
+    const vec3 shift = read_fbud.base_position - fbud.base_position;
+    DOCTEST_REQUIRE(restored.centerline.size() == saved.centerline.size());
+    for (size_t node = 0; node < saved.centerline.size(); node++) {
+        DOCTEST_CHECK((restored.centerline.at(node) - shift - saved.centerline.at(node)).magnitude() < 1e-5f);
+    }
+    DOCTEST_REQUIRE(!read_fbud.peduncle_objIDs.empty());
+    const std::vector<float> read_radii = context.getTubeObjectNodeRadii(read_fbud.peduncle_objIDs.front());
+    DOCTEST_REQUIRE(read_radii.size() == radii.size());
+    for (size_t node = 0; node < radii.size(); node++) {
+        DOCTEST_CHECK(read_radii.at(node) == doctest::Approx(radii.at(node)).epsilon(1e-5));
+    }
+    DOCTEST_REQUIRE(restored.bases.size() == saved.bases.size());
+    for (size_t organ = 0; organ < saved.bases.size(); organ++) {
+        DOCTEST_CHECK((restored.bases.at(organ) - shift - saved.bases.at(organ)).magnitude() < 1e-5f);
+        DOCTEST_CHECK(directionAngleDegrees(restored.axes.at(organ), saved.axes.at(organ)) < 0.01f);
+        DOCTEST_CHECK(directionAngleDegrees(restored.normals.at(organ), saved.normals.at(organ)) < 0.01f);
+        DOCTEST_CHECK(read_fbud.inflorescence_rotation.at(organ).organ_placement == FloralPlacement::PRESCRIBED);
+        const std::vector<vec3> corners = context.getPrimitiveVertices(context.getObjectPrimitiveUUIDs(read_fbud.inflorescence_objIDs.at(organ)).front());
+        DOCTEST_CHECK((corners.at(1) - corners.at(0)).magnitude() == doctest::Approx(sizes.at(organ)).epsilon(1e-4));
+    }
+    DOCTEST_CHECK(largestRecordedOrientationError(context, read_fbud) < 0.01f);
+
+    // A prescribed count comes back too
+    PlantJointID other_joint;
+    bool found_other = false;
+    for (const PlantJointID &joint: plantarchitecture.getPlantJoints(plantID)) {
+        if (joint.type == PLANT_JOINT_PEDUNCLE && joint != peduncle_joint) {
+            other_joint = joint;
+            found_other = true;
+            break;
+        }
+    }
+    DOCTEST_REQUIRE(found_other);
+    plantarchitecture.setPeduncleFlowerCount(plantID, other_joint.shootID, other_joint.node_index, other_joint.petiole_index, other_joint.bud_index, 2);
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    const std::vector<uint> plantIDs_read_again = plantarchitecture.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    const FloralBud &read_other =
+            PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantIDs_read_again.front()).at(other_joint.shootID)->phytomers.at(other_joint.node_index)->floral_buds.at(other_joint.petiole_index).at(other_joint.bud_index);
+    DOCTEST_CHECK(read_other.prescribed_flower_count == 2);
+    DOCTEST_CHECK(read_other.inflorescence_objIDs.size() == 2);
+    DOCTEST_CHECK(read_other.peduncle_placement == FloralPlacement::KEPT);
 }
 
 DOCTEST_TEST_CASE("USD export basic structure") {
@@ -16403,8 +19052,9 @@ DOCTEST_TEST_CASE("PlantArchitecture apple_fruitingwall is a mature tall spindle
     // leaf area (the length-preserving lateral leaf curvature) turned one of about thirty branch tips upward. A columnar wall has almost none.
     DOCTEST_CHECK(rising_tips * 20 <= branches.branchIDs.size());
     // Renewal is capped at three a winter, so a few candidates wait a winter or two for their turn. How many are waiting varies with the
-    // random stream, which differs between C++ standard libraries for the same seed (7 with MSVC on the GitHub Windows GPU runner).
-    DOCTEST_CHECK(over_ratio <= 8);
+    // random stream, which differs between C++ standard libraries for the same seed, and grows with branch girth: branches as thick as
+    // measured tall-spindle branches (about 0.3 of the trunk) reach half the leader's diameter sooner (9 with gcc).
+    DOCTEST_CHECK(over_ratio <= 10);
     DOCTEST_CHECK(branches.stubs + renewals >= 1);
     DOCTEST_CHECK(branches.stubs <= 3);
 }
@@ -21008,6 +23658,77 @@ DOCTEST_TEST_CASE("PlantArchitecture petiolules keep their own object label") {
         }
     }
     DOCTEST_CHECK(overlapping == 0);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture leaf materials carry the path tracer's leaf defaults") {
+    // Leaves are given "render_transmission" and "render_roughness" for the Visualizer's path tracer, on their named materials only, and a value the user has
+    // set is kept for leaves grown afterward
+    for (const char *species: {"bean", "tomato"}) {
+        for (const bool reload: {false, true}) {
+            Context context;
+            context.seedRandomGenerator(12345);
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.disableMessages();
+            plantarchitecture.loadPlantModelFromLibrary(species);
+            const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+
+            Context restored_context;
+            restored_context.seedRandomGenerator(12345);
+            PlantArchitecture restored_plantarchitecture(&restored_context);
+            restored_plantarchitecture.disableMessages();
+            Context *checked_context = &context;
+            if (reload) {
+                const std::string xml_filename = std::string("test_leaf_render_defaults_") + species + ".xml";
+                plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+                restored_plantarchitecture.loadPlantModelFromLibrary(species);
+                DOCTEST_REQUIRE_NOTHROW(static_cast<void>(restored_plantarchitecture.readPlantStructureXML(xml_filename, true)));
+                std::remove(xml_filename.c_str());
+                checked_context = &restored_context;
+            }
+
+            const std::vector<uint> all_UUIDs = checked_context->getAllUUIDs();
+            std::set<std::string> leaf_materials;
+            for (const uint UUID: checked_context->filterPrimitivesByData(all_UUIDs, "object_label", "leaf")) {
+                leaf_materials.insert(checked_context->getPrimitiveMaterialLabel(UUID));
+            }
+            DOCTEST_REQUIRE(!leaf_materials.empty());
+            for (const std::string &label: leaf_materials) {
+                DOCTEST_CHECK_MESSAGE(label.substr(0, 2) != "__", species << ": leaf material " << label << " is automatic");
+                DOCTEST_REQUIRE_MESSAGE(checked_context->doesMaterialDataExist(label, "render_transmission"), species << ": " << label);
+                float transmission = 0.f, roughness = 0.f;
+                checked_context->getMaterialData(label, "render_transmission", transmission);
+                checked_context->getMaterialData(label, "render_roughness", roughness);
+                DOCTEST_CHECK(transmission == doctest::Approx(0.4f));
+                DOCTEST_CHECK(roughness == doctest::Approx(0.4f));
+            }
+            // Stems are not leaves
+            for (const uint UUID: checked_context->filterPrimitivesByData(all_UUIDs, "object_label", "shoot")) {
+                DOCTEST_CHECK(!checked_context->doesMaterialDataExist(checked_context->getPrimitiveMaterialLabel(UUID), "render_transmission"));
+            }
+
+            if (!reload) {
+                // A value set by the user is kept as the plant grows new leaves of the same material
+                for (const std::string &label: leaf_materials) {
+                    context.setMaterialData(label, "render_transmission", 0.1f);
+                }
+                const size_t leaf_count_before = plantarchitecture.getPlantLeafObjectIDs(plantID).size();
+                plantarchitecture.advanceTime(plantID, 10);
+                DOCTEST_CHECK(plantarchitecture.getPlantLeafObjectIDs(plantID).size() > leaf_count_before);
+                for (const uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+                    for (const uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                        const std::string label = context.getPrimitiveMaterialLabel(UUID);
+                        float transmission = 0.f;
+                        context.getMaterialData(label, "render_transmission", transmission);
+                        if (leaf_materials.count(label) > 0) {
+                            DOCTEST_CHECK(transmission == doctest::Approx(0.1f));
+                        } else {
+                            DOCTEST_CHECK(transmission == doctest::Approx(0.4f)); // a new leaf material gets the default
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture petiolules share the petiole's material") {
@@ -26767,7 +29488,8 @@ DOCTEST_TEST_CASE("PlantArchitecture blade lattice rejects shape values that are
                                                                                         {"midrib_fold_fraction", &LeafShapeValues::midrib_fold_fraction},
                                                                                         {"petiole_roll", &LeafShapeValues::petiole_roll},
                                                                                         {"wave_period", &LeafShapeValues::wave_period},
-                                                                                        {"wave_amplitude", &LeafShapeValues::wave_amplitude}};
+                                                                                        {"wave_amplitude", &LeafShapeValues::wave_amplitude},
+                                                                                        {"sweep_curvature", &LeafShapeValues::sweep_curvature}};
     for (const auto &term: shape_terms) {
         for (float bad_value: {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
             LeafShapeValues shape;
@@ -26790,6 +29512,336 @@ DOCTEST_TEST_CASE("PlantArchitecture blade lattice rejects shape values that are
             DOCTEST_CHECK(threw);
             DOCTEST_CHECK(message.find(term.first) != std::string::npos);
         }
+    }
+}
+
+//! Whether a call raises an error, with its error output captured and released before the caller checks the result
+static bool throwsQuietly(const std::function<void()> &call) {
+    capture_cerr cerr_buffer;
+    try {
+        call();
+    } catch (const std::exception &) {
+        return true;
+    }
+    return false;
+}
+
+//! A blade lattice shape with nothing but a sweep and a longitudinal curvature, finely subdivided along the blade
+static LeafShapeValues sweptShape(float sweep, float longitudinal_curvature = 0.f, float exponent = 2.f) {
+    LeafShapeValues shape;
+    shape.aspect_ratio = 0.3f;
+    shape.sweep_curvature = sweep;
+    shape.longitudinal_curvature = longitudinal_curvature;
+    shape.longitudinal_curvature_exponent = exponent;
+    shape.subdivisions_x = 200;
+    shape.subdivisions_y = 4;
+    return shape;
+}
+
+//! Turn of a blade lattice's midrib from segment to segment, summed from the base to the tip, about the blade's own normal (within its plane) and about its lateral axis (out of its plane)
+/**
+ * The axes are measured from the lattice at each station: the lateral axis from the row across the blade, which must be a flat strip, and the normal from it and the midrib. So each turn is measured in the
+ * blade's own moving frame, as the shape terms define it, rather than about fixed axes.
+ */
+static void measuredMidribTurns(const std::vector<vec3> &lattice, const LeafShapeValues &shape, double &in_plane, double &out_of_plane) {
+    const size_t row_length = size_t(shape.subdivisions_x) + 1;
+    const std::vector<vec3> midrib = bladeLatticeMidrib(lattice, shape);
+    in_plane = 0.0;
+    out_of_plane = 0.0;
+    for (size_t i = 1; i + 1 < row_length; i++) {
+        const vec3 inner = normalize(midrib.at(i) - midrib.at(i - 1));
+        const vec3 outer = normalize(midrib.at(i + 1) - midrib.at(i));
+        const vec3 lateral = normalize(lattice.at(size_t(shape.subdivisions_y) * row_length + i) - lattice.at(i));
+        const vec3 normal = normalize(cross(inner + outer, lateral));
+        const vec3 turn = cross(inner, outer);
+        const double along = inner * outer;
+        in_plane += std::atan2(double(turn * normal), along);
+        out_of_plane += std::atan2(double(turn * lateral), along);
+    }
+}
+
+//! Area of a blade lattice, as the two triangles of each cell
+static double bladeLatticeArea(const std::vector<vec3> &lattice, const LeafShapeValues &shape) {
+    const size_t row_length = size_t(shape.subdivisions_x) + 1;
+    double area = 0.0;
+    for (uint j = 0; j < shape.subdivisions_y; j++) {
+        for (uint i = 0; i < shape.subdivisions_x; i++) {
+            const vec3 &v0 = lattice.at(size_t(j) * row_length + i);
+            const vec3 &v1 = lattice.at(size_t(j) * row_length + i + 1);
+            const vec3 &v2 = lattice.at(size_t(j + 1) * row_length + i + 1);
+            const vec3 &v3 = lattice.at(size_t(j + 1) * row_length + i);
+            area += 0.5 * cross(v1 - v0, v2 - v0).magnitude() + 0.5 * cross(v2 - v0, v3 - v0).magnitude();
+        }
+    }
+    return area;
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice sweep curvature turns the midrib within the blade's plane") {
+    // A blade field leaves default to no sweep, so every existing blade keeps its shape
+    DOCTEST_CHECK(LeafShapeValues().sweep_curvature == 0.f);
+    DOCTEST_CHECK(LeafPrototype(nullptr).sweep_curvature.val() == 0.f);
+
+    for (float sweep: {-1.2f, -0.5f, 0.5f, 1.2f}) {
+        const LeafShapeValues shape = sweptShape(sweep);
+        const std::vector<vec3> midrib = bladeLatticeMidrib(buildLeafBladeLattice(shape), shape);
+        DOCTEST_INFO("sweep " << sweep);
+
+        // Every station stays in the blade's own plane
+        float largest_height = 0.f;
+        for (const vec3 &station: midrib) {
+            largest_height = std::max(largest_height, std::fabs(station.z));
+        }
+        DOCTEST_CHECK(largest_height < 1e-6f);
+
+        // The tangent turns through the sweep from base to tip. The first and last segments run along the mean tangent over their own length, so each falls short of its end's tangent by half a station's turn.
+        const vec3 first_segment = midrib.at(1) - midrib.at(0);
+        const vec3 last_segment = midrib.back() - midrib.at(midrib.size() - 2);
+        const double turn = std::atan2(double(cross(first_segment, last_segment).z), double(first_segment * last_segment));
+        const double station_turn = double(sweep) / double(shape.subdivisions_x);
+        DOCTEST_CHECK(std::fabs(turn - double(sweep)) < std::fabs(station_turn) + 1e-4);
+
+        // A positive sweep turns toward +y. Distributed evenly along the blade, the midrib is a circular arc of radius 1/sweep about (0, 1/sweep).
+        DOCTEST_CHECK((midrib.back().y > 0.f) == (sweep > 0.f));
+        const vec3 centre = make_vec3(0.f, 1.f / sweep, 0.f);
+        float largest_radius_error = 0.f;
+        for (const vec3 &station: midrib) {
+            largest_radius_error = std::max(largest_radius_error, std::fabs((station - centre).magnitude() - std::fabs(1.f / sweep)));
+        }
+        DOCTEST_CHECK(largest_radius_error < 1e-4f);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice sweep curvature keeps the midrib's length, the width across the blade and the blade's area") {
+    // A strip cannot be bent within its own plane without its edges changing length, so what a sweep keeps is the midrib, each cross-section carried rigidly with it, and the area, the inner edge's loss
+    // cancelling the outer edge's gain across a symmetric blade.
+    struct CrossSectionTerms {
+        const char *name;
+        float fold;
+        float lateral;
+        float roll;
+        float petiole_roll;
+        float wave_amplitude;
+    };
+    const CrossSectionTerms term_sets[] = {{"flat", 0.f, 0.f, 0.f, 0.f, 0.f}, {"fold, lateral curvature, roll, petiole roll and waves", 0.3f, 0.5f, 0.3f, 0.5f, 0.05f}};
+    for (const CrossSectionTerms &terms: term_sets) {
+        for (float sweep: {-0.8f, 0.8f}) {
+            for (float longitudinal_curvature: {0.f, -1.f}) {
+                LeafShapeValues shape = sweptShape(sweep, longitudinal_curvature);
+                shape.subdivisions_x = 60;
+                shape.subdivisions_y = 16;
+                shape.midrib_fold_fraction = terms.fold;
+                shape.lateral_curvature = terms.lateral;
+                shape.roll_fraction = terms.roll;
+                shape.petiole_roll = terms.petiole_roll;
+                shape.wave_amplitude = terms.wave_amplitude;
+                shape.wave_period = 0.2f;
+                LeafShapeValues unswept = shape;
+                unswept.sweep_curvature = 0.f;
+                const std::vector<vec3> lattice = buildLeafBladeLattice(shape);
+                const std::vector<vec3> unswept_lattice = buildLeafBladeLattice(unswept);
+                DOCTEST_INFO(std::string(terms.name) << ", sweep " << sweep << ", longitudinal curvature " << longitudinal_curvature);
+
+                // The midrib row is as long as the unswept blade's: the flat blade's length, or for a petiole roll, which lifts the row off the midrib, as long as that row is on the unswept blade
+                const std::vector<vec3> midrib = bladeLatticeMidrib(lattice, shape);
+                const std::vector<vec3> unswept_midrib = bladeLatticeMidrib(unswept_lattice, unswept);
+                DOCTEST_CHECK(std::fabs(polylineLengthBetween(midrib, 0, midrib.size() - 1) - polylineLengthBetween(unswept_midrib, 0, unswept_midrib.size() - 1)) < 1e-4f);
+                if (terms.petiole_roll == 0.f) {
+                    DOCTEST_CHECK(std::fabs(polylineLengthBetween(midrib, 0, midrib.size() - 1) - 1.f) < 1e-4f);
+                }
+
+                const size_t row_length = size_t(shape.subdivisions_x) + 1;
+                float largest_width_error = 0.f;
+                for (uint i = 0; i <= shape.subdivisions_x; i++) {
+                    float width = 0.f;
+                    float unswept_width = 0.f;
+                    for (uint j = 0; j < shape.subdivisions_y; j++) {
+                        width += (lattice.at(size_t(j + 1) * row_length + i) - lattice.at(size_t(j) * row_length + i)).magnitude();
+                        unswept_width += (unswept_lattice.at(size_t(j + 1) * row_length + i) - unswept_lattice.at(size_t(j) * row_length + i)).magnitude();
+                    }
+                    largest_width_error = std::max(largest_width_error, std::fabs(width / unswept_width - 1.f));
+                }
+                DOCTEST_CHECK(largest_width_error < 1e-4f);
+
+                const double area = bladeLatticeArea(lattice, shape);
+                const double unswept_area = bladeLatticeArea(unswept_lattice, unswept);
+                DOCTEST_CHECK(std::fabs(area / unswept_area - 1.0) < 2e-3);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice sweep and longitudinal curvature each keep their own turn") {
+    // With both terms, the midrib turns by the sweep about the blade's own normal and by the longitudinal curvature about its own lateral axis, each measured in the blade's moving frame. A sweep applied
+    // about a fixed axis instead would lean into the bend as the blade curls, and its turn would show up partly about the lateral axis.
+    for (float sweep: {-0.8f, 0.8f}) {
+        for (float longitudinal_curvature: {-1.2f, 1.2f}) {
+            const float exponent = 2.f;
+            const LeafShapeValues both = sweptShape(sweep, longitudinal_curvature, exponent);
+            double in_plane = 0.0;
+            double out_of_plane = 0.0;
+            measuredMidribTurns(buildLeafBladeLattice(both), both, in_plane, out_of_plane);
+
+            // What each term turns by between the first and last segments, which run along the mean tangents over the first and last station
+            const uint Nx = both.subdivisions_x;
+            const double dx = 1.0 / double(Nx);
+            const double expected_in_plane = double(sweep) * (1.0 - dx);
+            double expected_out_of_plane = 0.0;
+            std::vector<double> turns(Nx + 1, 0.0);
+            for (uint i = 1; i <= Nx; i++) {
+                turns.at(i) = -std::atan(double(exponent) * double(longitudinal_curvature) * std::pow(double(i) * dx, double(exponent) - 1.0) * dx);
+                expected_out_of_plane += turns.at(i);
+            }
+            expected_out_of_plane -= 0.5 * (turns.at(1) + turns.at(Nx));
+
+            // Each term measured on its own, for comparison
+            double sweep_alone_in_plane = 0.0;
+            double sweep_alone_out_of_plane = 0.0;
+            const LeafShapeValues sweep_alone = sweptShape(sweep);
+            measuredMidribTurns(buildLeafBladeLattice(sweep_alone), sweep_alone, sweep_alone_in_plane, sweep_alone_out_of_plane);
+            double curvature_alone_in_plane = 0.0;
+            double curvature_alone_out_of_plane = 0.0;
+            const LeafShapeValues curvature_alone = sweptShape(0.f, longitudinal_curvature, exponent);
+            measuredMidribTurns(buildLeafBladeLattice(curvature_alone), curvature_alone, curvature_alone_in_plane, curvature_alone_out_of_plane);
+
+            DOCTEST_INFO("sweep " << sweep << ", longitudinal curvature " << longitudinal_curvature << ": in-plane turn " << in_plane << " (expected " << expected_in_plane << ", alone " << sweep_alone_in_plane << "), out-of-plane turn "
+                                  << out_of_plane << " (expected " << expected_out_of_plane << ", alone " << curvature_alone_out_of_plane << ")");
+            DOCTEST_CHECK(std::fabs(in_plane - expected_in_plane) < 1e-3);
+            DOCTEST_CHECK(std::fabs(out_of_plane - expected_out_of_plane) < 1e-3);
+            DOCTEST_CHECK(std::fabs(in_plane - sweep_alone_in_plane) < 1e-3);
+            DOCTEST_CHECK(std::fabs(out_of_plane - curvature_alone_out_of_plane) < 1e-3);
+            DOCTEST_CHECK(std::fabs(sweep_alone_out_of_plane) < 1e-3);
+            DOCTEST_CHECK(std::fabs(curvature_alone_in_plane) < 1e-3);
+            // A positive longitudinal curvature still curls the blade up
+            DOCTEST_CHECK((bladeLatticeMidrib(buildLeafBladeLattice(both), both).back().z > 0.f) == (longitudinal_curvature > 0.f));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice with a vanishing sweep is the blade without one") {
+    // A swept blade is built along its own path through the lattice builder, so a sweep too small to see must give the blade the other paths build, with every other term on: the cross-section, the
+    // petiole roll and the waves must ride on the swept midrib the way they ride on the unswept one, on the same side and turned the same way.
+    struct Terms {
+        const char *name;
+        float fold;
+        float lateral;
+        float roll;
+        float petiole_roll;
+        float wave_amplitude;
+        float longitudinal_curvature;
+    };
+    const Terms term_sets[] = {{"nothing else", 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+                               {"fold only", 0.3f, 0.f, 0.f, 0.f, 0.f, 0.f},
+                               {"fold, lateral curvature, roll, petiole roll and waves", 0.3f, 0.5f, 0.3f, 0.5f, 0.05f, 0.f},
+                               {"everything, curled up", 0.3f, 0.5f, 0.3f, 0.5f, 0.05f, 1.f},
+                               {"everything, curled down", -0.3f, -0.5f, 0.3f, -0.5f, 0.05f, -1.f}};
+    for (const Terms &terms: term_sets) {
+        LeafShapeValues shape;
+        shape.aspect_ratio = 0.3f;
+        shape.subdivisions_x = 40;
+        shape.subdivisions_y = 8;
+        shape.midrib_fold_fraction = terms.fold;
+        shape.lateral_curvature = terms.lateral;
+        shape.roll_fraction = terms.roll;
+        shape.petiole_roll = terms.petiole_roll;
+        shape.wave_amplitude = terms.wave_amplitude;
+        shape.wave_period = 0.3f;
+        shape.longitudinal_curvature = terms.longitudinal_curvature;
+        shape.lattice_offset = make_vec3(0.013f, -0.02f, 0.007f);
+        const std::vector<vec3> unswept = buildLeafBladeLattice(shape);
+        for (float sweep: {-1e-6f, 1e-6f}) {
+            shape.sweep_curvature = sweep;
+            const std::vector<vec3> swept = buildLeafBladeLattice(shape);
+            float largest_difference = 0.f;
+            for (size_t v = 0; v < swept.size(); v++) {
+                largest_difference = std::max(largest_difference, (swept.at(v) - unswept.at(v)).magnitude());
+            }
+            DOCTEST_INFO(std::string(terms.name) << ", sweep " << sweep << ": largest vertex difference " << largest_difference);
+            DOCTEST_CHECK(largest_difference < 1e-5f);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture blade lattice refuses a sweep that folds the inner edge of the blade over") {
+    // Swept evenly, the midrib is an arc of radius 1/sweep, and the inner edge of a blade wider than twice that would pass through the arc's centre and fold back over itself.
+    LeafShapeValues shape = sweptShape(3.9f);
+    shape.aspect_ratio = 0.5f;
+    shape.subdivisions_x = 40;
+    DOCTEST_CHECK_NOTHROW(static_cast<void>(buildLeafBladeLattice(shape)));
+    for (float sweep: {4.f, -4.5f}) {
+        shape.sweep_curvature = sweep;
+        std::string message;
+        {
+            capture_cerr cerr_buffer;
+            try {
+                static_cast<void>(buildLeafBladeLattice(shape));
+            } catch (const std::runtime_error &error) {
+                message = error.what();
+            }
+        }
+        DOCTEST_INFO("sweep " << sweep);
+        DOCTEST_CHECK(message.find("sweep_curvature") != std::string::npos);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a swept blade droops under its own weight without losing its sweep or its length") {
+    // A swept blade droops about each station's own lateral axis, so seen from above it keeps its sweep. Its weight acts through the straight distance from each station to the mass beyond it, which on a
+    // curved midrib is shorter than the distance along it, so it droops less than the same blade unswept.
+    LeafShapeValues shape;
+    shape.aspect_ratio = 0.1f;
+    shape.subdivisions_x = 40;
+    shape.subdivisions_y = 4;
+    const float scale = 0.6f;
+    const float mature_scale = 0.8f;
+    const float flexibility = 20.f;
+    const float taper = 8.f;
+    const std::vector<vec3> straight_rest = buildLeafBladeLattice(shape);
+    const std::vector<vec3> straight = deformLeafLattice(straight_rest, shape.subdivisions_x, shape.subdivisions_y, scale, mature_scale, flexibility, taper);
+    const float straight_drop = -bladeLatticeMidrib(straight, shape).back().z;
+    DOCTEST_REQUIRE(straight_drop > 0.05f * scale);
+
+    for (float sweep: {-1.2f, 1.2f}) {
+        shape.sweep_curvature = sweep;
+        const std::vector<vec3> rest = buildLeafBladeLattice(shape);
+        std::vector<vec3> drooped;
+        DOCTEST_REQUIRE_NOTHROW(drooped = deformLeafLattice(rest, shape.subdivisions_x, shape.subdivisions_y, scale, mature_scale, flexibility, taper));
+        const std::vector<vec3> rest_midrib = bladeLatticeMidrib(rest, shape);
+        const std::vector<vec3> midrib = bladeLatticeMidrib(drooped, shape);
+        DOCTEST_INFO("sweep " << sweep);
+
+        DOCTEST_CHECK(std::fabs(polylineLengthBetween(midrib, 0, midrib.size() - 1) / scale - 1.f) < 1e-3f);
+
+        // Each segment keeps its heading seen from above, and each cross-section its width
+        const size_t row_length = size_t(shape.subdivisions_x) + 1;
+        float largest_heading_change = 0.f;
+        float largest_width_error = 0.f;
+        for (size_t i = 1; i < row_length; i++) {
+            const vec3 rest_segment = rest_midrib.at(i) - rest_midrib.at(i - 1);
+            const vec3 segment = midrib.at(i) - midrib.at(i - 1);
+            largest_heading_change = std::max(largest_heading_change, std::fabs(std::atan2(rest_segment.x * segment.y - rest_segment.y * segment.x, rest_segment.x * segment.x + rest_segment.y * segment.y)));
+            const float width = (drooped.at(size_t(shape.subdivisions_y) * row_length + i) - drooped.at(i)).magnitude();
+            largest_width_error = std::max(largest_width_error, std::fabs(width / (scale * shape.aspect_ratio) - 1.f));
+        }
+        DOCTEST_CHECK(largest_heading_change < 1e-3f);
+        DOCTEST_CHECK(largest_width_error < 1e-3f);
+        DOCTEST_CHECK((midrib.back().y > 0.f) == (sweep > 0.f));
+
+        // It is carried along its drooped midrib without twisting, as every drooping blade is, so measured against the blade bent along the same midrib without twisting it has no roll anywhere. A strip
+        // that is turned and bent at once without twisting tilts across its width, so the swept blade's rows across it do not stay level as it droops, as an unswept blade's do.
+        float largest_roll = 0.f;
+        for (const float roll: measureLeafMidribRolls(rest, drooped, shape.subdivisions_x, shape.subdivisions_y)) {
+            largest_roll = std::max(largest_roll, std::fabs(roll));
+        }
+        DOCTEST_CHECK(largest_roll < 1e-3f);
+        const vec3 tip_across = drooped.at(size_t(shape.subdivisions_y) * row_length + shape.subdivisions_x) - drooped.at(shape.subdivisions_x);
+        const float tip_tilt = std::asin(std::fabs(tip_across.z) / tip_across.magnitude());
+        DOCTEST_INFO("tilt of the row across the tip from level " << tip_tilt << " rad");
+        DOCTEST_CHECK(tip_tilt > 0.02f);
+
+        // It drooped, but less than the same blade unswept (by about 7% for this sweep). Measuring the lever arms along the midrib instead would droop it exactly as far.
+        const float drop = -midrib.back().z;
+        DOCTEST_INFO("tip drop " << drop << ", unswept " << straight_drop);
+        DOCTEST_CHECK(drop > 0.85f * straight_drop);
+        DOCTEST_CHECK(drop < 0.97f * straight_drop);
     }
 }
 
@@ -27203,6 +30255,382 @@ namespace {
     }
 
 } // namespace
+
+//! Points given in world coordinates, expressed in a leaf object's own frame: the unit-length frame its blade lattice was built in, the blade running along +x with its upper side toward +z
+static std::vector<vec3> pointsInLeafFrame(const Context &context, uint objID, const std::vector<vec3> &world_points) {
+    float matrix[16];
+    context.getObjectTransformationMatrix(objID, matrix);
+    const vec3 column_x = make_vec3(matrix[0], matrix[4], matrix[8]);
+    const vec3 column_y = make_vec3(matrix[1], matrix[5], matrix[9]);
+    const vec3 column_z = make_vec3(matrix[2], matrix[6], matrix[10]);
+    const float determinant = column_x * cross(column_y, column_z);
+    const vec3 row_x = cross(column_y, column_z) / determinant;
+    const vec3 row_y = cross(column_z, column_x) / determinant;
+    const vec3 row_z = cross(column_x, column_y) / determinant;
+    const vec3 origin = make_vec3(matrix[3], matrix[7], matrix[11]);
+    std::vector<vec3> local(world_points.size());
+    for (size_t p = 0; p < world_points.size(); p++) {
+        const vec3 offset = world_points.at(p) - origin;
+        local.at(p) = make_vec3(row_x * offset, row_y * offset, row_z * offset);
+    }
+    return local;
+}
+
+//! How far the tip of a leaf's midrib lies to the +y side of its base, in the leaf's own frame at unit length
+static float leafTipLateralOffset(Context &context, PlantArchitecture &plantarchitecture, uint plantID, uint node, uint objID) {
+    const std::vector<vec3> local = pointsInLeafFrame(context, objID, plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0).positions);
+    return local.back().y - local.front().y;
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture setPetioleLeafSweep sweeps a blade within its own plane, in place, to its left seen from its upper side") {
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    const uint plantID = buildFlatWheat(context, plantarchitecture, 30);
+    const uint node = largestMainstemLeafNode(context, plantarchitecture, plantID);
+    const auto phytomer = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node);
+    const uint objID = phytomer->leaf_objIDs.at(0).at(0);
+    context.setObjectData(objID, "leaf_nitrogen_gN_m2", 1.7f);
+    const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(objID);
+    const float flat_area = context.getObjectArea(objID);
+    DOCTEST_REQUIRE(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID)) < 1e-4f);
+
+    const float sweep = 0.6f;
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, sweep);
+
+    // Reshaped in place: the same object, its primitives and their data
+    DOCTEST_REQUIRE(phytomer->leaf_objIDs.at(0).size() == 1);
+    DOCTEST_CHECK(phytomer->leaf_objIDs.at(0).at(0) == objID);
+    DOCTEST_REQUIRE(context.doesObjectExist(objID));
+    DOCTEST_CHECK(context.getObjectPrimitiveUUIDs(objID) == UUIDs);
+    float nitrogen = 0.f;
+    context.getObjectData(objID, "leaf_nitrogen_gN_m2", nitrogen);
+    DOCTEST_CHECK(nitrogen == doctest::Approx(1.7f));
+    DOCTEST_CHECK(phytomer->getLeafShape(0, 0).sweep_curvature == doctest::Approx(sweep));
+    DOCTEST_CHECK(std::fabs(context.getObjectArea(objID) / flat_area - 1.f) < 0.01f);
+
+    // In the leaf's own frame its midrib stays in the blade's plane and bends toward +y, the tip lying where a unit arc turning through the sweep ends
+    const LeafMidrib midrib = plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0);
+    const std::vector<vec3> local = pointsInLeafFrame(context, objID, midrib.positions);
+    float largest_height = 0.f;
+    for (const vec3 &point: local) {
+        largest_height = std::max(largest_height, std::fabs(point.z - local.front().z));
+    }
+    DOCTEST_CHECK(largest_height < 1e-4f);
+    DOCTEST_CHECK(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID) - (1.f - std::cos(sweep)) / sweep) < 0.01f);
+
+    // In the world, that is to the blade's left as seen from its upper side, looking from its base to its tip
+    const vec3 base_direction = normalize(midrib.positions.at(1) - midrib.positions.front());
+    const vec3 left = cross(midrib.normals.front(), base_direction);
+    DOCTEST_CHECK((midrib.positions.back() - midrib.positions.front()) * left > 0.f);
+
+    // Negative sweeps the other way, and zero leaves it straight
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, -sweep);
+    DOCTEST_CHECK(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID) + (1.f - std::cos(sweep)) / sweep) < 0.01f);
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 0.f);
+    DOCTEST_CHECK(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID)) < 1e-4f);
+
+    // reshapeLeaf() takes the sweep too, and a sweep never needs more cells across the blade
+    LeafShapeValues shape = phytomer->getLeafShape(0, 0);
+    shape.sweep_curvature = 0.3f;
+    DOCTEST_CHECK(phytomer->canReshapeLeafInPlace(0, 0, shape));
+    phytomer->reshapeLeaf(0, 0, shape);
+    DOCTEST_CHECK(context.getObjectPrimitiveUUIDs(objID) == UUIDs);
+    DOCTEST_CHECK(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID) > 0.1f);
+
+    // A refused sweep changes nothing: neither the phytomer's own value nor the leaf
+    const std::vector<vec3> vertices_before_refusal = context.getPolymeshObjectVertices(objID);
+    DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, std::numeric_limits<float>::quiet_NaN()); }));
+    // So sharp a sweep would fold the inner edge of the blade over
+    DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 100.f); }));
+    DOCTEST_CHECK(phytomer->phytomer_parameters.leaf.prototype.sweep_curvature.val() == 0.f);
+    DOCTEST_CHECK(phytomer->getLeafShape(0, 0).sweep_curvature == doctest::Approx(0.3f));
+    DOCTEST_CHECK(context.getPolymeshObjectVertices(objID) == vertices_before_refusal);
+
+    DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafSweep(plantID, 0, 9999, 0, 0.5f); }));
+    DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafSweep(plantID + 100, 0, node, 0, 0.5f); }));
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture setPetioleLeafShape refuses a shape a swept blade cannot take, and changes nothing") {
+    // A swept blade made wide enough would fold its inner edge over. The refusal must leave the phytomer's own shape values as well as its leaves as they were, so that leaves built later do not take the
+    // shape that was refused.
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    const uint plantID = buildFlatWheat(context, plantarchitecture, 30);
+    const uint node = largestMainstemLeafNode(context, plantarchitecture, plantID);
+    const auto phytomer = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node);
+    const uint objID = phytomer->leaf_objIDs.at(0).at(0);
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 3.f);
+    const LeafPrototype &prototype = phytomer->phytomer_parameters.leaf.prototype;
+    const float aspect_ratio = prototype.leaf_aspect_ratio.val();
+    const float longitudinal_curvature = prototype.longitudinal_curvature.val();
+    const float leaf_aspect_ratio = phytomer->getLeafShape(0, 0).aspect_ratio;
+    const std::vector<vec3> vertices = context.getPolymeshObjectVertices(objID);
+
+    DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafShape(plantID, 0, node, 0, 0.7f, 0.4f, 0.f, 0.f); }));
+    DOCTEST_CHECK(prototype.leaf_aspect_ratio.val() == aspect_ratio);
+    DOCTEST_CHECK(prototype.longitudinal_curvature.val() == longitudinal_curvature);
+    DOCTEST_CHECK(phytomer->getLeafShape(0, 0).aspect_ratio == leaf_aspect_ratio);
+    DOCTEST_CHECK(context.getPolymeshObjectVertices(objID) == vertices);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture getLeafMidrib gives a swept, curled blade the normals its surface has") {
+    // The normals getLeafMidrib() reports, and setLeafMidrib() takes, are those of the blade's own surface. On a blade swept within its plane the lateral axis turns along the blade with the sweep, so it
+    // cannot be taken to be the same at every station; measured against the blade's actual rows across it, at every station rather than only at the base, where the sweep has not yet turned anything.
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    const uint plantID = buildFlatWheat(context, plantarchitecture, 30);
+    const uint node = largestMainstemLeafNode(context, plantarchitecture, plantID);
+    const auto phytomer = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node);
+    const uint objID = phytomer->leaf_objIDs.at(0).at(0);
+    plantarchitecture.setPetioleLeafShape(plantID, 0, node, 0, phytomer->getLeafShape(0, 0).aspect_ratio, 1.2f, 0.f, 0.f);
+
+    for (float sweep: {0.f, 0.8f, -1.5f}) {
+        plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, sweep);
+        const LeafShapeValues shape = phytomer->getLeafShape(0, 0);
+        const uint Nx = shape.subdivisions_x;
+        const uint Ny = shape.subdivisions_y;
+        const LeafMidrib midrib = plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0);
+        const std::vector<vec3> vertices = context.getPolymeshObjectVertices(objID);
+        DOCTEST_REQUIRE(midrib.normals.size() == size_t(Nx) + 1);
+        float largest_angle = 0.f;
+        for (uint i = 1; i <= Nx; i++) {
+            const vec3 tangent = normalize(midrib.positions.at(i) - midrib.positions.at(i - 1));
+            const vec3 across = vertices.at(size_t(Ny) * (Nx + 1) + i) - vertices.at(i);
+            const vec3 surface_normal = normalize(cross(tangent, across));
+            largest_angle = std::max(largest_angle, std::acos(std::clamp(midrib.normals.at(i) * surface_normal, -1.f, 1.f)));
+        }
+        DOCTEST_INFO("sweep " << sweep << ": largest angle between the reported normal and the blade's surface normal " << largest_angle << " rad");
+        DOCTEST_CHECK(largest_angle < 5e-3f);
+    }
+
+    // The midrib, rolls and normals read back from the swept, curled blade put it back as it is, by either path
+    const LeafMidrib midrib = plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0);
+    const std::vector<vec3> vertices = context.getPolymeshObjectVertices(objID);
+    const float length = polylineLength(midrib.positions);
+    plantarchitecture.setLeafMidrib(plantID, 0, node, 0, 0, midrib.positions, midrib.rolls);
+    const float difference_rolls = largestPointDifference(context.getPolymeshObjectVertices(objID), vertices);
+    plantarchitecture.setLeafMidrib(plantID, 0, node, 0, 0, midrib.positions, midrib.normals);
+    const float difference_normals = largestPointDifference(context.getPolymeshObjectVertices(objID), vertices);
+    DOCTEST_INFO("largest vertex difference laid along its own midrib: with its rolls " << difference_rolls << ", with its normals " << difference_normals << ", on a blade " << length << " long");
+    DOCTEST_CHECK(difference_rolls < 1e-5f * length);
+    DOCTEST_CHECK(difference_normals < 1e-5f * length);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a swept drooping leaf keeps its sweep when its petiole is posed and as the plant grows") {
+    Context context;
+    context.seedRandomGenerator(22);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("sorghum");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+    uint node = 0;
+    DOCTEST_REQUIRE(findLargestDroopingLeaf(plantarchitecture, plantID, node));
+    const auto phytomer = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node);
+    const uint objID = phytomer->leaf_objIDs.at(0).at(0);
+    DOCTEST_REQUIRE(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID)) < 1e-3f);
+
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 0.8f);
+    DOCTEST_CHECK(phytomer->doesLeafDroop(0, 0));
+    const float swept = leafTipLateralOffset(context, plantarchitecture, plantID, node, objID);
+    DOCTEST_CHECK(swept > 0.1f);
+
+    // A petiole pose settles the leaf under gravity again, from its rest shape
+    PlantJointID joint;
+    joint.type = PLANT_JOINT_PETIOLE;
+    joint.shootID = 0;
+    joint.node_index = node;
+    joint.petiole_index = 0;
+    PlantJointPose pose;
+    pose.pitch_degrees = -20;
+    const std::vector<vec3> vertices_before_pose = context.getPolymeshObjectVertices(objID);
+    plantarchitecture.setPlantJointPose(plantID, joint, pose);
+    DOCTEST_CHECK(largestPointDifference(context.getPolymeshObjectVertices(objID), vertices_before_pose) > 1e-3f);
+    const float posed = leafTipLateralOffset(context, plantarchitecture, plantID, node, objID);
+    DOCTEST_INFO("tip lateral offset swept " << swept << ", posed " << posed);
+    DOCTEST_CHECK(posed > 0.5f * swept);
+    DOCTEST_CHECK(phytomer->getLeafShape(0, 0).sweep_curvature == doctest::Approx(0.8f));
+
+    // A leaf still expanding, swept, droops further as it grows and stays swept. Growth also makes the pose permanent and goes on from it.
+    const auto shoot = plantarchitecture.getPlantShoot(plantID, 0);
+    uint young_node = 0;
+    bool found_young = false;
+    for (uint n = 0; n < shoot->phytomers.size(); n++) {
+        const auto &candidate = shoot->phytomers.at(n);
+        if (!candidate->leaf_objIDs.empty() && !candidate->leaf_objIDs.at(0).empty() && candidate->current_leaf_scale_factor.at(0) < 0.9f && candidate->doesLeafDroop(0, 0)) {
+            young_node = n;
+            found_young = true;
+        }
+    }
+    DOCTEST_REQUIRE(found_young);
+    const auto young = shoot->phytomers.at(young_node);
+    const uint young_objID = young->leaf_objIDs.at(0).at(0);
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, young_node, 0, 0.8f);
+    const float young_scale = young->current_leaf_scale_factor.at(0);
+    const float young_swept = leafTipLateralOffset(context, plantarchitecture, plantID, young_node, young_objID);
+    DOCTEST_CHECK(young_swept > 0.1f);
+
+    plantarchitecture.advanceTime(plantID, 4);
+    DOCTEST_REQUIRE(context.doesObjectExist(objID));
+    DOCTEST_REQUIRE(context.doesObjectExist(young_objID));
+    DOCTEST_CHECK(young->current_leaf_scale_factor.at(0) > young_scale);
+    const float grown = leafTipLateralOffset(context, plantarchitecture, plantID, node, objID);
+    const float young_grown = leafTipLateralOffset(context, plantarchitecture, plantID, young_node, young_objID);
+    DOCTEST_INFO("grown " << grown << "; expanding leaf swept " << young_swept << " at scale " << young_scale << ", grown " << young_grown << " at scale " << young->current_leaf_scale_factor.at(0));
+    DOCTEST_CHECK(grown > 0.5f * swept);
+    DOCTEST_CHECK(young_grown > 0.5f * young_swept);
+    DOCTEST_CHECK(phytomer->getLeafShape(0, 0).sweep_curvature == doctest::Approx(0.8f));
+    DOCTEST_CHECK(young->getLeafShape(0, 0).sweep_curvature == doctest::Approx(0.8f));
+
+    // The drooped, swept blade's own midrib and rolls, read back and laid along, give the blade it is
+    const LeafMidrib young_midrib = plantarchitecture.getLeafMidrib(plantID, 0, young_node, 0, 0);
+    const std::vector<vec3> young_vertices = context.getPolymeshObjectVertices(young_objID);
+    plantarchitecture.setLeafMidrib(plantID, 0, young_node, 0, 0, young_midrib.positions, young_midrib.rolls);
+    const float difference = largestPointDifference(context.getPolymeshObjectVertices(young_objID), young_vertices);
+    DOCTEST_INFO("largest vertex difference laid along its own midrib " << difference << " on a blade " << polylineLength(young_midrib.positions) << " long");
+    DOCTEST_CHECK(difference < 1e-5f * polylineLength(young_midrib.positions));
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a prescribed midrib takes the place of a blade's sweep") {
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    const uint plantID = buildFlatWheat(context, plantarchitecture, 30);
+    const uint node = largestMainstemLeafNode(context, plantarchitecture, plantID);
+    const auto phytomer = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node);
+    const uint objID = phytomer->leaf_objIDs.at(0).at(0);
+
+    // A midrib that curves both out of the blade's plane and across it
+    const LeafMidrib grown = plantarchitecture.getLeafMidrib(plantID, 0, node, 0, 0);
+    const vec3 base = grown.positions.front();
+    const float length = polylineLength(grown.positions);
+    const vec3 direction = normalize(grown.positions.at(1) - base);
+    const vec3 normal = grown.normals.front();
+    const vec3 lateral = cross(normal, direction);
+    std::vector<vec3> prescribed;
+    for (int p = 0; p <= 20; p++) {
+        const float t = float(p) / 20.f;
+        prescribed.push_back(base + length * (t * direction + 0.25f * t * t * normal + 0.2f * t * t * t * lateral));
+    }
+
+    plantarchitecture.setLeafMidrib(plantID, 0, node, 0, 0, prescribed);
+    const std::vector<vec3> unswept_vertices = context.getPolymeshObjectVertices(objID);
+
+    // While the midrib is prescribed, the sweep cannot change under it
+    {
+        LeafShapeValues shape = phytomer->getLeafShape(0, 0);
+        shape.sweep_curvature = 0.6f;
+        DOCTEST_CHECK(throwsQuietly([&]() { phytomer->reshapeLeaf(0, 0, shape); }));
+        DOCTEST_CHECK(throwsQuietly([&]() { plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 0.6f); }));
+    }
+    DOCTEST_CHECK(phytomer->phytomer_parameters.leaf.prototype.sweep_curvature.val() == 0.f);
+    DOCTEST_CHECK(context.getPolymeshObjectVertices(objID) == unswept_vertices);
+
+    // A swept blade laid along the same midrib is the same blade
+    plantarchitecture.clearLeafMidrib(plantID, 0, node, 0, 0);
+    plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 0.6f);
+    DOCTEST_REQUIRE(leafTipLateralOffset(context, plantarchitecture, plantID, node, objID) > 0.1f);
+    plantarchitecture.setLeafMidrib(plantID, 0, node, 0, 0, prescribed);
+    const float difference = largestPointDifference(context.getPolymeshObjectVertices(objID), unswept_vertices);
+    DOCTEST_INFO("largest vertex difference " << difference << " on a blade " << length << " long");
+    DOCTEST_CHECK(difference < 2e-3f * length);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a blade's sweep survives an XML round trip, and so do the sweeps a shoot type draws from a distribution") {
+    {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        const uint plantID = buildFlatWheat(context, plantarchitecture, 30);
+        const uint node = largestMainstemLeafNode(context, plantarchitecture, plantID);
+        const uint objID = plantarchitecture.getPlantShoot(plantID, 0)->phytomers.at(node)->leaf_objIDs.at(0).at(0);
+        plantarchitecture.setPetioleLeafSweep(plantID, 0, node, 0, 0.6f);
+        const float lateral = leafTipLateralOffset(context, plantarchitecture, plantID, node, objID);
+
+        const std::string xml_filename = "test_leaf_sweep_roundtrip.xml";
+        plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+        const std::vector<uint> plantIDs_read = plantarchitecture.readPlantStructureXML(xml_filename, true);
+        DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+        const auto phytomer_read = plantarchitecture.getPlantShoot(plantIDs_read.front(), 0)->phytomers.at(node);
+        DOCTEST_CHECK(phytomer_read->getLeafShape(0, 0).sweep_curvature == doctest::Approx(0.6f));
+        DOCTEST_CHECK(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantIDs_read.front(), node, phytomer_read->leaf_objIDs.at(0).at(0)) - lateral) < 1e-4f);
+
+        // A file written before blades could be swept has no sweep attribute, and its blades are read unswept
+        std::string xml;
+        {
+            std::ifstream file(xml_filename);
+            std::stringstream buffer;
+            buffer << file.rdbuf();
+            xml = buffer.str();
+        }
+        std::remove(xml_filename.c_str());
+        std::string without_sweep = xml;
+        const std::string attribute = " sweep_curvature=\"";
+        for (size_t start = without_sweep.find(attribute); start != std::string::npos; start = without_sweep.find(attribute, start)) {
+            without_sweep.erase(start, without_sweep.find('"', start + attribute.size()) + 1 - start);
+        }
+        DOCTEST_REQUIRE(without_sweep.size() < xml.size());
+        const std::string old_filename = "test_leaf_sweep_before_sweep.xml";
+        {
+            std::ofstream file(old_filename);
+            file << without_sweep;
+        }
+        std::vector<uint> plantIDs_old;
+        DOCTEST_CHECK_NOTHROW(plantIDs_old = plantarchitecture.readPlantStructureXML(old_filename, true));
+        std::remove(old_filename.c_str());
+        DOCTEST_REQUIRE(plantIDs_old.size() == 1);
+        const auto phytomer_old = plantarchitecture.getPlantShoot(plantIDs_old.front(), 0)->phytomers.at(node);
+        DOCTEST_CHECK(phytomer_old->getLeafShape(0, 0).sweep_curvature == 0.f);
+        DOCTEST_CHECK(std::fabs(leafTipLateralOffset(context, plantarchitecture, plantIDs_old.front(), node, phytomer_old->leaf_objIDs.at(0).at(0))) < 1e-4f);
+    }
+
+    // The plant structure file records no shoot parameters: a shoot type's distribution belongs to the shoot type the reader defines. Each leaf drawn from it is read back with the sweep it was drawn,
+    // because the reader rebuilds the shoot type's prototypes from the same seed. Read by a model of its own, so that the prototypes are rebuilt rather than taken from the writer's cache.
+    auto defineSweptWheat = [](Context &context, PlantArchitecture &plantarchitecture) {
+        context.seedRandomGenerator(516);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("wheat");
+        std::map<std::string, ShootParameters> shoot_parameters = plantarchitecture.getCurrentShootParameters();
+        for (auto &shoot: shoot_parameters) {
+            LeafPrototype &prototype = shoot.second.phytomer_parameters.leaf.prototype;
+            prototype.flexibility = 0.f;
+            prototype.sweep_curvature.normalDistribution(0.f, 0.4f);
+        }
+        plantarchitecture.updateCurrentShootParameters(shoot_parameters);
+    };
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    defineSweptWheat(context, plantarchitecture);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 30);
+    const auto shoot = plantarchitecture.getPlantShoot(plantID, 0);
+    std::vector<float> sweeps;
+    std::set<float> distinct;
+    for (const auto &phytomer: shoot->phytomers) {
+        if (!phytomer->leaf_objIDs.empty() && !phytomer->leaf_objIDs.at(0).empty()) {
+            sweeps.push_back(phytomer->getLeafShape(0, 0).sweep_curvature);
+            distinct.insert(sweeps.back());
+        }
+    }
+    DOCTEST_REQUIRE(distinct.size() >= 3);
+
+    const std::string xml_filename = "test_leaf_sweep_distribution.xml";
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    Context context_read;
+    PlantArchitecture plantarchitecture_read(&context_read);
+    defineSweptWheat(context_read, plantarchitecture_read);
+    const std::vector<uint> plantIDs_read = plantarchitecture_read.readPlantStructureXML(xml_filename, true);
+    std::remove(xml_filename.c_str());
+    DOCTEST_REQUIRE(plantIDs_read.size() == 1);
+    const auto shoot_read = plantarchitecture_read.getPlantShoot(plantIDs_read.front(), 0);
+    std::vector<float> sweeps_read;
+    for (const auto &phytomer: shoot_read->phytomers) {
+        if (!phytomer->leaf_objIDs.empty() && !phytomer->leaf_objIDs.at(0).empty()) {
+            sweeps_read.push_back(phytomer->getLeafShape(0, 0).sweep_curvature);
+        }
+    }
+    DOCTEST_REQUIRE(sweeps_read.size() == sweeps.size());
+    for (size_t leaf = 0; leaf < sweeps.size(); leaf++) {
+        DOCTEST_INFO("leaf " << leaf);
+        DOCTEST_CHECK(sweeps_read.at(leaf) == doctest::Approx(sweeps.at(leaf)).epsilon(1e-6));
+    }
+}
 
 DOCTEST_TEST_CASE("PlantArchitecture setLeafDroop gives a leaf placed at a grown leaf's pose the grown leaf's droop, and a rest blade given the drooped midrib takes its shape") {
     Context context;
@@ -29462,7 +32890,262 @@ namespace {
         lateral_phytomer_radius_records.push_back({static_cast<uint>(shoot->ID), static_cast<uint>(phytomer->shoot_index.x), phytomer->internode_radius_initial, bearing_phytomer->internode_radius_initial,
                                                    bearing_shoot->shoot_internode_radii.at(shoot->parent_node_index).back()});
     }
+    struct AppleScaffoldApicalRadius {
+        float previous_tip;
+        float initial;
+        float built_tip;
+    };
+    std::vector<AppleScaffoldApicalRadius> apple_scaffold_apical_radii;
+
+    void recordAppleScaffoldApicalRadius(std::shared_ptr<Phytomer> phytomer, uint node, uint parent_node, uint max_nodes, float age) {
+        ApplePhytomerCreationFunction(phytomer, node, parent_node, max_nodes, age);
+        if (node > 0) {
+            const Shoot *shoot = phytomer->parent_shoot_ptr;
+            apple_scaffold_apical_radii.push_back({shoot->shoot_internode_radii.at(node - 1).back(), phytomer->internode_radius_initial, shoot->shoot_internode_radii.at(node).back()});
+        }
+    }
 } // namespace
+
+DOCTEST_TEST_CASE("PlantArchitecture library apple scaffold does not widen at new apical growth") {
+    // The library seeds tapered scaffolds explicitly; unlike bud-grown laterals, they previously had no
+    // apical bound and grew a 4 mm node from a 2.5 mm tip.
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0.f);
+
+    uint scaffolds = 0;
+    uint narrower_tips = 0;
+    for (uint shootID: plantarchitecture.getAllShootIDs(plantID)) {
+        const auto &shoot = plantarchitecture.getPlantShoot(plantID, shootID);
+        if (shoot->parent_shoot_ID == 0 && shoot->shoot_type_label == "proleptic") {
+            if (shoot->shoot_internode_radii.back().back() < shoot->shoot_parameters.phytomer_parameters.internode.radius_initial.val()) {
+                narrower_tips++;
+            }
+            shoot->shoot_parameters.phytomer_parameters.phytomer_creation_function = recordAppleScaffoldApicalRadius;
+            scaffolds++;
+        }
+    }
+    DOCTEST_REQUIRE(scaffolds > 0);
+    DOCTEST_REQUIRE(narrower_tips > 0);
+    apple_scaffold_apical_radii.clear();
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 10.f);
+    DOCTEST_REQUIRE(!apple_scaffold_apical_radii.empty());
+    for (const auto &radii: apple_scaffold_apical_radii) {
+        DOCTEST_CHECK(radii.initial <= radii.previous_tip);
+        DOCTEST_CHECK(radii.built_tip <= radii.previous_tip);
+    }
+    apple_scaffold_apical_radii.clear();
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture seeded lateral growth keeps explicit radii and leaves root growth uncapped") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    uint plantID, rootID;
+    buildLeafyPrescribedShoot(context, plantarchitecture, plantID, rootID);
+    const auto root = plantarchitecture.getPlantShoot(plantID, rootID);
+    const uint childID = plantarchitecture.addChildShoot(plantID, rootID, 0, 2, make_AxisRotation(0.5f, 0, 0), 0.004f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+    const auto child = plantarchitecture.getPlantShoot(plantID, childID);
+    // An untapered shoot built thinner than its type is not bounded: library plants build seedling stems this way (maize, lettuce,
+    // the legumes) and rely on later growth returning to the shoot type's radius_initial.
+    const uint untaperedID = plantarchitecture.addChildShoot(plantID, rootID, 0, 2, make_AxisRotation(0.5f, 0, 0), 0.001f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto untapered = plantarchitecture.getPlantShoot(plantID, untaperedID);
+    DOCTEST_CHECK(child->phytomers.front()->internode_radius_initial == doctest::Approx(0.004f));
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.002f));
+
+    // Both public append paths honor explicit radii, even on a bounded lateral.
+    plantarchitecture.appendPhytomerToShoot(plantID, childID, child->shoot_parameters.phytomer_parameters, 0.009f, 0.1f, 1.f, 1.f);
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.009f));
+    child->appendPhytomer(0.011f, 0.1f, 1.f, 1.f, child->shoot_parameters.phytomer_parameters);
+    DOCTEST_CHECK(child->phytomers.back()->internode_radius_initial == doctest::Approx(0.011f));
+    plantarchitecture.appendPhytomerToShoot(plantID, rootID, root->shoot_parameters.phytomer_parameters, 0.012f, 0.1f, 1.f, 1.f);
+    DOCTEST_CHECK(root->phytomers.back()->internode_radius_initial == doctest::Approx(0.012f));
+    root->appendPhytomer(0.014f, 0.1f, 1.f, 1.f, root->shoot_parameters.phytomer_parameters);
+    DOCTEST_CHECK(root->phytomers.back()->internode_radius_initial == doctest::Approx(0.014f));
+
+    const size_t root_nodes = root->phytomers.size();
+    const size_t child_nodes = child->phytomers.size();
+    const size_t untapered_nodes = untapered->phytomers.size();
+    root->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.016f;
+    child->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    untapered->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(root->phytomers.size() > root_nodes);
+    DOCTEST_REQUIRE(child->phytomers.size() > child_nodes);
+    DOCTEST_REQUIRE(untapered->phytomers.size() > untapered_nodes);
+    for (size_t node = root_nodes; node < root->phytomers.size(); node++) {
+        DOCTEST_CHECK(root->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.016f));
+    }
+    for (size_t node = child_nodes; node < child->phytomers.size(); node++) {
+        DOCTEST_CHECK(child->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.002f));
+    }
+    for (size_t node = untapered_nodes; node < untapered->phytomers.size(); node++) {
+        DOCTEST_CHECK(untapered->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.012f));
+    }
+
+    // A continued axis keeps the bound for automatic growth, while its explicitly supplied first
+    // phytomer is still built at the caller's requested radius.
+    const uint continuationID = plantarchitecture.appendShoot(plantID, childID, 1, make_AxisRotation(0, 0, 0), 0.009f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto continuation = plantarchitecture.getPlantShoot(plantID, continuationID);
+    DOCTEST_CHECK(continuation->phytomers.front()->internode_radius_initial == doctest::Approx(0.009f));
+    const size_t continuation_nodes = continuation->phytomers.size();
+    continuation->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(continuation->phytomers.size() > continuation_nodes);
+    for (size_t node = continuation_nodes; node < continuation->phytomers.size(); node++) {
+        DOCTEST_CHECK(continuation->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.002f));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture bud-grown laterals retain the bearing-axis radius bound") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("apple");
+    ShootParameters parameters = plantarchitecture.getCurrentShootParameters("proleptic");
+    parameters.phytomer_parameters.internode.radius_initial = 0.001f;
+    parameters.vegetative_bud_break_probability_min = 1.f;
+    parameters.vegetative_bud_break_probability_max = 1.f;
+    parameters.vegetative_bud_break_time = 0.f;
+    parameters.defineChildShootTypes({"proleptic"}, {1.f});
+    plantarchitecture.updateCurrentShootParameters("proleptic", parameters);
+    const uint plantID = plantarchitecture.addPlantInstance(make_vec3(0, 0, 0), 0.f);
+    const uint rootID = plantarchitecture.addBaseStemShoot(plantID, 2, make_AxisRotation(0, 0, 0), 0.006f, 0.03f, 1.f, 1.f, 0.f, "proleptic");
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 1.f);
+
+    std::vector<std::pair<std::shared_ptr<Shoot>, size_t>> laterals;
+    for (uint shootID: plantarchitecture.getAllShootIDs(plantID)) {
+        const auto shoot = plantarchitecture.getPlantShoot(plantID, shootID);
+        if (shoot->parent_shoot_ID == int(rootID)) {
+            DOCTEST_CHECK(shoot->phytomers.front()->internode_radius_initial == doctest::Approx(0.001f));
+            shoot->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.004f;
+            laterals.emplace_back(shoot, shoot->phytomers.size());
+        }
+    }
+    DOCTEST_REQUIRE(!laterals.empty());
+    plantarchitecture.advanceTime(plantID, 6.f);
+    for (const auto &lateral: laterals) {
+        DOCTEST_REQUIRE(lateral.first->phytomers.size() > lateral.second);
+        for (size_t node = lateral.second; node < lateral.first->phytomers.size(); node++) {
+            // The shoot may grow wider than its first node, provided it stays within its bearing-axis bound.
+            DOCTEST_CHECK(lateral.first->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.004f));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture epicormic growth is bounded by the bearing internode and by its own tapered tip") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    uint plantID, rootID;
+    buildLeafyPrescribedShoot(context, plantarchitecture, plantID, rootID);
+    const float bearing_radius = plantarchitecture.getPlantShoot(plantID, rootID)->shoot_internode_radii.at(0).back();
+
+    // Untapered, built thinner than its type: bounded by the bearing internode only, so it grows at a type radius below that bound
+    // rather than at the radius it was built with.
+    const uint untaperedID = plantarchitecture.addEpicormicShoot(plantID, rootID, 0.25f, 2, 0.f, 0.002f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto untapered = plantarchitecture.getPlantShoot(plantID, untaperedID);
+    // Tapered from 0.002 m to a 0.001 m tip: bounded by that tip, which is tighter than the bearing internode.
+    const uint taperedID = plantarchitecture.addEpicormicShoot(plantID, rootID, 0.25f, 2, 0.f, 0.002f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+    const auto tapered = plantarchitecture.getPlantShoot(plantID, taperedID);
+    DOCTEST_CHECK(tapered->phytomers.front()->internode_radius_initial == doctest::Approx(0.002f));
+    DOCTEST_CHECK(tapered->phytomers.back()->internode_radius_initial == doctest::Approx(0.001f));
+    // A type radius above the bearing internode is held at the bearing radius.
+    const uint thickTypeID = plantarchitecture.addEpicormicShoot(plantID, rootID, 0.25f, 2, 0.f, 0.002f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+    const auto thick_type = plantarchitecture.getPlantShoot(plantID, thickTypeID);
+    DOCTEST_REQUIRE(bearing_radius > 0.006f);
+    DOCTEST_REQUIRE(bearing_radius < 0.02f);
+
+    const size_t untapered_nodes = untapered->phytomers.size();
+    const size_t tapered_nodes = tapered->phytomers.size();
+    const size_t thick_type_nodes = thick_type->phytomers.size();
+    untapered->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.006f;
+    tapered->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.006f;
+    thick_type->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.02f;
+    plantarchitecture.breakPlantDormancy(plantID);
+    plantarchitecture.advanceTime(plantID, 20.f);
+    DOCTEST_REQUIRE(untapered->phytomers.size() > untapered_nodes);
+    DOCTEST_REQUIRE(tapered->phytomers.size() > tapered_nodes);
+    DOCTEST_REQUIRE(thick_type->phytomers.size() > thick_type_nodes);
+    for (size_t node = untapered_nodes; node < untapered->phytomers.size(); node++) {
+        DOCTEST_CHECK(untapered->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.006f));
+    }
+    for (size_t node = tapered_nodes; node < tapered->phytomers.size(); node++) {
+        DOCTEST_CHECK(tapered->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.001f));
+    }
+    for (size_t node = thick_type_nodes; node < thick_type->phytomers.size(); node++) {
+        DOCTEST_CHECK(thick_type->phytomers.at(node)->internode_radius_initial == doctest::Approx(bearing_radius));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture tapered base stem and appended shoot bound automatic apical growth at their built tip") {
+    Context context;
+    context.seedRandomGenerator(12345);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    definePrescribedLeafGeometryShootType(context, plantarchitecture);
+
+    DOCTEST_SUBCASE("tapered base stem") {
+        const uint plantID = plantarchitecture.addPlantInstance(make_vec3(0, 0, 0), 0.f);
+        const uint stemID = plantarchitecture.addBaseStemShoot(plantID, 3, make_AxisRotation(0, 0, 0), 0.004f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+        const auto stem = plantarchitecture.getPlantShoot(plantID, stemID);
+        DOCTEST_CHECK(stem->phytomers.back()->internode_radius_initial == doctest::Approx(0.002f));
+        const size_t nodes_before = stem->phytomers.size();
+        stem->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+        plantarchitecture.breakPlantDormancy(plantID);
+        plantarchitecture.advanceTime(plantID, 20.f);
+        DOCTEST_REQUIRE(stem->phytomers.size() > nodes_before);
+        for (size_t node = nodes_before; node < stem->phytomers.size(); node++) {
+            DOCTEST_CHECK(stem->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.002f));
+        }
+    }
+
+    DOCTEST_SUBCASE("tapered appended shoot on an unbounded axis") {
+        const uint plantID = plantarchitecture.addPlantInstance(make_vec3(0, 0, 0), 0.f);
+        const uint stemID = plantarchitecture.addBaseStemShoot(plantID, 2, make_AxisRotation(0, 0, 0), 0.006f, 0.1f, 1.f, 1.f, 0.f, "leafy");
+        const uint appendedID = plantarchitecture.appendShoot(plantID, stemID, 3, make_AxisRotation(0, 0, 0), 0.006f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+        const auto appended = plantarchitecture.getPlantShoot(plantID, appendedID);
+        DOCTEST_CHECK(appended->phytomers.back()->internode_radius_initial == doctest::Approx(0.003f));
+        const size_t nodes_before = appended->phytomers.size();
+        appended->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+        plantarchitecture.breakPlantDormancy(plantID);
+        plantarchitecture.advanceTime(plantID, 20.f);
+        DOCTEST_REQUIRE(appended->phytomers.size() > nodes_before);
+        for (size_t node = nodes_before; node < appended->phytomers.size(); node++) {
+            DOCTEST_CHECK(appended->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.003f));
+        }
+    }
+
+    DOCTEST_SUBCASE("appended shoot keeps the tighter of the inherited bound and its own tip") {
+        const uint plantID = plantarchitecture.addPlantInstance(make_vec3(0, 0, 0), 0.f);
+        const uint stemID = plantarchitecture.addBaseStemShoot(plantID, 3, make_AxisRotation(0, 0, 0), 0.004f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+        // Built tip 0.0015 m, below the 0.002 m bound inherited from the stem.
+        const uint thinnerID = plantarchitecture.appendShoot(plantID, stemID, 2, make_AxisRotation(0, 0, 0), 0.003f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+        const auto thinner = plantarchitecture.getPlantShoot(plantID, thinnerID);
+        // Built tip 0.0045 m, above the bound inherited from the shoot it continues, which therefore still applies.
+        const uint widerID = plantarchitecture.appendShoot(plantID, thinnerID, 2, make_AxisRotation(0, 0, 0), 0.009f, 0.1f, 1.f, 1.f, 0.5f, "leafy");
+        const auto wider = plantarchitecture.getPlantShoot(plantID, widerID);
+        DOCTEST_CHECK(wider->phytomers.back()->internode_radius_initial == doctest::Approx(0.0045f));
+        const size_t nodes_before = wider->phytomers.size();
+        wider->shoot_parameters.phytomer_parameters.internode.radius_initial = 0.012f;
+        plantarchitecture.breakPlantDormancy(plantID);
+        plantarchitecture.advanceTime(plantID, 20.f);
+        DOCTEST_REQUIRE(wider->phytomers.size() > nodes_before);
+        for (size_t node = nodes_before; node < wider->phytomers.size(); node++) {
+            DOCTEST_CHECK(wider->phytomers.at(node)->internode_radius_initial == doctest::Approx(0.0015f));
+        }
+    }
+}
 
 DOCTEST_TEST_CASE("PlantArchitecture lateral shoot stays no thicker than its bearing axis beyond its first phytomer") {
     // Regression test (GitHub issue #110). When a lateral bud breaks, its first phytomer is clamped so the lateral is never born
@@ -31255,4 +34938,546 @@ TEST_CASE("PlantArchitecture - Emerging petiole radius floor") {
         DOCTEST_CHECK(still_elongating > 0);
         DOCTEST_CHECK(mature > 0);
     }
+}
+
+namespace {
+    uint crossing_prune_callback_attempts = 0;
+
+    void crossingPruneCreationCallback(std::shared_ptr<Phytomer> phytomer, uint, uint, uint, float) {
+        ++crossing_prune_callback_attempts;
+        DOCTEST_CHECK_THROWS(phytomer->parent_shoot_ptr->plantarchitecture_ptr->pruneSelfIntersectingShoots(phytomer->plantID));
+    }
+
+    //! Node positions of a straight vertical stem of \a node_count internodes of length \a internode_length, starting at the origin
+    std::vector<vec3> verticalStemNodes(uint node_count, float internode_length) {
+        std::vector<vec3> nodes;
+        for (uint i = 0; i <= node_count; i++) {
+            nodes.push_back(make_vec3(0, 0, internode_length * float(i)));
+        }
+        return nodes;
+    }
+} // namespace
+
+DOCTEST_TEST_CASE("PlantArchitecture - pruneSelfIntersectingShoots") {
+    DOCTEST_SUBCASE("rejects an invalid plant or a negative or non-finite clearance") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.2f), make_vec3(0, 0, 0.4f)}, {0.01f, 0.01f, 0.01f}, "leafless");
+
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID + 99u));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, -0.001f));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::quiet_NaN()));
+        DOCTEST_CHECK_THROWS(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::infinity()));
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, std::numeric_limits<float>::max()) == 0);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, 0));
+    }
+
+    DOCTEST_SUBCASE("rejects a call from a phytomer creation callback before it can modify the plant") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        ShootParameters parameters = pa.getCurrentShootParameters("leafless");
+        parameters.phytomer_parameters.phytomer_creation_function = crossingPruneCreationCallback;
+        pa.defineShootType("leafless", parameters);
+        crossing_prune_callback_attempts = 0;
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        DOCTEST_CHECK(crossing_prune_callback_attempts == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, trunk)->phytomers.size() == 1);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("leaves well-separated forks and siblings intact") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.2f), {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 node1 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint left = pa.addShootFromNodePositions(plantID, int(trunk), 1, {node1, node1 + make_vec3(-0.15f, 0.f, 0.05f), node1 + make_vec3(-0.30f, 0.f, 0.10f)}, {0.008f, 0.006f, 0.005f}, "leafless");
+        const uint right = pa.addShootFromNodePositions(plantID, int(trunk), 1, {node1, node1 + make_vec3(0.15f, 0.f, 0.05f), node1 + make_vec3(0.30f, 0.f, 0.10f)}, {0.008f, 0.006f, 0.005f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, left));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, right));
+    }
+
+    DOCTEST_SUBCASE("a curved shoot with internodes shorter than its diameter is kept") {
+        // Two points a little more than a diameter apart along a curved shoot are a little less than that apart in space, which is not an intersection: the tube bends far more gently than its radius.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.2f), {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const float internode_length = 0.0025f;
+        const float turn_per_node = deg2rad(12.f);
+        std::vector<vec3> nodes = {base};
+        std::vector<float> radii = {0.00249f};
+        for (int i = 0; i < 10; i++) {
+            const float direction = turn_per_node * float(i);
+            nodes.push_back(nodes.back() + internode_length * make_vec3(std::cos(direction), 0.f, std::sin(direction)));
+            radii.push_back(0.00249f);
+        }
+        const uint spur = pa.addShootFromNodePositions(plantID, int(trunk), 1, nodes, radii, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, spur)->phytomers.size() == 10);
+    }
+
+    DOCTEST_SUBCASE("shoots emerging from adjacent nodes of a thick stem are kept where their bases overlap") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f), make_vec3(0, 0, 0.306f), make_vec3(0, 0, 0.6f)}, {0.04f, 0.04f, 0.04f, 0.04f}, "leafless");
+        const auto &trunk_vertices = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices;
+        auto scaffold = [&](uint node, float azimuth_degrees) {
+            const vec3 base = trunk_vertices.at(node).back();
+            const vec3 direction = make_vec3(std::cos(deg2rad(azimuth_degrees)), std::sin(deg2rad(azimuth_degrees)), 1.f);
+            return pa.addShootFromNodePositions(plantID, int(trunk), node, {base, base + 0.15f * direction, base + 0.3f * direction}, {0.007f, 0.007f, 0.006f}, "leafless");
+        };
+        const uint lower = scaffold(0, 0.f);
+        const uint upper = scaffold(1, 10.f);
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, lower)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, upper)->phytomers.size() == 2);
+    }
+
+    DOCTEST_SUBCASE("a shoot on a short first internode of its parent is kept where its base lies in its grandparent") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.03f, 0.03f, 0.03f, 0.03f}, "leafless");
+        const vec3 trunk_node = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint branch = pa.addShootFromNodePositions(plantID, int(trunk), 0, {trunk_node, trunk_node + make_vec3(0.008f, 0, 0), trunk_node + make_vec3(0.2f, 0, 0)}, {0.008f, 0.008f, 0.007f}, "leafless");
+        const vec3 branch_node = pa.getPlantShoot(plantID, branch)->shoot_internode_vertices.at(0).back();
+        const vec3 direction = make_vec3(0.5f, 0.f, 0.866f);
+        const uint twig = pa.addShootFromNodePositions(plantID, int(branch), 0, {branch_node, branch_node + 0.1f * direction, branch_node + 0.2f * direction}, {0.006f, 0.005f, 0.004f}, "leafless");
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, twig)->shoot_internode_vertices.at(0).front().x < 0.03f + 0.006f);
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, twig)->phytomers.size() == 2);
+    }
+
+    DOCTEST_SUBCASE("children seated on a node doubled back inside the top of a branch are kept") {
+        // The hidden node of the grapevine_Wye arms: the branch ends in a dome of closely spaced nodes, then one thin internode runs back down inside it, and the shoots it bears start buried in the wood.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.05f, 0.05f, 0.05f, 0.05f}, "leafless");
+        const vec3 trunk_node = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const std::vector<float> along = {0.f, 0.1f, 0.2f, 0.25f, 0.27f, 0.28f, 0.285f, 0.225f};
+        const std::vector<float> arm_radii = {0.03f, 0.03f, 0.03f, 0.03f, 0.024f, 0.015f, 0.005f, 0.002f};
+        std::vector<vec3> arm_nodes;
+        for (float u: along) {
+            arm_nodes.push_back(trunk_node + make_vec3(u, 0, 0));
+        }
+        const uint arm = pa.addShootFromNodePositions(plantID, int(trunk), 1, arm_nodes, arm_radii, "leafless");
+        const uint hidden_node = uint(along.size()) - 2;
+        const vec3 seat = pa.getPlantShoot(plantID, arm)->shoot_internode_vertices.at(hidden_node).back();
+        const uint cordon_a = pa.addShootFromNodePositions(plantID, int(arm), hidden_node, {seat, seat + make_vec3(0, 0.2f, 0), seat + make_vec3(0, 0.4f, 0)}, {0.02f, 0.02f, 0.02f}, "leafless");
+        const uint cordon_b = pa.addShootFromNodePositions(plantID, int(arm), hidden_node, {seat, seat + make_vec3(0, -0.2f, 0), seat + make_vec3(0, -0.4f, 0)}, {0.02f, 0.02f, 0.02f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, arm)->phytomers.size() == along.size() - 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, cordon_a));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, cordon_b));
+    }
+
+    DOCTEST_SUBCASE("a shoot that loops back and pierces the thick wood at its own base is cut") {
+        // Its last internode starts outside the wood and ends buried in it, which is an intersection even though most of the internode is hidden
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.05f, 0.05f, 0.05f, 0.05f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint branch = pa.addShootFromNodePositions(
+                plantID, int(trunk), 1, {base, base + make_vec3(0.1f, 0, 0), base + make_vec3(0.2f, 0, 0), base + make_vec3(0.2f, 0.15f, 0), base + make_vec3(0.08f, 0.15f, 0), base + make_vec3(0.08f, 0.035f, 0), base + make_vec3(0.08f, 0, 0)},
+                {0.03f, 0.03f, 0.01f, 0.004f, 0.004f, 0.004f, 0.002f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, branch)->phytomers.size() == 5);
+    }
+
+    DOCTEST_SUBCASE("shoots that meet while both are still emerging from a thick stem are kept") {
+        // Scaffolds on nodes 5 cm apart on a trunk 16 cm thick, both seated on the same side of it. Their bases are clear of each other, but 1.5 cm out they pass each other at the surface of the trunk,
+        // where each is still in its wood.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.28f), make_vec3(0, 0, 0.33f), make_vec3(0, 0, 0.6f)}, {0.08f, 0.08f, 0.08f, 0.08f}, "leafless");
+        const auto &trunk_vertices = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices;
+        const vec3 lower_node = trunk_vertices.at(0).back();
+        const vec3 upper_node = trunk_vertices.at(1).back();
+        const vec3 rising = make_vec3(0.017f, 0.015f, 0.05f);
+        const vec3 spreading = make_vec3(0, 0.15f, 0.0075f);
+        const uint lower = pa.addShootFromNodePositions(plantID, int(trunk), 0, {lower_node, lower_node + 5.f * rising, lower_node + 10.f * rising}, {0.01f, 0.01f, 0.009f}, "leafless");
+        const uint upper = pa.addShootFromNodePositions(plantID, int(trunk), 1, {upper_node, upper_node + spreading, upper_node + 2.f * spreading}, {0.01f, 0.01f, 0.009f}, "leafless");
+        // Neither base touches the other shoot, so only the rule for shoots still emerging keeps them
+        auto distanceToAxis = [](const vec3 &point, const vec3 &start, const vec3 &end) {
+            const vec3 axis = end - start;
+            const float t = std::clamp(((point - start) * axis) / (axis * axis), 0.f, 1.f);
+            return (point - (start + t * axis)).magnitude();
+        };
+        const auto &lower_vertices = pa.getPlantShoot(plantID, lower)->shoot_internode_vertices.at(0);
+        const auto &upper_vertices = pa.getPlantShoot(plantID, upper)->shoot_internode_vertices.at(0);
+        DOCTEST_REQUIRE(distanceToAxis(upper_vertices.front(), lower_vertices.front(), lower_vertices.back()) > 0.02f);
+        DOCTEST_REQUIRE(distanceToAxis(lower_vertices.front(), upper_vertices.front(), upper_vertices.back()) > 0.02f);
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, lower)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, upper)->phytomers.size() == 2);
+    }
+
+    DOCTEST_SUBCASE("a branch that passes an emerging shoot clear of the stem it emerges from is cut") {
+        // The twig is still in its parent's wood where the other branch touches it, but that branch is clear of the parent, so it only runs past the junction
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.03f, 0.03f, 0.03f, 0.03f}, "leafless");
+        const vec3 a_base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint limb = pa.addShootFromNodePositions(plantID, int(trunk), 0, {a_base, a_base + make_vec3(0.2f, 0, 0), a_base + make_vec3(0.4f, 0, 0)}, {0.02f, 0.02f, 0.02f}, "leafless");
+        const vec3 limb_node = pa.getPlantShoot(plantID, limb)->shoot_internode_vertices.at(0).back();
+        const uint twig = pa.addShootFromNodePositions(plantID, int(limb), 0, {limb_node, limb_node + make_vec3(0, 0, 0.1f), limb_node + make_vec3(0, 0, 0.2f)}, {0.008f, 0.008f, 0.006f}, "leafless");
+        // The passing branch runs along y, 2.6 cm above the axis of the limb and 1.05 cm to the side of the twig's axis: clear of the limb and of the twig's base, but touching the twig
+        const vec3 crossing = limb_node + make_vec3(0.0105f, 0, 0.026f);
+        const vec3 b_base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint passing = pa.addShootFromNodePositions(plantID, int(trunk), 1, {b_base, crossing + make_vec3(0, -0.15f, 0), crossing + make_vec3(0, 0.15f, 0)}, {0.004f, 0.004f, 0.004f}, "leafless");
+
+        // Cutting the passing branch where it touches the twig takes less wood than removing the twig
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, twig));
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, limb)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, passing)->phytomers.size() == 1);
+    }
+
+    DOCTEST_SUBCASE("a main stem appended to a base shoot is never cut") {
+        // The main stem of a model such as soybean continues a one-node base shoot, so it has a parent but rank 0.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint base_shoot = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.05f)}, {0.008f, 0.008f}, "leafless");
+        const vec3 top = pa.getPlantShoot(plantID, base_shoot)->shoot_internode_vertices.at(0).back();
+        const uint main_stem = pa.appendShootFromNodePositions(plantID, int(base_shoot), {top, top + make_vec3(0, 0, 0.2f), top + make_vec3(0.15f, 0, 0.2f), top + make_vec3(0.15f, 0, 0.1f), top + make_vec3(-0.05f, 0, 0.1f)},
+                                                               {0.008f, 0.008f, 0.008f, 0.008f, 0.008f}, "leafless");
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, main_stem)->rank == 0);
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, main_stem)->parent_shoot_ID == int(base_shoot));
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, main_stem)->phytomers.size() == 4);
+    }
+
+    DOCTEST_SUBCASE("a branch that leaves its parent and comes back into it is cut where it comes back") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint branch = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.15f, 0, 0.05f), base + make_vec3(0.15f, 0, 0.25f), base + make_vec3(-0.05f, 0, 0.3f)}, {0.005f, 0.005f, 0.005f, 0.005f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, branch)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("a branch that never leaves the stem it emerges from is kept") {
+        // Overlap that begins at a junction and never ends is how the shoot was built, as for tillers that run up inside one another, not an intersection.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint child = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, 0, 0.35f)}, {0.005f, 0.005f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, child));
+    }
+
+    DOCTEST_SUBCASE("prunes the thinner of two crossing branches and reaches a fixed point") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.25f), {0.015f, 0.015f, 0.015f, 0.015f}, "leafless");
+        const vec3 node1 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(1).back();
+        const uint thick_lower = pa.addShootFromNodePositions(plantID, int(trunk), 1, {node1, node1 + make_vec3(0.20f, 0.f, 0.f), node1 + make_vec3(0.40f, 0.f, 0.f)}, {0.012f, 0.010f, 0.008f}, "leafless");
+        const vec3 target = pa.getPlantShoot(plantID, thick_lower)->shoot_internode_vertices.at(1).back();
+        const vec3 node2 = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(2).back();
+        const vec3 mid2 = 0.5f * (node2 + target) + make_vec3(0.f, 0.03f, 0.05f);
+        const uint thin_upper = pa.addShootFromNodePositions(plantID, int(trunk), 2, {node2, node2 + (mid2 - node2) * 0.5f, target, target + make_vec3(0.10f, 0.f, -0.15f)}, {0.005f, 0.004f, 0.004f, 0.003f}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) >= 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, trunk));
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, thick_lower)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, thin_upper)->phytomers.size() < 3);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+    }
+
+    DOCTEST_SUBCASE("the clearance counts internodes that come close as intersecting") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        // The last internode of b passes a with a gap of about 1.15 mm between their surfaces
+        const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.2f, 0.099f, 0.0151f), base + make_vec3(0.4f, 0.099f, 0.0151f)}, {0.0005f, 0.0005f, 0.0005f}, "leafless");
+        const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.3f, 0.2f, 0.0161f), base + make_vec3(0.3f, 0.1009f, 0.0161f)}, {0.0005f, 0.0005f, 0.0005f}, "leafless");
+
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, b)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0005f) == 0);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0012f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 1);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0012f) == 0);
+    }
+
+    DOCTEST_SUBCASE("the cut that removes less wood is made, whatever the ranks of the shoots") {
+        // A thin shoot of rank 1 crosses a thick shoot of rank 2: removing the thin one takes far less wood
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint lower_rank = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)}, {0.002f, 0.002f, 0.002f}, "leafless");
+        const uint parent = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, 0.25f, 0)}, {0.003f, 0.003f}, "leafless");
+        const vec3 attachment = pa.getPlantShoot(plantID, parent)->shoot_internode_vertices.at(0).back();
+        const uint higher_rank = pa.addShootFromNodePositions(plantID, int(parent), 0, {attachment, attachment + make_vec3(0.3f, -0.25f, 0)}, {0.01f, 0.01f}, "leafless");
+        DOCTEST_REQUIRE(pa.getPlantShoot(plantID, higher_rank)->rank > pa.getPlantShoot(plantID, lower_rank)->rank);
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 1);
+        DOCTEST_CHECK(pa.isShootPruned(plantID, lower_rank));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, parent));
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, higher_rank));
+    }
+
+    DOCTEST_SUBCASE("a thin limb carrying more wood is kept over a thicker shoot carrying less") {
+        // The shoot that crosses the limb is the thicker of the two where they meet, but cutting it there removes only its last internode, while cutting the limb would take the limb and its twigs
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(3, 0.3f), {0.03f, 0.03f, 0.03f, 0.03f}, "leafless");
+        const auto &trunk_vertices = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices;
+        const vec3 limb_node = trunk_vertices.at(0).back();
+        const uint limb = pa.addShootFromNodePositions(plantID, int(trunk), 0, {limb_node, limb_node + make_vec3(0.15f, 0, 0), limb_node + make_vec3(0.3f, 0, 0), limb_node + make_vec3(0.6f, 0, 0), limb_node + make_vec3(0.9f, 0, 0)},
+                                                       {0.006f, 0.006f, 0.006f, 0.006f, 0.006f}, "leafless");
+        std::vector<uint> twigs;
+        for (uint node = 1; node <= 3; node++) {
+            const vec3 twig_node = pa.getPlantShoot(plantID, limb)->shoot_internode_vertices.at(node).back();
+            twigs.push_back(pa.addShootFromNodePositions(plantID, int(limb), node, {twig_node, twig_node + make_vec3(0, 0, 0.3f)}, {0.004f, 0.004f}, "leafless"));
+        }
+        // The crossing shoot comes down from the next node of the trunk and passes through the limb 8 cm from the trunk
+        const vec3 limb_base = pa.getPlantShoot(plantID, limb)->shoot_internode_vertices.at(0).front();
+        const vec3 crossing_node = trunk_vertices.at(1).back();
+        const uint crossing = pa.addShootFromNodePositions(plantID, int(trunk), 1, {crossing_node, crossing_node + make_vec3(0.08f, 0, -0.25f), crossing_node + make_vec3(0.08f, 0, -0.35f)}, {0.008f, 0.008f, 0.008f}, "leafless");
+        const vec3 crossing_tip = pa.getPlantShoot(plantID, crossing)->shoot_internode_vertices.at(1).back();
+        DOCTEST_REQUIRE(crossing_tip.z < limb_base.z);
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, limb)->phytomers.size() == 4);
+        for (uint twig: twigs) {
+            DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, twig));
+        }
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, crossing)->phytomers.size() == 1);
+    }
+
+    DOCTEST_SUBCASE("many crossings of one limb are removed by the cuts that take the least wood together") {
+        // A thin limb carrying 19 twigs is crossed by 17 thicker but short shoots. The 34 possible cuts form one group, too many to try every combination of: cutting each crossing shoot takes about a third
+        // of the wood that removing the limb would, though the limb is the thinner where they meet.
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        std::vector<vec3> trunk_nodes = {make_vec3(0, 0, 0)};
+        for (int i = 0; i <= 17; i++) {
+            trunk_nodes.push_back(make_vec3(0, 0, 0.3f + 0.05f * float(i)));
+        }
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, trunk_nodes, std::vector<float>(trunk_nodes.size(), 0.03f), "leafless");
+        const auto &trunk_vertices = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices;
+        const vec3 limb_node = trunk_vertices.at(0).back();
+        std::vector<vec3> limb_nodes;
+        for (int i = 0; i <= 20; i++) {
+            limb_nodes.push_back(limb_node + make_vec3(0.05f * float(i), 0, 0));
+        }
+        const uint limb = pa.addShootFromNodePositions(plantID, int(trunk), 0, limb_nodes, std::vector<float>(limb_nodes.size(), 0.006f), "leafless");
+        std::vector<uint> twigs;
+        for (uint node = 1; node <= 19; node++) {
+            const vec3 twig_node = pa.getPlantShoot(plantID, limb)->shoot_internode_vertices.at(node).back();
+            // Hanging below the limb, clear of the crossing shoots, which come down from above
+            twigs.push_back(pa.addShootFromNodePositions(plantID, int(limb), node, {twig_node, twig_node + make_vec3(0, 0, -0.3f)}, {0.004f, 0.004f}, "leafless"));
+        }
+        // Each crossing shoot comes from a higher node of the trunk to just beside the limb, midway between two twigs, and its short last internode passes through the limb
+        std::vector<uint> crossers;
+        for (uint k = 1; k <= 17; k++) {
+            const vec3 node = trunk_vertices.at(k).back();
+            // Positions are given relative to the trunk node, as the limb's were, and every shoot is seated alike on the trunk, so this point is 2 cm to the side of the limb's axis
+            const vec3 beside = limb_node + make_vec3(0.05f * float(k) + 0.025f, 0.02f, 0);
+            const vec3 through = beside + make_vec3(0, -0.04f, 0);
+            crossers.push_back(pa.addShootFromNodePositions(plantID, int(trunk), k, {node, beside, through}, {0.008f, 0.008f, 0.008f}, "leafless"));
+        }
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 17);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, limb)->phytomers.size() == 20);
+        for (uint twig: twigs) {
+            DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, twig));
+        }
+        for (uint crosser: crossers) {
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, crosser)->phytomers.size() == 1);
+        }
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("internodes that only touch are kept until the clearance exceeds the gap") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const float r = 0.015625f;
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.25f)}, {r, r}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, -0.25f, 0), base + make_vec3(0.25f, -0.25f, 0), base + make_vec3(0.5f, -0.25f, 0)}, {r, r, r, r}, "leafless");
+        const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, 0.25f, 0), base + make_vec3(0.25f, -0.21875f, 0), base + make_vec3(0.5f, -0.21875f, 0)}, {r, r, r, r}, "leafless");
+
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+        // Where the two run side by side, cutting a at its second node takes the least wood (50 cm of internode against 78 cm for b)
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.0009765625f) == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 1);
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 3);
+    }
+
+    DOCTEST_SUBCASE("cuts are deterministic and do not remove shoots crossing only wood that was cut away") {
+        for (int repetition = 0; repetition < 2; ++repetition) {
+            Context context;
+            PlantArchitecture pa(&context);
+            pa.disableMessages();
+            definePrescribedGeometryShootType(context, pa);
+            const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+            const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.3f)}, {0.015f, 0.015f}, "leafless");
+            const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+            const uint a = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)}, {0.005f, 0.005f, 0.005f}, "leafless");
+            const uint b = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, 0.3f, 0), base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, -0.3f, 0)}, {0.005f, 0.005f, 0.005f, 0.005f}, "leafless");
+            const uint c = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0, -0.3f, 0), base + make_vec3(0.6f, -0.3f, 0)}, {0.005f, 0.005f, 0.005f}, "leafless");
+            const vec3 retained_base = pa.getPlantShoot(plantID, b)->shoot_internode_vertices.at(0).back();
+            const vec3 removed_base = pa.getPlantShoot(plantID, b)->shoot_internode_vertices.at(1).back();
+            const uint retained_child = pa.addShootFromNodePositions(plantID, int(b), 0, {retained_base, retained_base + make_vec3(0, 0, 0.2f)}, {0.002f, 0.002f}, "leafless");
+            const uint removed_child = pa.addShootFromNodePositions(plantID, int(b), 1, {removed_base, removed_base + make_vec3(0, 0, 0.2f)}, {0.002f, 0.002f}, "leafless");
+            const uint removed_tube = pa.getPlantShoot(plantID, removed_child)->internode_tube_objID;
+            const uint b_tube = pa.getPlantShoot(plantID, b)->internode_tube_objID;
+            DOCTEST_REQUIRE(context.doesObjectExist(removed_tube));
+            const uint b_nodes_before = context.getTubeObjectNodeCount(b_tube);
+
+            DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 1);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, a)->phytomers.size() == 2);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, b)->phytomers.size() == 1);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, c)->phytomers.size() == 2);
+            DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, retained_child));
+            DOCTEST_CHECK(pa.isShootPruned(plantID, removed_child));
+            DOCTEST_CHECK_FALSE(context.doesObjectExist(removed_tube));
+            DOCTEST_CHECK(context.getTubeObjectNodeCount(b_tube) < b_nodes_before);
+            DOCTEST_CHECK(pa.getChildShootIDs(plantID, b) == std::vector<uint>{retained_child});
+            DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.f) == 0);
+        }
+    }
+
+    DOCTEST_SUBCASE("resolves independent crossings on many whorls") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        std::vector<float> trunk_radii(18, 0.015f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, verticalStemNodes(17, 0.25f), trunk_radii, "leafless");
+        std::vector<uint> retained, cut;
+        for (uint node = 0; node < 17; ++node) {
+            const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(node).back();
+            retained.push_back(pa.addShootFromNodePositions(plantID, int(trunk), node, {base, base + make_vec3(0.3f, 0, 0), base + make_vec3(0.6f, 0, 0)}, {0.005f, 0.005f, 0.005f}, "leafless"));
+            // Crosses the other shoot at its node; cutting it there takes less wood (47 cm of internode) than removing the other (60 cm)
+            cut.push_back(pa.addShootFromNodePositions(plantID, int(trunk), node, {base, base + make_vec3(0, 0.3f, 0), base + make_vec3(0.3f, 0, 0), base + make_vec3(0.3f, -0.05f, 0)}, {0.005f, 0.005f, 0.005f, 0.005f}, "leafless"));
+        }
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 17);
+        for (uint i = 0; i < retained.size(); ++i) {
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, retained[i])->phytomers.size() == 2);
+            DOCTEST_CHECK(pa.getPlantShoot(plantID, cut[i])->phytomers.size() == 1);
+        }
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID) == 0);
+    }
+
+    DOCTEST_SUBCASE("a shoot that loops back into itself is cut at the segment farther from its base") {
+        Context context;
+        PlantArchitecture pa(&context);
+        pa.disableMessages();
+        definePrescribedGeometryShootType(context, pa);
+        const uint plantID = pa.addPlantInstance(nullorigin, 0.f);
+        const uint trunk = pa.addShootFromNodePositions(plantID, -1, 0, {make_vec3(0, 0, 0), make_vec3(0, 0, 0.30f)}, {0.015f, 0.015f}, "leafless");
+        const vec3 base = pa.getPlantShoot(plantID, trunk)->shoot_internode_vertices.at(0).back();
+        const uint loop = pa.addShootFromNodePositions(plantID, int(trunk), 0, {base, base + make_vec3(0.20f, 0.f, 0.f), base + make_vec3(0.20f, 0.15f, 0.f), base + make_vec3(0.10f, 0.15f, 0.f), base + make_vec3(0.10f, 0.f, 0.f)},
+                                                       {0.008f, 0.008f, 0.008f, 0.008f, 0.008f}, "leafless");
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 1);
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, loop));
+        DOCTEST_CHECK(pa.getPlantShoot(plantID, loop)->phytomers.size() == 3);
+        DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture - pruneSelfIntersectingShoots keeps the structure of a library grapevine") {
+    // The Wye vine seats its arms, and the arms their cordons, on hidden nodes doubled back inside the wood, and its arms leave the trunk where they are as thick as it. None of that is an
+    // intersection; the canes that cross one another are.
+    Context context;
+    context.seedRandomGenerator(1);
+    PlantArchitecture pa(&context);
+    pa.disableMessages();
+    pa.loadPlantModelFromLibrary("grapevine_Wye");
+    const uint plantID = pa.buildPlantInstanceFromLibrary(nullorigin, 120);
+    std::vector<uint> trunk_and_arms;
+    for (uint shootID: pa.getAllShootIDs(plantID)) {
+        if (pa.getPlantShoot(plantID, shootID)->rank <= 1) {
+            trunk_and_arms.push_back(shootID);
+        }
+    }
+    DOCTEST_REQUIRE(trunk_and_arms.size() >= 3);
+    const float leaf_area_before = pa.sumPlantLeafArea(plantID);
+
+    const uint cuts = pa.pruneSelfIntersectingShoots(plantID);
+    DOCTEST_CHECK(cuts > 0);
+    for (uint shootID: trunk_and_arms) {
+        DOCTEST_CHECK_FALSE(pa.isShootPruned(plantID, shootID));
+    }
+    DOCTEST_CHECK(pa.sumPlantLeafArea(plantID) > 0.5f * leaf_area_before);
 }

@@ -125,19 +125,21 @@ struct OptiX8LaunchParams {
     uint8_t*  periodic_excluded;     //!< [prim]: 1 if the primitive exists only in the central periodic copy of the domain; null when none is excluded
 
     // ---- Material buffers ----
-    float*    rho;        //!< Reflectivity [source * Nprims * Nbands_global + prim * Nbands_global + band]
+    uint32_t* optical_row; //!< Optical row of each primitive (RayTracingMaterial::optical_row); null when each primitive's row is its position
+    uint32_t  Nrows;       //!< Number of optical rows
+    float*    rho;        //!< Reflectivity [source * Nrows * Nbands_global + row * Nbands_global + band], row = optical row of the primitive
     float*    tau;        //!< Transmissivity (same layout)
     float*    rho_cam;    //!< Camera-weighted reflectivity
     float*    tau_cam;    //!< Camera-weighted transmissivity
     float*    white_reference_cam; //!< Camera-weighted reflectivity of a white surface [source * Nbands_global * Ncameras + band_global * Ncameras + camera]
 
     // ---- Translucent cover (glass/plastic) material buffers (same layout as rho/tau) ----
-    float*    glass_n;    //!< Refractive index [source * Nprims * Nbands_global + prim * Nbands_global + band]
+    float*    glass_n;    //!< Refractive index [row * Nbands_global + band] (glass does not depend on the source)
     float*    glass_KL;   //!< Bouguer absorption product K*L (same layout)
-    int8_t*   is_glass;   //!< 1 if this [source][prim][band] uses the glass model, else 0 (same layout)
+    int8_t*   is_glass;   //!< 1 if this [row][band] uses the glass model, else 0 (same layout)
 
-    // ---- Specular surface layer (see RayTracingMaterial::surface_model); null when no primitive has one ----
-    uint32_t* surface_model;            //!< [prim]: 0 = Lambertian, m > 0 = surface model m - 1
+    // ---- Specular surface layer (see RayTracingMaterial::row_surface_model); null when no primitive has one ----
+    uint32_t* surface_model;            //!< [optical row]: 0 = Lambertian, m > 0 = surface model m - 1
     uint32_t* surface_model_band_table; //!< [(m - 1) * Nbands_global + band]: albedo table, or UINT32_MAX for no layer in the band
     float*    surface_layer_tables;     //!< [table * (surface_layer_table_size + 3) + i]: a(mu) at mu = i / (size - 1), then abar, n and alpha
 
@@ -213,12 +215,9 @@ struct OptiX8LaunchParams {
     float*    normal_map_moments;     //!< [slot][face][launch band][3]: flux-weighted sum of the directions the diffuse radiation reaching each face came from
     const float* vertex_normal_map_moments; //!< [smoothing vertex][face][launch band][3]: normal_map_moments averaged onto the smoothing vertices; null unless smoothing and maps
     uint32_t* palette_offset;         //!< Per-primitive first palette entry (UINT32_MAX = no spectral texture), indexed by global pos
-    float*    palette_rho;            //!< Palette reflectivity [source * Npalette_entries * Nbands_global + entry * Nbands_global + band]
-    float*    palette_tau;            //!< Palette transmissivity (same layout)
-    float*    palette_rho_cam;        //!< Camera-weighted palette reflectivity [((source * Npalette_entries + entry) * Nbands_global + band) * Ncameras + camera]
-    float*    palette_tau_cam;        //!< Camera-weighted palette transmissivity (same layout)
     uint32_t* palette_band_active;    //!< [Nbands_global]: 1 where rays use the palette, 0 where they use the primitive's own values
     uint32_t  Npalette_entries;       //!< Number of palette entries (0 when no primitive has a spectral texture)
+    uint32_t  palette_first_row;      //!< Optical row of palette entry 0: an entry's values are rows of rho, tau, rho_cam and tau_cam
     float*    spectral_incident;      //!< Radiation reaching primitives with a spectral texture [face (top, bottom)][source slot][prim][band_launch], or null without cameras
     uint32_t* class_flux_offset;      //!< Per-primitive first class-flux slot for the camera being traced (UINT32_MAX = none), or null
     float*    class_flux;             //!< Camera-weighted outgoing radiation [face][class-flux slot][band_launch] (see RayTracingBackend::uploadSpectralCameraFlux())

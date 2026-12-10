@@ -1914,3 +1914,56 @@ TEST_CASE("Writing the whole Context to XML keeps named materials that no primit
 
     std::filesystem::remove(xml_file);
 }
+
+TEST_CASE("Triangle vertices round-trip exactly through XML") {
+    // A triangle stores its vertices, so they must come back bit for bit, and vertices shared by adjacent triangles must still match
+    const std::string xml_file = (std::filesystem::temp_directory_path() / "helios_test_xml_triangle_vertices.xml").string();
+    const vec3 a = make_vec3(0.123456789f, -7.654321f, 1.0e-4f), b = make_vec3(1234.5678f, 0.3f, 1.0e-4f), c = make_vec3(-0.1f, 98.7654f, 3.3333333f), d = make_vec3(5.5f, -0.0001f, 2.7182817f);
+    std::vector<std::vector<vec3>> written;
+    {
+        Context ctx;
+        ctx.addTriangle(a, b, c);
+        ctx.addTriangle(c, b, d);
+        ctx.addTriangle(a, b, c, "lib/images/disk_texture.png", make_vec2(0, 0), make_vec2(1, 0), make_vec2(0.5f, 1)); // textured, written in the material format
+        for (uint UUID: ctx.getAllUUIDs()) {
+            written.push_back(ctx.getPrimitiveVertices(UUID));
+        }
+        ctx.writeXML(xml_file.c_str(), true);
+    }
+    Context loaded;
+    const std::vector<uint> UUIDs = loaded.loadXML(xml_file.c_str(), true);
+    DOCTEST_REQUIRE(UUIDs.size() == written.size());
+    for (size_t i = 0; i < UUIDs.size(); i++) {
+        const std::vector<vec3> vertices = loaded.getPrimitiveVertices(UUIDs[i]);
+        DOCTEST_REQUIRE(vertices.size() == 3);
+        DOCTEST_CHECK(std::memcmp(vertices.data(), written[i].data(), 3 * sizeof(vec3)) == 0);
+    }
+    const std::vector<vec3> first = loaded.getPrimitiveVertices(UUIDs[0]), second = loaded.getPrimitiveVertices(UUIDs[1]);
+    DOCTEST_CHECK(std::memcmp(&first[2], &second[0], sizeof(vec3)) == 0); // the shared vertex c
+    DOCTEST_CHECK(std::memcmp(&first[1], &second[1], sizeof(vec3)) == 0); // the shared vertex b
+    std::filesystem::remove(xml_file);
+}
+
+TEST_CASE("A triangle written with only a transformation matrix still loads") {
+    // Files written before triangles stored their vertices carry only <transform>; the vertices are the images of the canonical vertices (0,0,0), (0,1,0) and (1,1,0)
+    const char *test_file = "helios_test_triangle_matrix_only.xml";
+    {
+        std::ofstream out(test_file);
+        out << "<helios>\n<triangle>\n<transform>2 0.5 0 1 0 3 0 2 0.25 0 1 3 0 0 0 1</transform>\n</triangle>\n</helios>\n";
+    }
+    Context ctx;
+    const std::vector<uint> UUIDs = ctx.loadXML(test_file, true);
+    DOCTEST_REQUIRE(UUIDs.size() == 1);
+    const float T[16] = {2, 0.5f, 0, 1, 0, 3, 0, 2, 0.25f, 0, 1, 3, 0, 0, 0, 1};
+    const vec3 canonical[3] = {make_vec3(0, 0, 0), make_vec3(0, 1, 0), make_vec3(1, 1, 0)};
+    const std::vector<vec3> vertices = ctx.getPrimitiveVertices(UUIDs.front());
+    DOCTEST_REQUIRE(vertices.size() == 3);
+    for (int i = 0; i < 3; i++) {
+        const vec3 &v = canonical[i];
+        const vec3 expected = make_vec3(T[0] * v.x + T[1] * v.y + T[2] * v.z + T[3], T[4] * v.x + T[5] * v.y + T[6] * v.z + T[7], T[8] * v.x + T[9] * v.y + T[10] * v.z + T[11]);
+        DOCTEST_CHECK(vertices[i].x == doctest::Approx(expected.x).epsilon(1e-6));
+        DOCTEST_CHECK(vertices[i].y == doctest::Approx(expected.y).epsilon(1e-6));
+        DOCTEST_CHECK(vertices[i].z == doctest::Approx(expected.z).epsilon(1e-6));
+    }
+    std::remove(test_file);
+}

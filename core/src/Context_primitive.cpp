@@ -317,17 +317,18 @@ void Context::translateObjectPrimitives_private(const std::vector<uint> &UUIDs, 
             continue;
         }
 
-        float(&M)[16] = primitive->second->transform;
-        if (M[12] == 0.f && M[13] == 0.f && M[14] == 0.f && M[15] == 1.f) {
-            M[3] += shift.x;
-            M[7] += shift.y;
-            M[11] += shift.z;
-        } else {
-            // Not an affine matrix, so fall back on the product it is standing in for.
-            float T[16];
-            makeTranslationMatrix(shift, T);
-            matmult(T, M, M);
+        primitive->second->translate_unlocked(shift);
+        primitive->second->markShapeModified();
+    }
+}
+
+void Context::transformObjectPrimitives_private(const std::vector<uint> &UUIDs, const float (&T)[16]) {
+    for (uint UUID: UUIDs) {
+        const auto primitive = primitives.find(UUID);
+        if (primitive == primitives.end()) {
+            continue;
         }
+        primitive->second->applyMatrix_unlocked(T);
         primitive->second->markShapeModified();
     }
 }
@@ -604,10 +605,11 @@ void Context::deletePrimitive(uint UUID) {
 
     Primitive *prim = primitives.at(UUID);
 
-    for (const auto &[label, type]: prim->primitive_data_types) {
-        decrementPrimitiveDataLabelCounter(label);
-        markPrimitiveDataModified(label);
-    }
+    prim->data_store.forEach([&](DataLabelID label, HeliosDataType) {
+        const std::string &name = DataLabelRegistry::name(label);
+        decrementPrimitiveDataLabelCounter(name);
+        markPrimitiveDataModified(name);
+    });
 
     if (prim->getParentObjectID() != 0) { // primitive belongs to an object
 
@@ -684,36 +686,12 @@ uint Context::copyPrimitive(uint UUID) {
         patch_new->setTransformationMatrix(transform);
         primitives[currentUUID] = patch_new;
     } else if (type == PRIMITIVE_TYPE_TRIANGLE) {
-        Triangle *p = getTrianglePointer_private(UUID);
-        const std::vector<vec2> &uv = p->getTextureUV();
-
-        // The source's transformation matrix is copied over verbatim below, so the vertices the
-        // constructor is given only have to be something it can build a matrix from -- that matrix is
-        // discarded. Passing the real vertices meant calling Triangle::getVertices(), which allocates a
-        // three-element vector and derives the vertices from the very matrix that is about to be copied,
-        // and then makeTransformationMatrix() rebuilt a matrix from them. These are the vertices of the
-        // generic triangle Triangle::makeTransformationMatrix() maps from, so the matrix it builds here
-        // is the identity.
-        static const vec3 placeholder_vertex0 = make_vec3(0, 0, 0);
-        static const vec3 placeholder_vertex1 = make_vec3(0, 1, 0);
-        static const vec3 placeholder_vertex2 = make_vec3(1, 1, 0);
-
-        Triangle *tri_new;
-        if (!p->hasTexture()) {
-            tri_new = (new Triangle(placeholder_vertex0, placeholder_vertex1, placeholder_vertex2, p->getColorRGBA(), parentID, currentUUID));
-            // A triangle keeps its (u,v) coordinates when its texture is removed, and a normal map is placed on them
-            if (uv.size() == 3) {
-                tri_new->setTextureUV(uv);
-            }
-        } else {
-            const std::string &texture_file = p->getTextureFile();
-            float solid_fraction = p->getSolidFraction();
-            tri_new = (new Triangle(placeholder_vertex0, placeholder_vertex1, placeholder_vertex2, texture_file.c_str(), uv, solid_fraction, parentID, currentUUID));
-            // Color will be preserved by copying the material below
-        }
-        float transform[16];
-        p->getTransformationMatrix(transform);
-        tri_new->setTransformationMatrix(transform);
+        const Triangle *p = getTrianglePointer_private(UUID);
+        // A triangle keeps its (u,v) coordinates when its texture is removed, and a normal map is placed on them, so the vertices, coordinates and solid fraction are copied as stored.
+        auto *tri_new = new Triangle(p->vertices[0], p->vertices[1], p->vertices[2], p->getColorRGBA(), parentID, currentUUID);
+        std::copy(std::begin(p->uv), std::end(p->uv), std::begin(tri_new->uv));
+        tri_new->has_uv = p->has_uv;
+        tri_new->solid_fraction = p->solid_fraction;
         primitives[currentUUID] = tri_new;
     } else if (type == PRIMITIVE_TYPE_VOXEL) {
         Voxel *p = getVoxelPointer_private(UUID);
@@ -899,8 +877,109 @@ uint Primitive::getParentObjectID() const {
     return parent_object_ID;
 }
 
-void Primitive::getTransformationMatrix(float (&T)[16]) const {
+namespace {
+    //! Translate an affine matrix by adding the shift to its translation column; a non-affine matrix is multiplied by the translation it stands in for
+    void translateMatrix(float (&M)[16], const vec3 &shift) {
+        if (M[12] == 0.f && M[13] == 0.f && M[14] == 0.f && M[15] == 1.f) {
+            M[3] += shift.x;
+            M[7] += shift.y;
+            M[11] += shift.z;
+        } else {
+            float T[16];
+            makeTranslationMatrix(shift, T);
+            matmult(T, M, M);
+        }
+    }
+
+    //! Image of a point under the affine part of a 4x4 matrix
+    vec3 transformPoint(const float (&T)[16], const vec3 &v) {
+        return {T[0] * v.x + T[1] * v.y + T[2] * v.z + T[3], T[4] * v.x + T[5] * v.y + T[6] * v.z + T[7], T[8] * v.x + T[9] * v.y + T[10] * v.z + T[11]};
+    }
+} // namespace
+
+void Patch::getTransformationMatrix(float (&T)[16]) const {
     std::memcpy(T, transform, 16 * sizeof(float));
+}
+
+void Patch::setTransformationMatrix(float (&T)[16]) {
+    std::memcpy(transform, T, 16 * sizeof(float));
+    markShapeModified();
+}
+
+void Patch::applyMatrix_unlocked(const float (&T)[16]) {
+    float product[16];
+    matmult(T, transform, product);
+    std::memcpy(transform, product, sizeof(product));
+}
+
+void Patch::translate_unlocked(const vec3 &shift) {
+    translateMatrix(transform, shift);
+}
+
+void Voxel::getTransformationMatrix(float (&T)[16]) const {
+    std::memcpy(T, transform, 16 * sizeof(float));
+}
+
+void Voxel::setTransformationMatrix(float (&T)[16]) {
+    std::memcpy(transform, T, 16 * sizeof(float));
+    markShapeModified();
+}
+
+void Voxel::applyMatrix_unlocked(const float (&T)[16]) {
+    float product[16];
+    matmult(T, transform, product);
+    std::memcpy(transform, product, sizeof(product));
+}
+
+void Voxel::translate_unlocked(const vec3 &shift) {
+    translateMatrix(transform, shift);
+}
+
+void Triangle::getTransformationMatrix(float (&T)[16]) const {
+    // The affine matrix mapping the canonical vertices (0,0,0), (0,1,0) and (1,1,0) onto the vertices. Its third column only pads the matrix, as the canonical triangle has z = 0.
+    const vec3 &v0 = vertices[0];
+    const vec3 &v1 = vertices[1];
+    const vec3 &v2 = vertices[2];
+    T[0] = v2.x - v1.x;
+    T[1] = v1.x - v0.x;
+    T[2] = 1.f - v2.x;
+    T[3] = v0.x;
+    T[4] = v2.y - v1.y;
+    T[5] = v1.y - v0.y;
+    T[6] = 1.f - v2.y;
+    T[7] = v0.y;
+    T[8] = v2.z - v1.z;
+    T[9] = v1.z - v0.z;
+    T[10] = 1.f - v2.z;
+    T[11] = v0.z;
+    T[12] = 0.f;
+    T[13] = 0.f;
+    T[14] = 0.f;
+    T[15] = 1.f;
+}
+
+void Triangle::setTransformationMatrix(float (&T)[16]) {
+    float current[16];
+    getTransformationMatrix(current);
+    // Re-deriving the vertices from their own matrix would round them, so a matrix that was read back and set again leaves them untouched
+    if (std::memcmp(current, T, sizeof(current)) != 0) {
+        vertices[0] = transformPoint(T, make_vec3(0.f, 0.f, 0.f));
+        vertices[1] = transformPoint(T, make_vec3(0.f, 1.f, 0.f));
+        vertices[2] = transformPoint(T, make_vec3(1.f, 1.f, 0.f));
+    }
+    markShapeModified();
+}
+
+void Triangle::applyMatrix_unlocked(const float (&T)[16]) {
+    for (vec3 &vertex: vertices) {
+        vertex = transformPoint(T, vertex);
+    }
+}
+
+void Triangle::translate_unlocked(const vec3 &shift) {
+    for (vec3 &vertex: vertices) {
+        vertex = vertex + shift;
+    }
 }
 
 std::atomic<uint64_t> Primitive::modification_clock{1};
@@ -924,11 +1003,6 @@ void Primitive::markShapeModified() {
     }
 }
 
-void Primitive::setTransformationMatrix(float (&T)[16]) {
-    std::memcpy(transform, T, 16 * sizeof(float));
-    markShapeModified();
-}
-
 float Patch::getArea() const {
     const vec2 &size = getSize();
 
@@ -936,8 +1010,6 @@ float Patch::getArea() const {
 }
 
 float Triangle::getArea() const {
-    const std::vector<vec3> &vertices = getVertices();
-
     float area = calculateTriangleArea(vertices[0], vertices[1], vertices[2]);
 
     return area * solid_fraction;
@@ -954,7 +1026,6 @@ vec3 Patch::getNormal() const {
 }
 
 vec3 Triangle::getNormal() const {
-    const std::vector<vec3> &vertices = getVertices();
     return normalize(cross(vertices[1] - vertices[0], vertices[2] - vertices[1]));
 }
 
@@ -976,16 +1047,7 @@ std::vector<vec3> Patch::getVertices() const {
 }
 
 std::vector<vec3> Triangle::getVertices() const {
-    std::vector<vec3> vertices(3);
-
-    const std::vector<vec3> Y = {{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {1.f, 1.f, 0.f}};
-
-    for (int i = 0; i < 3; i++) {
-        vertices[i].x = transform[0] * Y[i].x + transform[1] * Y[i].y + transform[2] * Y[i].z + transform[3];
-        vertices[i].y = transform[4] * Y[i].x + transform[5] * Y[i].y + transform[6] * Y[i].z + transform[7];
-        vertices[i].z = transform[8] * Y[i].x + transform[9] * Y[i].y + transform[10] * Y[i].z + transform[11];
-    }
-    return vertices;
+    return {vertices[0], vertices[1], vertices[2]};
 }
 
 std::vector<vec3> Voxel::getVertices() const {
@@ -1072,13 +1134,53 @@ void Primitive::setTextureFile(const char *texture) {
     context_ptr->setPrimitiveAppearance(this, appearance);
 }
 
-std::vector<vec2> Primitive::getTextureUV() {
-    return uv;
+std::vector<vec2> Primitive::getTextureUV() const {
+    return {};
 }
 
 void Primitive::setTextureUV(const std::vector<vec2> &a_uv) {
+    // A voxel has no surface to map a texture onto
+    (void) a_uv;
+    markShapeModified();
+}
+
+std::vector<vec2> Patch::getTextureUV() const {
+    return uv;
+}
+
+void Patch::setTextureUV(const std::vector<vec2> &a_uv) {
     uv = a_uv;
     markShapeModified();
+}
+
+std::vector<vec2> Triangle::getTextureUV() const {
+    if (!has_uv) {
+        return {};
+    }
+    return {uv[0], uv[1], uv[2]};
+}
+
+void Triangle::setTextureUV(const std::vector<vec2> &a_uv) {
+    assignUV(a_uv, false);
+    markShapeModified();
+}
+
+void Triangle::assignUV(const std::vector<vec2> &a_uv, bool clamp_to_one) {
+    if (a_uv.empty()) {
+        has_uv = false;
+        return;
+    }
+    if (a_uv.size() != 3) {
+        helios_runtime_error("ERROR (Triangle::setTextureUV): A triangle takes 3 (u,v) texture coordinates, one per vertex, but " + std::to_string(a_uv.size()) + " were given for primitive " + std::to_string(UUID) + ".");
+    }
+    for (int i = 0; i < 3; i++) {
+        uv[i] = a_uv[i];
+        if (clamp_to_one) {
+            uv[i].x = std::min(uv[i].x, 1.f);
+            uv[i].y = std::min(uv[i].y, 1.f);
+        }
+    }
+    has_uv = true;
 }
 
 void Primitive::overrideTextureColor() {
@@ -1123,7 +1225,9 @@ bool Triangle::edgeFunction(const helios::vec2 &a, const helios::vec2 &b, const 
 }
 
 void Triangle::setVertices(const helios::vec3 &vertex0, const helios::vec3 &vertex1, const helios::vec3 &vertex2) {
-    makeTransformationMatrix(vertex0, vertex1, vertex2);
+    vertices[0] = vertex0;
+    vertices[1] = vertex1;
+    vertices[2] = vertex2;
     markShapeModified();
 }
 
@@ -1159,7 +1263,7 @@ void Primitive::applyTransform(float (&T)[16]) {
         return;
     }
 
-    matmult(T, transform, transform);
+    applyMatrix_unlocked(T);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1181,7 +1285,7 @@ void Primitive::scale(const vec3 &S) {
 
     float T[16];
     makeScaleMatrix(S, T);
-    matmult(T, transform, transform);
+    applyMatrix_unlocked(T);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1203,7 +1307,7 @@ void Primitive::scale(const vec3 &S, const vec3 &point) {
 
     float T[16];
     makeScaleMatrix(S, point, T);
-    matmult(T, transform, transform);
+    applyMatrix_unlocked(T);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1224,7 +1328,7 @@ void Primitive::translate(const helios::vec3 &shift) {
 
     float T[16];
     makeTranslationMatrix(shift, T);
-    matmult(T, transform, transform);
+    applyMatrix_unlocked(T);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1245,15 +1349,15 @@ void Patch::rotate(float rotation_radians, const char *rotation_axis_xyz_string)
     if (strcmp(rotation_axis_xyz_string, "z") == 0) {
         float Rz[16];
         makeRotationMatrix(rotation_radians, "z", Rz);
-        matmult(Rz, transform, transform);
+        applyMatrix_unlocked(Rz);
     } else if (strcmp(rotation_axis_xyz_string, "y") == 0) {
         float Ry[16];
         makeRotationMatrix(rotation_radians, "y", Ry);
-        matmult(Ry, transform, transform);
+        applyMatrix_unlocked(Ry);
     } else if (strcmp(rotation_axis_xyz_string, "x") == 0) {
         float Rx[16];
         makeRotationMatrix(rotation_radians, "x", Rx);
-        matmult(Rx, transform, transform);
+        applyMatrix_unlocked(Rx);
     } else {
         helios_runtime_error("ERROR (Patch::rotate): Rotation axis should be one of x, y, or z.");
     }
@@ -1276,7 +1380,7 @@ void Patch::rotate(float rotation_radians, const helios::vec3 &rotation_axis_vec
 
     float R[16];
     makeRotationMatrix(rotation_radians, rotation_axis_vector, R);
-    matmult(R, transform, transform);
+    applyMatrix_unlocked(R);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1296,7 +1400,7 @@ void Patch::rotate(float rotation_radians, const helios::vec3 &origin, const hel
 
     float R[16];
     makeRotationMatrix(rotation_radians, origin, rotation_axis_vector, R);
-    matmult(R, transform, transform);
+    applyMatrix_unlocked(R);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1317,15 +1421,15 @@ void Triangle::rotate(float rotation_radians, const char *rotation_axis_xyz_stri
     if (strcmp(rotation_axis_xyz_string, "z") == 0) {
         float Rz[16];
         makeRotationMatrix(rotation_radians, "z", Rz);
-        matmult(Rz, transform, transform);
+        applyMatrix_unlocked(Rz);
     } else if (strcmp(rotation_axis_xyz_string, "y") == 0) {
         float Ry[16];
         makeRotationMatrix(rotation_radians, "y", Ry);
-        matmult(Ry, transform, transform);
+        applyMatrix_unlocked(Ry);
     } else if (strcmp(rotation_axis_xyz_string, "x") == 0) {
         float Rx[16];
         makeRotationMatrix(rotation_radians, "x", Rx);
-        matmult(Rx, transform, transform);
+        applyMatrix_unlocked(Rx);
     } else {
         helios_runtime_error("ERROR (Triangle::rotate): Rotation axis should be one of x, y, or z.");
     }
@@ -1348,7 +1452,7 @@ void Triangle::rotate(float rotation_radians, const helios::vec3 &rotation_axis_
 
     float R[16];
     makeRotationMatrix(rotation_radians, rotation_axis_vector, R);
-    matmult(R, transform, transform);
+    applyMatrix_unlocked(R);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1368,7 +1472,7 @@ void Triangle::rotate(float rotation_radians, const helios::vec3 &origin, const 
 
     float R[16];
     makeRotationMatrix(rotation_radians, origin, rotation_axis_vector, R);
-    matmult(R, transform, transform);
+    applyMatrix_unlocked(R);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1400,7 +1504,7 @@ void Voxel::rotate(float rotation_radians, const char *rotation_axis_xyz_string)
 
     float Rz[16];
     makeRotationMatrix(rotation_radians, "z", Rz);
-    matmult(Rz, transform, transform);
+    applyMatrix_unlocked(Rz);
     markShapeModified();
     syncParentObjectAfterTransform();
 }
@@ -1419,158 +1523,6 @@ void Voxel::rotate(float rotation_radians, const helios::vec3 &origin, const hel
         std::cerr << "WARNING (Voxel::rotate) - Voxels can only be rotated about the z-axis. Ignoring this call to rotate()." << std::endl;
         voxel_rotate_vec3_origin_warning_shown = true;
     }
-}
-
-void Triangle::makeTransformationMatrix(const helios::vec3 &vert0, const helios::vec3 &vert1, const helios::vec3 &vert2) {
-    // We need to construct the Affine transformation matrix that transforms some generic triangle to a triangle with vertices at vertex0, vertex1, vertex2.
-
-    // V1 is going to be our generic triangle.  This is the triangle that we'll intersect in the OptiX ray intersection program.  We just need to pass the transformation matrix to OptiX so that we'll end up with the right triangle.
-
-    // We'll assume our generic triangle has vertices
-    // v0 = (0,0,0)
-    // v1 = (0,1,0)
-    // v2 = (1,1,0)
-    // this needs to match up with the triangle in triangle_intersect() and triangle_bounds() (see primitiveIntersection.cu).
-    // Note that the matrix is padded with 1's to make it 4x4
-
-    float V1[16];
-
-    /* [0,0] */
-    V1[0] = 0.f;
-    /* [0,1] */
-    V1[1] = 0.f;
-    /* [0,2] */
-    V1[2] = 1.f;
-
-    /* [1,0] */
-    V1[4] = 0.f;
-    /* [1,1] */
-    V1[5] = 1.f;
-    /* [1,2] */
-    V1[6] = 1.f;
-
-    /* [2,0] */
-    V1[8] = 0.f;
-    /* [2,1] */
-    V1[9] = 0.f;
-    /* [2,2] */
-    V1[10] = 0.f;
-
-    /* [0,3] */
-    V1[3] = 1.f;
-    /* [1,3] */
-    V1[7] = 1.f;
-    /* [2,3] */
-    V1[11] = 1.f;
-    /* [3,0] */
-    V1[12] = 1.f;
-    /* [3,1] */
-    V1[13] = 1.f;
-    /* [3,2] */
-    V1[14] = 1.f;
-    /* [3,3] */
-    V1[15] = 1.f;
-
-    // V2 holds the vertex locations we want to transform to
-    // Note that the matrix is padded with 1's to make it 4x4
-
-    float V2[16];
-    /* [0,0] */
-    V2[0] = vert0.x;
-    /* [0,1] */
-    V2[1] = vert1.x;
-    /* [0,2] */
-    V2[2] = vert2.x;
-    /* [0,3] */
-    V2[3] = 1.f;
-    /* [1,0] */
-    V2[4] = vert0.y;
-    /* [1,1] */
-    V2[5] = vert1.y;
-    /* [1,2] */
-    V2[6] = vert2.y;
-    /* [1,3] */
-    V2[7] = 1.f;
-    /* [2,0] */
-    V2[8] = vert0.z;
-    /* [2,1] */
-    V2[9] = vert1.z;
-    /* [2,2] */
-    V2[10] = vert2.z;
-    /* [2,3] */
-    V2[11] = 1.f;
-    /* [3,0] */
-    V2[12] = 1.f;
-    /* [3,1] */
-    V2[13] = 1.f;
-    /* [3,2] */
-    V2[14] = 1.f;
-    /* [3,3] */
-    V2[15] = 1.f;
-
-    // Now we just need to solve the linear system for our transform matrix T
-    //  [T][V1] = [V2]  -->
-    //  [T] = [V2]([V1]^-1)
-
-    double inv[16], det, invV1[16];
-
-    inv[0] = V1[5] * V1[10] * V1[15] - V1[5] * V1[11] * V1[14] - V1[9] * V1[6] * V1[15] + V1[9] * V1[7] * V1[14] + V1[13] * V1[6] * V1[11] - V1[13] * V1[7] * V1[10];
-
-    inv[4] = -V1[4] * V1[10] * V1[15] + V1[4] * V1[11] * V1[14] + V1[8] * V1[6] * V1[15] - V1[8] * V1[7] * V1[14] - V1[12] * V1[6] * V1[11] + V1[12] * V1[7] * V1[10];
-
-    inv[8] = V1[4] * V1[9] * V1[15] - V1[4] * V1[11] * V1[13] - V1[8] * V1[5] * V1[15] + V1[8] * V1[7] * V1[13] + V1[12] * V1[5] * V1[11] - V1[12] * V1[7] * V1[9];
-
-    inv[12] = -V1[4] * V1[9] * V1[14] + V1[4] * V1[10] * V1[13] + V1[8] * V1[5] * V1[14] - V1[8] * V1[6] * V1[13] - V1[12] * V1[5] * V1[10] + V1[12] * V1[6] * V1[9];
-
-    inv[1] = -V1[1] * V1[10] * V1[15] + V1[1] * V1[11] * V1[14] + V1[9] * V1[2] * V1[15] - V1[9] * V1[3] * V1[14] - V1[13] * V1[2] * V1[11] + V1[13] * V1[3] * V1[10];
-
-    inv[5] = V1[0] * V1[10] * V1[15] - V1[0] * V1[11] * V1[14] - V1[8] * V1[2] * V1[15] + V1[8] * V1[3] * V1[14] + V1[12] * V1[2] * V1[11] - V1[12] * V1[3] * V1[10];
-
-    inv[9] = -V1[0] * V1[9] * V1[15] + V1[0] * V1[11] * V1[13] + V1[8] * V1[1] * V1[15] - V1[8] * V1[3] * V1[13] - V1[12] * V1[1] * V1[11] + V1[12] * V1[3] * V1[9];
-
-    inv[13] = V1[0] * V1[9] * V1[14] - V1[0] * V1[10] * V1[13] - V1[8] * V1[1] * V1[14] + V1[8] * V1[2] * V1[13] + V1[12] * V1[1] * V1[10] - V1[12] * V1[2] * V1[9];
-
-    inv[2] = V1[1] * V1[6] * V1[15] - V1[1] * V1[7] * V1[14] - V1[5] * V1[2] * V1[15] + V1[5] * V1[3] * V1[14] + V1[13] * V1[2] * V1[7] - V1[13] * V1[3] * V1[6];
-
-    inv[6] = -V1[0] * V1[6] * V1[15] + V1[0] * V1[7] * V1[14] + V1[4] * V1[2] * V1[15] - V1[4] * V1[3] * V1[14] - V1[12] * V1[2] * V1[7] + V1[12] * V1[3] * V1[6];
-
-    inv[10] = V1[0] * V1[5] * V1[15] - V1[0] * V1[7] * V1[13] - V1[4] * V1[1] * V1[15] + V1[4] * V1[3] * V1[13] + V1[12] * V1[1] * V1[7] - V1[12] * V1[3] * V1[5];
-
-    inv[14] = -V1[0] * V1[5] * V1[14] + V1[0] * V1[6] * V1[13] + V1[4] * V1[1] * V1[14] - V1[4] * V1[2] * V1[13] - V1[12] * V1[1] * V1[6] + V1[12] * V1[2] * V1[5];
-
-    inv[3] = -V1[1] * V1[6] * V1[11] + V1[1] * V1[7] * V1[10] + V1[5] * V1[2] * V1[11] - V1[5] * V1[3] * V1[10] - V1[9] * V1[2] * V1[7] + V1[9] * V1[3] * V1[6];
-
-    inv[7] = V1[0] * V1[6] * V1[11] - V1[0] * V1[7] * V1[10] - V1[4] * V1[2] * V1[11] + V1[4] * V1[3] * V1[10] + V1[8] * V1[2] * V1[7] - V1[8] * V1[3] * V1[6];
-
-    inv[11] = -V1[0] * V1[5] * V1[11] + V1[0] * V1[7] * V1[9] + V1[4] * V1[1] * V1[11] - V1[4] * V1[3] * V1[9] - V1[8] * V1[1] * V1[7] + V1[8] * V1[3] * V1[5];
-
-    inv[15] = V1[0] * V1[5] * V1[10] - V1[0] * V1[6] * V1[9] - V1[4] * V1[1] * V1[10] + V1[4] * V1[2] * V1[9] + V1[8] * V1[1] * V1[6] - V1[8] * V1[2] * V1[5];
-
-    det = V1[0] * inv[0] + V1[1] * inv[4] + V1[2] * inv[8] + V1[3] * inv[12];
-
-    // if (det == 0)
-    // return false;
-
-    det = 1.0 / det;
-
-    for (int i = 0; i < 16; i++)
-        invV1[i] = inv[i] * det;
-
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            transform[j + i * 4] = 0.f;
-        }
-    }
-
-    // Multiply to get transformation matrix [T] = [V2]([V1]^-1)
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            for (int k = 0; k < 4; k++) {
-                transform[j + i * 4] += V2[k + i * 4] * float(invV1[j + k * 4]);
-            }
-        }
-    }
-    dirty_flag = true;
 }
 
 Patch::Patch(const RGBAcolor &a_color, uint a_parent_objID, uint a_UUID) {
@@ -1629,7 +1581,9 @@ helios::vec3 Patch::getCenter() const {
 }
 
 Triangle::Triangle(const helios::vec3 &a_vertex0, const helios::vec3 &a_vertex1, const helios::vec3 &a_vertex2, const helios::RGBAcolor &a_color, uint a_parent_objID, uint a_UUID) {
-    makeTransformationMatrix(a_vertex0, a_vertex1, a_vertex2);
+    vertices[0] = a_vertex0;
+    vertices[1] = a_vertex1;
+    vertices[2] = a_vertex2;
     parent_object_ID = a_parent_objID;
     UUID = a_UUID;
     prim_type = PRIMITIVE_TYPE_TRIANGLE;
@@ -1640,12 +1594,14 @@ Triangle::Triangle(const helios::vec3 &a_vertex0, const helios::vec3 &a_vertex1,
 }
 
 Triangle::Triangle(const helios::vec3 &a_vertex0, const helios::vec3 &a_vertex1, const helios::vec3 &a_vertex2, const char *a_texturefile, const std::vector<helios::vec2> &a_uv, float solid_fraction, uint a_parent_objID, uint a_UUID) {
-    makeTransformationMatrix(a_vertex0, a_vertex1, a_vertex2);
+    vertices[0] = a_vertex0;
+    vertices[1] = a_vertex1;
+    vertices[2] = a_vertex2;
     parent_object_ID = a_parent_objID;
     UUID = a_UUID;
     prim_type = PRIMITIVE_TYPE_TRIANGLE;
 
-    uv = a_uv;
+    assignUV(a_uv, false);
     this->solid_fraction = solid_fraction;
     materialID = 0; // Will be set by Context after construction
     context_ptr = nullptr; // Will be set by Context after construction
@@ -1654,19 +1610,15 @@ Triangle::Triangle(const helios::vec3 &a_vertex0, const helios::vec3 &a_vertex1,
 
 Triangle::Triangle(const helios::vec3 &a_vertex0, const helios::vec3 &a_vertex1, const helios::vec3 &a_vertex2, const char *a_texturefile, const std::vector<helios::vec2> &a_uv, std::map<std::string, Texture> &textures, uint a_parent_objID,
                    uint a_UUID) {
-    makeTransformationMatrix(a_vertex0, a_vertex1, a_vertex2);
+    vertices[0] = a_vertex0;
+    vertices[1] = a_vertex1;
+    vertices[2] = a_vertex2;
     parent_object_ID = a_parent_objID;
     UUID = a_UUID;
     prim_type = PRIMITIVE_TYPE_TRIANGLE;
 
-    uv = a_uv;
-    for (auto &uv_vert: uv) {
-        uv_vert.x = std::min(uv_vert.x, 1.f);
-        uv_vert.y = std::min(uv_vert.y, 1.f);
-    }
-    solid_fraction = 1.f;
-
-    solid_fraction = textures.at(a_texturefile).getSolidFraction(uv);
+    assignUV(a_uv, true);
+    solid_fraction = textures.at(a_texturefile).getSolidFraction(getTextureUV());
     materialID = 0; // Will be set by Context after construction
     context_ptr = nullptr; // Will be set by Context after construction
     dirty_flag = true;
@@ -1677,30 +1629,11 @@ vec3 Triangle::getVertex(int vertex_index) const {
         helios_runtime_error("ERROR (Context::getVertex): vertex index must be 1, 2, or 3.");
     }
 
-    const std::vector<vec3> Y = {{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {1.f, 1.f, 0.f}};
-
-    vec3 vertex;
-
-    vertex.x = transform[0] * Y[vertex_index].x + transform[1] * Y[vertex_index].y + transform[2] * Y[vertex_index].z + transform[3];
-    vertex.y = transform[4] * Y[vertex_index].x + transform[5] * Y[vertex_index].y + transform[6] * Y[vertex_index].z + transform[7];
-    vertex.z = transform[8] * Y[vertex_index].x + transform[9] * Y[vertex_index].y + transform[10] * Y[vertex_index].z + transform[11];
-
-    return vertex;
+    return vertices[vertex_index];
 }
 
 vec3 Triangle::getCenter() const {
-    //    Y[0] = make_vec3( 0.f, 0.f, 0.f);
-    //    Y[1] = make_vec3( 0.f, 1.f, 0.f);
-    //    Y[2] = make_vec3( 1.f/3.f, 1.f, 0.f);
-
-    vec3 center0(1.f / 3.f, 2.f / 3.f, 0.f);
-    vec3 center;
-
-    center.x = transform[0] * center0.x + transform[1] * center0.y + transform[2] * center0.z + transform[3];
-    center.y = transform[4] * center0.x + transform[5] * center0.y + transform[6] * center0.z + transform[7];
-    center.z = transform[8] * center0.x + transform[9] * center0.y + transform[10] * center0.z + transform[11];
-
-    return center;
+    return (vertices[0] + vertices[1] + vertices[2]) / 3.f;
 }
 
 Voxel::Voxel(const RGBAcolor &a_color, uint a_parent_objID, uint a_UUID) {

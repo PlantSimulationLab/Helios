@@ -17,6 +17,7 @@
 */
 
 #include "Visualizer.h"
+#include "ContextVertexNormals.h"
 
 using namespace helios;
 
@@ -27,6 +28,7 @@ void Visualizer::clearContextGeometry() {
     contextUUIDs_build.clear();
     contextUUIDs_uploaded.clear();
     context_modification_mark = 0; // every primitive is built again
+    context_geometry_prepared = false;
     colorPrimitives_UUIDs.clear();
     colorPrimitives_objIDs.clear();
     color_primitive_set_stale = true;
@@ -41,6 +43,7 @@ void Visualizer::buildContextGeometry(helios::Context *context_ptr) {
     // seen whatever their modification stamps say, so the next build takes them all.
     if (context_ptr != context || !build_all_context_geometry) {
         context_modification_mark = 0;
+        context_geometry_prepared = false;
     }
     context = context_ptr;
     // The data-colored set belongs to the Context it was settled from; a handed-over Context may hold different primitives
@@ -496,12 +499,8 @@ void Visualizer::buildContextGeometry_private() {
             // normal is known analytically. Primitives with neither keep the face normal that addGeometry() already replicated across their vertices, so nothing needs to be done for them. The normals
             // themselves are resolved after the loop, once per parent object.
             const uint parent_ObjID = context->getPrimitiveParentObjectID(UUID);
-            if (parent_ObjID != 0 && context->doesObjectExist(parent_ObjID)) {
-                const bool polymesh_has_normals =
-                        context->getObjectType(parent_ObjID) == helios::OBJECT_TYPE_POLYMESH && context->getPolymeshObjectVertexNormalSource(parent_ObjID) != helios::NORMAL_SOURCE_NONE;
-                if (polymesh_has_normals || context->doesObjectHaveAnalyticVertexNormals(parent_ObjID)) {
-                    smooth_shaded_triangles[parent_ObjID].push_back(UUID);
-                }
+            if (helios::contextObjectSuppliesVertexNormals(context, parent_ObjID)) {
+                smooth_shaded_triangles[parent_ObjID].push_back(UUID);
             }
         }
         // ---- VOXELS ---- //
@@ -554,23 +553,15 @@ void Visualizer::buildContextGeometry_private() {
 
     // Apply per-vertex normals, one parent object at a time. Everything expensive - a Polymesh's vertex and face tables, a tube's node tangents and taper rates - is fetched once per object here instead of
     // once per triangle.
+    std::vector<helios::vec3> object_normals;
+    std::vector<uint8_t> normals_supplied;
     for (const auto &[parent_ObjID, object_UUIDs]: smooth_shaded_triangles) {
-
-        if (context->getObjectType(parent_ObjID) == helios::OBJECT_TYPE_POLYMESH) {
-            const std::vector<helios::vec3> mesh_vertex_normals = context->getPolymeshObjectVertexNormals(parent_ObjID);
-            const std::vector<helios::int3> mesh_faces = context->getPolymeshObjectFaces(parent_ObjID);
-            for (uint UUID: object_UUIDs) {
-                const size_t face_index = context->getPolymeshObjectFaceIndexForPrimitive(parent_ObjID, UUID);
-                const helios::int3 &face = mesh_faces.at(face_index);
-                geometry_handler.setVertexNormals(UUID, {mesh_vertex_normals.at(face.x), mesh_vertex_normals.at(face.y), mesh_vertex_normals.at(face.z)});
-            }
-        } else {
-            const std::vector<std::vector<helios::vec3>> object_normals = context->getObjectPrimitiveVertexNormals(parent_ObjID, object_UUIDs);
-            for (size_t k = 0; k < object_UUIDs.size(); k++) {
-                // An object whose transformation is degenerate returns no normals, and the face normal already in place remains the best available.
-                if (object_normals.at(k).size() == 3) {
-                    geometry_handler.setVertexNormals(object_UUIDs.at(k), object_normals.at(k));
-                }
+        // The path tracer takes its vertex normals from the same function (PathTracerSceneBuilder::build()), so the two views smooth the same geometry
+        helios::contextObjectVertexNormals(context, parent_ObjID, object_UUIDs, object_normals, normals_supplied);
+        for (size_t k = 0; k < object_UUIDs.size(); k++) {
+            // An object whose transformation is degenerate returns no normals, and the face normal already in place remains the best available.
+            if (normals_supplied.at(k) != 0) {
+                geometry_handler.setVertexNormals(object_UUIDs.at(k), {object_normals.at(3 * k), object_normals.at(3 * k + 1), object_normals.at(3 * k + 2)});
             }
         }
     }
@@ -761,6 +752,23 @@ void Visualizer::updatePhongMaterialIndices(const std::vector<uint> &modified_co
     std::sort(fingerprint.begin(), fingerprint.end());
 
     if (phong_material_indices_assigned && fingerprint == phong_material_fingerprint) {
+        // The table is unchanged, but a primitive added since, or given another material already in the table, still needs its
+        // index: otherwise it is drawn with whatever index its geometry had, which is another material's Phong parameters.
+        for (uint UUID: modified_context_UUIDs) {
+            if (!context->doesPrimitiveExist(UUID)) {
+                continue;
+            }
+            const auto it = material_ID_to_index.find(context->getPrimitiveMaterialID(UUID));
+            const int material_index = it != material_ID_to_index.end() ? it->second : -1;
+            // A voxel is displayed as several faces, numbered from 0
+            for (uint face = 0;; face++) {
+                const size_t geometry_ID = GeometryHandler::getContextGeometryID(UUID, face);
+                if (!geometry_handler.doesGeometryExist(geometry_ID)) {
+                    break;
+                }
+                geometry_handler.setMaterialIndex(geometry_ID, material_index);
+            }
+        }
         return;
     }
 

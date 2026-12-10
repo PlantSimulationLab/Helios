@@ -266,6 +266,7 @@ void Visualizer::clearGeometry() {
     geometry_handler.clearAllGeometry();
     resetCachedGeometryIDs();
     context_modification_mark = 0; // every primitive is built again
+    context_geometry_prepared = false;
 
     contextUUIDs_build.clear();
     contextUUIDs_uploaded.clear();

@@ -1,0 +1,186 @@
+/*! \page "RoboticsDoc" Robotics Plugin Documentation
+
+ \tableofcontents
+
+ <p> <br><br> </p>
+
+ <table>
+   <tr>
+      <th>Dependencies</th>
+      <td>\ref PhysicsEngineDoc "Physics Engine" plug-in, which is loaded automatically</td>
+   </tr>
+   <tr>
+     <th>CMakeLists.txt</th>
+     <td>set( PLUGINS "robotics" ), or set( PLUGINS "plantarchitecture;physicsengine;robotics" ) to work on plants</td>
+   </tr>
+   <tr>
+     <th>Header File</th>
+     <td>#include "Robot.h", or "FruitHarvestTask.h" for the fruit harvest task</td>
+   </tr>
+   <tr>
+     <th>Class</th>
+     <td>\ref Robot, \ref FruitHarvestTask</td>
+   </tr>
+ </table>
+
+\section RoboticsIntro Introduction
+
+This plug-in simulates a robot loaded from a URDF or MJCF file in a \ref PhysicsEngine simulation. The robot's joints are
+driven by position servos, its tool can be placed with inverse kinematics, and the force on its tool can be read. The robot
+is simulated, not animated: it follows its servos, what it touches pushes back, and an overloaded or poorly placed arm is
+pushed off its target.
+
+\section RoboticsUse Using the plug-in
+
+\code{.cpp}
+    Context context;
+    PhysicsEngine engine(&context);
+
+    Robot robot(&engine, "arm.urdf", "robot");
+    robot.addJointServo("shoulder", 2000.f, 400.f, 0.f, 2.f);
+    robot.addJointServo("elbow", 1000.f, 200.f, 0.f, 1.f);
+    robot.addJointServo("wrist", 200.f, 30.f, 0.f, 0.2f);
+    robot.setTool("tool", make_vec3(0.2f, 0, 0), make_vec3(1, 0, 0));
+
+    engine.initialize();
+    robot.initialize();
+
+    RobotInverseKinematicsResult pose = robot.solveInverseKinematics(make_vec3(0.8f, 0, 1), make_vec3(1, 0, 0));
+    if (pose.converged) {
+        robot.setJointTargets(pose.joint_positions);
+    }
+    engine.step(1000);
+    helios::vec3 tool_force = robot.getToolForce();
+\endcode
+
+The order matters: the robot is described before PhysicsEngine::initialize(), and Robot::initialize() connects it to the compiled model afterward.
+Joint positions are in degrees for hinges and meters for slides. See <tt>samples/robotics_pruning</tt> for a complete example, in which a robot pushes into a
+grapevine shoot, measures the force, and cuts it.
+
+\section RoboticsModels Robot models
+
+The model's geometry collides with articulations such as plants, but not with itself, so it is the job of whatever plans the motion to keep the arm from folding through itself.
+In a URDF file, include <tt>&lt;mujoco&gt;&lt;compiler fusestatic="false" discardvisual="true"/&gt;&lt;/mujoco&gt;</tt> so that bodies joined by fixed joints are kept, and give every link an inertial with a positive mass.
+
+\section RoboticsServos Choosing servo gains
+
+A servo is only stable when its damping is small compared with the inertia it drives: damping * timestep / (link inertia + armature) should be well below one. Light links near the tool
+would need very low damping to meet this, but on a real robot the motor's inertia, reflected through its gearing, is usually far larger than theirs. Set it with the armature argument of Robot::addJointServo().
+An unstable servo shows up as large oscillations of the arm or an error from PhysicsEngine::step().
+
+\section RoboticsForce Reading force
+
+Robot::getToolForce() sums the contact forces on the tool and its descendants. It is zero when nothing touches the tool, and needs no taring. It is what an ideal wrist sensor would read once the tool's weight and inertia are removed, with no noise or bandwidth limit.
+Use it rather than PhysicsEngine::addForceTorqueSensor() while the arm is moving, since that sensor's reading is only reliable at rest.
+A ContactSensor on the robot (see \ref PhysicsEngineContactSensor) splits the contact force by what the robot touches, such as wood, fruit, or leaves.
+
+\section RoboticsComponents Actions, end effectors, and safety
+
+These parts of a robot task run in C++ and are configured once, so that a task need not write them itself. Each is created after Robot::initialize(), and keeps state per simulation instance.
+Each is a RobotComponent, which a ControlLoop calls at every physics step, and the actions are also RobotAction objects, which a controller commands with a block of numbers each control step.
+
+- ToolVelocityAction moves the tool point at a commanded Cartesian velocity: each control step it moves a target, solves inverse kinematics for it, and sets the joint targets. The target may lead the tool by at most a set distance,
+  so that it does not run away while the arm is blocked. The tool axis stays along a fixed direction, or with ToolVelocityAction::setToolAxisAwayFromPivot() points horizontally away from the turret an arm turns on.
+- VacuumCup is an ideal suction cup on a robot body, which seals on a spherical target such as a fruit only when its whole lip is on it, holds the target seated in its mouth with springs, and reports when the pull, the load across the
+  mouth, or the moment that peels it pass what the seal holds (VacuumCupParameters). In a ControlLoop it lets go of the target when the seal breaks. VacuumCupGripAction commands it.
+- ParallelGripper is an ideal two-finger gripper on a robot body, such as a Franka hand. It grasps a spherical target only when the target's center is within a capture radius of the grasp point between its fingers, closes
+  its servo-driven fingers on the target, and holds it where it grasped it with springs, as friction between closed fingers would; the target slips out when the load on the grip passes ParallelGripperParameters::slip_force or
+  slip_moment. In a ControlLoop it lets go of a target that slips. ParallelGripperAction commands it.
+- ProtectiveStop trips when the contact force on the robot measured by a ContactSensor, leaving out partners such as the target it is meant to touch, passes a limit. It is checked at every physics step, so that a peak
+  between control steps is not missed.
+- JointPositionAction sets joint targets from commands scaled to the joints' ranges, and JointVelocityAction moves them at commanded speeds, for robots such as gantries driven joint by joint.
+- BaseVelocityAction drives a mobile base modeled by planar joints (slides along x and y and a hinge about z) from forward, sideways and turn-rate commands in the base's own frame, turned by its heading into its
+  joints' servo targets. Like JointVelocityAction, each target leads its joint by at most a set amount, so a base blocked by a trunk pushes on it with its servos' force limits.
+
+\code{.cpp}
+    ContactSensor contact(&engine, "robot/base_link");
+    ProtectiveStop stop(&contact, 50.f, {"target"});
+    VacuumCup cup(&robot, "tool", make_vec3(0.32f, 0, 0), make_vec3(1, 0, 0));
+    ToolVelocityAction move(&robot, 0.3f, 0.08f);
+
+    VacuumCupGripAction grip(&cup);
+    ControlLoop loop(&engine, 20); // 20 physics steps per control step
+    loop.addComponent(&cup);
+    loop.addComponent(&stop);
+    loop.addComponent(&move);
+
+    // Each episode
+    loop.resetInstance(instance);
+    engine.setDetachForce(plant, fruit_link, 20.f, instance); // the stem fails at 20 N
+    cup.setTarget(plant, fruit_link, instance);
+    contact.setTargetLink(plant, fruit_link, instance);
+    robot.setJointPositions(start_pose, instance);
+
+    // Each control step: actions, then the physics steps, which end early if the fruit comes off, the seal breaks, or the stop trips
+    move.applyAction(velocity_command, loop.getControlPeriod(), instance);
+    grip.applyAction(grip_command, loop.getControlPeriod(), instance);
+    ControlStepResult result = loop.step(instance);
+\endcode
+
+\section RoboticsParallel Many scenes and copies
+
+ParallelRobotSimulations holds the scenes a task is trained on, such as several trees, each a PhysicsEngine with its ControlLoop and actions, and every instance of each as a copy. ParallelRobotSimulations::step() takes the
+actions of every copy in one array and runs a control step of each on a pool of threads kept for its life. ParallelRobotSimulations::forEachCopy() and ParallelRobotSimulations::gather() run anything else over all copies on
+the same threads, such as observations, rewards, and resets, so that a task's code for one copy is all it has to write. The scenes are built and owned by the task.
+
+FruitHarvestTask builds its task from these, with \ref NearestPlantOrgan for the wood near the cup (see \ref RoboticsFruitHarvest).
+
+\section RoboticsFruitHarvest The fruit harvest task
+
+FruitHarvestTask (<tt>#include "FruitHarvestTask.h"</tt>) is a complete reinforcement learning task built from the parts above: a robot arm on a platform that drives along a row
+reaches a fruit on a tree, seals a vacuum cup on it, and pulls until the stem fails. It needs the plant architecture plug-in, which the physics engine loads with plants.
+It holds several trees, each grown from its own seed, and several parallel simulations (copies) of each, and resets, steps, observes and rewards all copies in one call through arrays with one row per copy,
+which is the shape of a Gymnasium vector environment. Everything is configured through FruitHarvestTaskParameters, whose defaults are the apple harvest of <tt>samples/robotics_apple_harvest</tt>:
+a mature tall-spindle apple wall ("apple_fruitingwall" at 2114 days) and the arm of <tt>plugins/robotics/assets/harvest_arm.urdf</tt>.
+
+\code{.cpp}
+    FruitHarvestTaskParameters parameters;   // the apple harvest
+    parameters.min_detach_force = 10.f;      // N
+    FruitHarvestTask task({301, 302}, 4, 8, 0, parameters);   // trees 301 and 302, 4 copies of each, 8 threads, episode seed 0
+
+    std::vector<float> observations, rewards, terminal_observations;
+    std::vector<int> outcomes;
+    task.reset(observations);                // task.getCopyCount() rows of FruitHarvestTask::observation_size values
+    std::vector<float> actions(task.getCopyCount() * FruitHarvestTask::action_size, 0.f);
+    for (int k = 0; k < 250; k++) {
+        // ... choose each copy's tool velocity (x, y, z in [-1, 1]) and grip command from its observations ...
+        task.step(actions, observations, rewards, outcomes, terminal_observations);
+        for (uint i = 0; i < task.getCopyCount(); i++) {
+            if (outcomes[i] != FRUIT_HARVEST_RUNNING) {
+                FruitHarvestEpisodeRecord record = task.getLastEpisode(i);   // the copy has already started its next episode
+            }
+        }
+    }
+\endcode
+
+Each episode picks one of the tree's candidate fruit (the reachable fruit nearest the robot), draws the force that detaches it, and starts the arm near it along the row.
+An episode ends as a success (the fruit detached while the cup held it), a slip (the seal broke), a fruit knocked off, a protective stop, or a timeout (FruitHarvestOutcome), and the copy
+starts its next episode at once. The class documentation lists the observations and the shaped reward; evaluate controllers by the outcomes and FruitHarvestEpisodeRecord, not the reward.
+
+Only the wood behind each candidate fruit is flexible, which keeps almost all the speed of rigid wood, and each tree settles under gravity once when it is built, so every episode starts at rest.
+Building a mature apple tree takes about as long as growing it; FruitHarvestTask::treeHasReachableFruit() tells whether a seed gives one with fruit in reach.
+
+With the visualizer plug-in, FruitHarvestTask::enableWristCamera() adds a camera behind the cup for image observations (FruitHarvestTask::renderWristCameras()), and FruitHarvestTask::measureWristCameraView() reports how
+much of the image shows the target fruit, other fruit, leaves and wood. For movies, FruitHarvestTask::getDisplayState() records the pose of a copy (every link of the tree and the robot's joints),
+which FruitHarvestTask::renderMovieFrame() draws again from any viewpoint, also for poses recorded by another simulator of the same tree. FruitHarvestTask::addMovieScenery() draws the rest of the row (neighboring trees and a
+trellis), and, with the radiation and leafoptics plug-ins, FruitHarvestTask::enableRadiationMovieCameras() draws the frames with radiation cameras in sunlight instead, optionally repeating the row and neighboring rows through periodic boundaries.
+
+\section RoboticsCamera Cameras
+
+With the visualizer plug-in in the project's list of plug-ins, RobotCamera renders a scene as it stands in one simulation instance, from a camera placed in the world (RobotCamera::setPose()) or mounted on a body such as a
+robot's wrist (RobotCamera::mountOnBody()). Each frame gives a color image, the depth of each pixel, and the Context primitive and object seen in each pixel, so a task can use images as observations or measure how much of a
+fruit is visible. Without the visualizer plug-in, the rest of the robotics plug-in builds and runs without OpenGL.
+
+OpenGL is tied to a thread, so construct the camera and draw on the thread that will render. RobotCamera::prepare() needs no OpenGL, so the cameras of different scenes can prepare in parallel and then draw one after another
+(RobotCamera::draw()). Use one camera per Context: each clears the Context's geometry flags after a frame, so that the next frame redraws only what moved. To draw a movie from recorded poses, show them with
+PhysicsEngine::showDisplayBodyPoses() and render the instance.
+
+\section RoboticsResets Home pose and parallel instances
+
+Robot::setHomePose() sets the pose the robot starts from. Every method that reads or commands the robot takes a simulation instance, so one Robot drives all instances created with PhysicsEngine::createInstance().
+Use Robot::resetInstance() to reset one, which restores the home pose and the servo targets. PhysicsEngine::resetInstance() returns the servo targets to zero. Robot::setJointPositions() places the joints directly.
+
+Instances can be simulated from separate threads, each one on a single thread at a time. Robot::solveInverseKinematics() can run on them at the same time, after a call to Robot::prepareInstances() once all instances exist.
+See <tt>samples/robotics_apple_harvest</tt>, which trains a policy this way and has a camera on the wrist of the robot, with one Visualizer per tree. When rendering from a moving camera every frame, hide the Visualizer's navigation gizmo, which is rebuilt whenever the camera moves.
+
+*/

@@ -2744,3 +2744,356 @@ DOCTEST_TEST_CASE("PhotosynthesisModel coefficients on a material that cannot be
         DOCTEST_CHECK(rejected);
     }
 }
+
+namespace {
+    //! Farquhar coefficients with every capacity at 25 C multiplied by a factor, and the temperature responses of the leaf nitrogen scaling tests
+    FarquharModelCoefficients nitrogenScalingTestCoefficients(float capacity_factor, float Jmax_factor) {
+        FarquharModelCoefficients coeffs;
+        coeffs.setVcmax(80.f * capacity_factor, 65.33f);
+        coeffs.setJmax(160.f * Jmax_factor, 43.54f);
+        coeffs.setRd(2.f * capacity_factor, 46.39f);
+        coeffs.setTPU(9.f * capacity_factor, 53.1f);
+        coeffs.setQuantumEfficiency_alpha(0.3f);
+        coeffs.setLightResponseCurvature_theta(0.7f);
+        return coeffs;
+    }
+
+    uint addNitrogenScalingTestLeaf(Context &context) {
+        const uint UUID = context.addPatch();
+        context.setPrimitiveData(UUID, "radiation_flux_PAR", 300.f);
+        context.setPrimitiveData(UUID, "temperature", 303.15f);
+        context.setPrimitiveData(UUID, "moisture_conductance", 0.25f);
+        return UUID;
+    }
+} // namespace
+
+DOCTEST_TEST_CASE("PhotosynthesisModel leaf nitrogen scaling gives the leaf the coefficients of its photosynthetic nitrogen") {
+    Context context;
+    PhotosynthesisModel photosynthesis(&context);
+    photosynthesis.disableMessages();
+    photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(1.f, 1.f));
+    for (const char *label: {"Vcmax25", "Jmax25", "electron_transport_rate", "dark_respiration", "Ci"}) {
+        photosynthesis.optionalOutputPrimitiveData(label);
+    }
+
+    const LeafNitrogenPhotosynthesisScaling scaling(2.f, 0.5f); // N_reference, N_structural (g N/m^2)
+
+    SUBCASE("a leaf at the reference nitrogen gets the base coefficients") {
+        const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+        const uint unscaled_leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 2.f);
+        photosynthesis.enableLeafNitrogenScaling(scaling, {scaled_leaf});
+        photosynthesis.run();
+
+        float Vcmax25, A_scaled, A_unscaled;
+        context.getPrimitiveData(scaled_leaf, "Vcmax25", Vcmax25);
+        context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_scaled);
+        context.getPrimitiveData(unscaled_leaf, "net_photosynthesis", A_unscaled);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(80.f));
+        DOCTEST_CHECK(A_scaled == doctest::Approx(A_unscaled).epsilon(1e-5));
+    }
+
+    SUBCASE("a leaf with half the reference photosynthetic nitrogen matches a leaf given half the capacities") {
+        // N = 1.25 g/m^2 holds half the photosynthetic nitrogen of the reference leaves, (1.25 - 0.5) / (2 - 0.5) = 0.5
+        const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+        const uint halved_leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        photosynthesis.enableLeafNitrogenScaling(scaling, {scaled_leaf});
+        photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(0.5f, 0.5f), {halved_leaf});
+        photosynthesis.run();
+
+        for (const char *label: {"net_photosynthesis", "Ci", "electron_transport_rate", "dark_respiration", "Vcmax25", "Jmax25"}) {
+            float scaled_value, halved_value;
+            context.getPrimitiveData(scaled_leaf, label, scaled_value);
+            context.getPrimitiveData(halved_leaf, label, halved_value);
+            DOCTEST_INFO("output: " << label);
+            DOCTEST_CHECK(scaled_value == doctest::Approx(halved_value).epsilon(1e-5));
+        }
+        float Vcmax25;
+        context.getPrimitiveData(scaled_leaf, "Vcmax25", Vcmax25);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(40.f));
+
+        // The coefficient getter returns the coefficients before scaling
+        DOCTEST_CHECK(photosynthesis.getFarquharModelCoefficients(scaled_leaf).getVcmaxTempResponse().value_at_25C == doctest::Approx(80.f));
+    }
+
+    SUBCASE("Jmax_exponent scales Jmax by the capacity factor raised to it") {
+        const uint leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        LeafNitrogenPhotosynthesisScaling walker_scaling(2.f, 0.5f);
+        walker_scaling.Jmax_exponent = 0.89f;
+        photosynthesis.enableLeafNitrogenScaling(walker_scaling, {leaf});
+        photosynthesis.run();
+
+        float Vcmax25, Jmax25;
+        context.getPrimitiveData(leaf, "Vcmax25", Vcmax25);
+        context.getPrimitiveData(leaf, "Jmax25", Jmax25);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(40.f));
+        DOCTEST_CHECK(Jmax25 == doctest::Approx(160.f * std::pow(0.5f, 0.89f)));
+    }
+
+    SUBCASE("TPU limitation and Jmax_exponent act on the assimilation rate") {
+        // At high CO2 the halved TPU limits; a leaf with Jmax_exponent 0.89 matches one given Jmax * 0.5^0.89
+        const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+        const uint matching_leaf = addNitrogenScalingTestLeaf(context);
+        const uint full_TPU_leaf = addNitrogenScalingTestLeaf(context);
+        for (uint UUID: {scaled_leaf, matching_leaf, full_TPU_leaf}) {
+            context.setPrimitiveData(UUID, "air_CO2", 2000.f);
+        }
+        context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        LeafNitrogenPhotosynthesisScaling walker_scaling(2.f, 0.5f);
+        walker_scaling.Jmax_exponent = 0.89f;
+        photosynthesis.enableLeafNitrogenScaling(walker_scaling, {scaled_leaf});
+        photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(0.5f, std::pow(0.5f, 0.89f)), {matching_leaf});
+        FarquharModelCoefficients full_TPU_coefficients = nitrogenScalingTestCoefficients(0.5f, std::pow(0.5f, 0.89f));
+        full_TPU_coefficients.setTPU(9.f, 53.1f);
+        photosynthesis.setModelCoefficients(full_TPU_coefficients, {full_TPU_leaf});
+        photosynthesis.run();
+
+        float A_scaled, A_matching, A_full_TPU;
+        context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_scaled);
+        context.getPrimitiveData(matching_leaf, "net_photosynthesis", A_matching);
+        context.getPrimitiveData(full_TPU_leaf, "net_photosynthesis", A_full_TPU);
+        DOCTEST_CHECK(A_scaled == doctest::Approx(A_matching).epsilon(1e-5));
+        // TPU limits these leaves, so a leaf whose TPU was left unscaled assimilates clearly more
+        DOCTEST_CHECK(A_full_TPU > A_scaled + 1.f);
+    }
+
+    SUBCASE("manual Ci path") {
+        const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+        const uint halved_leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        photosynthesis.enableLeafNitrogenScaling(scaling, {scaled_leaf});
+        photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(0.5f, 0.5f), {halved_leaf});
+        photosynthesis.setCi(250.f, {scaled_leaf, halved_leaf});
+        photosynthesis.run();
+
+        float A_scaled, A_halved;
+        context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_scaled);
+        context.getPrimitiveData(halved_leaf, "net_photosynthesis", A_halved);
+        DOCTEST_CHECK(A_scaled == doctest::Approx(A_halved).epsilon(1e-5));
+    }
+
+    SUBCASE("deprecated legacy coefficient fields are scaled") {
+        // A positive legacy Vcmax, Jmax or Rd is used in place of the temperature response, so it must be scaled too
+        auto legacy_coefficients = [](float capacity_factor) {
+            FarquharModelCoefficients coeffs;
+            coeffs.Vcmax = 80.f * capacity_factor;
+            coeffs.Jmax = 160.f * capacity_factor;
+            coeffs.Rd = 2.f * capacity_factor;
+            coeffs.alpha = 0.3f;
+            return coeffs;
+        };
+        const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+        const uint halved_leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        photosynthesis.setModelCoefficients(legacy_coefficients(1.f), {scaled_leaf});
+        photosynthesis.setModelCoefficients(legacy_coefficients(0.5f), {halved_leaf});
+        photosynthesis.enableLeafNitrogenScaling(scaling, {scaled_leaf});
+        photosynthesis.run();
+
+        for (const char *label: {"net_photosynthesis", "electron_transport_rate", "dark_respiration", "Vcmax25", "Jmax25"}) {
+            float scaled_value, halved_value;
+            context.getPrimitiveData(scaled_leaf, label, scaled_value);
+            context.getPrimitiveData(halved_leaf, label, halved_value);
+            DOCTEST_INFO("output: " << label);
+            DOCTEST_CHECK(scaled_value == doctest::Approx(halved_value).epsilon(1e-5));
+        }
+    }
+
+    SUBCASE("a leaf holding more nitrogen than the reference leaves gets higher capacities") {
+        const uint leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", 2.75f); // f = (2.75 - 0.5) / (2 - 0.5) = 1.5
+        photosynthesis.enableLeafNitrogenScaling(scaling, {leaf});
+        photosynthesis.run();
+
+        float Vcmax25, Jmax25;
+        context.getPrimitiveData(leaf, "Vcmax25", Vcmax25);
+        context.getPrimitiveData(leaf, "Jmax25", Jmax25);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(120.f));
+        DOCTEST_CHECK(Jmax25 == doctest::Approx(240.f));
+    }
+
+    SUBCASE("disabling the scaling restores the base coefficients") {
+        const uint leaf = addNitrogenScalingTestLeaf(context);
+        context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", 1.25f);
+        photosynthesis.enableLeafNitrogenScaling(scaling, {leaf});
+        photosynthesis.disableLeafNitrogenScaling({leaf});
+        photosynthesis.run();
+
+        float Vcmax25;
+        context.getPrimitiveData(leaf, "Vcmax25", Vcmax25);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(80.f));
+    }
+}
+
+DOCTEST_TEST_CASE("PhotosynthesisModel leaf nitrogen scaling reads the parent object's leaf nitrogen") {
+    Context context;
+    PhotosynthesisModel photosynthesis(&context);
+    photosynthesis.disableMessages();
+    photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(1.f, 1.f));
+    photosynthesis.optionalOutputPrimitiveData("Vcmax25");
+
+    // A leaf object as PlantArchitecture writes it: the nitrogen is object data of the leaf, not primitive data
+    const uint leaf_objID = context.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 2));
+    context.setObjectData(leaf_objID, "leaf_nitrogen_gN_m2", 1.25f);
+    const std::vector<uint> leaf_UUIDs = context.getObjectPrimitiveUUIDs(leaf_objID);
+    DOCTEST_REQUIRE(leaf_UUIDs.size() == 4);
+
+    // Primitive data takes precedence over the object data
+    context.setPrimitiveData(leaf_UUIDs.front(), "leaf_nitrogen_gN_m2", 2.f);
+
+    photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), leaf_UUIDs);
+    photosynthesis.run(leaf_UUIDs);
+
+    float Vcmax25;
+    context.getPrimitiveData(leaf_UUIDs.front(), "Vcmax25", Vcmax25);
+    DOCTEST_CHECK(Vcmax25 == doctest::Approx(80.f));
+    for (size_t i = 1; i < leaf_UUIDs.size(); i++) {
+        context.getPrimitiveData(leaf_UUIDs.at(i), "Vcmax25", Vcmax25);
+        DOCTEST_CHECK(Vcmax25 == doctest::Approx(40.f));
+    }
+}
+
+DOCTEST_TEST_CASE("PhotosynthesisModel leaf at or below its structural nitrogen has no photosynthetic capacity") {
+    Context context;
+    PhotosynthesisModel photosynthesis(&context);
+    photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(1.f, 1.f));
+    for (const char *label: {"Vcmax25", "Jmax25", "electron_transport_rate", "dark_respiration", "electron_transport_ratio", "Gamma_CO2"}) {
+        photosynthesis.optionalOutputPrimitiveData(label);
+    }
+
+    const uint leaf = addNitrogenScalingTestLeaf(context);
+    const uint unscaled_leaf = addNitrogenScalingTestLeaf(context);
+    context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", 0.3f);
+    photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {leaf});
+
+    std::string warnings;
+    {
+        capture_cerr cerr_buffer;
+        photosynthesis.run();
+        warnings = cerr_buffer.get_captured_output();
+    }
+    DOCTEST_CHECK(warnings.find("no photosynthetic capacity") != std::string::npos);
+    DOCTEST_CHECK(warnings.find("did not converge") == std::string::npos);
+
+    float Vcmax25, Jmax25, J, Rd, A, electron_transport_ratio;
+    context.getPrimitiveData(leaf, "Vcmax25", Vcmax25);
+    context.getPrimitiveData(leaf, "Jmax25", Jmax25);
+    context.getPrimitiveData(leaf, "electron_transport_rate", J);
+    context.getPrimitiveData(leaf, "dark_respiration", Rd);
+    context.getPrimitiveData(leaf, "net_photosynthesis", A);
+    context.getPrimitiveData(leaf, "electron_transport_ratio", electron_transport_ratio);
+    DOCTEST_CHECK(Vcmax25 == 0.f);
+    DOCTEST_CHECK(Jmax25 == 0.f);
+    DOCTEST_CHECK(J == 0.f);
+    DOCTEST_CHECK(Rd == 0.f);
+    DOCTEST_CHECK(A == doctest::Approx(0.f).scale(1.f).epsilon(1e-5)); // A = -Rd, and Rd is zero
+    DOCTEST_CHECK(std::isfinite(electron_transport_ratio));
+
+    // Vcmax and Rd are scaled by the same factor, so the CO2 compensation point is that of the unscaled coefficients
+    float Gamma, Gamma_unscaled;
+    context.getPrimitiveData(leaf, "Gamma_CO2", Gamma);
+    context.getPrimitiveData(unscaled_leaf, "Gamma_CO2", Gamma_unscaled);
+    DOCTEST_CHECK(std::isfinite(Gamma));
+    DOCTEST_CHECK(Gamma == doctest::Approx(Gamma_unscaled).epsilon(1e-5));
+}
+
+DOCTEST_TEST_CASE("PhotosynthesisModel leaf nitrogen scaling of the C4 model") {
+    Context context;
+    PhotosynthesisModel photosynthesis(&context);
+    photosynthesis.disableMessages();
+    for (const char *label: {"Vcmax25", "Jmax25", "Vpmax25"}) {
+        photosynthesis.optionalOutputPrimitiveData(label);
+    }
+
+    auto C4_coefficients = [](float capacity_factor) {
+        C4ModelCoefficients coeffs;
+        coeffs.setVpmax(120.f * capacity_factor, 50.1f);
+        coeffs.setVcmax(40.f * capacity_factor, 78.f);
+        coeffs.setJmax(250.f * capacity_factor, 77.9f, 43.f, 260.f);
+        coeffs.setRd(1.f * capacity_factor, 66.4f);
+        coeffs.Vpr *= capacity_factor;
+        return coeffs;
+    };
+    photosynthesis.setModelCoefficients(C4_coefficients(1.f));
+
+    const uint scaled_leaf = addNitrogenScalingTestLeaf(context);
+    const uint halved_leaf = addNitrogenScalingTestLeaf(context);
+    context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 1.25f);
+    photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {scaled_leaf});
+    photosynthesis.setModelCoefficients(C4_coefficients(0.5f), {halved_leaf});
+    photosynthesis.run();
+
+    float Vcmax25, Jmax25, Vpmax25;
+    context.getPrimitiveData(scaled_leaf, "Vcmax25", Vcmax25);
+    context.getPrimitiveData(scaled_leaf, "Jmax25", Jmax25);
+    context.getPrimitiveData(scaled_leaf, "Vpmax25", Vpmax25);
+    DOCTEST_CHECK(Vcmax25 == doctest::Approx(20.f));
+    DOCTEST_CHECK(Jmax25 == doctest::Approx(125.f));
+    DOCTEST_CHECK(Vpmax25 == doctest::Approx(60.f));
+
+    float A_scaled, A_halved;
+    context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_scaled);
+    context.getPrimitiveData(halved_leaf, "net_photosynthesis", A_halved);
+    DOCTEST_CHECK(A_scaled > 0.f);
+    DOCTEST_CHECK(A_scaled == doctest::Approx(A_halved).epsilon(1e-4));
+
+    // Manual Cm path
+    photosynthesis.setCm(100.f, {scaled_leaf, halved_leaf});
+    photosynthesis.run();
+    context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_scaled);
+    context.getPrimitiveData(halved_leaf, "net_photosynthesis", A_halved);
+    DOCTEST_CHECK(A_scaled == doctest::Approx(A_halved).epsilon(1e-4));
+
+    // A leaf at or below its structural nitrogen has no capacity and finite outputs
+    context.setPrimitiveData(scaled_leaf, "leaf_nitrogen_gN_m2", 0.4f);
+    {
+        capture_cerr cerr_buffer;
+        photosynthesis.run({scaled_leaf});
+    }
+    float A_no_capacity;
+    context.getPrimitiveData(scaled_leaf, "Vpmax25", Vpmax25);
+    context.getPrimitiveData(scaled_leaf, "net_photosynthesis", A_no_capacity);
+    DOCTEST_CHECK(Vpmax25 == 0.f);
+    DOCTEST_CHECK(std::isfinite(A_no_capacity));
+    DOCTEST_CHECK(A_no_capacity <= 0.f);
+}
+
+DOCTEST_TEST_CASE("PhotosynthesisModel leaf nitrogen scaling errors") {
+    Context context;
+    PhotosynthesisModel photosynthesis(&context);
+    photosynthesis.disableMessages();
+    photosynthesis.setModelCoefficients(nitrogenScalingTestCoefficients(1.f, 1.f));
+    const uint leaf = addNitrogenScalingTestLeaf(context);
+
+    SUBCASE("invalid scaling parameters") {
+        DOCTEST_CHECK_THROWS_AS(static_cast<void>(LeafNitrogenPhotosynthesisScaling(1.f, 1.f)), std::runtime_error); // reference not above structural
+        DOCTEST_CHECK_THROWS_AS(static_cast<void>(LeafNitrogenPhotosynthesisScaling(2.f, -0.1f)), std::runtime_error);
+        LeafNitrogenPhotosynthesisScaling scaling(2.f, 0.5f);
+        scaling.Jmax_exponent = 0.f;
+        DOCTEST_CHECK_THROWS_AS(photosynthesis.enableLeafNitrogenScaling(scaling, {leaf}), std::runtime_error);
+    }
+
+    SUBCASE("primitive that does not exist") {
+        DOCTEST_CHECK_THROWS_AS(photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {leaf + 100}), std::runtime_error);
+    }
+
+    SUBCASE("primitive without leaf nitrogen") {
+        photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {leaf});
+        DOCTEST_CHECK_THROWS_AS(photosynthesis.run(), std::runtime_error);
+    }
+
+    SUBCASE("scaling with the empirical model") {
+        context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", 1.f);
+        photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {leaf});
+        photosynthesis.setModelType_Empirical();
+        DOCTEST_CHECK_THROWS_AS(photosynthesis.run(), std::runtime_error);
+    }
+
+    SUBCASE("negative leaf nitrogen") {
+        context.setPrimitiveData(leaf, "leaf_nitrogen_gN_m2", -1.f);
+        photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(2.f, 0.5f), {leaf});
+        DOCTEST_CHECK_THROWS_AS(photosynthesis.run(), std::runtime_error);
+    }
+}

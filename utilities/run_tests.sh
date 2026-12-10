@@ -11,7 +11,8 @@ usage() {
     echo "                   Reproduces the non-GPU CI runners on a GPU-equipped machine."
     echo "  --requiregpu     Fail instead of skipping when no usable GPU is found"
     echo "                   (sets HELIOS_REQUIRE_GPU=1). For GPU-dedicated CI runners."
-    echo "  --visbuildonly   Build only, do not run visualizer tests"
+    echo "  --visbuildonly   Build the visualizer tests but run only their no_opengl test suite, the tests that"
+    echo "                   create no OpenGL context (sets HELIOS_FORBID_OPENGL=1). For runners without OpenGL."
     echo "  --memcheck       Enable memory checking tools (requires leaks on macOS or valgrind on Linux)"
     echo "  --debugbuild     Build with Debug configuration"
     echo "  --verbose        Show full build/compile output"
@@ -182,7 +183,7 @@ run_sharded_test() {
 }
 
 # Test plugins to include in unified build
-TEST_PLUGINS="energybalance lidar photosynthesis radiation leafoptics solarposition stomatalconductance visualizer weberpenntree canopygenerator boundarylayerconductance syntheticannotation plantarchitecture projectbuilder planthydraulics soiltransport parameteroptimization collisiondetection simplecanopy"
+TEST_PLUGINS="energybalance lidar photosynthesis radiation leafoptics solarposition stomatalconductance visualizer weberpenntree canopygenerator boundarylayerconductance syntheticannotation plantarchitecture projectbuilder planthydraulics soiltransport parameteroptimization collisiondetection simplecanopy physicsengine robotics"
 
 BUILD_TYPE="Release"
 
@@ -582,6 +583,7 @@ fi
 optional_plugins_for_tests() {
   case "$1" in
     projectbuilder) echo "plantarchitecture radiation solarposition energybalance boundarylayerconductance canopygenerator visualizer" ;;
+    robotics) echo "visualizer" ;;
     *) echo "" ;;
   esac
 }
@@ -825,15 +827,23 @@ else
 
     # Run each test executable
     for test_exe in "${TEST_EXECUTABLES[@]}"; do
-      
-      # Skip visualizer tests if requested
+
+      # With --visbuildonly, a visualizer test executable runs only its "no_opengl" test suite: the tests that never create an
+      # OpenGL context, which the CI runners cannot provide. HELIOS_FORBID_OPENGL=1 makes the Visualizer constructor raise an
+      # error, so a test wrongly placed in that suite fails clearly instead of crashing or hanging in the driver.
+      unset HELIOS_FORBID_OPENGL
+      NO_OPENGL_RUN=""
       if [ -n "${VISRUN}" ] && [[ "$test_exe" == *"visualizer"* ]]; then
-        echo "Skipping $test_exe because it uses the visualizer..."
-        continue
+        NO_OPENGL_RUN="ON"
+        export HELIOS_FORBID_OPENGL=1
+        echo "Running only the no_opengl test suite of $test_exe (--visbuildonly)..."
       fi
-      
+
       # Prepare test arguments using arrays for proper quoting
       TEST_ARGS_ARRAY=()
+      if [ -n "$NO_OPENGL_RUN" ]; then
+        TEST_ARGS_ARRAY+=("--test-suite=no_opengl")
+      fi
       if [ -n "$TESTCASE_FILTER" ]; then
         TEST_ARGS_ARRAY+=("--test-case=$TESTCASE_FILTER")
       fi
@@ -952,6 +962,7 @@ else
       fi
 
     done
+    unset HELIOS_FORBID_OPENGL
 
     # A filter that matched nothing in any executable ran no tests at all, which must not be reported as a pass
     if [ ${#FILTER_UNMATCHED_EXECUTABLES[@]} -gt 0 ] && [ "$FILTER_MATCHED_COUNT" -eq 0 ]; then

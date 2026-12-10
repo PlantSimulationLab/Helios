@@ -157,10 +157,12 @@
   - \subpage LiDARDoc "LiDAR: Processing and visualizing terrestrial LiDAR data"
   - \subpage ParameterOptimizationDoc "Parameter Optimization: Utility for optimization of model parameters."
   - \subpage PhotosynthesisDoc "Photosynthesis Model: Photosynthetic assimilation model"
+  - \subpage PhysicsEngineDoc "Physics Engine: Rigid-body dynamics with MuJoCo, for articulated plants and the bodies that contact them."
   - \subpage PlantArchitectureDoc "Plant Architecture: Flexible procedural plant generation with dynamic growth and phenology."
   - \subpage PlantHydraulicsDoc "Plant Hydraulics: Models the water potentials, water contents, hydraulic conductances, and hydraulic capacitances."
   - \subpage ProjectBuilderDoc "GUI and XML interface for creating and running Helios projects."
   - \subpage RadiationDoc "Radiation Model: GPU-accelerated ray-tracing radiation transport model (all platforms via Vulkan; NVIDIA systems via OptiX)"
+  - \subpage RoboticsDoc "Robotics: Simulated robots with servos, inverse kinematics, and tool force, that interact physically with plants."
   - \subpage SimpleCanopyDoc "Simple Canopy: Per-plant radiation absorption, sunlit and shaded leaf fractions, and leaf gas exchange from crown envelopes, without ray-tracing individual leaves"
   - \subpage SoilTransportDoc "Soil Transport: Richards-equation soil water flow in 1D columns and 3D grids (CPU, or GPU via CUDA), with root water uptake coupling."
   - \subpage SolarPositionDoc "Solar Position Model: Model for the position of the sun in the sky, as well as models of solar radiation flux and longwave flux from the sky."
@@ -1864,6 +1866,18 @@ This will first rotate the patch by 0.25\f$\pi\f$ rad about the x-axis such that
   }
  ~~~~~~
 
+ \subsubsection MaterialData Material Data
+
+ Data can also be set on a material with \ref helios::Context::setMaterialData() "setMaterialData()", with the same types as primitive data. It is stored once for the material and applies to every primitive that uses the material. Plug-ins read a property that may be set either way material first: where a primitive's named material has a value, it is used, and the primitive's own primitive data with the same label is used only where the material has none (see \ref helios::MaterialFirstDataReader). The radiation plug-in reads its spectra and radiative properties in this way (see the Radiation plug-in documentation, "Setting radiative properties on a material"), and the energy balance plug-in its emissivity.
+
+ ~~~~~~{.cpp}
+  context.addMaterial("leaf");
+  context.assignMaterialToPrimitive(leaf_UUIDs, "leaf");
+  context.setMaterialData("leaf", "reflectivity_spectrum", std::string("grape_leaf_reflectivity_0000"));
+ ~~~~~~
+
+ For scenes of millions of primitives this saves memory: one primitive data value costs about 50 bytes per primitive for a number and about 70 bytes for a string, and more for an array, while a material value is stored once. The materials Helios creates automatically for primitives of the same color or texture, whose labels begin with "__auto_", and the default material are shared by every primitive of that color or texture, so plug-ins refuse such properties on them; create a named material with \ref helios::Context::addMaterial() "addMaterial()" and assign it first. A named material keeps its data when one of its primitives is given its own color or texture: the primitive then gets a copy of the material, data included.
+
  \subsection GlobalData Global Data
 
  Global data is similar to primitive data, except that it does not correspond to any particular primitive, rather it is a single instance of a certain data structure. The functions used to create global data within the Context are essentially the same as those used to create primitive data, except they do not take a primitive UUID as an argument (because they do not correspond to primitives).
@@ -1971,7 +1985,7 @@ This will first rotate the patch by 0.25\f$\pi\f$ rad about the x-axis such that
 
   Primitives are added by giving a tag with the primitive type, followed by elements that specify necessary inputs.
 
-  Primitive geometry is <b>not</b> specified by separate center/size/rotation or vertex elements. Every primitive is created in a canonical position and size and is then placed by a \<transform\> element, which gives the 16 values of its 4x4 transformation matrix in row-major order. A patch is created as a unit square in the x-y plane centered on the origin, and a triangle is created with vertices (0,0,0), (0,1,0) and (1,1,0); the transformation matrix carries all of the translation, scaling and rotation.
+  Primitive geometry is <b>not</b> specified by separate center/size/rotation or vertex elements. Every primitive is created in a canonical position and size and is then placed by a \<transform\> element, which gives the 16 values of its 4x4 transformation matrix in row-major order. A patch is created as a unit square in the x-y plane centered on the origin, and a triangle is created with vertices (0,0,0), (0,1,0) and (1,1,0); the transformation matrix carries all of the translation, scaling and rotation. A triangle stores its three vertices, so writeXML() also writes them in a \<vertices\> element (9 values, x y z of each vertex), from which loadXML() restores them exactly; a triangle without \<vertices\> is placed by its \<transform\>.
 
   Because of this, XML scene files are normally produced by \ref helios::Context::writeXML() "writeXML()" rather than written by hand. The table below gives the elements read by \ref helios::Context::loadXML() "loadXML()" for each primitive type, in the form that writeXML() emits them.
 
@@ -1994,6 +2008,7 @@ This will first rotate the patch by 0.25\f$\pi\f$ rad about the x-axis such that
 	   \<UUID\>1\</UUID\> \<!-- OPTIONAL -->
 	   \<material\>my_material\</material\> \<!-- OPTIONAL; or \<color\>/\<texture\> -->
 	   \<transform\>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\</transform\>
+	   \<vertices\>0 0 0 0 1 0 1 1 0\</vertices\> \<!-- OPTIONAL; used instead of the transform when present -->
 	\</triangle\></code></pre>
 	</div>
   </td></tr>

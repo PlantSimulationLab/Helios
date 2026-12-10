@@ -17,6 +17,7 @@
 */
 
 #include "VulkanComputeBackend.h"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <cstring>
@@ -256,8 +257,12 @@ namespace helios {
         }
 
         // Build BVH2 on CPU, then convert to CWBVH (8-wide with quantized AABBs)
-        bvh_nodes = bvh_builder.build(geometry);
-        std::vector<CWBVH_Node> cwbvh_nodes = bvh_builder.convertToCWBVH(bvh_nodes);
+        std::vector<CWBVH_Node> cwbvh_nodes;
+        {
+            // The binary BVH is only the input of the conversion, so it is released here rather than held for the backend's lifetime (48 bytes per node)
+            const std::vector<BVHNode> bvh_nodes = bvh_builder.build(geometry);
+            cwbvh_nodes = bvh_builder.convertToCWBVH(bvh_nodes);
+        }
 
         // Upload CWBVH to GPU
         if (!cwbvh_nodes.empty()) {
@@ -473,6 +478,8 @@ namespace helios {
             leaf_records_buffer = createBuffer(leaf_records.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
             uploadBufferData(leaf_records_buffer, leaf_records.data(), leaf_records.size() * sizeof(float));
         }
+        // The leaf order has been written into the leaf records, so the builder's copy is no longer needed
+        bvh_builder.releasePrimitiveIndices();
 
         // Pre-compute world-space normals for each primitive.
         // Eliminates per-thread get_patch_normal() / get_triangle_normal() (3 transform_point + cross product)
@@ -578,9 +585,11 @@ namespace helios {
             // is a data inconsistency, not something to absorb: the remaining primitives would
             // keep UV (0,0) for all four corners, collapsing each of them onto a single mask
             // texel and making them either fully solid or completely invisible.
-            std::vector<helios::vec2> uv_flat(primitive_count * 4, helios::make_vec2(0.f, 0.f));
+            // The shaders read uv_data only for primitives with custom UVs, so without any it is a placeholder (below) rather than 32 bytes per primitive
+            const bool any_uv = std::any_of(geometry.uv_IDs.begin(), geometry.uv_IDs.end(), [](int32_t id) { return id >= 0; });
+            std::vector<helios::vec2> uv_flat(any_uv ? primitive_count * 4 : 0, helios::make_vec2(0.f, 0.f));
             size_t uv_read_offset = 0;
-            for (size_t p = 0; p < primitive_count; ++p) {
+            for (size_t p = 0; p < primitive_count && any_uv; ++p) {
                 if (!geometry.uv_IDs.empty() && geometry.uv_IDs[p] >= 0) {
                     // This primitive has custom UVs - read next 4 from uv_data
                     if (uv_read_offset + 4 > geometry.uv_data.size()) {
@@ -801,14 +810,22 @@ namespace helios {
     void VulkanComputeBackend::updateMaterials(const RayTracingMaterial &materials) {
         band_count = materials.num_bands;
 
-        // Specular surface layers, packed into one buffer (see surface_layer_buffer), and the second outgoing component they need
+        // Specular surface layers and the optical rows of the material buffers, packed into one buffer (see surface_layer_buffer and shaders/common/optical_row.glsl), and the
+        // second outgoing component the layers need
         outgoing_components = materials.surface_layer_enabled ? 2 : 1;
         {
-            std::vector<uint32_t> packed(4, 0u);
+            if (!materials.optical_row.empty() && materials.optical_row.size() != primitive_count) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): The optical rows describe " + std::to_string(materials.optical_row.size()) + " primitives, but the geometry has " + std::to_string(primitive_count) + ".");
+            }
+            std::vector<uint32_t> packed(8, 0u);
+            packed.at(5) = uint32_t(materials.num_rows);
             if (materials.surface_layer_enabled) {
                 packed.at(0) = materials.surface_layer_table_size;
                 packed.at(1) = uint32_t(materials.num_bands);
-                packed.insert(packed.end(), materials.surface_model.begin(), materials.surface_model.end());
+                if (materials.row_surface_model.size() != materials.num_rows) {
+                    helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): The surface models describe " + std::to_string(materials.row_surface_model.size()) + " optical rows, but there are " + std::to_string(materials.num_rows) + ".");
+                }
+                packed.insert(packed.end(), materials.row_surface_model.begin(), materials.row_surface_model.end()); // per optical row
                 packed.at(2) = uint32_t(packed.size());
                 packed.insert(packed.end(), materials.surface_model_band_table.begin(), materials.surface_model_band_table.end());
                 packed.at(3) = uint32_t(packed.size());
@@ -817,6 +834,10 @@ namespace helios {
                     std::memcpy(&bits, &value, sizeof(bits));
                     packed.push_back(bits);
                 }
+            }
+            if (!materials.optical_row.empty()) {
+                packed.at(4) = uint32_t(packed.size());
+                packed.insert(packed.end(), materials.optical_row.begin(), materials.optical_row.end());
             }
             if (surface_layer_buffer.buffer != VK_NULL_HANDLE) {
                 destroyBuffer(surface_layer_buffer);
@@ -843,66 +864,67 @@ namespace helios {
             return; // No geometry uploaded yet
         }
 
-        // Material buffers are indexed [slot][primitive][band_global]: one slot per source, then the diffuse/scatter slot at index Nsources.
+        // Material buffers are indexed [slot][optical row][band_global]: one slot per source, then the diffuse/scatter slot at index Nsources.
         // Use materials.num_sources for validation (source_count may not be set yet if updateSources hasn't been called)
         const size_t material_slot_count = materials.num_sources + 1;
-        size_t expected_size = material_slot_count * band_count * primitive_count;
+        // The material buffers hold one entry per optical row (see RayTracingMaterial::optical_row)
+        size_t expected_size = material_slot_count * band_count * materials.num_rows;
 
         // Upload reflectivity buffer
-        if (!materials.reflectivity.empty()) {
-            if (materials.reflectivity.size() != expected_size) {
-                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): reflectivity size mismatch. Expected " + std::to_string(expected_size) + " entries ((Nsources + 1) * Nprims * Nbands), got " +
-                                     std::to_string(materials.reflectivity.size()));
+        if (!materials.row_reflectivity.empty()) {
+            if (materials.row_reflectivity.size() != expected_size) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): reflectivity size mismatch. Expected " + std::to_string(expected_size) + " entries ((Nsources + 1) * Nrows * Nbands), got " +
+                                     std::to_string(materials.row_reflectivity.size()));
             }
 
             if (reflectivity_buffer.buffer != VK_NULL_HANDLE) {
                 destroyBuffer(reflectivity_buffer);
             }
-            reflectivity_buffer = createBuffer(materials.reflectivity.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(reflectivity_buffer, materials.reflectivity.data(), materials.reflectivity.size() * sizeof(float));
+            reflectivity_buffer = createBuffer(materials.row_reflectivity.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(reflectivity_buffer, materials.row_reflectivity.data(), materials.row_reflectivity.size() * sizeof(float));
         }
 
         // Upload transmissivity buffer
-        if (!materials.transmissivity.empty()) {
-            if (materials.transmissivity.size() != expected_size) {
-                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): transmissivity size mismatch. Expected " + std::to_string(expected_size) + " entries ((Nsources + 1) * Nprims * Nbands), got " +
-                                     std::to_string(materials.transmissivity.size()));
+        if (!materials.row_transmissivity.empty()) {
+            if (materials.row_transmissivity.size() != expected_size) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): transmissivity size mismatch. Expected " + std::to_string(expected_size) + " entries ((Nsources + 1) * Nrows * Nbands), got " +
+                                     std::to_string(materials.row_transmissivity.size()));
             }
 
             if (transmissivity_buffer.buffer != VK_NULL_HANDLE) {
                 destroyBuffer(transmissivity_buffer);
             }
-            transmissivity_buffer = createBuffer(materials.transmissivity.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(transmissivity_buffer, materials.transmissivity.data(), materials.transmissivity.size() * sizeof(float));
+            transmissivity_buffer = createBuffer(materials.row_transmissivity.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(transmissivity_buffer, materials.row_transmissivity.data(), materials.row_transmissivity.size() * sizeof(float));
         }
 
-        // Camera-weighted reflectivity/transmissivity, indexed [slot][primitive][band_global][camera].
+        // Camera-weighted reflectivity/transmissivity, indexed [slot][optical row][band_global][camera].
         // These differ from rho/tau only when a source carries a spectrum AND a camera declares a
         // non-uniform spectral response; without them the camera image is built from band-weighted
         // scatter, which is a different integral over wavelength (measured 60-75% error on a scene
         // with a spectral soil, spectral lamps and per-band camera responses).
         const size_t expected_cam_size = expected_size * materials.num_cameras;
-        if (!materials.reflectivity_cam.empty()) {
-            if (materials.reflectivity_cam.size() != expected_cam_size) {
-                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): reflectivity_cam size mismatch. Expected " + std::to_string(expected_cam_size) + " entries ((Nsources + 1) * Nprims * Nbands * Ncameras), got " +
-                                     std::to_string(materials.reflectivity_cam.size()));
+        if (!materials.row_reflectivity_cam.empty()) {
+            if (materials.row_reflectivity_cam.size() != expected_cam_size) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): reflectivity_cam size mismatch. Expected " + std::to_string(expected_cam_size) + " entries ((Nsources + 1) * Nrows * Nbands * Ncameras), got " +
+                                     std::to_string(materials.row_reflectivity_cam.size()));
             }
             if (reflectivity_cam_buffer.buffer != VK_NULL_HANDLE) {
                 destroyBuffer(reflectivity_cam_buffer);
             }
-            reflectivity_cam_buffer = createBuffer(materials.reflectivity_cam.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(reflectivity_cam_buffer, materials.reflectivity_cam.data(), materials.reflectivity_cam.size() * sizeof(float));
+            reflectivity_cam_buffer = createBuffer(materials.row_reflectivity_cam.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(reflectivity_cam_buffer, materials.row_reflectivity_cam.data(), materials.row_reflectivity_cam.size() * sizeof(float));
         }
-        if (!materials.transmissivity_cam.empty()) {
-            if (materials.transmissivity_cam.size() != expected_cam_size) {
-                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): transmissivity_cam size mismatch. Expected " + std::to_string(expected_cam_size) + " entries ((Nsources + 1) * Nprims * Nbands * Ncameras), got " +
-                                     std::to_string(materials.transmissivity_cam.size()));
+        if (!materials.row_transmissivity_cam.empty()) {
+            if (materials.row_transmissivity_cam.size() != expected_cam_size) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): transmissivity_cam size mismatch. Expected " + std::to_string(expected_cam_size) + " entries ((Nsources + 1) * Nrows * Nbands * Ncameras), got " +
+                                     std::to_string(materials.row_transmissivity_cam.size()));
             }
             if (transmissivity_cam_buffer.buffer != VK_NULL_HANDLE) {
                 destroyBuffer(transmissivity_cam_buffer);
             }
-            transmissivity_cam_buffer = createBuffer(materials.transmissivity_cam.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(transmissivity_cam_buffer, materials.transmissivity_cam.data(), materials.transmissivity_cam.size() * sizeof(float));
+            transmissivity_cam_buffer = createBuffer(materials.row_transmissivity_cam.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(transmissivity_cam_buffer, materials.row_transmissivity_cam.data(), materials.row_transmissivity_cam.size() * sizeof(float));
         }
 
         // Camera-weighted reflectivity of a spectrally flat, perfectly white surface, indexed [slot][band_global][camera]. The direct and diffuse shaders weight the light arriving at each
@@ -921,20 +943,19 @@ namespace helios {
         }
 
 
-        // Upload translucent cover (glass/plastic) buffers. Same source-dimensioned layout as rho/tau;
-        // the shaders index the source-0 slice (glass properties are source-independent). The is_glass
+        // Upload translucent cover (glass/plastic) buffers, indexed [optical row][band_global] (glass properties are source-independent). The is_glass
         // flag (char on host) is widened to uint for GPU access, matching the twosided_flags pattern.
-        if (!materials.is_glass.empty()) {
-            if (materials.is_glass.size() != expected_size) {
-                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): is_glass size mismatch. Expected " + std::to_string(expected_size) + " entries ((Nsources + 1) * Nprims * Nbands), got " +
-                                     std::to_string(materials.is_glass.size()));
+        if (!materials.row_is_glass.empty()) {
+            const size_t expected_glass_size = materials.num_rows * band_count;
+            if (materials.row_is_glass.size() != expected_glass_size || materials.row_glass_n.size() != expected_glass_size || materials.row_glass_KL.size() != expected_glass_size) {
+                helios_runtime_error("ERROR (VulkanComputeBackend::updateMaterials): glass size mismatch. Expected " + std::to_string(expected_glass_size) + " entries (Nrows * Nbands), got " + std::to_string(materials.row_is_glass.size()) + ".");
             }
             // Fail fast if the band count exceeds the per-thread cover-transmittance accumulator size
             // (cover_tau[GLASS_MAX_BANDS] in the raygen shaders); otherwise glass attenuation would be
             // silently dropped for bands >= GLASS_MAX_BANDS. Only enforced when glass is actually in use,
             // mirroring the OptiX 8/6 backends.
             bool any_glass = false;
-            for (char g: materials.is_glass) {
+            for (char g: materials.row_is_glass) {
                 if (g != 0) {
                     any_glass = true;
                     break;
@@ -945,18 +966,25 @@ namespace helios {
                 helios_runtime_error("ERROR (VulkanComputeBackend): translucent cover (glass) materials are in use with " + std::to_string(materials.num_bands) + " radiation bands, which exceeds the compile-time maximum of " +
                                      std::to_string(glass_max_bands) + " (GLASS_MAX_BANDS). Reduce the number of bands or increase the cap.");
             }
-            std::vector<uint> is_glass_uint(materials.is_glass.begin(), materials.is_glass.end());
+            std::vector<uint> is_glass_uint(materials.row_is_glass.begin(), materials.row_is_glass.end());
             if (is_glass_buffer.buffer != VK_NULL_HANDLE) { destroyBuffer(is_glass_buffer); }
             is_glass_buffer = createBuffer(is_glass_uint.size() * sizeof(uint), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
             uploadBufferData(is_glass_buffer, is_glass_uint.data(), is_glass_uint.size() * sizeof(uint));
 
             if (glass_n_buffer.buffer != VK_NULL_HANDLE) { destroyBuffer(glass_n_buffer); }
-            glass_n_buffer = createBuffer(materials.glass_n.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(glass_n_buffer, materials.glass_n.data(), materials.glass_n.size() * sizeof(float));
+            glass_n_buffer = createBuffer(materials.row_glass_n.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(glass_n_buffer, materials.row_glass_n.data(), materials.row_glass_n.size() * sizeof(float));
 
             if (glass_KL_buffer.buffer != VK_NULL_HANDLE) { destroyBuffer(glass_KL_buffer); }
-            glass_KL_buffer = createBuffer(materials.glass_KL.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-            uploadBufferData(glass_KL_buffer, materials.glass_KL.data(), materials.glass_KL.size() * sizeof(float));
+            glass_KL_buffer = createBuffer(materials.row_glass_KL.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            uploadBufferData(glass_KL_buffer, materials.row_glass_KL.data(), materials.row_glass_KL.size() * sizeof(float));
+        } else {
+            // No primitive is glass, so the host sends no glass arrays. The shaders still read is_glass for every optical row and band, so it is a zeroed buffer of that size;
+            // glass_n and glass_KL are read only where is_glass is set, and stay placeholders.
+            const size_t no_glass_size = std::max<size_t>(1, materials.num_rows * band_count) * sizeof(uint);
+            if (is_glass_buffer.buffer != VK_NULL_HANDLE) { destroyBuffer(is_glass_buffer); }
+            is_glass_buffer = createBuffer(no_glass_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+            zeroBuffer(is_glass_buffer);
         }
 
         descriptors_dirty = true; // Materials changed, need descriptor update
@@ -2139,7 +2167,16 @@ namespace helios {
         }
     }
 
-    void VulkanComputeBackend::getRadiationResults(RayTracingResults &results) {
+    void VulkanComputeBackend::getRadiationResults(RayTracingResults &results, uint32_t fields) {
+        // Fields not requested are left empty
+        results.radiation_in.clear();
+        results.radiation_out_top.clear();
+        results.radiation_out_bottom.clear();
+        results.scatter_buff_top.clear();
+        results.scatter_buff_bottom.clear();
+        results.scatter_buff_top_cam.clear();
+        results.scatter_buff_bottom_cam.clear();
+        results.spectral_incident.clear();
         if (primitive_count == 0 || launch_band_count == 0) {
             return; // No results to download
         }
@@ -2155,28 +2192,25 @@ namespace helios {
             }
         }
 
-        // Resize output vectors
-        results.radiation_in.resize(buffer_size);
-        results.radiation_out_top.resize(outgoing_size);
-        results.radiation_out_bottom.resize(outgoing_size);
         results.num_primitives = primitive_count;
         results.num_bands = launch_band_count;
+        const bool want_in = (fields & RESULT_RADIATION_IN) != 0;
+        const bool want_out = (fields & RESULT_RADIATION_OUT) != 0;
+        const bool want_scatter = (fields & RESULT_SCATTER) != 0;
+        if (want_in) {
+            results.radiation_in.resize(buffer_size);
+        }
+        if (want_out) {
+            results.radiation_out_top.resize(outgoing_size);
+            results.radiation_out_bottom.resize(outgoing_size);
+        }
 
         // Download radiation_in buffer
-        if (radiation_in_buffer.buffer != VK_NULL_HANDLE) {
-            // WORKAROUND for MoltenVK: Direct map instead of transfer command buffer
-            // This works around coherency issues with compute shader writes
-            vkQueueWaitIdle(device->getComputeQueue()); // Ensure compute is done
-
-            void *mapped;
-            VkResult result = vmaMapMemory(device->getAllocator(), radiation_in_buffer.allocation, &mapped);
-            if (result == VK_SUCCESS) {
-                // Invalidate mapped memory range to ensure coherency with GPU writes
-                // Use VMA's invalidate which handles nonCoherentAtomSize alignment automatically
-                vmaInvalidateAllocation(device->getAllocator(), radiation_in_buffer.allocation, 0, VK_WHOLE_SIZE);
-
-                std::memcpy(results.radiation_in.data(), mapped, buffer_size * sizeof(float));
-                vmaUnmapMemory(device->getAllocator(), radiation_in_buffer.allocation);
+        if (!want_in) {
+            // not requested
+        } else if (radiation_in_buffer.buffer != VK_NULL_HANDLE) {
+            {
+                readResultBuffer(radiation_in_buffer, results.radiation_in.data(), buffer_size * sizeof(float), "radiation_in");
 
                 // Check for the error codes direct_raygen.comp writes to the first entry. Other negative values are absorbed
                 // fluxes: with an emission reference field (RadiationModel::enableEmissionReferenceField()) a primitive absorbs
@@ -2195,9 +2229,6 @@ namespace helios {
                     }
                     helios_runtime_error(error_msg);
                 }
-
-            } else {
-                downloadBufferData(radiation_in_buffer, results.radiation_in.data(), buffer_size * sizeof(float));
             }
             // The sentinel check above cannot see a non-finite value: NaN < 0.0f is false.
             requireFiniteResults(results.radiation_in, "radiation_in", launch_band_count);
@@ -2206,58 +2237,46 @@ namespace helios {
         }
 
         // Download radiation_out_top buffer
-        if (radiation_out_top_buffer.buffer != VK_NULL_HANDLE) {
-            void *mapped;
-            // Not "if it worked": a failed map used to leave results.radiation_out_top holding whatever the
-            // previous call left in it, which is silently stale rather than obviously wrong.
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), radiation_out_top_buffer.allocation, &mapped), "radiation_out_top");
-            vmaInvalidateAllocation(device->getAllocator(), radiation_out_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.radiation_out_top.data(), mapped, outgoing_size * sizeof(float));
-            vmaUnmapMemory(device->getAllocator(), radiation_out_top_buffer.allocation);
+        if (!want_out) {
+            // not requested
+        } else if (radiation_out_top_buffer.buffer != VK_NULL_HANDLE) {
+            readResultBuffer(radiation_out_top_buffer, results.radiation_out_top.data(), outgoing_size * sizeof(float), "radiation_out_top");
             requireFiniteResults(results.radiation_out_top, "radiation_out_top", launch_band_count);
         } else {
             std::fill(results.radiation_out_top.begin(), results.radiation_out_top.end(), 0.0f);
         }
 
         // Download radiation_out_bottom buffer
-        if (radiation_out_bottom_buffer.buffer != VK_NULL_HANDLE) {
-            void *mapped;
-            // Not "if it worked": a failed map used to leave results.radiation_out_bottom holding whatever the
-            // previous call left in it, which is silently stale rather than obviously wrong.
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation, &mapped), "radiation_out_bottom");
-            vmaInvalidateAllocation(device->getAllocator(), radiation_out_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.radiation_out_bottom.data(), mapped, outgoing_size * sizeof(float));
-            vmaUnmapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation);
+        if (!want_out) {
+            // not requested
+        } else if (radiation_out_bottom_buffer.buffer != VK_NULL_HANDLE) {
+            readResultBuffer(radiation_out_bottom_buffer, results.radiation_out_bottom.data(), outgoing_size * sizeof(float), "radiation_out_bottom");
             requireFiniteResults(results.radiation_out_bottom, "radiation_out_bottom", launch_band_count);
         } else {
             std::fill(results.radiation_out_bottom.begin(), results.radiation_out_bottom.end(), 0.0f);
         }
 
         // Download scatter_top buffer
-        results.scatter_buff_top.resize(outgoing_size);
-        if (scatter_top_buffer.buffer != VK_NULL_HANDLE) {
-            void *mapped;
-            // Not "if it worked": a failed map used to leave results.scatter_buff_top holding whatever the
-            // previous call left in it, which is silently stale rather than obviously wrong.
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), scatter_top_buffer.allocation, &mapped), "scatter_top");
-            vmaInvalidateAllocation(device->getAllocator(), scatter_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.scatter_buff_top.data(), mapped, outgoing_size * sizeof(float));
-            vmaUnmapMemory(device->getAllocator(), scatter_top_buffer.allocation);
+        if (want_scatter) {
+            results.scatter_buff_top.resize(outgoing_size);
+        }
+        if (!want_scatter) {
+            // not requested
+        } else if (scatter_top_buffer.buffer != VK_NULL_HANDLE) {
+            readResultBuffer(scatter_top_buffer, results.scatter_buff_top.data(), outgoing_size * sizeof(float), "scatter_top");
             requireFiniteResults(results.scatter_buff_top, "scatter_top", launch_band_count);
         } else {
             std::fill(results.scatter_buff_top.begin(), results.scatter_buff_top.end(), 0.0f);
         }
 
         // Download scatter_bottom buffer
-        results.scatter_buff_bottom.resize(outgoing_size);
-        if (scatter_bottom_buffer.buffer != VK_NULL_HANDLE) {
-            void *mapped;
-            // Not "if it worked": a failed map used to leave results.scatter_buff_bottom holding whatever the
-            // previous call left in it, which is silently stale rather than obviously wrong.
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), scatter_bottom_buffer.allocation, &mapped), "scatter_bottom");
-            vmaInvalidateAllocation(device->getAllocator(), scatter_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.scatter_buff_bottom.data(), mapped, outgoing_size * sizeof(float));
-            vmaUnmapMemory(device->getAllocator(), scatter_bottom_buffer.allocation);
+        if (want_scatter) {
+            results.scatter_buff_bottom.resize(outgoing_size);
+        }
+        if (!want_scatter) {
+            // not requested
+        } else if (scatter_bottom_buffer.buffer != VK_NULL_HANDLE) {
+            readResultBuffer(scatter_bottom_buffer, results.scatter_buff_bottom.data(), outgoing_size * sizeof(float), "scatter_bottom");
             requireFiniteResults(results.scatter_buff_bottom, "scatter_bottom", launch_band_count);
         } else {
             std::fill(results.scatter_buff_bottom.begin(), results.scatter_buff_bottom.end(), 0.0f);
@@ -2271,36 +2290,26 @@ namespace helios {
         // buffers are read back only when they are sized for the current camera set; otherwise the vectors are left
         // empty rather than zero-filled, so a caller that consumes camera scatter detects the mismatch instead of
         // silently integrating zeros (and a caller that does not, such as a sky-energy query, is unaffected).
+        if ((fields & RESULT_CAMERA_SCATTER) == 0) {
+            return;
+        }
         const size_t camera_buffer_size = outgoing_components * camera_count * flux_slot_count * launch_band_count;
         const size_t camera_buffer_bytes = camera_buffer_size * sizeof(float);
-        results.scatter_buff_top_cam.clear();
-        results.scatter_buff_bottom_cam.clear();
         if (camera_count > 0 && camera_scatter_top_buffer.buffer != VK_NULL_HANDLE && camera_scatter_bottom_buffer.buffer != VK_NULL_HANDLE && camera_scatter_top_buffer.size == camera_buffer_bytes &&
             camera_scatter_bottom_buffer.size == camera_buffer_bytes) {
-            void *mapped;
             results.scatter_buff_top_cam.resize(camera_buffer_size);
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), camera_scatter_top_buffer.allocation, &mapped), "camera_scatter_top");
-            vmaInvalidateAllocation(device->getAllocator(), camera_scatter_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.scatter_buff_top_cam.data(), mapped, camera_buffer_bytes);
-            vmaUnmapMemory(device->getAllocator(), camera_scatter_top_buffer.allocation);
+            readResultBuffer(camera_scatter_top_buffer, results.scatter_buff_top_cam.data(), camera_buffer_bytes, "camera_scatter_top");
             requireFiniteResults(results.scatter_buff_top_cam, "camera_scatter_top", launch_band_count);
 
             results.scatter_buff_bottom_cam.resize(camera_buffer_size);
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), camera_scatter_bottom_buffer.allocation, &mapped), "camera_scatter_bottom");
-            vmaInvalidateAllocation(device->getAllocator(), camera_scatter_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.scatter_buff_bottom_cam.data(), mapped, camera_buffer_bytes);
-            vmaUnmapMemory(device->getAllocator(), camera_scatter_bottom_buffer.allocation);
+            readResultBuffer(camera_scatter_bottom_buffer, results.scatter_buff_bottom_cam.data(), camera_buffer_bytes, "camera_scatter_bottom");
             requireFiniteResults(results.scatter_buff_bottom_cam, "camera_scatter_bottom", launch_band_count);
         }
 
-        results.spectral_incident.clear();
         if (camera_count > 0 && spectral_incident_count > 0 && spectral_incident_buffer.size == spectral_incident_count * sizeof(float)) {
             void *mapped;
             results.spectral_incident.resize(spectral_incident_count);
-            requireMapSucceeded(vmaMapMemory(device->getAllocator(), spectral_incident_buffer.allocation, &mapped), "spectral_incident");
-            vmaInvalidateAllocation(device->getAllocator(), spectral_incident_buffer.allocation, 0, VK_WHOLE_SIZE);
-            std::memcpy(results.spectral_incident.data(), mapped, spectral_incident_count * sizeof(float));
-            vmaUnmapMemory(device->getAllocator(), spectral_incident_buffer.allocation);
+            readResultBuffer(spectral_incident_buffer, results.spectral_incident.data(), spectral_incident_count * sizeof(float), "spectral_incident");
             requireFiniteResults(results.spectral_incident, "spectral_incident", launch_band_count);
         }
     }
@@ -2695,32 +2704,9 @@ namespace helios {
             descriptors_dirty = true;
         }
 
-        // Wait for any pending compute work and invalidate scatter buffers before reading
-        vkQueueWaitIdle(device->getComputeQueue());
-
-        // Copy scatter_top → radiation_out_top.
-        // Both map calls are checked: a failed vmaMapMemory leaves the pointer null, and the
-        // memcpy below would then write through it.
-        vmaInvalidateAllocation(device->getAllocator(), scatter_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-        void *src_top = nullptr;
-        void *dst_top = nullptr;
-        requireMapSucceeded(vmaMapMemory(device->getAllocator(), scatter_top_buffer.allocation, &src_top), "scatter_top");
-        requireMapSucceeded(vmaMapMemory(device->getAllocator(), radiation_out_top_buffer.allocation, &dst_top), "radiation_out_top");
-        memcpy(dst_top, src_top, buffer_size);
-        vmaFlushAllocation(device->getAllocator(), radiation_out_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-        vmaUnmapMemory(device->getAllocator(), scatter_top_buffer.allocation);
-        vmaUnmapMemory(device->getAllocator(), radiation_out_top_buffer.allocation);
-
-        // Copy scatter_bottom → radiation_out_bottom
-        vmaInvalidateAllocation(device->getAllocator(), scatter_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-        void *src_bottom = nullptr;
-        void *dst_bottom = nullptr;
-        requireMapSucceeded(vmaMapMemory(device->getAllocator(), scatter_bottom_buffer.allocation, &src_bottom), "scatter_bottom");
-        requireMapSucceeded(vmaMapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation, &dst_bottom), "radiation_out_bottom");
-        memcpy(dst_bottom, src_bottom, buffer_size);
-        vmaFlushAllocation(device->getAllocator(), radiation_out_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-        vmaUnmapMemory(device->getAllocator(), scatter_bottom_buffer.allocation);
-        vmaUnmapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation);
+        // Copy scatter → radiation_out on the device (a buffer-to-buffer copy, whether or not the buffers are host-visible)
+        copyBufferOnDevice(scatter_top_buffer, radiation_out_top_buffer, buffer_size);
+        copyBufferOnDevice(scatter_bottom_buffer, radiation_out_bottom_buffer, buffer_size);
     }
 
     void VulkanComputeBackend::uploadRadiationOut(const std::vector<float> &radiation_out_top, const std::vector<float> &radiation_out_bottom) {
@@ -2750,25 +2736,8 @@ namespace helios {
             descriptors_dirty = true;
         }
 
-        // Upload data using direct mapping (HOST_VISIBLE buffers, matching copyScatterToRadiation approach)
-        void *dst_top = nullptr;
-        void *dst_bottom = nullptr;
-        VkResult result_top = vmaMapMemory(device->getAllocator(), radiation_out_top_buffer.allocation, &dst_top);
-        VkResult result_bottom = vmaMapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation, &dst_bottom);
-
-        if (result_top == VK_SUCCESS) {
-            std::memcpy(dst_top, radiation_out_top.data(), buffer_size);
-            vmaFlushAllocation(device->getAllocator(), radiation_out_top_buffer.allocation, 0, VK_WHOLE_SIZE);
-            vmaUnmapMemory(device->getAllocator(), radiation_out_top_buffer.allocation);
-        }
-        if (result_bottom == VK_SUCCESS) {
-            std::memcpy(dst_bottom, radiation_out_bottom.data(), buffer_size);
-            vmaFlushAllocation(device->getAllocator(), radiation_out_bottom_buffer.allocation, 0, VK_WHOLE_SIZE);
-            vmaUnmapMemory(device->getAllocator(), radiation_out_bottom_buffer.allocation);
-        }
-        if (result_top != VK_SUCCESS || result_bottom != VK_SUCCESS) {
-            helios_runtime_error("ERROR (VulkanComputeBackend::uploadRadiationOut): Failed to map radiation output buffers.");
-        }
+        writeResultBuffer(radiation_out_top_buffer, radiation_out_top.data(), buffer_size, "radiation_out_top");
+        writeResultBuffer(radiation_out_bottom_buffer, radiation_out_bottom.data(), buffer_size, "radiation_out_bottom");
     }
 
     void VulkanComputeBackend::uploadVertexRadiationOut(const std::vector<float> &vertex_radiation_out_top, const std::vector<float> &vertex_radiation_out_bottom) {
@@ -3249,6 +3218,80 @@ namespace helios {
         destroyBuffer(staging);
     }
 
+    void VulkanComputeBackend::readResultBuffer(const Buffer &buffer, void *data, size_t size, const char *buffer_name) {
+        if (size == 0) {
+            return;
+        }
+        vkQueueWaitIdle(device->getComputeQueue()); // the compute work that wrote the buffer has finished
+        void *mapped = nullptr;
+        requireMapSucceeded(vmaMapMemory(device->getAllocator(), buffer.allocation, &mapped), buffer_name);
+        vmaInvalidateAllocation(device->getAllocator(), buffer.allocation, 0, VK_WHOLE_SIZE);
+        std::memcpy(data, mapped, size);
+        vmaUnmapMemory(device->getAllocator(), buffer.allocation);
+    }
+
+    void VulkanComputeBackend::writeResultBuffer(Buffer &buffer, const void *data, size_t size, const char *buffer_name) {
+        if (size == 0) {
+            return;
+        }
+        vkQueueWaitIdle(device->getComputeQueue()); // no compute work still reads the buffer
+        void *mapped = nullptr;
+        requireMapSucceeded(vmaMapMemory(device->getAllocator(), buffer.allocation, &mapped), buffer_name);
+        std::memcpy(mapped, data, size);
+        vmaFlushAllocation(device->getAllocator(), buffer.allocation, 0, VK_WHOLE_SIZE);
+        vmaUnmapMemory(device->getAllocator(), buffer.allocation);
+    }
+
+    void VulkanComputeBackend::copyBufferOnDevice(const Buffer &src, Buffer &dst, size_t size) {
+        if (size == 0) {
+            return;
+        }
+        if (src.size < size || dst.size < size) {
+            helios_runtime_error("ERROR (VulkanComputeBackend::copyBufferOnDevice): copy of " + std::to_string(size) + " bytes between buffers of " + std::to_string(src.size) + " and " + std::to_string(dst.size) + " bytes.");
+        }
+        vkQueueWaitIdle(device->getComputeQueue());
+
+        VkCommandBufferBeginInfo begin_info{};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(transfer_command_buffer, &begin_info);
+
+        // Shader writes to the source are visible to the transfer, and the transfer's writes to the next shaders that read the destination
+        VkBufferMemoryBarrier before{};
+        before.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        before.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        before.buffer = src.buffer;
+        before.offset = 0;
+        before.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(transfer_command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &before, 0, nullptr);
+
+        VkBufferCopy copy_region{};
+        copy_region.size = size;
+        vkCmdCopyBuffer(transfer_command_buffer, src.buffer, dst.buffer, 1, &copy_region);
+
+        VkBufferMemoryBarrier after{};
+        after.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        after.buffer = dst.buffer;
+        after.offset = 0;
+        after.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(transfer_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &after, 0, nullptr);
+
+        vkEndCommandBuffer(transfer_command_buffer);
+
+        VkSubmitInfo submit_info{};
+        submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit_info.commandBufferCount = 1;
+        submit_info.pCommandBuffers = &transfer_command_buffer;
+        submitAndWait(submit_info, transfer_fence, "copyBufferOnDevice", transfer_time_limit_seconds);
+    }
+
     void VulkanComputeBackend::zeroBuffer(Buffer &buffer) {
         VkCommandBufferBeginInfo begin_info{};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -3580,7 +3623,7 @@ namespace helios {
         white_reference_cam_buffer = createBuffer(placeholder_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
         zeroBuffer(white_reference_cam_buffer);
         // Binding 17: a zeroed header means no primitive has a surface layer
-        surface_layer_buffer = createBuffer(4 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+        surface_layer_buffer = createBuffer(8 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
         zeroBuffer(surface_layer_buffer);
         // Binding 19: camera index, camera count, the normal-map direct flag and the per-pixel direct flags, written before each camera launch
         camera_info_buffer = createBuffer(5 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);

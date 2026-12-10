@@ -325,6 +325,24 @@ This command creates global data labeled
 computed spectra.  The spectra labels are also stored as primitive data for the
 specified UUIDs together with the biochemical property values.
 
+For a large canopy, the spectra can instead be assigned once to a named material that the leaves share, with
+\ref LeafOptics::runOnMaterial(). The labels are then stored as the material data "reflectivity_spectrum",
+"transmissivity_spectrum" and "fluspect_spectrum", which the radiation model reads for every primitive of the
+material, instead of once per primitive (see the Radiation plug-in documentation, "Setting radiative properties on a
+material"). Automatic materials (labels beginning with "__auto_", and the default material) are refused, since every
+primitive of the same color or texture shares them; a "__copy_" material, a primitive's own copy of a named material, is
+accepted. Spectral textures from class maps and the optional output primitive data are per primitive,
+so they still need run() with the leaves' UUIDs.
+
+~~~~~~{.cpp}
+context.addMaterial("bean_leaf");
+context.assignMaterialToPrimitive(leafIDs, "bean_leaf");
+leafoptics.runOnMaterial("bean_leaf", props, "example");
+~~~~~~
+
+A material value takes precedence over primitive data with the same label, so run() warns when it sets spectra on
+primitives whose material already has them.
+
 \section LOLibrary Using the Built-in Species Library
 
 The LeafOptics class includes a built-in species library that provides pre-configured optical properties for common plant species. This simplifies model usage by eliminating the need to manually specify biochemical parameters.

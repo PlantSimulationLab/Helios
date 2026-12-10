@@ -45,7 +45,10 @@
  * \param[in] gravity Direction gravity acts in, expressed in the lattice's own frame; it need not be a unit vector but must be finite and not zero. The default, the frame's -z, treats "down" as
  * perpendicular to the direction the blade leaves its base, which is the behaviour every species was calibrated with. Passing the true direction of gravity lets a blade that leaves its base steeply - a
  * grass leaf emerging from the whorl - arch over past horizontal and hang, which the default cannot produce: it stops the bend once the blade points along the frame's -z, 90 degrees from its base
- * direction. The blade bends only in its own plane, so the component of gravity across the blade does not bend it, and each station stops turning once it points along gravity.
+ * direction. The blade bends only in its own plane, so the component of gravity across the blade does not bend it, and each station stops turning once it points along gravity. A blade swept within
+ * its own plane keeps each station's heading seen from above, and each station drops under the moment of the weight beyond it about that station's own horizontal axis across the heading; its weight
+ * is not taken to twist it. The blade is carried along its drooped midrib without twisting about its length, so a swept blade's rows across it tilt from level as it droops (a strip turned and bent at
+ * once without twisting does), where an unswept blade's stay level.
  * \param[in] attachment Where the petiole meets the blade, in the frame of \p rest_vertices at unit length. The default, the frame's origin, is where a blade is built about; a leaf object's own frame has
  * its origin elsewhere (see PlantArchitecture::LeafRestGeometry::lattice_frame_offset), and there the attachment is minus that offset.
  * \return Deflected lattice vertices, parallel to \p rest_vertices.
@@ -60,7 +63,9 @@ std::vector<helios::vec3> deformLeafLattice(const std::vector<helios::vec3> &res
  *  1. the cross-section: the midrib fold, the lateral curvature and the roll together give the tangent angle of the cross-section as a function of arc length from the midrib, and each lattice cell is laid
  *     along that curve at its own width, so the cross-section bends without stretching;
  *  2. the petiole roll near the blade base;
- *  3. the longitudinal curvature, which bends the midrib along its length without stretching it and carries each cross-section along it, turned with the midrib's tangent;
+ *  3. the longitudinal curvature, which bends the midrib along its length without stretching it and carries each cross-section along it, turned with the midrib's tangent, and the sweep
+ *     (\ref LeafShapeValues::sweep_curvature), which bends the midrib within the blade's own plane; with a sweep the midrib carries a frame turned at each station about its own normal by the sweep and
+ *     about its own lateral axis by the longitudinal curvature, and each cross-section rides rigidly with that frame;
  *  4. the waves, displaced along the bent blade's normal;
  *  5. the translation by \ref LeafShapeValues::lattice_offset.
  * The deflection under the blade's own weight is applied later, to the leaf in the canopy (see \ref deformLeafLattice()).
@@ -139,7 +144,8 @@ std::vector<helios::vec3> carryPointsAlongMidrib(const std::vector<helios::vec3>
 //! Normal of the upper side of a leaf blade laid along a midrib, at each midrib station
 /**
  * The normal at a station is that of the blade as layLeafLatticeAlongMidrib() lays it, ignoring its fold and curvature across the midrib: the rest lattice's +z, which is the cross product of the rest
- * midrib direction (+x) with the lattice's lateral axis (+y), carried by the station's rotation and twisted by its roll, and taken perpendicular to the midrib's new direction there.
+ * midrib direction (+x) with the lattice's lateral axis (+y), carried by the station's rotation and twisted by its roll, and taken perpendicular to the midrib's new direction there. The lateral axis is
+ * +y at the base and is carried along the rest midrib without twisting, so on a blade swept within its plane (LeafShapeValues::sweep_curvature) it turns with the sweep.
  * \param[in] rest_vertices Rest lattice vertices, as for layLeafLatticeAlongMidrib().
  * \param[in] Nx Number of subdivisions along the blade.
  * \param[in] Ny Number of subdivisions across the blade (even).

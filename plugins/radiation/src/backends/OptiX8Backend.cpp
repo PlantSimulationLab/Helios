@@ -372,7 +372,7 @@ void OptiX8Backend::updateGeometry(const RayTracingGeometry &geometry) {
     upload(d_primitive_type,        geometry.primitive_types.data(),      geometry.primitive_types.size()      * sizeof(uint32_t));
     upload(d_primitive_positions,   geometry.primitive_positions.data(),  geometry.primitive_positions.size()  * sizeof(uint32_t));
     upload(d_primitive_uuid_arr,    geometry.primitive_UUIDs.data(),      geometry.primitive_UUIDs.size()      * sizeof(uint32_t));
-    upload(d_primitiveID,           geometry.primitive_IDs.data(),        geometry.primitive_IDs.size()        * sizeof(uint32_t));
+    upload(d_primitiveID,           geometry.primitive_UUIDs.data(),      geometry.primitive_UUIDs.size()        * sizeof(uint32_t));
     upload(d_twosided_flag,         geometry.twosided_flags.data(),       geometry.twosided_flags.size()       * sizeof(char));
     upload(d_smoothing_vertex_indices, geometry.smoothing_vertex_indices.data(), geometry.smoothing_vertex_indices.size() * sizeof(int32_t));
 
@@ -430,10 +430,12 @@ void OptiX8Backend::updateGeometry(const RayTracingGeometry &geometry) {
         // Reformat UV data to flat [Nprims * 4] array (4 UV vertices per primitive).
         // uv_IDs[p] >= 0 flags whether primitive p has custom UV data; all textured
         // primitives store exactly 4 UV vertices in uv_data (triangles are padded).
+        // The device reads uv_data only for primitives with uv_IDs >= 0, so without any it is a placeholder of one primitive's four entries rather than 32 bytes per primitive.
         const size_t Np = geometry.primitive_count;
-        std::vector<helios::vec2> uv_flat(Np * 4, helios::make_vec2(0.f, 0.f));
+        const bool any_uv = std::any_of(geometry.uv_IDs.begin(), geometry.uv_IDs.end(), [](int32_t id) { return id >= 0; });
+        std::vector<helios::vec2> uv_flat((any_uv ? Np : 1) * 4, helios::make_vec2(0.f, 0.f));
         size_t uv_read = 0;
-        for (size_t p = 0; p < Np; ++p) {
+        for (size_t p = 0; p < Np && any_uv; ++p) {
             if (!geometry.uv_IDs.empty() && geometry.uv_IDs[p] >= 0) {
                 for (int v = 0; v < 4 && uv_read < geometry.uv_data.size(); ++v) {
                     uv_flat[p * 4 + v] = geometry.uv_data[uv_read++];
@@ -579,54 +581,53 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
         }
     };
 
-    // rho/tau: always allocate at least Nprims*Nbands elements (zeroed) to prevent null pointer
+    // rho/tau: always allocate at least Nrows*Nbands elements (zeroed) to prevent null pointer
     // dereference in device code when Nsources==0 (diffuse-only scenarios).
     {
-        const size_t Nprims = current_primitive_count;
         const size_t Nbands = materials.num_bands;
-        const size_t alloc  = std::max(materials.reflectivity.size(), std::max(Nprims * Nbands, (size_t)1));
+        const size_t alloc  = std::max(materials.row_reflectivity.size(), std::max(materials.num_rows * Nbands, (size_t)1));
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_rho), alloc * sizeof(float)));
         CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_rho), 0, alloc * sizeof(float)));
-        if (!materials.reflectivity.empty()) {
-            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_rho), materials.reflectivity.data(),
-                                  materials.reflectivity.size() * sizeof(float), cudaMemcpyHostToDevice));
+        if (!materials.row_reflectivity.empty()) {
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_rho), materials.row_reflectivity.data(),
+                                  materials.row_reflectivity.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
     }
     {
-        const size_t Nprims = current_primitive_count;
         const size_t Nbands = materials.num_bands;
-        const size_t alloc  = std::max(materials.transmissivity.size(), std::max(Nprims * Nbands, (size_t)1));
+        const size_t alloc  = std::max(materials.row_transmissivity.size(), std::max(materials.num_rows * Nbands, (size_t)1));
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_tau), alloc * sizeof(float)));
         CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_tau), 0, alloc * sizeof(float)));
-        if (!materials.transmissivity.empty()) {
-            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_tau), materials.transmissivity.data(),
-                                  materials.transmissivity.size() * sizeof(float), cudaMemcpyHostToDevice));
+        if (!materials.row_transmissivity.empty()) {
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_tau), materials.row_transmissivity.data(),
+                                  materials.row_transmissivity.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
     }
-    if (!materials.reflectivity_cam.empty())
-        upload(d_rho_cam, materials.reflectivity_cam.data(),  materials.reflectivity_cam.size()  * sizeof(float));
-    if (!materials.transmissivity_cam.empty())
-        upload(d_tau_cam, materials.transmissivity_cam.data(), materials.transmissivity_cam.size() * sizeof(float));
+    // Optical rows: the material arrays hold one entry per row (see RayTracingMaterial::optical_row)
+    if (!materials.optical_row.empty() && materials.optical_row.size() != current_primitive_count) {
+        helios_runtime_error("ERROR (OptiX8Backend::updateMaterials): The optical rows describe " + std::to_string(materials.optical_row.size()) + " primitives, but the geometry has " + std::to_string(current_primitive_count) + ".");
+    }
+    upload(d_optical_row, materials.optical_row.data(), materials.optical_row.size() * sizeof(uint32_t));
+    if (!materials.row_reflectivity_cam.empty())
+        upload(d_rho_cam, materials.row_reflectivity_cam.data(),  materials.row_reflectivity_cam.size()  * sizeof(float));
+    if (!materials.row_transmissivity_cam.empty())
+        upload(d_tau_cam, materials.row_transmissivity_cam.data(), materials.row_transmissivity_cam.size() * sizeof(float));
     if (!materials.white_reference_cam.empty())
         upload(d_white_reference_cam, materials.white_reference_cam.data(), materials.white_reference_cam.size() * sizeof(float));
 
-    // Spectral texture palettes. The per-primitive offsets and band flags are always uploaded so that the device can test them; the
-    // tables are empty when no primitive has a spectral texture, and every offset is then UINT32_MAX.
+    // Spectral texture palettes. The per-primitive offsets and band flags are always uploaded so that the device can test them; every offset
+    // is UINT32_MAX when no primitive has a spectral texture. The entries' values are optical rows of the material buffers (from palette_first_row).
     if (materials.palette_offset.size() != current_primitive_count || materials.palette_band_active.size() != materials.num_bands) {
         helios_runtime_error("ERROR (OptiX8Backend::updateMaterials): The spectral texture palette offsets (" + std::to_string(materials.palette_offset.size()) + ") or band flags (" +
                              std::to_string(materials.palette_band_active.size()) + ") do not match the " + std::to_string(current_primitive_count) + " primitives and " + std::to_string(materials.num_bands) + " bands.");
     }
     upload(d_palette_offset,      materials.palette_offset.data(),      materials.palette_offset.size()      * sizeof(uint32_t));
     upload(d_palette_band_active, materials.palette_band_active.data(), materials.palette_band_active.size() * sizeof(uint32_t));
-    upload(d_palette_rho,         materials.palette_reflectivity.data(),       materials.palette_reflectivity.size()       * sizeof(float));
-    upload(d_palette_tau,         materials.palette_transmissivity.data(),     materials.palette_transmissivity.size()     * sizeof(float));
-    upload(d_palette_rho_cam,     materials.palette_reflectivity_cam.data(),   materials.palette_reflectivity_cam.size()   * sizeof(float));
-    upload(d_palette_tau_cam,     materials.palette_transmissivity_cam.data(), materials.palette_transmissivity_cam.size() * sizeof(float));
 
     // Translucent cover (glass/plastic) buffers. Only uploaded if any primitive uses the glass model;
     // otherwise the device pointers stay null and the any-hit programs early-return (no overhead).
     bool any_glass = false;
-    for (char g : materials.is_glass) {
+    for (char g : materials.row_is_glass) {
         if (g != 0) { any_glass = true; break; }
     }
     if (any_glass) {
@@ -637,16 +638,17 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
                                  " radiation bands, which exceeds the compile-time maximum of " + std::to_string(HELIOS_MAX_RADIATION_BANDS) +
                                  " (HELIOS_MAX_RADIATION_BANDS). Reduce the number of bands or increase the cap.");
         }
-        upload(d_glass_n,  materials.glass_n.data(),  materials.glass_n.size()  * sizeof(float));
-        upload(d_glass_KL, materials.glass_KL.data(), materials.glass_KL.size() * sizeof(float));
-        upload(d_is_glass, materials.is_glass.data(), materials.is_glass.size() * sizeof(char));
+        // [row][band]: glass does not depend on the source
+        upload(d_glass_n,  materials.row_glass_n.data(),  materials.row_glass_n.size()  * sizeof(float));
+        upload(d_glass_KL, materials.row_glass_KL.data(), materials.row_glass_KL.size() * sizeof(float));
+        upload(d_is_glass, materials.row_is_glass.data(), materials.row_is_glass.size() * sizeof(char));
     }
 
     // Specular surface layers. Only uploaded if any primitive has one; otherwise the device pointers stay null and every
     // primitive is Lambertian.
     outgoing_components = materials.surface_layer_enabled ? 2 : 1;
     if (materials.surface_layer_enabled) {
-        upload(d_surface_model,            materials.surface_model.data(),            materials.surface_model.size()            * sizeof(uint32_t));
+        upload(d_surface_model,            materials.row_surface_model.data(),        materials.row_surface_model.size()        * sizeof(uint32_t)); // per optical row
         upload(d_surface_model_band_table, materials.surface_model_band_table.data(), materials.surface_model_band_table.size() * sizeof(uint32_t));
         upload(d_surface_layer_tables,     materials.surface_layer_tables.data(),     materials.surface_layer_tables.size()     * sizeof(float));
     }
@@ -672,6 +674,8 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
     specular_reflection_enabled = materials.specular_reflection_enabled;
 
     // Update h_params
+    h_params.optical_row          = reinterpret_cast<uint32_t *>(d_optical_row);
+    h_params.Nrows                = static_cast<uint32_t>(materials.num_rows);
     h_params.rho                  = reinterpret_cast<float *>(d_rho);
     h_params.tau                  = reinterpret_cast<float *>(d_tau);
     h_params.rho_cam              = reinterpret_cast<float *>(d_rho_cam);
@@ -679,11 +683,8 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
     h_params.white_reference_cam  = reinterpret_cast<float *>(d_white_reference_cam);
     h_params.palette_offset       = reinterpret_cast<uint32_t *>(d_palette_offset);
     h_params.palette_band_active  = reinterpret_cast<uint32_t *>(d_palette_band_active);
-    h_params.palette_rho          = reinterpret_cast<float *>(d_palette_rho);
-    h_params.palette_tau          = reinterpret_cast<float *>(d_palette_tau);
-    h_params.palette_rho_cam      = reinterpret_cast<float *>(d_palette_rho_cam);
-    h_params.palette_tau_cam      = reinterpret_cast<float *>(d_palette_tau_cam);
     h_params.Npalette_entries     = static_cast<uint32_t>(materials.num_palette_entries);
+    h_params.palette_first_row    = static_cast<uint32_t>(materials.palette_first_row);
     h_params.glass_n              = reinterpret_cast<float *>(d_glass_n);
     h_params.glass_KL             = reinterpret_cast<float *>(d_glass_KL);
     h_params.is_glass             = reinterpret_cast<int8_t *>(d_is_glass);
@@ -1192,7 +1193,7 @@ void OptiX8Backend::launchPixelLabelRays(const RayTracingLaunchParams &launch_pa
 // Results retrieval
 // ---------------------------------------------------------------------------
 
-void OptiX8Backend::getRadiationResults(RayTracingResults &results) {
+void OptiX8Backend::getRadiationResults(RayTracingResults &results, uint32_t fields) {
     const size_t Nprims = current_primitive_count;
     const size_t Nbands = current_band_count;
     const size_t total  = Nprims * Nbands;
@@ -1201,14 +1202,26 @@ void OptiX8Backend::getRadiationResults(RayTracingResults &results) {
     results.num_bands      = Nbands;
     results.num_sources    = current_source_count;
     results.num_cameras    = current_camera_count;
+    // Fields not requested are left empty
+    results.radiation_in.clear();
+    results.radiation_out_top.clear();
+    results.radiation_out_bottom.clear();
+    results.scatter_buff_top.clear();
+    results.scatter_buff_bottom.clear();
+    results.scatter_buff_top_cam.clear();
+    results.scatter_buff_bottom_cam.clear();
+    results.spectral_incident.clear();
 
     if (total > 0) {
-        if (d_radiation_in)         results.radiation_in         = downloadFloat(d_radiation_in,         total);
         const size_t outgoing_total = outgoing_components * current_flux_slot_count * Nbands;
-        if (d_radiation_out_top)    results.radiation_out_top    = downloadFloat(d_radiation_out_top,    outgoing_total);
-        if (d_radiation_out_bottom) results.radiation_out_bottom = downloadFloat(d_radiation_out_bottom, outgoing_total);
-        if (d_scatter_buff_top)     results.scatter_buff_top     = downloadFloat(d_scatter_buff_top,     outgoing_total);
-        if (d_scatter_buff_bottom)  results.scatter_buff_bottom  = downloadFloat(d_scatter_buff_bottom,  outgoing_total);
+        if ((fields & RESULT_RADIATION_IN) && d_radiation_in)          results.radiation_in         = downloadFloat(d_radiation_in,         total);
+        if ((fields & RESULT_RADIATION_OUT) && d_radiation_out_top)    results.radiation_out_top    = downloadFloat(d_radiation_out_top,    outgoing_total);
+        if ((fields & RESULT_RADIATION_OUT) && d_radiation_out_bottom) results.radiation_out_bottom = downloadFloat(d_radiation_out_bottom, outgoing_total);
+        if ((fields & RESULT_SCATTER) && d_scatter_buff_top)           results.scatter_buff_top     = downloadFloat(d_scatter_buff_top,     outgoing_total);
+        if ((fields & RESULT_SCATTER) && d_scatter_buff_bottom)        results.scatter_buff_bottom  = downloadFloat(d_scatter_buff_bottom,  outgoing_total);
+    }
+    if ((fields & RESULT_CAMERA_SCATTER) == 0) {
+        return;
     }
 
     // Camera scatter buffers: one [prim][band] block per camera, Ncameras × Nprims × Nbands_launch (Nbands_launch may
@@ -1728,6 +1741,7 @@ void OptiX8Backend::freeGeometryBuffers() {
 }
 
 void OptiX8Backend::freeMaterialBuffers() {
+    freeCUdeviceptr(d_optical_row);
     freeCUdeviceptr(d_rho);
     freeCUdeviceptr(d_tau);
     freeCUdeviceptr(d_rho_cam);
@@ -1741,10 +1755,6 @@ void OptiX8Backend::freeMaterialBuffers() {
     freeCUdeviceptr(d_surface_layer_tables);
     freeCUdeviceptr(d_palette_offset);
     freeCUdeviceptr(d_palette_band_active);
-    freeCUdeviceptr(d_palette_rho);
-    freeCUdeviceptr(d_palette_tau);
-    freeCUdeviceptr(d_palette_rho_cam);
-    freeCUdeviceptr(d_palette_tau_cam);
     freeCUdeviceptr(d_spectral_incident);
     spectral_incident_count = 0;
     freeCUdeviceptr(d_class_flux_offset);

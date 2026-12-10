@@ -116,7 +116,7 @@ namespace helios {
         void launchPixelLabelRays(const RayTracingLaunchParams &params) override;
 
         // Results retrieval
-        void getRadiationResults(RayTracingResults &results) override;
+        void getRadiationResults(RayTracingResults &results, uint32_t fields = RESULT_ALL) override;
         void getCameraResults(std::vector<float> &pixel_data, std::vector<uint> &pixel_labels,
                               std::vector<float> &pixel_depths, uint camera_id,
                               const helios::int2 &resolution) override;
@@ -235,6 +235,7 @@ namespace helios {
         CUdeviceptr d_aabbs                  = 0;
 
         // ---- Material device buffers ----
+        CUdeviceptr d_optical_row            = 0; //!< Optical row of each primitive (unset when each primitive's row is its position)
         CUdeviceptr d_rho                    = 0;
         CUdeviceptr d_tau                    = 0;
         CUdeviceptr d_rho_cam                = 0;
@@ -315,10 +316,6 @@ namespace helios {
         CUdeviceptr d_vertex_normal_map_moments = 0; //!< [smoothing vertex][face][launch band][3] the same averaged onto the smoothing vertices, while smoothing is enabled and there are maps
         size_t normal_map_slot_count = 0; //!< number of slots
         CUdeviceptr d_palette_offset         = 0; //!< per-primitive first palette entry (UINT32_MAX = none)
-        CUdeviceptr d_palette_rho            = 0;
-        CUdeviceptr d_palette_tau            = 0;
-        CUdeviceptr d_palette_rho_cam        = 0;
-        CUdeviceptr d_palette_tau_cam        = 0;
         CUdeviceptr d_palette_band_active    = 0;
         CUdeviceptr d_spectral_incident      = 0; //!< radiation reaching primitives with a spectral texture (see RayTracingResults::spectral_incident)
         size_t      spectral_incident_count  = 0;

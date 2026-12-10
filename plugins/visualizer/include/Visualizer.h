@@ -40,6 +40,13 @@
 
 class Visualizer;
 
+namespace helios {
+    // Path-traced rendering (src/PathTracer.h, internal to the plug-in)
+    struct PathTracerCamera;
+    struct PathTracerPrimitive;
+    struct PathTracerCache;
+} // namespace helios
+
 
 /**
  * \brief Validates the given texture file.
@@ -111,6 +118,27 @@ struct Shader {
 
     //! Set the intensity of the light source
     void setLightIntensity(float lightintensity) const;
+
+    //! Set the color of the directional light
+    void setLightColor(const helios::RGBcolor &color) const;
+
+    //! Set the sphere, rectangle and disk light sources
+    /**
+     * \param[in] light_count Number of light sources, which is the number of entries in each of the arrays below.
+     * \param[in] position_type Four floats per light: the (x,y,z) position of its center, and its type as a Visualizer::LightSourceType.
+     * \param[in] axis_u Four floats per light: the unit vector along its local x-axis, and its half-length along that axis (the radius of a sphere or disk).
+     * \param[in] axis_v Four floats per light: the unit vector along its local y-axis, and its half-length along that axis (the radius of a sphere or disk).
+     * \param[in] radiance Three floats per light: its color times its intensity.
+     */
+    void setLightSources(int light_count, const float *position_type, const float *axis_u, const float *axis_v, const float *radiance) const;
+
+    //! Set where the shadow map of each light source is, for the shader that looks the shadows up
+    /**
+     * \param[in] light_count Number of light sources, which is the number of entries in the array below.
+     * \param[in] shadow_parameters Three floats per light: the first of the six layers of the light source shadow map that hold its shadows, or -1 if it casts
+     * none; the distance that a stored depth of 1 stands for; and the width of one texel of the map at unit distance from the light.
+     */
+    void setLightSourceShadows(int light_count, const float *shadow_parameters) const;
 
     //! Set the multiplier applied to vertex-interpolated primitive colors
     /**
@@ -186,6 +214,15 @@ struct Shader {
     GLint lightingModelUniform;
     GLint RboundUniform;
     GLint lightIntensityUniform;
+    GLint lightColorUniform;
+    GLint lightSourceCountUniform;
+    GLint lightSourcePositionTypeUniform;
+    GLint lightSourceAxisUUniform;
+    GLint lightSourceAxisVUniform;
+    GLint lightSourceRadianceUniform;
+    GLint lightSourceShadowMapUniform;
+    GLint lightSourceShadowDepthUniform;
+    GLint lightSourceShadowParametersUniform;
     GLint colorBoostUniform;
     GLint linearPipelineUniform;
     GLint exposureUniform;
@@ -607,8 +644,30 @@ public:
     //! Set the direction of the light source
     /**
      * \param[in] direction Vector pointing from the scene toward the light source; for example, (0,0,1) places the light directly overhead. It does not need to be a unit vector.
+     * \sa getLightDirection(), setLightColor()
      */
     void setLightDirection(const helios::vec3 &direction);
+
+    //! Get the direction of the directional light
+    /**
+     * \return Unit vector pointing from the scene toward the light source.
+     */
+    [[nodiscard]] helios::vec3 getLightDirection() const;
+
+    //! Set the color of the directional light
+    /**
+     * The color tints the light that arrives directly from the directional light, which is the diffuse and specular shading. The ambient light is not affected:
+     * its colors are set with \ref setAmbientColors(). Setting the color to black therefore turns the directional light off and leaves the ambient light, which
+     * together with \ref addSphereLightSource(), \ref addRectangleLightSource() or \ref addDiskLightSource() gives a scene lit only by lamps.
+     *
+     * \param[in] color Color of the directional light. The default is a warm white, (1.0, 0.9, 0.8).
+     * \note Has no effect unless a lighting model other than \ref LIGHTING_NONE is active.
+     * \sa getLightColor(), setLightDirection(), setLightIntensityFactor()
+     */
+    void setLightColor(const helios::RGBcolor &color);
+
+    //! Get the color of the directional light
+    [[nodiscard]] helios::RGBcolor getLightColor() const;
 
     //! Lighting model to use for shading primitives
     enum LightingModel {
@@ -631,9 +690,247 @@ public:
 
     //! Set the light intensity scaling factor
     /**
+     * Scales the directional light and the ambient light. It does not scale the sphere, rectangle and disk light sources, whose brightness is set for each
+     * one with \ref setLightSourceIntensity().
      * \param[in] lightintensityfactor Scaling factor for light intensity. Default is 1.0
      */
     void setLightIntensityFactor(float lightintensityfactor);
+
+    //! Shape of a light source added to the Visualizer
+    enum LightSourceType {
+        //! Sphere that emits uniformly in all directions
+        LIGHT_SOURCE_SPHERE = 0,
+
+        //! Rectangle that emits from one face
+        LIGHT_SOURCE_RECTANGLE = 1,
+
+        //! Disk that emits from one face
+        LIGHT_SOURCE_DISK = 2
+    };
+
+    //! Add a sphere light source
+    /**
+     * The sphere emits uniformly from its surface in all directions. Light sources illuminate the scene but are not themselves drawn, and they have an effect
+     * only with a lighting model other than \ref LIGHTING_NONE. The light arriving at a surface falls off with distance and with the angle of the surface to
+     * the source, and depends on the size of the source: see \ref setLightSourceIntensity() for what the intensity means.
+     *
+     * At most 25 light sources can exist at a time.
+     *
+     * \param[in] position (x,y,z) position of the center of the sphere.
+     * \param[in] radius Radius of the sphere. Must be positive.
+     * \return Identifier of the light source. It stays valid until the source is deleted, and is not reused or changed when other sources are deleted.
+     * \sa addRectangleLightSource(), addDiskLightSource(), setLightSourceColor(), setLightSourceIntensity(), deleteLightSource()
+     */
+    uint addSphereLightSource(const helios::vec3 &position, float radius);
+
+    //! Add a rectangular light source
+    /**
+     * The rectangle emits from one face only, most strongly along the normal of that face and falling to nothing at grazing angles, like a diffuse panel.
+     * Before rotation it lies in the x-y plane and emits upward, toward +z. The conventions are those of RadiationModel::addRectangleRadiationSource().
+     *
+     * \param[in] position (x,y,z) position of the center of the rectangle.
+     * \param[in] size Length of the rectangle along its x-axis (.x) and y-axis (.y) before rotation. Both must be positive.
+     * \param[in] rotation_rad Rotation of the rectangle in radians about the x-, y- and then z-axis, each following the right-hand rule. A rotation of (pi,0,0)
+     * turns the rectangle to emit downward.
+     * \return Identifier of the light source. It stays valid until the source is deleted, and is not reused or changed when other sources are deleted.
+     * \sa addSphereLightSource(), addDiskLightSource(), setLightSourceColor(), setLightSourceIntensity(), deleteLightSource()
+     */
+    uint addRectangleLightSource(const helios::vec3 &position, const helios::vec2 &size, const helios::vec3 &rotation_rad);
+
+    //! Add a disk light source
+    /**
+     * The disk emits from one face only, most strongly along the normal of that face and falling to nothing at grazing angles. Before rotation it lies in the
+     * x-y plane and emits upward, toward +z. The conventions are those of RadiationModel::addDiskRadiationSource().
+     *
+     * \param[in] position (x,y,z) position of the center of the disk.
+     * \param[in] radius Radius of the disk. Must be positive.
+     * \param[in] rotation_rad Rotation of the disk in radians about the x-, y- and then z-axis, each following the right-hand rule. A rotation of (pi,0,0)
+     * turns the disk to emit downward.
+     * \return Identifier of the light source. It stays valid until the source is deleted, and is not reused or changed when other sources are deleted.
+     * \sa addSphereLightSource(), addRectangleLightSource(), setLightSourceColor(), setLightSourceIntensity(), deleteLightSource()
+     */
+    uint addDiskLightSource(const helios::vec3 &position, float radius, const helios::vec3 &rotation_rad);
+
+    //! Delete a light source
+    /**
+     * The identifiers of the other light sources do not change.
+     * \param[in] light_ID Identifier of the light source.
+     */
+    void deleteLightSource(uint light_ID);
+
+    //! Query whether a light source exists
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     * \return True if a light source with this identifier exists.
+     */
+    [[nodiscard]] bool doesLightSourceExist(uint light_ID) const;
+
+    //! Get the identifiers of all light sources
+    /**
+     * \return Identifiers of the sphere, rectangle and disk light sources that exist, in increasing order.
+     */
+    [[nodiscard]] std::vector<uint> getAllLightSourceIDs() const;
+
+    //! Get the shape of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     */
+    [[nodiscard]] LightSourceType getLightSourceType(uint light_ID) const;
+
+    //! Set the position of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     * \param[in] position (x,y,z) position of the center of the light source.
+     */
+    void setLightSourcePosition(uint light_ID, const helios::vec3 &position);
+
+    //! Get the position of the center of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     */
+    [[nodiscard]] helios::vec3 getLightSourcePosition(uint light_ID) const;
+
+    //! Set the rotation of a rectangle or disk light source
+    /**
+     * \param[in] light_ID Identifier of a rectangle or disk light source. A sphere has no orientation, and giving one is an error.
+     * \param[in] rotation_rad Rotation in radians about the x-, y- and then z-axis, replacing the rotation the source had.
+     */
+    void setLightSourceRotation(uint light_ID, const helios::vec3 &rotation_rad);
+
+    //! Get the rotation of a rectangle or disk light source
+    /**
+     * \param[in] light_ID Identifier of a rectangle or disk light source.
+     * \return Rotation in radians about the x-, y- and then z-axis.
+     */
+    [[nodiscard]] helios::vec3 getLightSourceRotation(uint light_ID) const;
+
+    //! Set the radius of a sphere or disk light source
+    /**
+     * \param[in] light_ID Identifier of a sphere or disk light source. The size of a rectangle is set with \ref setLightSourceSize().
+     * \param[in] radius Radius of the light source. Must be positive.
+     */
+    void setLightSourceRadius(uint light_ID, float radius);
+
+    //! Get the radius of a sphere or disk light source
+    /**
+     * \param[in] light_ID Identifier of a sphere or disk light source.
+     */
+    [[nodiscard]] float getLightSourceRadius(uint light_ID) const;
+
+    //! Set the size of a rectangular light source
+    /**
+     * \param[in] light_ID Identifier of a rectangular light source. The size of a sphere or disk is set with \ref setLightSourceRadius().
+     * \param[in] size Length of the rectangle along its x-axis (.x) and y-axis (.y) before rotation. Both must be positive.
+     */
+    void setLightSourceSize(uint light_ID, const helios::vec2 &size);
+
+    //! Get the size of a rectangular light source
+    /**
+     * \param[in] light_ID Identifier of a rectangular light source.
+     * \return Length of the rectangle along its x-axis (.x) and y-axis (.y) before rotation.
+     */
+    [[nodiscard]] helios::vec2 getLightSourceSize(uint light_ID) const;
+
+    //! Set the color of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     * \param[in] color Color of the light it emits. The default is white.
+     */
+    void setLightSourceColor(uint light_ID, const helios::RGBcolor &color);
+
+    //! Get the color of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     */
+    [[nodiscard]] helios::RGBcolor getLightSourceColor(uint light_ID) const;
+
+    //! Set the intensity of a light source
+    /**
+     * The intensity is the brightness of the surface of the source, as the flux of a radiation model source is the flux leaving its surface. A surface whose
+     * whole view is filled by a source of intensity 1 is lit as it is by the directional light shining straight onto it, and a source that fills a fraction
+     * of that view lights it by that fraction. Making a source larger at the same intensity therefore makes the scene brighter, and a small source that is
+     * to light a scene from a distance needs a large intensity: a sphere of radius R at a distance d fills a fraction (R/d)^2 of the view of a surface that
+     * faces it, so it lights that surface as the directional light does when its intensity is (d/R)^2.
+     *
+     * \param[in] light_ID Identifier of the light source.
+     * \param[in] intensity Intensity of the light source. Must not be negative. The default is 1.
+     * \note \ref setLightIntensityFactor() does not scale the light sources. \ref setExposure() brightens or darkens the whole image.
+     */
+    void setLightSourceIntensity(uint light_ID, float intensity);
+
+    //! Get the intensity of a light source
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     */
+    [[nodiscard]] float getLightSourceIntensity(uint light_ID) const;
+
+    //! Turn a light source on
+    /**
+     * A light source is on when it is added. Turning one off with \ref disableLightSource() and on again keeps everything set for it, and its identifier.
+     * \param[in] light_ID Identifier of the light source.
+     * \sa disableLightSource(), isLightSourceEnabled()
+     */
+    void enableLightSource(uint light_ID);
+
+    //! Turn a light source off without deleting it
+    /**
+     * A light source that is off gives no light and costs nothing to draw: it is left out of the shading, and its shadow map is not kept up to date while
+     * the geometry changes. Its position, size, color, intensity and identifier are kept, and it still counts toward the number of light sources that can
+     * exist. When it is turned on again its shadow map is drawn again only if the geometry or the source changed in the meantime.
+     * \param[in] light_ID Identifier of the light source.
+     * \sa enableLightSource(), deleteLightSource()
+     */
+    void disableLightSource(uint light_ID);
+
+    //! Query whether a light source is on
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     * \return True if the light source is on.
+     */
+    [[nodiscard]] bool isLightSourceEnabled(uint light_ID) const;
+
+    //! Let a light source cast shadows
+    /**
+     * This is the default. A light source casts shadows only with the \ref LIGHTING_PHONG_SHADOWED lighting model, as the directional light does. Its shadows
+     * are drawn from a shadow map of the scene as seen from the center of the source, which is drawn again only when the geometry or the source changes, not
+     * when the camera moves.
+     * \param[in] light_ID Identifier of the light source.
+     * \sa disableLightSourceShadows(), isLightSourceShadowEnabled(), setLightSourceShadowResolution()
+     */
+    void enableLightSourceShadows(uint light_ID);
+
+    //! Stop a light source from casting shadows
+    /**
+     * Its light then passes through the geometry, which saves the cost of its shadow map.
+     * \param[in] light_ID Identifier of the light source.
+     * \sa enableLightSourceShadows()
+     */
+    void disableLightSourceShadows(uint light_ID);
+
+    //! Query whether a light source casts shadows
+    /**
+     * \param[in] light_ID Identifier of the light source.
+     * \return True if the light source casts shadows when the lighting model is \ref LIGHTING_PHONG_SHADOWED.
+     */
+    [[nodiscard]] bool isLightSourceShadowEnabled(uint light_ID) const;
+
+    //! Set the resolution of the shadow maps of the light sources
+    /**
+     * Each light source that casts shadows has a shadow map of six square faces, which together cover every direction from it. A higher resolution gives
+     * sharper and more accurate shadows and takes more memory: about 4 bytes for each texel of each face, which is 24 MB for a light source at the default
+     * resolution, and 600 MB for 25 of them. The resolution is shared by all light sources; where memory is short, lower it, or turn the shadows of some
+     * light sources off with \ref disableLightSourceShadows().
+     * \param[in] resolution Side length of each face of a shadow map, in texels. The default is 1024. It must be at least 16 and no more than the largest
+     * texture the graphics driver supports.
+     * \sa getLightSourceShadowResolution(), enableLightSourceShadows()
+     */
+    void setLightSourceShadowResolution(uint resolution);
+
+    //! Get the resolution of the shadow maps of the light sources
+    /**
+     * \return Side length of each face of a shadow map, in texels.
+     */
+    [[nodiscard]] uint getLightSourceShadowResolution() const;
 
     //! Render primitive colors exactly as they are set in the Context
     /**
@@ -798,15 +1095,19 @@ public:
      * evaluated exactly from the shape's own definition, and by `Polymesh` objects that retain
      * them -- for example a mesh loaded from an OBJ or PLY file carrying vertex normals.
      *
-     * Smooth shading is the default. Note that on alpha-masked cutouts such as leaf textures it can
-     * look worse than flat shading, because the interpolated normal no longer agrees with the
-     * visible silhouette; \ref disableSmoothShading() is the remedy.
+     * Smooth shading is the default. Note that in the OpenGL view, on alpha-masked cutouts such as
+     * leaf textures, it can look worse than flat shading, because the interpolated normal no longer
+     * agrees with the visible silhouette; \ref disableSmoothShading() is the remedy.
+     *
+     * The setting applies to the OpenGL view and to path-traced renders (\ref renderPathTraced()), which
+     * smooth the same geometry. In path-traced renders it removes the pattern of triangles from the
+     * highlights of leaves.
      *
      * \sa disableSmoothShading(), isSmoothShadingEnabled()
      */
     void enableSmoothShading();
 
-    //! Shade surfaces using the flat geometric normal of each face
+    //! Shade surfaces using the flat geometric normal of each face, in the OpenGL view and in path-traced renders
     /**
      * \sa enableSmoothShading()
      */
@@ -814,6 +1115,32 @@ public:
 
     //! Query whether smooth shading is enabled
     [[nodiscard]] bool isSmoothShadingEnabled() const;
+
+    //! Draw the depth of the opaque surfaces ahead of the colors when a lighting model is active, which is the default
+    /**
+     * With \ref LIGHTING_PHONG or \ref LIGHTING_PHONG_SHADOWED, every fragment of every surface is lit, and with shadows or light sources that is most of
+     * the cost of a frame. Where surfaces overlap on screen, as the leaves of a canopy do, most of those fragments are hidden by nearer ones. The depth
+     * pre-pass draws the scene once more beforehand with no lighting, recording how far the nearest opaque surface is at each pixel, so that the fragments
+     * behind it are rejected before they are lit. A scene of many overlapping surfaces is drawn several times faster for it, and a scene with none slightly
+     * slower.
+     *
+     * The image is the same with and without the pre-pass, with one exception. A fragment that is blended with what is behind it (the partly transparent
+     * texels at the soft edge of a texture's mask, or a translucent triangle) and that is drawn before a surface behind it has never shown that surface:
+     * it showed whatever happened to have been drawn at that pixel earlier, which with the pre-pass is the background where it could before be a surface
+     * farther away still.
+     *
+     * \sa disableDepthPrepass(), isDepthPrepassEnabled()
+     */
+    void enableDepthPrepass();
+
+    //! Draw each frame in a single pass, lighting every fragment whether or not it ends up visible
+    /**
+     * \sa enableDepthPrepass()
+     */
+    void disableDepthPrepass();
+
+    //! Query whether the depth pre-pass is enabled
+    [[nodiscard]] bool isDepthPrepassEnabled() const;
 
     //! Shade surfaces with the normal and bump maps of their Context materials (the default)
     /**
@@ -1432,6 +1759,24 @@ public:
      */
     void plotUpdate(bool hide_window);
 
+    //! Do the part of plotUpdate() that brings the Context geometry into the visualizer, which needs no OpenGL
+    /**
+     * The next plotUpdate() then skips this work, unless the Context geometry has changed in the meantime. This lets the work be done on another thread: rendering several visualizers one after another is then limited by the time to draw, rather than
+     * by the time to update each one in turn. Only the call to plotUpdate() needs the thread with the OpenGL contexts.
+     *
+     * This may be called at the same time for different visualizers only when each has a different Context. Nothing else may be done with the visualizer or its Context on other threads during the call.
+     *
+     * A change made after this call to the data of a material, or to which primitives are colored by data, may not appear until the plotUpdate() after next, so this should be called just before plotUpdate().
+     */
+    void prepareContextGeometry();
+
+    //! Make this visualizer's OpenGL context the current one
+    /**
+     * Each visualizer has its own OpenGL context, so several can be alive together, such as one per simulated environment. Drawing, reading images, and destruction do this themselves. Call it before any other method that
+     * touches the GPU, such as adding a texture, if another visualizer has been used since this one was.
+     */
+    void makeContextCurrent() const;
+
     //! Print the current graphics window to a JPEG image file. File will be given a default filename and saved to the current directory from which the executable was run.
     /**
      * \sa printWindow(const char*, const std::string&) for how the frame being captured is produced.
@@ -1456,6 +1801,186 @@ public:
      * \note If outfile does not have an appropriate extension, it will be appended based on image_format.
      */
     void printWindow(const char *outfile, const std::string &image_format = "jpeg");
+
+    //! How a path-traced PNG or JPEG image turns radiance into displayed colors
+    enum class PathTraceViewTransform {
+        //! Exposure, then clip to 1 and sRGB-encode. Colors below 1 are reproduced exactly, which suits colormaps; brighter ones clip.
+        STANDARD,
+        //! A close approximation of Blender's default "AgX" view: highlights roll off toward white over about 6.5 stops above middle grey, and very bright saturated colors desaturate, so skies and sunlit surfaces do not clip
+        AGX
+    };
+
+    //! How the samples of a path-traced pixel are spread over the image
+    enum class PathTracePixelFilter {
+        //! Uniformly over the pixel
+        BOX,
+        //! Over the pixel and its neighbours with Blackman-Harris weights, as Cycles' default filter: a little softer and free of the jagged edges a box filter can leave
+        BLACKMAN_HARRIS
+    };
+
+    //! Device a path-traced render runs on
+    enum class PathTraceDevice {
+        //! A GPU when a usable one is found (through Vulkan), otherwise the CPU, saying why when messages are enabled
+        AUTO,
+        //! The CPU, on all its cores
+        CPU,
+        //! A GPU, through Vulkan compute (an error is raised, giving the reason, if no usable Vulkan GPU is found)
+        VULKAN
+    };
+
+    //! Settings of a path-traced render, for renderPathTraced
+    struct PathTraceSettings {
+        //! Number of light paths traced through each pixel. More samples give less noise; the noise falls as one over the square root of the number.
+        uint samples_per_pixel = 64;
+        //! Number of times a light path may be reflected or transmitted after the first surface it meets. 0 gives direct lighting only.
+        uint max_bounces = 8;
+        //! Exposure in stops applied to the radiance before the view transform of a PNG or JPEG image, each stop doubling the brightness. It is not applied to an EXR image. The OpenGL exposure set by setExposure, a linear multiplier, does not affect
+        //! path-traced images.
+        float exposure_stops = 0.f;
+        //! Seed of the random numbers. The same scene, view, lighting and settings give the same image on the same device.
+        uint seed = 0;
+        //! Device to render on (see getLastPathTraceDevice() for the one a render used)
+        PathTraceDevice device = PathTraceDevice::AUTO;
+        //! Whether a GPU that has ray-tracing hardware (Vulkan ray queries, as on NVIDIA RTX cards) traces its rays with it, which makes each
+        //! sample several times faster. If false, or on a GPU without it, the rays are traced in software on the GPU. The two find the same surfaces
+        //! except where rounding decides: at the edge of a primitive, and between surfaces within micrometres of each other. See
+        //! getLastPathTraceDevice() for what a render used.
+        bool hardware_ray_tracing = true;
+        //! View transform of a PNG or JPEG image (an EXR image holds the radiance itself)
+        PathTraceViewTransform view_transform = PathTraceViewTransform::AGX;
+        //! Distribution of the samples of each pixel
+        PathTracePixelFilter pixel_filter = PathTracePixelFilter::BLACKMAN_HARRIS;
+        //! Half-width in pixels of the support of the Blackman-Harris filter (Cycles' "filter width"); must be positive
+        float filter_width = 1.5f;
+        //! Diameter of the camera's lens aperture, in the units of the scene. 0 (the default) is a pinhole, with everything in focus; a larger aperture blurs what lies off the plane in focus.
+        float aperture_diameter = 0.f;
+        //! Distance along the viewing direction to the plane in focus, in the units of the scene; 0 (the default) focuses on the camera's look-at point
+        float focus_distance = 0.f;
+        //! Whether an EXR image also holds the albedo ("albedo.R", "albedo.G", "albedo.B"), shading normal ("N.X", "N.Y", "N.Z"), depth ("Z") and Context UUID plus one ("primitive") of the surface seen through the centre of each pixel, for
+        //! compositing. Only for EXR images.
+        bool write_aovs = false;
+        //! Whether to pass the image through the Visualizer's own denoiser (applied to PNG, JPEG and EXR images alike). It smooths the sky light and light reflected between surfaces while keeping edges and textures; direct sunlight on the
+        //! visible surfaces and the sky are left as rendered. It removes most of the noise of smooth surfaces but only some of that of a dense canopy whose leaves cover a few pixels each (see the Visualizer documentation).
+        bool denoise = true;
+        //! Whether a PNG or JPEG image shows the Visualizer's overlays (colorbar, text, watermark and other geometry in window-normalized coordinates) over the rendered scene, as the window does. They are drawn by OpenGL and composited in; an EXR
+        //! image never has them.
+        bool draw_overlays = true;
+    };
+
+    //! Light the path-traced render with a sky of the same radiance in every direction
+    /**
+     * The sky surrounds the scene and lights it from every direction that geometry does not block; the camera sees it where no geometry
+     * is in view. The default sky is white with strength 1.
+     * \param[in] color Color of the sky, sRGB-encoded as other Helios colors are.
+     * \param[in] strength Radiance of the sky for a white color, in W m^-2 sr^-1 (or any consistent unit, with the exposure adjusted to suit). It must not be negative.
+     * \sa renderPathTraced()
+     */
+    void setPathTraceSkyUniform(const helios::RGBcolor &color, float strength = 1.f);
+
+    //! Settings of the physical sky of path-traced renders, for setPathTraceSkyNishita
+    /**
+     * The parameters have the meanings of those of the Nishita sky texture in Blender, so a Blender setting gives a similar sky (see
+     * \ref setPathTraceSkyNishita() for how the two differ). The sun lies in the direction set by \ref setLightDirection().
+     */
+    struct PathTraceNishitaSky {
+        //! Multiplier of the whole sky, sun included
+        float strength = 1.f;
+        //! Multiplier of the sun disc only
+        float sun_intensity = 1.f;
+        //! Whether the sky includes the sun disc, which then lights the scene and is seen by the camera
+        bool sun_disc = true;
+        //! Angular diameter of the sun disc in degrees, which sets how soft the edges of shadows are. It must lie strictly between 0 and 180.
+        float sun_angular_diameter_degrees = 0.545f;
+        //! Height of the observer above sea level in meters, from 0 to below the 60 km top of the atmosphere
+        float altitude = 0.f;
+        //! Multiplier of the density of air molecules, whose scattering makes the sky blue. Not negative.
+        float air_density = 1.f;
+        //! Multiplier of the density of aerosols: 1 is a clear day, and larger values give a whiter, hazier sky and a dimmer sun. Not negative.
+        float dust_density = 1.f;
+        //! Multiplier of the density of ozone, whose absorption keeps the sky blue when the sun is low. Not negative.
+        float ozone_density = 1.f;
+        //! Color of the ground the sky model places below the horizon, sRGB-encoded as other Helios colors are, used as its albedo. It reflects the sun and sky onto surfaces from below. The default is a mid soil brown.
+        helios::RGBcolor ground_color = helios::make_RGBcolor(0.55f, 0.45f, 0.35f);
+        //! Whether the camera, looking below the horizon past the scene, sees the horizon's color continued downward, blending into the ground's and fading to black about 24 degrees down, as below the horizon of Blender's sky, rather than the ground
+        //! itself. Light reaching surfaces from the ground is the same either way.
+        bool fade_ground_in_view = true;
+    };
+
+    //! Light the path-traced render with a physical sky computed for the sun's position
+    /**
+     * Sunlight is scattered once by air molecules and aerosols in a spherical atmosphere and absorbed by ozone (after Nishita et al.,
+     * 1993), giving a blue sky that whitens toward the horizon and brightens around the sun, and a sun that dims and reddens as it sets.
+     * The sky replaces a uniform sky set by \ref setPathTraceSkyUniform(). Below the horizon is a ground of the given color, lit by the
+     * sun and sky, which lights surfaces from below. Where the camera looks below the horizon past the scene it sees, by default, the
+     * horizon's color continued downward, blending into the ground's and fading to black about 24 degrees down, as Blender's sky does.
+     *
+     * Radiance is on the scale of Blender's Nishita sky (photometric luminance divided by 683 lm/W): a white surface in noon sun is
+     * near 50, so an exposure of about -5 stops suits a sunlit scene.
+     *
+     * Compared with Blender's sky with the same settings, the dome is about 5% brighter in red and green and 10% in blue high in the
+     * sky, because the spectral data differ (solar spectrum and Rayleigh scattering from documented sources here), and up to 20-60%
+     * brighter within a few degrees of the horizon, where Blender's coarser integration along the view darkens it. The sun gives about
+     * 25% more light, because Blender darkens the limb of the disc without keeping its total irradiance; a low sun is redder here,
+     * because ozone absorbs its light, which Blender leaves out. A sun_intensity of 0.8 brings the sun's light close to Blender's.
+     * Below the horizon Blender has no ground, so its sky gives surfaces no light from below.
+     * \param[in] sky Densities, sun settings and the ground albedo.
+     * \note The sky includes its own sun, so a render with this sky and a sun from \ref setPathTraceSun() raises an error; call
+     * \ref disablePathTraceSun() first.
+     * \sa renderPathTraced()
+     */
+    void setPathTraceSkyNishita(const PathTraceNishitaSky &sky);
+
+    //! Light the path-traced render with the physical sky of a clear day at sea level
+    /**
+     * Equivalent to \ref setPathTraceSkyNishita(const PathTraceNishitaSky &sky) with default settings.
+     */
+    void setPathTraceSkyNishita();
+
+    //! Light the path-traced render with the sun, a disc in the direction of the light source
+    /**
+     * The sun lies in the direction set by \ref setLightDirection(), which also lights the OpenGL view.
+     * \param[in] color Color of the sunlight, sRGB-encoded as other Helios colors are.
+     * \param[in] irradiance Irradiance of the sun for a white color on a surface facing it, in W m^-2 (or any consistent unit). It must not be negative.
+     * \param[in] angular_diameter_degrees Angular diameter of the sun disc in degrees, which sets how soft the edges of shadows are. The real sun's is about 0.545. It must lie strictly between 0 and 180.
+     * \note The sun disc lights the scene but is not drawn where the camera sees the sky.
+     * \sa disablePathTraceSun(), renderPathTraced()
+     */
+    void setPathTraceSun(const helios::RGBcolor &color, float irradiance, float angular_diameter_degrees = 0.545f);
+
+    //! Stop lighting the path-traced render with the sun, which is the default
+    void disablePathTraceSun();
+
+    //! Render the current view by path tracing and write it to an image file
+    /**
+     * The scene is traced as the Visualizer shows it: the same camera (including the default camera fitted to the scene), the same
+     * Context primitives with the same colors (colormap colors when primitives are colored by data) and textures, and texture transparency.
+     * Surfaces are thin sheets, the same on both faces, with their color as albedo: a glossy dielectric coat over a diffuse layer that
+     * reflects and, optionally, transmits light to the other side. The coat and transmission are set per material by Context material
+     * data ("render_roughness", "render_specular", "render_transmission" and "render_transmission_color"; see the plug-in documentation),
+     * and normal and bump maps of the materials tilt the shading. Surfaces are lit by the sky (\ref setPathTraceSkyUniform() or
+     * \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected and
+     * transmitted between surfaces.
+     *
+     * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops and passed
+     * through the view transform (AgX by default, or Standard: clipped to 1 and sRGB-encoded), with the Visualizer's overlays laid over it;
+     * ".exr" holds the radiance itself as linear floating-point R, G and B channels, optionally with albedo, normal, depth and primitive
+     * channels (see \ref PathTraceSettings).
+     *
+     * \param[in] output_file Path of the image file to write, relative to the working directory.
+     * \param[in] settings Number of samples, bounce limit, exposure, seed, view transform, pixel filter, lens and output options.
+     * \note Only Context primitives are traced. Geometry added directly to the Visualizer in 3D (rectangles, triangles, points, lines) does not
+     * appear, and a warning gives its count. Overlays (the colorbar, text, watermark and other window-normalized geometry) are drawn by OpenGL
+     * and composited into PNG and JPEG images; the navigation gizmo is left out, as in \ref printWindow().
+     * \note Colors are used as reflectances. The OpenGL view brightens untextured colors and applies a tone curve, so a path-traced image
+     * does not match it pixel for pixel even where lighting is flat.
+     * \note The image has the resolution of the framebuffer (see \ref getFramebufferSize()). It is rendered on the device that
+     * \ref PathTraceSettings::device chooses, a GPU where one is usable.
+     */
+    void renderPathTraced(const std::string &output_file, const PathTraceSettings &settings);
+
+    //! Name of the device the last path-traced render ran on, or an empty string before the first render: "cpu", "vulkan" (a GPU, rays traced
+    //! in software) or "vulkan (hardware ray tracing)" (a GPU, rays traced with its ray-tracing hardware)
+    [[nodiscard]] std::string getLastPathTraceDevice() const;
 
     /**
      * \brief Displays an image using the provided pixel data and dimensions.
@@ -1512,19 +2037,25 @@ public:
 
     //! Get R-G-B pixel data in the current display window
     /**
-     * \param[out] buffer Pixel data. The data is stored as r-g-b * column * row. So indices (0,1,2) would be the RGB values for row 0 and column 0, indices (3,4,5) would be RGB values for row 0 and column 1, and so on.
-     * \note The buffer must hold `3*width*height` elements, where width and height come from \ref getFramebufferSize() — **not** from \ref getWindowSize() and not from the dimensions passed to the constructor. On a high-DPI (Retina) display the framebuffer is larger than the window, typically by a factor of two per axis, so sizing the buffer from the window dimensions overflows it. Prefer the std::vector overload, which allocates correctly on the caller's behalf.
-     * \note This reads back the frame last rendered and renders nothing itself. Call \ref plotUpdate() first: an error is raised if no frame has been rendered, or if anything drawn by the Visualizer (its geometry, camera, colours, lighting, background, colorbar and so on) has changed since the last render. A change to the Context reaches the Visualizer only when it renders, so the pixels show the Context as it was then. \ref printWindow(const char*, const std::string&) "printWindow()" renders the frame itself when needed.
+     * \param[out] buffer Pixel data. The data is stored as r-g-b * column * row, with row 0 at the TOP of the image. So indices (0,1,2) would be the RGB values for row 0 and column 0 (the top-left pixel), indices (3,4,5) would be RGB values for row
+     * 0 and column 1, and so on. This is the orientation of an image saved by \ref printWindow(const char*, const std::string&) "printWindow()" and of \ref getPixelUUIDs() and \ref getDepthImage(), so the same index is the same pixel in all of them.
+     * \note The buffer must hold `3*width*height` elements, where width and height come from \ref getFramebufferSize() — **not** from \ref getWindowSize() and not from the dimensions passed to the constructor. On a high-DPI (Retina) display the
+     * framebuffer is larger than the window, typically by a factor of two per axis, so sizing the buffer from the window dimensions overflows it. Prefer the std::vector overload, which allocates correctly on the caller's behalf.
+     * \note This reads back the frame last rendered and renders nothing itself. Call \ref plotUpdate() first: an error is raised if no frame has been rendered, or if anything drawn by the Visualizer (its geometry, camera, colours, lighting,
+     * background, colorbar and so on) has changed since the last render. A change to the Context reaches the Visualizer only when it renders, so the pixels show the Context as it was then. \ref printWindow(const char*, const std::string&)
+     * "printWindow()" renders the frame itself when needed.
      */
     void getWindowPixelsRGB(uint *buffer) const;
 
     //! Get R-G-B pixel data in the current display window
     /**
      * Resizes the vector to the current framebuffer dimensions, so it cannot be undersized by the caller.
-     * \param[out] pixel_data Pixel data, stored as r-g-b * column * row.
+     * \param[out] pixel_data Pixel data, stored as r-g-b * column * row, with row 0 at the TOP of the image (see \ref getWindowPixelsRGB(uint*) const).
      * \param[out] width_pixels Width of the returned image in pixels
      * \param[out] height_pixels Height of the returned image in pixels
-     * \note This reads back the frame last rendered and renders nothing itself. Call \ref plotUpdate() first: an error is raised if no frame has been rendered, or if anything drawn by the Visualizer (its geometry, camera, colours, lighting, background, colorbar and so on) has changed since the last render. A change to the Context reaches the Visualizer only when it renders, so the pixels show the Context as it was then. \ref printWindow(const char*, const std::string&) "printWindow()" renders the frame itself when needed.
+     * \note This reads back the frame last rendered and renders nothing itself. Call \ref plotUpdate() first: an error is raised if no frame has been rendered, or if anything drawn by the Visualizer (its geometry, camera, colours, lighting,
+     * background, colorbar and so on) has changed since the last render. A change to the Context reaches the Visualizer only when it renders, so the pixels show the Context as it was then. \ref printWindow(const char*, const std::string&)
+     * "printWindow()" renders the frame itself when needed.
      */
     void getWindowPixelsRGB(std::vector<uint> &pixel_data, uint &width_pixels, uint &height_pixels) const;
 
@@ -1541,7 +2072,7 @@ public:
      * The values are the non-linear depth buffer values of the current frame, rescaled between the nearest and farthest of them and inverted, so that 255 is the nearest surface in view and 0 the farthest
      * (including background). This is the image shown by \ref plotDepthMap(). It is not a distance: use \ref getDepthImage() for depth in world units.
      *
-     * \param[out] depth_pixels Normalized depth of each pixel in the range 0 to 255, row-major with row 0 at the BOTTOM of the image.
+     * \param[out] depth_pixels Normalized depth of each pixel in the range 0 to 255, row-major with row 0 at the TOP of the image, the orientation of \ref getDepthImage(), \ref getPixelUUIDs() and \ref getWindowPixelsRGB(uint*) const.
      * \param[out] width_pixels Width of the returned image in pixels, which is the framebuffer width (see \ref getFramebufferSize()).
      * \param[out] height_pixels Height of the returned image in pixels, which is the framebuffer height.
      */
@@ -1791,6 +2322,9 @@ public:
     void getFramebufferSize(uint &width, uint &height) const;
 
     //! Clear all geometry previously added to the visualizer
+    /**
+     * Light sources are not geometry and are left in place; they are removed with \ref deleteLightSource().
+     */
     void clearGeometry();
 
     //! Clear all Context geometry previously added to the visualizer
@@ -2026,20 +2560,62 @@ private:
      */
     void renderShadowCascades();
 
+    //! Draw the shadow maps of the light sources whose shadows are out of date
+    /**
+     * The shadow map of a light source holds, for each direction from its center, the distance to the nearest geometry, on the six faces of a cube. It does
+     * not depend on the camera, so it is drawn again only when the geometry that casts shadows or the light source itself has changed. Leaves the light
+     * source shadow framebuffer bound; the caller binds its own target framebuffer afterwards.
+     */
+    void renderLightSourceShadowMaps();
+
+    //! Create or enlarge the texture and framebuffer that hold the shadow maps of the light sources
+    /**
+     * Any shadow maps drawn before are discarded, so every light source is left without one.
+     * \param[in] slot_count Number of light sources the texture must have room for.
+     */
+    void createLightSourceShadowFramebuffer(uint slot_count);
+
+    //! Recompute the bounds of the geometry that casts shadows, if the geometry has changed since they were computed
+    void updateShadowCasterBounds();
+
     //! Upload the current cascade parameters to a shader that performs the shadow lookup
     /**
      * \param[in] shader Primary or line shader, which must be the shader currently in use.
      */
     void setShadowCascadeUniforms(const Shader &shader) const;
 
+    //! Draw the depth of the opaque surfaces into the bound framebuffer ahead of the color pass, when that saves work
+    /**
+     * With a lighting model, the color pass lights and shadows every fragment it draws. Where surfaces overlap on screen, as the leaves of a canopy do, most
+     * of those fragments are then hidden by nearer ones. Drawing the depth of the opaque surfaces first, with a shader that does no lighting, lets the color
+     * pass reject the hidden fragments by their depth before lighting them. The image is the one the color pass draws without it.
+     *
+     * The framebuffer the color pass will draw into must be bound and cleared, and updatePerspectiveTransformation() called. Leaves primaryShader in use.
+     * Does nothing when disabled (see disableDepthPrepass()); with LIGHTING_NONE, where a fragment costs too little for a second pass over the geometry to
+     * pay; or where polygon edges are being smoothed into a framebuffer that is not multisampled, since the smoothed edge of a surface is blended with what
+     * is behind it and the pre-pass would hide that.
+     */
+    void renderDepthPrepass() const;
+
+    //! Upload the lighting, material and color state of the frame to a shader that shades fragments
+    /**
+     * Uploads everything the fragment shader reads that is not a transformation matrix or a texture binding: the shadow cascades, the directional light, the
+     * light sources, the lighting model, the color pipeline, the camera position and the material parameters. Every pass that draws shaded fragments calls
+     * this, so that no pass depends on state left in the shader by an earlier one.
+     * \param[in] shader Primary or line shader, which must be the shader currently in use.
+     */
+    void uploadFrameUniforms(const Shader &shader) const;
+
     //! Create the 1x1x1 placeholder depth texture array used until a real shadow map exists
     /** \sa shadow_map_placeholder_texture */
     void createShadowMapPlaceholderTexture();
 
-    //! Bind the shadow map to texture unit 1 for the currently active shader
+    //! Bind the shadow maps to their texture units for the currently active shader
     /**
-     * Binds \ref depthTexture, or \ref shadow_map_placeholder_texture when no shadow map has
-     * been created yet, and points the `shadowMap` sampler at it.
+     * Binds \ref depthTexture to texture unit 1, or \ref shadow_map_placeholder_texture when no shadow map has
+     * been created yet, and points the `shadowMap` sampler at it. Binds \ref light_source_shadow_texture, or the placeholder
+     * when no light source has cast a shadow yet, to texture units 14 and 15, which the `lightSourceShadowMap` and
+     * `lightSourceShadowDepth` samplers read.
      */
     void bindShadowMap() const;
 
@@ -2304,6 +2880,12 @@ private:
     //! Handle to the OpenGL shader for wide lines (uses geometry shader)
     Shader lineShader;
 
+    //! Handle to the OpenGL shader that draws the shadow maps of the light sources
+    Shader lightSourceShadowShader;
+
+    //! Handle to the OpenGL shader that draws the depth of the opaque surfaces ahead of the color pass
+    Shader depthPrepassShader;
+
     Shader *currentShader;
 
     uint framebufferID = 0;
@@ -2358,6 +2940,30 @@ private:
      */
     void renderAnnotationBuffers(std::vector<uint> &pixel_UUIDs, std::vector<float> &pixel_depth, uint &width_pixels, uint &height_pixels, const helios::int4 *pixel_window = nullptr,
                                  const char *caller = "Visualizer::renderAnnotationBuffers");
+
+    //! Describe the current view for the path tracer: its camera and the Context primitives drawn, with their appearance
+    /**
+     * Brings the Context geometry up to date and settles the default camera as rendering does (see prepareFrameGeometry()), so that
+     * the description matches an image saved by printWindow(). Only visible Context primitives are listed, each once (a voxel's six
+     * faces are one primitive). Geometry added directly to the Visualizer in 3D (rectangles, triangles, points, lines) cannot be traced,
+     * and is counted; overlays drawn in window coordinates (colorbar, watermark, text, navigation gizmo) and the sky dome are neither
+     * listed nor counted.
+     *
+     * \param[out] camera Camera of the current view, at the framebuffer resolution.
+     * \param[out] primitives Visible Context primitives with their displayed color and whether their texture colors them.
+     * \param[out] skipped_geometry_count Number of visible 3D geometry elements that were added directly to the Visualizer and are not traced.
+     */
+    void preparePathTracerView(helios::PathTracerCamera &camera, std::vector<helios::PathTracerPrimitive> &primitives, size_t &skipped_geometry_count);
+
+    //! Render the current geometry with the primary shader into the frame buffer (offscreen when headless, else the back buffer) over a transparent background, after uploading pending buffer changes
+    void renderOnTransparentBackground();
+
+    //! Draw the overlays (window-normalized geometry such as the colorbar, text and watermark, without the background and the navigation gizmo) alone over a transparent background and read them back
+    /**
+     * \return Each pixel's color, premultiplied by its alpha, and alpha, row 0 at the top; empty if there are no overlays to draw. The 3D scene and the
+     * background are hidden for the pass and shown again afterward.
+     */
+    std::vector<helios::RGBAcolor> renderOverlayLayer();
 
     //! Check that a Context has been given to the Visualizer and return it, for the methods that annotate Context primitives
     [[nodiscard]] helios::Context *getContextForAnnotation(const std::string &caller) const;
@@ -2429,6 +3035,12 @@ private:
     //! Whether fragments are shaded with interpolated per-vertex normals rather than face normals
     bool smooth_shading_enabled = true;
 
+    //! Whether the depth of the opaque surfaces is drawn ahead of the color pass when a lighting model is active
+    bool depth_prepass_enabled = true;
+
+    //! Times the depth pre-pass has been drawn since construction, which tests use to see when it is
+    mutable size_t depth_prepass_count = 0;
+
     //! Resolve per-material Phong parameters into the packed GPU table
     /**
      * Walks only the distinct material IDs actually referenced by the geometry, reads each one's
@@ -2495,6 +3107,12 @@ private:
     //! This Visualizer's mark for helios::Context::getModifiedUUIDs(): 0 means the next build takes every primitive
     uint64_t context_modification_mark = 0;
 
+    //! Whether \ref prepareContextGeometry() has done the work of the next \ref plotUpdate()
+    bool context_geometry_prepared = false;
+
+    //! Context geometry revision when \ref prepareContextGeometry() was called
+    uint64_t prepared_context_geometry_revision = 0;
+
     //! Fingerprint of the Phong material data resolved into the packed table on the last build
     /**
      * Used to skip the whole per-material resolve and per-primitive index assignment when no Phong
@@ -2546,6 +3164,112 @@ private:
 
     //! Unit vector pointing from the scene toward the light source
     helios::vec3 light_direction;
+
+    //! Color of the directional light, which tints its diffuse and specular shading but not the ambient light
+    helios::RGBcolor light_color = helios::make_RGBcolor(1.f, 0.9f, 0.8f);
+
+    //! Sphere, rectangle or disk light source
+    struct LightSource {
+        LightSourceType type = LIGHT_SOURCE_SPHERE;
+        //! Position of the center
+        helios::vec3 position;
+        //! Rotation in radians about the x-, y- and then z-axis, for a rectangle or disk
+        helios::vec3 rotation;
+        //! Full lengths along the local x- and y-axis, for a rectangle
+        helios::vec2 size;
+        //! Radius, for a sphere or disk
+        float radius = 0.f;
+        helios::RGBcolor color = helios::make_RGBcolor(1.f, 1.f, 1.f);
+        //! Scale of the radiance of the surface of the source
+        float intensity = 1.f;
+        //! Whether the source is on. One that is off is left out of the shading and has no shadow map drawn for it.
+        bool enabled = true;
+        //! Whether the source casts shadows when the lighting model is LIGHTING_PHONG_SHADOWED
+        bool casts_shadows = true;
+
+        //! A number that changes whenever the position, orientation or size of the source changes, any of which changes its shadow map
+        size_t shape_revision = 0;
+
+        //! Which run of six layers of the light source shadow texture holds the shadow map of this source, or -1 if it has none
+        int shadow_slot = -1;
+        //! False until the shadow map has been drawn into the slot
+        bool shadow_map_drawn = false;
+        //! The states of the source, the shadow-casting geometry and the textures that the shadow map was drawn from
+        size_t shadow_map_shape_revision = 0;
+        size_t shadow_map_caster_revision = 0;
+        size_t shadow_map_texture_revision = 0;
+        //! Distance that a stored depth of 1 stands for in the shadow map, which is just beyond the farthest geometry that casts shadows. Zero when there
+        //! was no such geometry, and so nothing to draw.
+        float shadow_map_far_distance = 0.f;
+    };
+
+    //! Largest number of light sources that can exist at once, on or off. Must match MAX_LIGHT_SOURCES in shaders/primaryShader.frag.
+    static constexpr uint max_light_sources = 25;
+
+    //! Light sources by identifier
+    std::map<uint, LightSource> light_sources;
+
+    //! Identifier given to the next light source added. Identifiers are never reused.
+    uint next_light_source_ID = 0;
+
+    //! Side length in texels of each face of the shadow maps of the light sources
+    uint light_source_shadow_resolution = 1024;
+
+    //! Framebuffer the shadow maps of the light sources are drawn into
+    uint light_source_shadow_framebuffer = 0;
+
+    //! Depth texture array holding the shadow maps of the light sources, six layers for each. Zero until a light source first casts a shadow.
+    /**
+     * Each layer is one face of a cube around the light source, and holds the distance from the center of the source to the nearest geometry in that
+     * direction, as a fraction of LightSource::shadow_map_far_distance.
+     */
+    uint light_source_shadow_texture = 0;
+
+    //! Sampler through which the light source shadow texture is read as plain depths, without the depth comparison it is otherwise read with
+    /**
+     * Bound to texture unit 15 for the life of the Visualizer, where the `lightSourceShadowDepth` sampler of the fragment shader reads the same texture that
+     * its `lightSourceShadowMap` sampler reads with comparison on unit 14.
+     */
+    uint light_source_shadow_depth_sampler = 0;
+
+    //! Number of light sources the light source shadow texture has room for, and the resolution it was created with
+    uint light_source_shadow_slot_count = 0;
+    uint light_source_shadow_texture_resolution = 0;
+
+    //! Number of cube faces drawn into the shadow maps of the light sources since construction, which tests use to see when the maps are redrawn
+    size_t light_source_shadow_faces_drawn = 0;
+
+    //! A number that changes whenever the textures on the GPU are replaced, since a texture can mask out part of the geometry that casts shadows
+    size_t texture_revision = 0;
+
+    //! Add a light source after checking that there is room for it
+    /**
+     * \param[in] light_source Light source to add, already validated.
+     * \param[in] caller Name of the public method, for the error message.
+     * \return Identifier of the new light source.
+     */
+    uint addLightSource(const LightSource &light_source, const char *caller);
+
+    //! Look up a light source, raising an error that names the caller if it does not exist
+    [[nodiscard]] const LightSource &getLightSource(uint light_ID, const char *caller) const;
+
+    //! Look up a light source to modify, raising an error that names the caller if it does not exist
+    [[nodiscard]] LightSource &getLightSource(uint light_ID, const char *caller);
+
+    //! Linear radiance of the uniform sky of path-traced renders, (r, g, b) in (x, y, z)
+    helios::vec3 path_trace_sky_radiance = helios::make_vec3(1, 1, 1);
+    //! Whether the sun lights path-traced renders
+    bool path_trace_sun_enabled = false;
+    //! Linear irradiance of the sun on a surface facing it, (r, g, b) in (x, y, z)
+    helios::vec3 path_trace_sun_irradiance = helios::make_vec3(0, 0, 0);
+    //! Angular diameter of the sun disc in degrees
+    float path_trace_sun_angular_diameter = 0.545f;
+    //! Whether path-traced renders are lit by the physical sky rather than the uniform one
+    bool path_trace_sky_is_nishita = false;
+    //! Settings of the physical sky of path-traced renders
+    PathTraceNishitaSky path_trace_nishita_sky;
+    //! Tracer and physical sky kept from one path-traced render to the next (src/PathTracerCache.h); null before the first
+    std::unique_ptr<helios::PathTracerCache> path_tracer_cache;
 
     //! Vector containing UUIDs of the coordinate axes
     std::vector<size_t> coordinate_axes_IDs;
@@ -2679,6 +3403,15 @@ private:
 
     //! Number of entries currently in the packed Phong material table
     GLint phong_material_table_size = 0;
+
+    //! The packed Phong material table as it should be on the GPU
+    std::vector<GLfloat> phong_material_table_data;
+
+    //! The normal-map layer of each entry of the Phong material table, as it should be on the GPU
+    std::vector<GLfloat> normal_map_material_table_data;
+
+    //! Whether \ref phong_material_table_data or \ref normal_map_material_table_data differs from what is on the GPU. It is uploaded before the next draw rather than when it changes, because building Context geometry must not need OpenGL (see \ref prepareContextGeometry()).
+    bool phong_material_table_upload_pending = false;
 
     //! Buffer and texture holding the normal-map layer of each entry of the Phong material table
     /** One R32F texel per material, the layer of \ref normal_map_array holding its map, or -1 for none. A material with a normal map is always given a Phong

@@ -34,6 +34,7 @@ struct Shoot;
 struct Phytomer;
 struct PlantSpatialStateVisitor;
 struct PlantPoseState;
+struct FloralBudHold;
 struct PoseGroupReference;
 struct PoseRigidTransform;
 
@@ -427,6 +428,23 @@ struct BuildParameterDeclaration {
     const char *description;
 };
 
+//! How the geometry of a peduncle, or of a flower or fruit on it, came to be where it is, which decides whether it is kept when its floral bud changes state
+/**
+ * A floral bud's flowers and fruit, and its peduncle, are rebuilt each time the bud changes state, for example from flower to fruit. Geometry that was grown is built afresh by the model; geometry
+ * that was posed or prescribed is kept (see \ref PlantArchPoseGrowth and \ref PlantArchReconstructionFloral).
+ */
+enum class FloralPlacement : uint8_t {
+    //! Placed by the model as the plant grew. Rebuilt by the model when the bud changes state.
+    GROWN,
+    //! Posed at a peduncle or pedicel joint and made permanent by PlantArchitecture::bakePlantPose or PlantArchitecture::advanceTime. Kept when the bud changes state.
+    KEPT,
+    /**
+     * Prescribed from measurements with PlantArchitecture::setPeduncleNodePositions() or PlantArchitecture::setPeduncleFlowerGeometry(). Kept when the bud changes state, held as given as the plant grows,
+     * left alone by fruit-branch collision avoidance and the solid-obstacle fruit adjustment, and saved by PlantArchitecture::writePlantStructureXML().
+     */
+    PRESCRIBED
+};
+
 struct AxisRotation {
 public:
     AxisRotation() {
@@ -438,6 +456,11 @@ public:
         gravity_fraction = 0;
         contact_tilt_axis = helios::make_vec3(0, 0, 1);
         contact_tilt_angle = 0;
+        organ_axis = helios::make_vec3(1, 0, 0);
+        organ_normal = helios::make_vec3(0, 0, 1);
+        organ_placement = FloralPlacement::GROWN;
+        collision_turn_axis = helios::make_vec3(0, 0, 1);
+        collision_turn_angle = 0;
     }
 
     AxisRotation(float a_pitch, float a_yaw, float a_roll) {
@@ -449,6 +472,11 @@ public:
         gravity_fraction = 0;
         contact_tilt_axis = helios::make_vec3(0, 0, 1);
         contact_tilt_angle = 0;
+        organ_axis = helios::make_vec3(1, 0, 0);
+        organ_normal = helios::make_vec3(0, 0, 1);
+        organ_placement = FloralPlacement::GROWN;
+        collision_turn_axis = helios::make_vec3(0, 0, 1);
+        collision_turn_angle = 0;
     }
 
     float pitch;
@@ -459,6 +487,11 @@ public:
     float gravity_fraction; // fraction of its angle from straight down by which a fruit is turned to hang, after all other rotations
     helios::vec3 contact_tilt_axis; // unit axis (world frame) of the rotation about the fruit's attachment point by which it has been tilted out of a branch (see PlantArchitecture::enableFruitBranchCollisionAvoidance())
     float contact_tilt_angle; // angle (radians) of that tilt; 0 when the fruit has never been tilted
+    helios::vec3 organ_axis; // unit direction (world frame) of a flower or fruit's own long axis: its prototype's +x as the organ now stands. Kept up to date by everything that turns the organ.
+    helios::vec3 organ_normal; // unit direction (world frame) of its prototype's +z as the organ now stands, perpendicular to organ_axis; with it, fixes the organ's orientation
+    FloralPlacement organ_placement; // whether a flower or fruit was grown, posed and made permanent, or prescribed; a posed or prescribed one keeps its place and orientation when its bud changes state
+    helios::vec3 collision_turn_axis; // unit axis (world frame) of every turn given to the fruit about its attachment point by collision avoidance, fruit-branch tilts and solid-obstacle adjustment together
+    float collision_turn_angle; // angle (radians) of that combined turn, which is taken back out when the bud keeps the fruit through a change of state; 0 when the fruit has never been turned by a collision
 
     AxisRotation operator+(const AxisRotation &a) const;
     AxisRotation operator-(const AxisRotation &a) const;
@@ -561,8 +594,14 @@ struct NitrogenParameters {
 
     // -- Leaf Nitrogen Content (Area Basis) -- //
     //! target leaf nitrogen content per unit area (g N/m²)
+    /**
+     * With light_dependent_leaf_N, the target a leaf approaches at saturating light: each leaf's own target is set by the light it has absorbed over the past days (see light_dependent_leaf_N).
+     */
     float target_leaf_N_area = 1.5f;
     //! minimum viable leaf nitrogen content per unit area (g N/m²)
+    /**
+     * With light_dependent_leaf_N, also the target of a leaf that absorbs no light: the structural nitrogen a leaf keeps however deeply it is shaded.
+     */
     float minimum_leaf_N_area = 0.5f;
 
     // -- Allocation Parameters -- //
@@ -570,8 +609,47 @@ struct NitrogenParameters {
     float root_allocation_fraction = 0.15f;
 
     // -- Rate Limiting Parameters -- //
-    //! maximum rate at which leaves can accumulate nitrogen per unit area (g N/m²/day)
+    //! maximum rate at which mature leaves can accumulate nitrogen per unit area (g N/m²/day)
+    /**
+     * Applies to leaves that have reached their full size. A leaf still expanding takes up nitrogen as its blade is built, so it asks for all it needs to reach its target on its current area, whatever this rate.
+     * With light_dependent_leaf_N, the rate at saturating light: a leaf's rate is scaled by Q/(Q + leaf_N_light_half_saturation), where Q is the PAR it absorbed per day since the last call to
+     * PlantArchitecture::advanceTime().
+     */
     float max_N_accumulation_rate = 0.1f;
+
+    // -- Light-Dependent Leaf Nitrogen -- //
+    //! make each leaf's nitrogen target and accumulation rate depend on the light it absorbs (off by default)
+    /**
+     * Leaf nitrogen per area follows the light a leaf has received over the past several days (Niinemets & Keenan 2012), because the photosynthetic protein that holds most of it is
+     * synthesized at a rate set by the light the leaf absorbs and degraded continuously (Bertheloot et al. 2011; Pao et al. 2019). When enabled:
+     * - a leaf's target is minimum_leaf_N_area + (target_leaf_N_area - minimum_leaf_N_area) * Qbar/(Qbar + leaf_N_light_half_saturation), where Qbar is a running mean, with time constant
+     *   leaf_light_history_time_constant, of the PAR the leaf absorbs per day. A leaf that finishes expanding while its light is recorded can never again exceed the target it had
+     *   when it stopped expanding (a leaf already fully expanded when its light was first recorded is not limited this way);
+     * - its accumulation rate is scaled by the same saturating function of the PAR it absorbed per day since the last advance;
+     * - a leaf above its target releases the excess to the plant at leaf_N_shade_export_rate;
+     * - under nitrogen shortage the most shaded mature leaves give up their nitrogen first, rather than the oldest;
+     * - the plant's nitrogen stress factor is measured against each leaf's own target.
+     *
+     * Absorbed PAR must be supplied with PlantArchitecture::accumulateLeafPAR() between calls to PlantArchitecture::advanceTime(), from "radiation_flux_PAR" primitive data.
+     */
+    bool light_dependent_leaf_N = false;
+    //! absorbed PAR per day (mol/m²/day) at which a leaf's nitrogen target and accumulation rate are halfway between their values in darkness and at saturating light
+    /**
+     * The default is the half-saturation of Rubisco and electron-transport protein synthesis with daily light in cucumber leaves (Pao et al. 2019). Only used with light_dependent_leaf_N.
+     */
+    float leaf_N_light_half_saturation = 6.5f;
+    //! time constant (days) of the running mean of absorbed PAR that sets a leaf's nitrogen target
+    /**
+     * Leaf nitrogen per area correlates best with the light of the previous one to two weeks (Prieto et al. 2012), and photosynthetic protein turns over in a few days in herbaceous leaves
+     * (Pao et al. 2019). Only used with light_dependent_leaf_N.
+     */
+    float leaf_light_history_time_constant = 5.f;
+    //! first-order rate (1/day) at which a leaf releases the nitrogen it holds above its light-dependent target
+    /**
+     * A leaf that becomes shaded degrades photosynthetic protein faster than it makes it, and returns the nitrogen to the plant over days to weeks, whether or not the plant is short of
+     * nitrogen (Pons et al. 2001; Pao et al. 2019). Only used with light_dependent_leaf_N.
+     */
+    float leaf_N_shade_export_rate = 0.1f;
 
     // -- Remobilization Parameters -- //
     //! first-order rate (1/day) at which a mature leaf releases its nitrogen above minimum_leaf_N_area while the plant cannot meet its growing organs' demand
@@ -683,12 +761,19 @@ struct FloralBud {
     helios::vec3 contact_swing_axis = helios::make_vec3(0, 0, 1);
     //! Angle (radians) of that swing; 0 when the peduncle has never been swung
     float contact_swing_angle = 0;
+
+    //! How the peduncle's centerline came to be where it is. A peduncle that is not FloralPlacement::GROWN keeps its centerline when the bud changes state; see FloralPlacement.
+    FloralPlacement peduncle_placement = FloralPlacement::GROWN;
+    //! Number of flowers or fruit the bud keeps through its changes of state, as set by PlantArchitecture::setPeduncleFlowerCount; 0 when the shoot type's flowers_per_peduncle decides it
+    uint prescribed_flower_count = 0;
+    //! Whether the sizes of the bud's flowers or fruit were prescribed by PlantArchitecture::setPeduncleFlowerGeometry, so that a fruit does not grow further; cleared when a flower becomes a fruit
+    bool flower_sizes_prescribed = false;
 };
 
 //! The sampled shape of one generic leaf blade: everything needed to rebuild its lattice exactly
 /**
  * The blade-shape parameters of \ref LeafPrototype are random parameters, resampled after every blade is built, so the values a particular leaf was built with cannot be read back from the prototype
- * afterwards. A leaf reshaped in place (\ref PlantArchitecture::setPetioleLeafShape(), \ref PlantArchitecture::setPetioleLeafRoll()) starts from these recorded values, so only what is being changed
+ * afterwards. A leaf reshaped in place (\ref PlantArchitecture::setPetioleLeafShape(), \ref PlantArchitecture::setPetioleLeafRoll(), \ref PlantArchitecture::setPetioleLeafSweep()) starts from these recorded values, so only what is being changed
  * changes. Lengths are in units of the blade length, as in the unit-length prototype.
  */
 struct LeafShapeValues {
@@ -710,6 +795,8 @@ struct LeafShapeValues {
     float wave_amplitude = 0.f;
     //! \ref LeafPrototype::roll_fraction
     float roll_fraction = 0.f;
+    //! \ref LeafPrototype::sweep_curvature
+    float sweep_curvature = 0.f;
     //! Number of lattice subdivisions along the blade
     uint subdivisions_x = 1;
     //! Number of lattice subdivisions across the blade (even)
@@ -854,10 +941,31 @@ public:
      * width is <code>sin(theta) / theta</code> of the flat width for half-angle theta (2/pi at 0.5). This is how grasses such as wheat, maize and rice respond to water stress. Must be between 0 and 1.
      *
      * Rolling is composed with the other blade-shape terms in this order: the midrib fold, lateral curvature and roll together set the cross-section, which is then bent along the blade by the longitudinal
-     * curvature, given its waves, and finally deflected under the blade's own weight.
+     * curvature and the sweep, given its waves, and finally deflected under the blade's own weight.
      * \note A blade needs enough lattice cells across its width to form the arc. Leaves rolled on an existing plant with \ref PlantArchitecture::setPetioleLeafRoll() are re-meshed finer when they need it.
      */
     RandomParameter_float roll_fraction;
+
+    //! Angle in radians through which the blade sweeps sideways, within its own plane, from its base to its tip
+    /**
+     * The midrib's tangent turns through this angle in all about the blade's own normal, evenly along the blade, so that seen square-on to its upper side the midrib is a circular arc rather than a
+     * straight line, the way a grass blade sweeps sideways like a sabre. A positive value turns the blade toward the +y side of its frame, which is to its left as seen from its upper (adaxial) side
+     * looking from its base to its tip (counter-clockwise seen from above a level leaf); a negative value turns it to its right. A distribution centred on zero, such as a normal distribution of mean 0,
+     * sweeps leaves to both sides. The default of 0 leaves the blade straight.
+     *
+     * The sweep is combined with \ref longitudinal_curvature as two curvatures of the same midrib, each measured in the blade's own moving frame: the midrib turns by the sweep about the blade's normal
+     * and by the longitudinal curvature about its lateral axis, and each cross-section (with its fold, lateral curvature, roll and waves) is carried rigidly along it. The midrib keeps the blade's length
+     * and every cross-section its width, and the blade keeps its area. A flat strip cannot be bent within its own plane without stretching, though, so the outer edge of a swept blade is longer than the
+     * flat blade's and the inner edge shorter, by a fraction of about <code>sweep_curvature * leaf_aspect_ratio / 2</code> (2.5% for a sweep of 0.5 on a blade of aspect ratio 0.1), and the texture
+     * is drawn compressed along the inner edge by as much. A sweep sharp enough to fold the inner edge back over itself, <code>|sweep_curvature| * leaf_aspect_ratio / 2 >= 1</code>, raises an error.
+     *
+     * A drooping blade (\ref flexibility) keeps its sweep seen from above: each station drops under the weight beyond it, about its own horizontal axis across its heading, and the blade is carried along
+     * its drooped midrib without twisting. A strip turned and bent at once without twisting tilts across its width, so the rows across a swept blade tilt from level as it droops (by about 8 degrees at the
+     * tip of a blade swept by 1.2 rad that droops a tenth of its length). Its weight is not taken to twist it.
+     * \note Like the other blade-shape parameters, a distribution is sampled once per unique prototype (\ref unique_prototypes), not once per leaf. Leaves laid along a prescribed midrib
+     * (PlantArchitecture::setLeafMidrib()) take the midrib's path in place of their own sweep.
+     */
+    RandomParameter_float sweep_curvature;
 
     //! Creates a rolling at the leaf where the petiole attaches to the leaf blade
     RandomParameter_float petiole_roll;
@@ -967,6 +1075,7 @@ public:
         this->longitudinal_curvature_exponent = a.longitudinal_curvature_exponent;
         this->lateral_curvature = a.lateral_curvature;
         this->roll_fraction = a.roll_fraction;
+        this->sweep_curvature = a.sweep_curvature;
         this->petiole_roll = a.petiole_roll;
         this->wave_period = a.wave_period;
         this->wave_amplitude = a.wave_amplitude;
@@ -1004,6 +1113,7 @@ public:
             this->longitudinal_curvature_exponent = a.longitudinal_curvature_exponent;
             this->lateral_curvature = a.lateral_curvature;
             this->roll_fraction = a.roll_fraction;
+            this->sweep_curvature = a.sweep_curvature;
             this->petiole_roll = a.petiole_roll;
             this->wave_period = a.wave_period;
             this->wave_amplitude = a.wave_amplitude;
@@ -1719,6 +1829,12 @@ struct ShootGrowthState {
      * bearing phytomer's radius at that phytomer's creation; for an epicormic shoot (PlantArchitecture::addEpicormicShoot()) it is the
      * bearing internode's current radius, since epicormic shoots break from old wood that has thickened since. A shoot that continues
      * its parent's axis (PlantArchitecture::appendShoot()) inherits the parent's bound.
+     *
+     * A shoot built with more than one node and a positive radius_taper (PlantArchitecture::addBaseStemShoot(), PlantArchitecture::appendShoot(),
+     * PlantArchitecture::addChildShoot(), PlantArchitecture::addEpicormicShoot()) is also bounded by the radius of its last phytomer, so that
+     * growth at its apex continues the taper rather than stepping back up to the shoot type's radius_initial; where a shoot has both bounds the
+     * smaller applies. An untapered shoot is not bounded by its built radius, nor is a tip built with radius zero. Phytomers appended
+     * explicitly (PlantArchitecture::appendPhytomerToShoot()) are always built at the radius the caller gives.
      */
     float internode_radius_cap = -1.f;
 };
@@ -1900,22 +2016,43 @@ public:
      */
     [[nodiscard]] bool peduncleHasJoint(uint petiole_index, uint bud_index) const;
 
+    //! Whether a flower or fruit of a floral bud has a pedicel joint in the plant skeleton
+    /**
+     * See PlantArchitecture::getPlantJoints().
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud within the petiole, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] flower_index Index of the flower or fruit within the floral bud.
+     * \return True if the bud's peduncle has a joint and the flower or fruit exists in the Context.
+     */
+    [[nodiscard]] bool pedicelHasJoint(uint petiole_index, uint bud_index, uint flower_index) const;
+
     //! Visit every position and direction stored for one petiole and its leaves. Not intended for use outside the plug-in.
     /**
-     * Together with visitFloralBudSpatialState(), visitNodeSpatialState() and the visit functions of \ref Shoot, this is the one place that lists the members holding a plant's geometry in world
+     * Together with visitFloralBudSpatialState(), visitFloralOrganSpatialState(), visitNodeSpatialState() and the visit functions of \ref Shoot, this is the one place that lists the members holding a plant's geometry in world
      * coordinates. A member added to the phytomer that holds a position or a direction has to be visited here, or re-posing the plant will leave it behind.
      * \param[in] petiole_index Index of the petiole within the phytomer.
      * \param[in] visitor Operation applied to each value.
      */
     void visitPetioleSpatialState(uint petiole_index, PlantSpatialStateVisitor &visitor);
 
-    //! Visit every position and direction stored for one floral bud, its peduncle and its flowers or fruit. Not intended for use outside the plug-in.
+    //! Visit every position, direction and length stored for one floral bud and its peduncle. Not intended for use outside the plug-in.
     /**
-     * \param[in] petiole_index Index of the petiole the floral bud belongs to.
-     * \param[in] bud_index Index of the floral bud within the petiole.
+     * What is stored for each flower or fruit itself is visited by visitFloralOrganSpatialState(), since a flower or fruit can be turned about its own attachment, by its pedicel joint, without its
+     * peduncle. The direction of the peduncle where each flower or fruit is attached belongs to the peduncle and is visited here.
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud within the petiole, as the bud is stored in Phytomer::floral_buds.
      * \param[in] visitor Operation applied to each value.
      */
     void visitFloralBudSpatialState(uint petiole_index, uint bud_index, PlantSpatialStateVisitor &visitor);
+
+    //! Visit every position and direction stored for one flower or fruit of a floral bud. Not intended for use outside the plug-in.
+    /**
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud within the petiole, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] flower_index Index of the flower or fruit within the floral bud.
+     * \param[in] visitor Operation applied to each value.
+     */
+    void visitFloralOrganSpatialState(uint petiole_index, uint bud_index, uint flower_index, PlantSpatialStateVisitor &visitor);
 
     //! Visit every direction stored for the node of the phytomer itself, rather than for one of its organs. Not intended for use outside the plug-in.
     /**
@@ -2155,6 +2292,15 @@ public:
      */
     void setPetioleLeafRoll(uint petiole_index, float roll_fraction);
 
+    //! Sweep the leaflets of one petiole sideways, within the planes of their blades
+    /**
+     * Sets this phytomer's own copy of LeafPrototype::sweep_curvature and reshapes the petiole's existing leaves to it in place, as Phytomer::setPetioleLeafShape() does. See
+     * PlantArchitecture::setPetioleLeafSweep().
+     * \param[in] petiole_index Index of the petiole within the internode.
+     * \param[in] sweep_curvature Angle in radians through which each blade sweeps within its own plane from base to tip (+ to its left seen from its upper side, - to its right).
+     */
+    void setPetioleLeafSweep(uint petiole_index, float sweep_curvature);
+
     //! Shape a leaf currently has, as recorded when it was built or last reshaped
     /**
      * \param[in] petiole_index Index of the petiole within the internode.
@@ -2338,6 +2484,58 @@ public:
      */
     void setPetioleNodePositions(uint petiole_index, const std::vector<helios::vec3> &petiole_node_positions, const std::vector<float> &petiole_node_radii);
 
+    //! Prescribe the centerline of a floral bud's peduncle from measured node positions
+    /**
+     * See PlantArchitecture::setPeduncleNodePositions().
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] peduncle_node_positions Positions of the peduncle's nodes in world coordinates, from its base at the bud outward.
+     * \param[in] peduncle_node_radii Radius of the peduncle at each node, in meters.
+     */
+    void setPeduncleNodePositions(uint petiole_index, uint bud_index, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii);
+
+    //! Prescribe where each flower or fruit of a floral bud is attached, how it is turned, and its size
+    /**
+     * See PlantArchitecture::setPeduncleFlowerGeometry().
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] flower_bases Attachment point of each flower or fruit on the peduncle, in world coordinates.
+     * \param[in] flower_rotations Pitch, yaw and roll of each flower or fruit in radians, in its rest frame on the peduncle.
+     * \param[in] flower_sizes Size of each flower or fruit, as a scale of its prototype.
+     */
+    void setPeduncleFlowerGeometry(uint petiole_index, uint bud_index, const std::vector<helios::vec3> &flower_bases, const std::vector<AxisRotation> &flower_rotations, const std::vector<float> &flower_sizes);
+
+    //! Rebuild a floral bud's flowers or fruit with a given number of them
+    /**
+     * See PlantArchitecture::setPeduncleFlowerCount().
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] bud_index Index of the floral bud, as the bud is stored in Phytomer::floral_buds.
+     * \param[in] flower_count Number of flowers or fruit.
+     */
+    void setPeduncleFlowerCount(uint petiole_index, uint bud_index, uint flower_count);
+
+    //! Put a floral bud's peduncle on a new centerline, carrying its flowers or fruit along with it
+    /**
+     * Each flower or fruit stays at the fraction of the peduncle's length it was attached at, and is turned as the peduncle's direction there has turned. The peduncle tube is rebuilt on the new centerline.
+     * Shared by setPeduncleNodePositions() and PlantArchitecture::readPlantStructureXML().
+     * \param[in,out] fbud Floral bud whose peduncle is replaced.
+     * \param[in] peduncle_node_positions New centerline in world coordinates, starting at the bud's base.
+     * \param[in] peduncle_node_radii Radius at each node of the new centerline.
+     */
+    void replacePeduncleCenterline(FloralBud &fbud, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii);
+
+    //! Move one flower or fruit of a floral bud rigidly to a new attachment point and orientation, and scale it there
+    /**
+     * The organ keeps its object and primitives. Any tilt given to it by fruit-branch collision avoidance becomes part of where it was, and its recorded tilt is cleared.
+     * \param[in,out] fbud Floral bud carrying the organ.
+     * \param[in] flower_index Index of the flower or fruit within the floral bud.
+     * \param[in] organ_base New attachment point.
+     * \param[in] organ_axis Unit direction for the organ's prototype +x.
+     * \param[in] organ_normal Unit direction for the organ's prototype +z, perpendicular to \p organ_axis.
+     * \param[in] scale_change Factor by which the organ is scaled about its new attachment point.
+     */
+    void moveFloralOrganToFrame(FloralBud &fbud, size_t flower_index, const helios::vec3 &organ_base, const helios::vec3 &organ_axis, const helios::vec3 &organ_normal, float scale_change);
+
     /**
      * \brief Sets the scaling fraction for the inflorescence of a floral bud.
      *
@@ -2367,6 +2565,17 @@ public:
      * \param[in] angle Rotation angle (radians)
      */
     void applyFruitContactTilt(FloralBud &fbud, size_t fruit_index, const helios::vec3 &axis, float angle);
+
+    //! Record a turn that collision avoidance has given one flower or fruit about its own attachment point
+    /**
+     * Turns the organ's recorded orientation, AxisRotation::organ_axis and organ_normal, and composes the turn into AxisRotation::collision_turn_axis and collision_turn_angle, which hold every collision
+     * turn of the organ together so that they can be taken back out when its bud keeps it through a change of state. The organ object itself is not turned; the caller has done that.
+     * \param[in,out] fbud Floral bud carrying the organ.
+     * \param[in] fruit_index Index of the flower or fruit within the floral bud.
+     * \param[in] axis Unit axis of the turn.
+     * \param[in] angle Angle of the turn, in radians, in the sense of Context::rotateObject.
+     */
+    static void recordFloralOrganCollisionTurn(FloralBud &fbud, size_t fruit_index, const helios::vec3 &axis, float angle);
 
     /**
      * \brief Sets the base position of the petiole to the specified position.
@@ -3010,7 +3219,43 @@ protected:
 
     PlantArchitecture *plantarchitecture_ptr;
 
-    void updateInflorescence(FloralBud &fbud);
+    //! Build a floral bud's peduncle and its flowers or fruit for the state the bud is in
+    /**
+     * \param[in,out] fbud Floral bud whose geometry is built.
+     * \param[in] hold Peduncle centerline, and placement of the flowers or fruit, that the bud had before it changed state and keeps (see FloralPlacement); null to build all of it as the model grows it.
+     * Every random draw is made whether or not a hold is given, so that keeping one bud's geometry does not change the rest of the plant.
+     */
+    void updateInflorescence(FloralBud &fbud, const FloralBudHold *hold = nullptr);
+
+    //! Make one flower or fruit object for a floral bud from the shoot type's prototype, at the origin, unscaled and unturned
+    /**
+     * \param[in] fbud Floral bud, whose state decides whether a flower or a fruit is made.
+     * \param[in] is_open_flower For a flower, whether it is open.
+     * \return Object ID of the new flower or fruit.
+     */
+    uint makeInflorescenceObject(const FloralBud &fbud, bool is_open_flower);
+
+    //! Make one flower or fruit and place it on a floral bud with a given attachment point and orientation
+    /**
+     * The organ is made as by makeInflorescenceObject(), scaled, turned so that its prototype's +x lies along \p organ_axis and its +z along \p organ_normal, and moved to \p organ_base. It is not turned
+     * toward hanging. The direction of the peduncle recorded for it is the direction of the bud's stored peduncle centerline nearest its attachment point.
+     * \param[in,out] fbud Floral bud that receives the organ.
+     * \param[in] organ_base Attachment point of the organ on the peduncle.
+     * \param[in] organ_axis Unit direction for the prototype's +x.
+     * \param[in] organ_normal Unit direction for the prototype's +z, perpendicular to \p organ_axis.
+     * \param[in] scale_factor Scale of the organ relative to its prototype.
+     * \param[in] is_open_flower For a flower, whether it is open.
+     * \param[in] placement How the organ's placement came about, recorded in AxisRotation::organ_placement.
+     */
+    void placeInflorescenceAtFrame(FloralBud &fbud, const helios::vec3 &organ_base, const helios::vec3 &organ_axis, const helios::vec3 &organ_normal, float scale_factor, bool is_open_flower, FloralPlacement placement);
+
+    //! Record what a floral bud keeps when it changes state: its peduncle centerline and the flowers or fruit placed by a pose or a prescription
+    /**
+     * Any swing or tilt given to the bud by fruit-branch collision avoidance is taken back out, since the rebuilt bud starts with none.
+     * \param[in] fbud Floral bud, whose peduncle is not FloralPlacement::GROWN.
+     * \return What the bud keeps.
+     */
+    [[nodiscard]] FloralBudHold captureFloralBudHold(const FloralBud &fbud) const;
 
     //! Radius to build the peduncle with, matched to the culm tip it attaches to
     /**
@@ -3066,6 +3311,8 @@ protected:
      *
      * This function creates flower/fruit geometry and applies transformations. It is called by updateInflorescence()
      * during normal growth with randomly sampled parameters, and by XML restoration with saved deterministic parameters.
+     * The orientation the organ ends up with is recorded as AxisRotation::organ_axis and AxisRotation::organ_normal, the
+     * directions its prototype's +x and +z have been turned to, which is what its pedicel joint is read from.
      *
      * \param[in,out] fbud FloralBud to add the flower/fruit to
      * \param[in] fruit_base Position on peduncle where flower/fruit attaches
@@ -3120,6 +3367,7 @@ struct Shoot {
      * \param[in] internode_length_scale_factor_fraction Fraction to scale the internode length.
      * \param[in] leaf_scale_factor_fraction Fraction to scale the leaf size.
      * \param[in] radius_taper Degree of tapering applied to reduce the internode radius along the shoot.
+     * \note When the shoot has more than one node and radius_taper is positive, the radius of its last phytomer becomes an upper bound on the phytomers later grown at its apex (ShootGrowthState::internode_radius_cap).
      * \note Not available inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one does nothing, and is reported once, as an aggregated warning, at the end of the enclosing call. See \ref PlantArchCallbackEdits.
      */
     void buildShootPhytomers(float internode_radius, float internode_length, float internode_length_scale_factor_fraction, float leaf_scale_factor_fraction, float radius_taper);
@@ -3402,6 +3650,16 @@ struct Shoot {
     std::map<uint, float> leaf_N_area_basis_m2;
     //! Nitrogen per area (g N/m²) of each senescing leaf when its senescence began; a leaf is in this map once it has started senescing
     std::map<uint, float> leaf_N_at_senescence_onset;
+    //! PAR (mol/m²) each leaf has absorbed since the plant was last advanced, collected by PlantArchitecture::accumulateLeafPAR()
+    std::map<uint, float> leaf_PAR_accumulated_mol_m2;
+    //! PAR (mol/m²/day) each leaf absorbed per day over the plant's last advance; drives its nitrogen accumulation rate with NitrogenParameters::light_dependent_leaf_N
+    std::map<uint, float> leaf_daily_PAR_mol_m2_d;
+    //! Running mean of each leaf's absorbed PAR per day (mol/m²/day); sets its nitrogen target with NitrogenParameters::light_dependent_leaf_N
+    std::map<uint, float> leaf_mean_daily_PAR_mol_m2_d;
+    //! Highest light-dependent nitrogen target (g N/m²) of each leaf that finished expanding while its light was being recorded: its target when it stopped expanding
+    std::map<uint, float> leaf_N_light_cap_gN_m2;
+    //! Leaves seen expanding with a light history, which receive a cap in leaf_N_light_cap_gN_m2 when they stop expanding. A leaf already fully expanded when its light was first recorded never does.
+    std::set<uint> leaf_expanding_with_light_history;
 
     float old_shoot_volume = 0;
 
@@ -3682,6 +3940,8 @@ struct PlantInstance {
     float fruit_nitrogen_pool_gN = 0;
     //! Plant nitrogen stress factor from the last nitrogen update (0 = no leaf nitrogen, 1 = at target)
     float nitrogen_stress_factor = 1.f;
+    //! Hours of absorbed PAR collected by PlantArchitecture::accumulateLeafPAR() since the plant was last advanced
+    float PAR_accumulated_hours = 0;
 
     //! Snapshot of shoot parameters that were active when this plant was created
     //! This prevents parameter contamination between different plant types
@@ -3854,29 +4114,36 @@ enum PlantJointType {
     //! Base of a petiole, at the node it grows from. Carries the petiole and its leaves.
     PLANT_JOINT_PETIOLE,
     //! Base of the peduncle of a floral bud. Carries the peduncle and its flowers or fruit.
-    PLANT_JOINT_PEDUNCLE
+    PLANT_JOINT_PEDUNCLE,
+    //! Attachment of one flower or fruit to its peduncle. Carries that flower or fruit.
+    PLANT_JOINT_PEDICEL
 };
 
 //! Identifier of one joint in the skeleton of a plant
 /**
  * A joint is named by the organ it is the base of, using the same indices as the rest of the plant architecture interface, so an identifier stays valid for as long as that organ exists: growth adds
- * joints without renaming the ones there, while a petiole joint goes when its leaf is shed and a peduncle joint when its bud stops flowering or fruiting. Indices that do not apply to the joint's type
- * must be left at zero; an identifier with one set is refused.
+ * joints without renaming the ones there, while a petiole joint goes when its leaf is shed, a peduncle joint when its bud stops flowering or fruiting, and a pedicel joint when its flower or fruit is
+ * removed. Indices that do not apply to the joint's type must be left at zero; an identifier with one set is refused.
+ *
+ * The petiole and bud indices of a peduncle or pedicel joint are those under which the bud is held in Phytomer::floral_buds. For a terminal bud the petiole index is the entry after the phytomer's
+ * petioles, so take the identifier from PlantArchitecture::getPlantJoints() rather than building it from the bud's own indices.
  */
 struct PlantJointID {
     //! Kind of joint
     PlantJointType type = PLANT_JOINT_ROOT;
     //! ID of the shoot the joint belongs to (not used by PLANT_JOINT_ROOT)
     uint shootID = 0;
-    //! Index of the phytomer along the shoot (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE, PLANT_JOINT_PEDUNCLE)
+    //! Index of the phytomer along the shoot, used by internode, petiole, peduncle and pedicel joints
     uint node_index = 0;
-    //! Index of the petiole within the phytomer (PLANT_JOINT_PETIOLE, PLANT_JOINT_PEDUNCLE)
+    //! Index of the petiole within the phytomer, used by petiole, peduncle and pedicel joints
     uint petiole_index = 0;
-    //! Index of the floral bud within the petiole (PLANT_JOINT_PEDUNCLE)
+    //! Index of the floral bud within the petiole, used by peduncle and pedicel joints
     uint bud_index = 0;
+    //! Index of the flower or fruit within the floral bud, used by pedicel joints
+    uint flower_index = 0;
 
     bool operator==(const PlantJointID &other) const {
-        return type == other.type && shootID == other.shootID && node_index == other.node_index && petiole_index == other.petiole_index && bud_index == other.bud_index;
+        return type == other.type && shootID == other.shootID && node_index == other.node_index && petiole_index == other.petiole_index && bud_index == other.bud_index && flower_index == other.flower_index;
     }
     bool operator!=(const PlantJointID &other) const {
         return !(*this == other);
@@ -3894,7 +4161,10 @@ struct PlantJointID {
         if (petiole_index != other.petiole_index) {
             return petiole_index < other.petiole_index;
         }
-        return bud_index < other.bud_index;
+        if (bud_index != other.bud_index) {
+            return bud_index < other.bud_index;
+        }
+        return flower_index < other.flower_index;
     }
 };
 
@@ -3902,13 +4172,13 @@ struct PlantJointID {
 struct PlantJointFrame {
     //! Point the joint turns about, in world coordinates
     helios::vec3 pivot;
-    //! Unit direction of what the organ grows from, in world coordinates: the vertical for the plant root, the parent internode for a shoot, petiole or peduncle, and the previous internode for an internode.
+    //! Unit direction of what the organ grows from, in world coordinates: the vertical for the plant root, the parent internode for a shoot, petiole or peduncle, the previous internode for an internode, and the peduncle where it is attached for a flower or fruit.
     helios::vec3 parent_axis;
-    //! Unit direction of the organ where it leaves the joint, in world coordinates
+    //! Unit direction of the organ where it leaves the joint, in world coordinates. For a flower or fruit, its own long axis: the direction its prototype is built along, as the organ now stands.
     helios::vec3 organ_axis;
     //! Unit axis, in world coordinates, about which the organ is tilted toward or away from parent_axis. It is perpendicular to both; when the two are parallel it is an arbitrary perpendicular.
     helios::vec3 pitch_axis;
-    //! Length in meters of the organ along its centerline: the internode, petiole or peduncle. Zero for joints whose organ has no length of its own (the plant root and a shoot).
+    //! Length in meters of the organ along its centerline: the internode, petiole or peduncle. Zero for joints whose organ has no length of its own: the plant root, a shoot, and a flower or fruit.
     float length = 0;
 };
 
@@ -3923,26 +4193,26 @@ struct PlantJointPose {
     float yaw_degrees = 0;
     //! Twist of the organ about its own axis, in degrees, about PlantJointFrame::organ_axis
     float roll_degrees = 0;
-    //! Length of the organ as a multiple of the length it grew to. Only an internode or a petiole has a length to pose (PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE); it must be 1 for any other joint.
+    //! Length of the organ as a multiple of the length it grew to. Only an internode, a petiole or a peduncle has a length to pose; it must be 1 for any other joint.
     /**
-     * The organ's centerline is stretched about the joint, keeping its shape, and everything attached along it or beyond it is carried to where its point of attachment goes, without being stretched
-     * itself. To set a length in meters, divide it by the organ's grown length, which is PlantJointFrame::length divided by the length_scale the joint currently has.
+     * Applies to PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE and PLANT_JOINT_PEDUNCLE joints. The organ's centerline is stretched about the joint, keeping its shape, and everything attached along it or beyond
+     * it (leaves on a petiole, flowers or fruit on a peduncle) is carried to where its point of attachment goes, without being stretched itself. To set a length in meters, divide it by the organ's grown length, which is PlantJointFrame::length divided by the length_scale the joint currently has.
      */
     float length_scale = 1;
-    //! Bend of a petiole along its length, in degrees, about PlantJointFrame::pitch_axis: positive curls it further from what it grows from, as a positive pitch_degrees tilts it. Only a petiole has a bend to pose (PLANT_JOINT_PETIOLE); it must be 0 for any other joint.
+    //! Bend of a petiole or peduncle along its length, in degrees, about PlantJointFrame::pitch_axis: positive curls it further from what it grows from, as a positive pitch_degrees tilts it. Only a petiole or a peduncle has a bend to pose; it must be 0 for any other joint.
     /**
-     * Where pitch_degrees turns the whole petiole rigidly about its base, a bend turns it progressively along its length, so it can be pushed or pulled into a new shape without a kink. The bend is the
-     * change, from the way the petiole grew, in the angle between its direction at its base and its direction at its tip: the first segment of its centerline keeps its direction, the last is turned by the
-     * whole bend, and the segments between are turned by shares that grow evenly with arclength. It is an offset like the angles, so zero leaves the curvature the petiole grew with. Each leaf on the
-     * petiole is carried rigidly to where its point of attachment goes and turned with the centerline there. The bend is applied to the petiole as it grew, about the joint's axes as it grew, before the
-     * joint is turned by its angles, so it is independent of them, and roll_degrees turns the plane of the bend with the petiole. A petiole whose centerline has a single segment has one direction and cannot
-     * be bent. See \ref PlantArchPoseBend.
+     * Applies to PLANT_JOINT_PETIOLE and PLANT_JOINT_PEDUNCLE joints. Where pitch_degrees turns the whole organ rigidly about its base, a bend turns it progressively along its length, so it can be pushed or
+     * pulled into a new shape without a kink. The bend is the change, from the way the organ grew, in the angle between its direction at its base and its direction at its tip: the first segment of its
+     * centerline keeps its direction, the last is turned by the whole bend, and the segments between are turned by shares that grow evenly with arclength. It is an offset like the angles, so zero leaves the
+     * curvature the organ grew with. Each leaf on a petiole, and each flower or fruit on a peduncle, is carried rigidly to where its point of attachment goes and turned with the centerline there. The bend
+     * is applied to the organ as it grew, about the joint's axes as it grew, before the joint is turned by its angles, so it is independent of them, and roll_degrees turns the plane of the bend with the
+     * organ. An organ whose centerline has a single segment has one direction and cannot be bent. See \ref PlantArchPoseBend.
      */
     float bend_degrees = 0;
-    //! Sideways bend of a petiole along its length, in degrees, about the axis perpendicular to both PlantJointFrame::organ_axis and PlantJointFrame::pitch_axis: positive turns it the way a positive yaw_degrees turns it around the stem. Only a petiole has a bend to pose; it must be 0 for any other joint.
+    //! Sideways bend of a petiole or peduncle along its length, in degrees, about the axis perpendicular to both PlantJointFrame::organ_axis and PlantJointFrame::pitch_axis: positive turns it the way a positive yaw_degrees turns it around the stem. Only a petiole or a peduncle has a bend to pose; it must be 0 for any other joint.
     /**
-     * Spread along the petiole as bend_degrees is. The two bends together are one bend, of the size of their vector sum, about the axis that combines them: the angle between the petiole's directions at
-     * its base and its tip changes by that size.
+     * Spread along the organ as bend_degrees is. The two bends together are one bend, of the size of their vector sum, about the axis that combines them: the angle between the organ's directions at its
+     * base and its tip changes by that size.
      */
     float bend_lateral_degrees = 0;
 };
@@ -3985,7 +4255,7 @@ struct PlantArticulationLink {
     helios::vec3 inertia_diagonal;
     //! Context object the link was built from: the tube object for internode, petiole, and peduncle segments, or the organ object. Zero if none.
     uint source_objID = 0;
-    //! Innermost joint of the plant skeleton that carries this link (see PlantArchitecture::getPlantJoints()): the internode, petiole or peduncle a segment is part of, or the one a leaf, flower or fruit hangs from.
+    //! Innermost joint of the plant skeleton that carries this link: the internode, petiole or peduncle a segment is part of, the one a leaf hangs from, or a flower or fruit's own pedicel joint
     PlantJointID joint;
 };
 
@@ -4562,6 +4832,7 @@ public:
      * \param[in] radius_taper Tapering factor of the internode radius along the shoot (0=constant radius, 1=linear taper to zero radius).
      * \param[in] shoot_type_label Label of the shoot type to be used for the base stem shoot. This requires that the shoot type has already been defined using the defineShootType() method.
      * \return ID of the new shoot to be used to reference it later.
+     * \note When current_node_number is greater than one and radius_taper is positive, phytomers the shoot later grows at its apex during advanceTime() are built no thicker than its last phytomer, so the taper is not reversed (see ShootGrowthState::internode_radius_cap). An untapered shoot later grows at its shoot type's radius_initial whatever radius it was built with.
      * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error. See \ref PlantArchCallbackEdits.
      */
     uint addBaseStemShoot(uint plantID, uint current_node_number, const AxisRotation &base_rotation, float internode_radius, float internode_length_max, float internode_length_scale_factor_fraction, float leaf_scale_factor_fraction,
@@ -4586,6 +4857,7 @@ public:
      * \param[in] shoot_type_label Label of the shoot type to be used for the new shoot. This requires that the shoot type has already been defined using the defineShootType() method.
      * \return ID of the new shoot to be used to reference it later.
      * \note The new shoot inherits the parent's bound on the radius of phytomers grown at its apex (ShootGrowthState::internode_radius_cap), if the parent has one.
+     * \note When current_node_number is greater than one and radius_taper is positive, the new shoot's last phytomer also bounds the phytomers it later grows at its apex; the smaller of this and any inherited bound applies.
      * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error. See \ref PlantArchCallbackEdits.
      */
     uint appendShoot(uint plantID, int parent_shoot_ID, uint current_node_number, const AxisRotation &base_rotation, float internode_radius, float internode_length_max, float internode_length_scale_factor_fraction, float leaf_scale_factor_fraction,
@@ -4606,6 +4878,7 @@ public:
      * \param[in] shoot_type_label Label of the shoot type to be used for the new shoot. This requires that the shoot type has already been defined using the defineShootType() method.
      * \param[in] petiole_index [optional] Index of the petiole within the internode to which the new shoot will be attached (when there are multiple petioles per internode)
      * \return ID of the newly generated shoot.
+     * \note When current_node_number is greater than one and radius_taper is positive, phytomers the shoot later grows at its apex during advanceTime() are built no thicker than its last phytomer, so the taper is not reversed (see ShootGrowthState::internode_radius_cap). An untapered shoot later grows at its shoot type's radius_initial whatever radius it was built with.
      * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error. See \ref PlantArchCallbackEdits.
      */
     uint addChildShoot(uint plantID, int parent_shoot_ID, uint parent_node_index, uint current_node_number, const AxisRotation &shoot_base_rotation, float internode_radius, float internode_length_max, float internode_length_scale_factor_fraction,
@@ -4731,7 +5004,7 @@ public:
      * \param[in] radius_taper Tapering factor of the internode radius along the shoot (0=constant radius, 1=linear taper to zero radius).
      * \param[in] shoot_type_label Label of the shoot type to be used for the new shoot. This requires that the shoot type has already been defined using the defineShootType() method.
      * \return ID of the newly generated shoot.
-     * \note Phytomers the shoot later grows during advanceTime() are likewise built no thicker than the parent internode's radius at the time the shoot emerged (see ShootGrowthState::internode_radius_cap).
+     * \note Phytomers the shoot later grows during advanceTime() are likewise built no thicker than the parent internode's radius at the time the shoot emerged (see ShootGrowthState::internode_radius_cap). When current_node_number is greater than one and radius_taper is positive, they are also built no thicker than the shoot's last phytomer.
      * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error. See \ref PlantArchCallbackEdits.
      */
     uint addEpicormicShoot(uint plantID, int parent_shoot_ID, float parent_position_fraction, uint current_node_number, float zenith_perturbation_degrees, float internode_radius, float internode_length_max,
@@ -5091,6 +5364,70 @@ public:
      */
     void setPetioleLeafCount(uint plantID, uint shootID, uint node_index, uint petiole_index, uint leaf_count);
 
+    //! Prescribe the centerline of a floral bud's peduncle from measured node positions
+    /**
+     * The peduncle counterpart of setPetioleNodePositions(), for reconstructing flowers and fruit from measurements such as a segmented point cloud. The bud must be flowering or fruiting, so that it
+     * has a peduncle (see getPlantJoints()). The peduncle is put on the supplied centerline, its tube rebuilt with the supplied radii, and each of its flowers or fruit is carried along: it stays at
+     * the fraction of the peduncle's length it was attached at, and is turned as the peduncle's direction there has turned. Place the flowers or fruit afterwards with setPeduncleFlowerGeometry().
+     *
+     * The first position must be at the bud's base, where the peduncle leaves the stem: it may be a little off, within 1 mm or twice the radius of the internode, and the whole path is then moved onto
+     * the base; beyond that an error is raised. The number of nodes is free. The prescribed peduncle is held as given from then on: it is kept, with its radii, when the bud changes state, for example
+     * from flower to fruit, the bud is left alone by fruit-branch collision avoidance, and writePlantStructureXML() records the centerline.
+     *
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] shootID ID of the shoot carrying the phytomer.
+     * \param[in] node_index Index of the phytomer within the shoot.
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as listed by getPlantJoints(). For a terminal bud this is the entry after the phytomer's petioles.
+     * \param[in] bud_index Index of the floral bud, as listed by getPlantJoints().
+     * \param[in] peduncle_node_positions Positions of at least two nodes in world coordinates, from the base of the peduncle outward.
+     * \param[in] peduncle_node_radii Radius of the peduncle at each node, in meters.
+     */
+    void setPeduncleNodePositions(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii);
+
+    //! Prescribe where each flower or fruit of a floral bud is attached, how it is turned, and its size
+    /**
+     * The flower and fruit counterpart of setPetioleLeafGeometry(). Every flower or fruit of the bud is prescribed in one call, so each vector has one entry per organ; change the number with
+     * setPeduncleFlowerCount() first if it differs. Each organ is moved and scaled in place, so it keeps its object, its primitives and their data.
+     *
+     * Each attachment point must lie on the peduncle, within 1 mm or twice the peduncle's radius of its centerline; prescribe the peduncle first with setPeduncleNodePositions() if it was measured too.
+     * The angles are rotations in the organ's rest frame on the peduncle, the same for every organ, in the convention of setPetioleLeafGeometry(). The frame is built from the direction \f$t\f$ of the
+     * peduncle where the organ is attached, the horizontal direction \f$h\f$ perpendicular to it (world +y when \f$t\f$ is vertical) and \f$n=t\times h\f$, which points upward. With all three
+     * angles zero, the organ's long axis (its prototype's +x) points along \f$t\f$ and its prototype's +z along \f$n\f$. Yaw then turns the organ about \f$n\f$, pitch raises its tip toward
+     * \f$n\f$, and roll turns it about its own long axis, in that order: a fruit hanging straight down from a horizontal peduncle has a pitch of -90 degrees.
+     *
+     * A size is the organ's scale relative to its prototype, as the shoot type's inflorescence prototype scales give it, and is held as the plant grows: a prescribed fruit does not grow further. The
+     * placement is kept when the bud changes state; a size is kept while the organ stays a flower (from closed to open), and a flower that becomes a fruit takes the fruit's size and grows from there.
+     * Prescribed organs are not turned toward hanging, they and their bud are left alone by fruit-branch collision avoidance and the solid-obstacle fruit adjustment, and writePlantStructureXML() records
+     * each organ's attachment point, orientation and size. The angles the model stores for a grown flower or fruit in FloralBud::inflorescence_rotation belong to its procedural placement and do not
+     * reproduce its orientation when given here.
+     *
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] shootID ID of the shoot carrying the phytomer.
+     * \param[in] node_index Index of the phytomer within the shoot.
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as listed by getPlantJoints().
+     * \param[in] bud_index Index of the floral bud, as listed by getPlantJoints().
+     * \param[in] flower_bases Attachment point of each flower or fruit on the peduncle, in world coordinates.
+     * \param[in] flower_rotations Pitch, yaw and roll of each flower or fruit in radians, in its rest frame on the peduncle.
+     * \param[in] flower_sizes Size of each flower or fruit as a scale of its prototype; greater than zero.
+     */
+    void setPeduncleFlowerGeometry(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const std::vector<helios::vec3> &flower_bases, const std::vector<AxisRotation> &flower_rotations,
+                                   const std::vector<float> &flower_sizes);
+
+    //! Change the number of flowers or fruit of a floral bud
+    /**
+     * The flower and fruit counterpart of setPetioleLeafCount(). The bud's flowers or fruit are deleted and the given number are built afresh along its peduncle, placed as the model places them, from
+     * new draws of the plant's random parameters. A fruit is built at the stage of growth the bud's fruit had reached. Call it before setPeduncleFlowerGeometry(), which then expects \p flower_count
+     * entries. The bud keeps the number, and its peduncle's centerline, when it changes state, and writePlantStructureXML() records them.
+     *
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] shootID ID of the shoot carrying the phytomer.
+     * \param[in] node_index Index of the phytomer within the shoot.
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as listed by getPlantJoints().
+     * \param[in] bud_index Index of the floral bud, as listed by getPlantJoints().
+     * \param[in] flower_count Number of flowers or fruit, at least 1.
+     */
+    void setPeduncleFlowerCount(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, uint flower_count);
+
     //! Regenerate one petiole of an existing phytomer from its own pitch, curvature, length and lean, and rebuild its leaves on it.
     /**
      * A shoot type gives every phytomer the same distribution of petiole pitch and curvature. A plant built leaf by leaf from measurements, or fitted one leaf at a time, needs each petiole to have its own.
@@ -5168,6 +5505,21 @@ public:
      */
     void setPetioleLeafRoll(uint plantID, uint shootID, uint node_index, uint petiole_index, float roll_fraction);
 
+    //! Sweep the leaves of one petiole of an existing plant sideways, within the planes of their blades
+    /**
+     * Bends each blade's midrib within the blade's own plane by \p sweep_curvature (see LeafPrototype::sweep_curvature), keeping its length, width and area. The leaves are reshaped in place, keeping
+     * their object IDs and object data, their size, orientation and position, and the rest of their shape; a drooping leaf is deflected again from its new rest shape. The phytomer's own copy of the
+     * leaf prototype takes the value, so leaves it builds later are swept too, and the sweep is recorded by writePlantStructureXML(). A blade laid along a prescribed midrib (setLeafMidrib()) follows the
+     * midrib rather than its own sweep, so its sweep cannot be changed until the midrib is cleared.
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] shootID ID of the shoot within the plant.
+     * \param[in] node_index Index of the phytomer along the shoot.
+     * \param[in] petiole_index Index of the petiole within the phytomer.
+     * \param[in] sweep_curvature Angle in radians through which each blade sweeps within its own plane from base to tip (+ to its left seen from its upper side, - to its right).
+     * \note Only leaves built by the generic leaf prototype can be swept; an OBJ-loaded or custom-built leaf raises an error.
+     */
+    void setPetioleLeafSweep(uint plantID, uint shootID, uint node_index, uint petiole_index, float sweep_curvature);
+
     //! Roll every leaf of an existing plant about its midrib
     /**
      * Applies \ref setPetioleLeafRoll() to every petiole of the plant that carries leaves.
@@ -5220,7 +5572,8 @@ public:
      * midrib from there, and is interpolated along the midrib between points. A blade given its own midrib as read by getLeafMidrib(), or the midrib of the same blade drooped under its own weight, takes
      * that shape.
      *
-     * The midrib replaces the blade's droop, which is turned off while it is prescribed, and its longitudinal curvature. It is held in the leaf's own frame, so moving the leaf (a joint pose,
+     * The midrib replaces the blade's droop, which is turned off while it is prescribed, its longitudinal curvature and its sweep (LeafPrototype::sweep_curvature): a swept blade laid along a midrib
+     * takes the midrib's path exactly as an unswept one does, and neither curvature can be changed by reshapeLeaf() while the midrib is prescribed. It is held in the leaf's own frame, so moving the leaf (a joint pose,
      * setPlantBasePosition()) carries it, and reshapeLeaf() lays the new cross-section along it. The petiole's growth is pinned as setPetioleLeafGeometry() pins it, so that advanceTime() does not rescale
      * the blade. The leaf keeps its object and primitives. setPetioleLeafGeometry() and setPetioleLeafCount() rebuild the leaf and so discard its midrib. The midrib is recorded by
      * writePlantStructureXML(). See \ref PlantArch_blademidrib.
@@ -5317,8 +5670,9 @@ public:
 
     //! List the joints of a plant's skeleton
     /**
-     * The skeleton is the plant's own structure: one joint at the base of the plant, one where each shoot is attached to its parent, one at the base of each internode, one at the base of each petiole
-     * and one at the base of each peduncle. Joints are listed from the base of the plant outward, so that every joint comes after the joints that carry it.
+     * The skeleton is the plant's own structure: one joint at the base of the plant, one where each shoot is attached to its parent, one at the base of each internode, one at the base of each petiole,
+     * one at the base of each peduncle, and one where each flower or fruit is attached to its peduncle (PLANT_JOINT_PEDICEL). Joints are listed from the base of the plant outward, so that every joint
+     * comes after the joints that carry it; the pedicel joints of a bud follow its peduncle joint directly.
      *
      * The base shoot of a plant has no PLANT_JOINT_SHOOT of its own, since PLANT_JOINT_ROOT already turns it. The first internode of every shoot does have a PLANT_JOINT_INTERNODE, whose pivot
      * is the shoot's attachment point. Petioles of zero length (sessile leaves) and peduncles that have not been built have no joint. Pruned shoots contribute nothing.
@@ -5338,8 +5692,9 @@ public:
 
     //! Re-pose a grown plant by turning one of its joints
     /**
-     * Turns the organ the joint carries, together with everything growing from it, as one rigid body about the joint, and leaves the rest of the plant where it is. An internode or a petiole can also be
-     * made longer or shorter (PlantJointPose::length_scale), which carries everything beyond it along its axis. The geometry in the Context and
+     * Turns the organ the joint carries, together with everything growing from it, as one rigid body about the joint, and leaves the rest of the plant where it is. An internode, a petiole or a peduncle
+     * can also be made longer or shorter (PlantJointPose::length_scale), which carries everything beyond it along its axis, and a petiole or a peduncle can be bent along its length
+     * (PlantJointPose::bend_degrees). The geometry in the Context and
      * everything the plant architecture model stores about the plant are moved together, so later calls see the plant as it now stands. No organ is rebuilt: object IDs and primitive UUIDs are unchanged.
      *
      * The pose is an offset from the plant as it grew, not an increment on its current pose. Setting a joint, then other joints, then the first joint again gives the same plant as setting them in any
@@ -5353,7 +5708,10 @@ public:
      * structure made by another call while the plant is posed -- an organ added or removed, or a petiole given a different number of nodes with \ref setPetioleNodePositions() -- likewise makes the pose
      * permanent the next time a pose is set, and resetPlantPose() then raises an error, because the plant as it grew can no longer be told apart from the pose.
      *
-     * A flower or fruit is rebuilt from its bud whenever the bud changes state, for example from flower to fruit, so the pose of a peduncle lasts only until then.
+     * A floral bud's peduncle and its flowers or fruit are rebuilt whenever the bud changes state, for example from flower to fruit. A peduncle that has been posed keeps its centerline through that,
+     * and its flowers or fruit keep where they are attached and how they are turned; a flower or fruit posed at its own pedicel joint keeps its place and orientation, and the peduncle it is on keeps its
+     * centerline, so that the peduncle no longer takes a new length or curvature from the model. Such a bud also keeps its number of flowers or fruit, and those that were not posed are placed afresh
+     * along the kept peduncle.
      *
      * If a pose cannot be applied, for example a turn about an internode that has no length, an error is raised and the plant is left with the poses it had.
      *
@@ -5374,11 +5732,11 @@ public:
      */
     void setPlantJointPoses(uint plantID, const std::vector<PlantJointID> &joints, const std::vector<PlantJointPose> &poses);
 
-    //! Set the length of an internode or a petiole of a grown plant in meters
+    //! Set the length of an internode, a petiole or a peduncle of a grown plant in meters
     /**
-     * A convenience for setPlantJointPose(): the length is converted to PlantJointPose::length_scale using the length the organ grew to, and the angles already set for the joint are kept.
+     * A convenience for setPlantJointPose(): the length is converted to PlantJointPose::length_scale using the length the organ grew to, and the angles and bend already set for the joint are kept.
      * \param[in] plantID ID of the plant instance.
-     * \param[in] joint Identifier of a PLANT_JOINT_INTERNODE or PLANT_JOINT_PETIOLE joint, as listed by getPlantJoints().
+     * \param[in] joint Identifier of a PLANT_JOINT_INTERNODE, PLANT_JOINT_PETIOLE or PLANT_JOINT_PEDUNCLE joint, as listed by getPlantJoints().
      * \param[in] length Length of the organ along its centerline, in meters.
      */
     void setPlantJointLength(uint plantID, const PlantJointID &joint, float length);
@@ -5400,6 +5758,25 @@ public:
      * \param[in] tip_position Position in world coordinates for the tip of the petiole's centerline.
      */
     void setPetioleTipPosition(uint plantID, uint shootID, uint node_index, uint petiole_index, const helios::vec3 &tip_position);
+
+    //! Push or pull the tip of a peduncle of a grown plant to a given position, bending the peduncle smoothly along its length
+    /**
+     * The peduncle counterpart of setPetioleTipPosition(), and a convenience for setPlantJointPose() on the PLANT_JOINT_PEDUNCLE joint of the floral bud: the peduncle's bend
+     * (PlantJointPose::bend_degrees and PlantJointPose::bend_lateral_degrees) and its length (PlantJointPose::length_scale) are worked out so that the tip of its centerline lands on \p tip_position, while
+     * the angles already set for the joint (pitch, yaw and roll) are kept. The peduncle leaves its base in the direction it already had and curves evenly toward the target, and each flower or fruit is
+     * carried rigidly with the point of the peduncle it is attached to. The result can be read back with getPlantJointPose() and undone with resetPlantPose().
+     *
+     * A target is out of reach, and an error is raised with the plant left as it was, when no bend brings the tip to it, when reaching it would bend the peduncle by more than 180 degrees from base to
+     * tip, or when it would scale the peduncle's length by less than 0.25 or more than 4. Turning the joint toward the target first (PlantJointPose::pitch_degrees and yaw_degrees) brings it within
+     * reach. A peduncle whose centerline has a single segment (PeduncleParameters::length_segments of 1) cannot be bent and also raises an error.
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] shootID ID of the shoot carrying the phytomer.
+     * \param[in] node_index Index of the phytomer within the shoot.
+     * \param[in] petiole_index Index of the petiole the floral bud belongs to, as listed by getPlantJoints(). For a terminal bud this is the entry after the phytomer's petioles.
+     * \param[in] bud_index Index of the floral bud, as listed by getPlantJoints().
+     * \param[in] tip_position Position in world coordinates for the tip of the peduncle's centerline.
+     */
+    void setPeduncleTipPosition(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const helios::vec3 &tip_position);
 
     //! Re-pose a grown shoot by giving the positions of its nodes
     /**
@@ -5446,7 +5823,8 @@ public:
     /**
      * The plant stays as it is posed, and that becomes the plant "as it grew": every joint then reads zero, and later poses are measured from it. advanceTime() does this for a posed plant before it grows
      * it, so that, for example, a shoot tied to a trellis wire stays there and goes on growing from where it was tied. An internode or petiole whose length was posed keeps that length, and the length it
-     * is growing toward is moved by the same factor, so that later growth does not undo it. Does nothing for a plant that has no pose.
+     * is growing toward is moved by the same factor, so that later growth does not undo it. A peduncle does not grow once it is built, so one whose length was posed simply keeps it. Does nothing for a
+     * plant that has no pose.
      * \param[in] plantID ID of the plant instance.
      */
     void bakePlantPose(uint plantID);
@@ -5836,6 +6214,36 @@ public:
      * \return Object IDs of the trimmed material, one inner vector per fragment. Empty when \a keep_trimmed_material is false.
      */
     std::vector<std::vector<uint>> prunePlantsByPlane(uint plantID, const helios::vec3 &plane_point, const helios::vec3 &plane_normal, bool keep_trimmed_material = false);
+
+    //! Prune the shoots of a plant whose internodes pass through other internodes of the same plant
+    /**
+     * Removes the non-physical crossings of a plant's branches, for applications in which one part of a plant must not lie inside another. Only internodes are tested; leaves, petioles, flowers and fruit,
+     * and other plants, are not. The plant is changed only when this is called; it is never applied during growth.
+     *
+     * Each segment of an internode tube is treated as a capsule whose radius tapers linearly between its two tube nodes. A plant is built with overlap of its own, which is not counted: consecutive
+     * internodes of a shoot overlap where they meet, and a shoot starts inside the tube of the stem that bears it, so as it emerges it may also lie inside a sibling that emerges close by or inside an
+     * ancestor. Overlap that begins at the base of a shoot, or while the shoot is still in contact with its parent at a point of another shoot that lies in the parent's wood too, is part of the
+     * junction for as long as it continues unbroken. An intersection is overlap after two internodes have separated: a shoot that leaves another, or its own earlier internodes, and later comes back
+     * into it. The following are therefore kept by design: a shoot that never separates from a shoot it emerges among (for example tillers that run up inside one another), a segment lying entirely
+     * inside earlier wood of its own shoot (such as a node doubled back inside the top of a stem to seat child shoots on), and every crossing between or within shoots of rank 0.
+     *
+     * Each intersection is removed by cutting one of its two shoots, with \ref pruneBranch(), at the node of its segment in the intersection, which removes that node, the rest of the shoot above it, and
+     * everything it bears; a shoot that runs into itself is cut at the segment farther from its base, and shoots of rank 0 (the main stem or stems) are never cut. One cut often removes several
+     * intersections. The cuts are chosen to remove every intersection with as little internode wood as possible (by volume, which carries the leaves, flowers and fruit too), and of equally good choices
+     * with fewer cuts, so that a small branch is cut back rather than a limb removed. Intersections fall into independent groups, linked by the cuts that could remove them; a group with up to 16 possible
+     * cuts is solved exactly. A larger one, as the crown of a tree usually is, is given the plan that removes the least wood of three: cuts chosen one at a time by the wood still on the plant they remove
+     * for each intersection still left; the cheaper of each intersection's two cuts, cheapest first; and the cut of the shoot of higher rank, or the thinner, at each intersection. Each plan is first rid of
+     * cuts whose intersections its other cuts all remove. Intersections are found
+     * once, on the plant as it is when the call is made. Every one found is removed, so a second call finds a new one only where a cut has taken away wood through which another shoot's junction overlap
+     * was traced, and that overlap now counts as an intersection.
+     *
+     * \param[in] plantID Identifier of the plant to prune.
+     * \param[in] clearance [optional] Gap (meters) that internode surfaces must keep from each other to not be counted as intersecting. With the default of 0, internodes that only touch are kept.
+     * \return Number of cuts made, each a call to pruneBranch(). Shoots removed along with a cut shoot are not counted separately.
+     * \note Cannot be used inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one raises an error.
+     * \sa pruneBranch(), isShootPruned()
+     */
+    uint pruneSelfIntersectingShoots(uint plantID, float clearance = 0.f);
 
     // -- methods for querying information about the plant -- //
 
@@ -6516,6 +6924,25 @@ public:
     void addPlantNitrogen(const std::vector<uint> &plantIDs, float amount_gN);
 
     /**
+     * \brief Collect the PAR absorbed by every leaf over an interval, for light-dependent leaf nitrogen
+     *
+     * Reads "radiation_flux_PAR" primitive data (absorbed PAR, W/m², as written by the radiation model for a band labelled "PAR", or by calling code) from the primitives of every leaf,
+     * area-weights it over each leaf's primitives, and adds flux * 4.57 umol/J * duration_hours * 3600 s/h to the PAR each leaf has absorbed since its plant was last advanced. The next
+     * call to advanceTime() turns what has been collected into each leaf's absorbed PAR per day and updates its running mean, which set the leaf's nitrogen target and accumulation rate
+     * when NitrogenParameters::light_dependent_leaf_N is enabled. Call it once per interval of the radiation calculation (typically each hour, including the night hours if their flux
+     * is not zero), in the same way as accumulateHourlyLeafPhotosynthesis(). The radiation plugin is not required: calling code can write "radiation_flux_PAR" itself.
+     *
+     * A leaf none of whose primitives carry "radiation_flux_PAR", such as one grown since the radiation model was last updated, is skipped; at the next advance it keeps its own
+     * running mean if it has one, and otherwise takes the plant's mean light weighted by leaf area. A petiolule is not part of the blade, so its primitives are left out of the average.
+     * \param[in] duration_hours Length of the interval the current flux represents (hours).
+     * Only plants that use light-dependent leaf nitrogen, while the nitrogen model is enabled, collect light; for other plants this does nothing. Advance the plants by whole days
+     * (time_step_days of 1 or more): each leaf's uptake rate follows the PAR it absorbed per day over the advance, so an advance of a few hours would follow the light of those hours.
+     * \throws helios_runtime_error if duration_hours is not positive, or if, with the nitrogen model enabled, a plant with NitrogenParameters::light_dependent_leaf_N has leaves but none
+     * of them carries "radiation_flux_PAR" data.
+     */
+    void accumulateLeafPAR(float duration_hours = 1.f);
+
+    /**
      * \brief Get the nitrogen currently in a plant's available pool, awaiting allocation to its organs
      * \param[in] plantID Plant ID to query
      * \return Nitrogen in the available pool (g N)
@@ -7073,6 +7500,14 @@ protected:
     //! Give the automatic materials of several organs descriptive labels (see nameOrganMaterials(uint, const std::string &))
     void nameOrganMaterials(const std::vector<uint> &objIDs, const std::string &desired_base_name);
 
+    //! Give a leaf's named materials the Visualizer path tracer's leaf defaults, where they are not set already
+    /**
+     * Sets the material data "render_transmission" (0.4: a leaf transmits a little less of the light that enters it than it reflects) and
+     * "render_roughness" (0.4: a slightly waxy surface). Labels already present, set by the user or for an earlier leaf of the same material,
+     * are left as they are, so the user's values are kept and later edits apply to every leaf of the material. Call after nameOrganMaterials().
+     */
+    void setLeafRenderingDefaults(uint objID);
+
     //! Draw one value of each organ build parameter of a plant, for building one flower or fruit prototype
     /**
      * \param[in] organ_build_parameters Organ build parameter distributions of the plant.
@@ -7215,6 +7650,32 @@ protected:
 
     //! Move a plant to the joint poses that are set
     void evaluatePlantPose(uint plantID);
+
+    //! Mark the peduncle, or the flower or fruit, that a posed peduncle or pedicel joint carries as held, so that its pose is kept when its floral bud next changes state
+    /**
+     * A posed peduncle holds its centerline and every flower or fruit on it; a posed pedicel holds its flower or fruit and the peduncle it is attached to. Nothing is marked if the organ the joint named
+     * when the pose was recorded is no longer there. A prescribed placement is never lowered.
+     * \param[in,out] plant_instance Plant that is posed.
+     * \param[in] joint A PLANT_JOINT_PEDUNCLE or PLANT_JOINT_PEDICEL joint with a pose set.
+     */
+    void holdFloralGeometryOfPosedJoint(PlantInstance &plant_instance, const PlantJointID &joint) const;
+
+    //! Mark the geometry of one floral bud of a posed plant as held where a joint that carries it directly is posed, before the bud changes state on a plant whose pose has not been made permanent
+    /**
+     * \param[in] phytomer Phytomer carrying the bud.
+     * \param[in] fbud Floral bud about to change state.
+     */
+    void holdFloralBudPosedOnPlant(const Phytomer &phytomer, const FloralBud &fbud);
+
+    //! Shared body of the petiole and peduncle tip-position setters
+    /**
+     * Used by setPetioleTipPosition() and setPeduncleTipPosition().
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] joint A PLANT_JOINT_PETIOLE or PLANT_JOINT_PEDUNCLE joint.
+     * \param[in] tip_position Position in world coordinates for the tip of the organ's centerline.
+     * \param[in] function_name Name of the public function, for error messages.
+     */
+    void setCenterlineTipPosition(uint plantID, const PlantJointID &joint, const helios::vec3 &tip_position, const std::string &function_name);
 
     //! Carry a translation of a whole posed plant into what its pose is measured from (see setPlantBasePosition())
     void translatePlantRestPose(PlantInstance &plant_instance, const helios::vec3 &shift) const;
@@ -7364,6 +7825,12 @@ protected:
 
     //! Return nitrogen from senescing leaves to the plant's available pool, starting senescence in leaves that have reached its onset
     void senesceLeafNitrogen(const std::vector<uint> &plantIDs, float dt);
+    //! Turn the PAR collected by accumulateLeafPAR() over an advance of elapsed_days into each leaf's daily PAR and its running mean, for plants with light-dependent leaf nitrogen
+    void updateLeafLightHistory(const std::vector<uint> &plantIDs, float elapsed_days);
+    //! Return the nitrogen leaves hold above their light-dependent target to the plant's available pool, for plants with light-dependent leaf nitrogen
+    void exportShadedLeafNitrogen(const std::vector<uint> &plantIDs, float dt);
+    //! Light-dependent nitrogen target (g N/m²) of a leaf, or -1 if the plant does not use light-dependent leaf nitrogen or the leaf has no light history
+    [[nodiscard]] float leafLightNitrogenTarget(const PlantInstance &plant, const Shoot &shoot, uint leaf_objID) const;
     void accumulateLeafNitrogen(const std::vector<uint> &plantIDs, float dt);
     void remobilizeNitrogen(const std::vector<uint> &plantIDs, float dt);
     void updateNitrogenStressFactor(const std::vector<uint> &plantIDs);

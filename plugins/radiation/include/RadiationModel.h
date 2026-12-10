@@ -2369,16 +2369,6 @@ protected:
     //! Pointers to current primitive geometry
     std::vector<uint> primitiveID;
 
-    //! UUIDs currently added from the Context
-    std::vector<uint> context_UUIDs;
-
-    //! UUID-to-array-position mapping (UUID → array index)
-    //! Enables O(1) lookup of array position from UUID value
-    std::unordered_map<uint, size_t> uuid_to_position;
-
-    //! Array-position-to-UUID mapping (array index → UUID)
-    //! For reverse lookups: position_to_uuid[array_position] = UUID
-    std::vector<uint> position_to_uuid;
 
     // --- Radiation Band Variables --- //
 
@@ -2538,11 +2528,6 @@ protected:
     //! Set of cameras with metadata JSON writing enabled
     std::set<std::string> metadata_enabled_cameras;
 
-    //! Primitive spectral reflectivity data references
-    std::map<std::string, std::vector<uint>> spectral_reflectivity_data;
-
-    //! Primitive spectral transmissivity data references
-    std::map<std::string, std::vector<uint>> spectral_transmissivity_data;
 
     //! Storage for spectral interpolation configurations
     struct SpectrumInterpolationConfig {
@@ -2650,14 +2635,14 @@ protected:
     //! Flux in a band of each weighting contributor that carries radiation: each source, then the sky diffuse radiation
     [[nodiscard]] std::vector<float> weightingContributorFluxes(const std::string &band_label) const;
 
-    //! Sets up the specular surface layers ("specular_roughness", "specular_n" and "specular_n_<band>" material or primitive data)
+    //! Assigns the specular surface layers ("specular_roughness", "specular_n" and "specular_n_<band>" material or primitive data)
     /**
-     * Builds the surface models and their albedo tables in material_data, and converts the reflectivity and transmissivity of
-     * each primitive with a surface layer, its totals at normal incidence, to those of its body. Called at the end of
-     * updateRadiativeProperties().
+     * Builds the surface models and their albedo tables in material_data (surface_model_band_table, surface_layer_tables). The model is part of
+     * a primitive's optical row; updateRadiativeProperties() converts each row with a layer to its body's values.
      * \param[in,out] warnings Aggregator for warnings about parameters set on both a primitive and its material
+     * \return Surface model of each primitive, by position: 0 for none, m > 0 for model m - 1
      */
-    void updateSurfaceLayers(helios::WarningAggregator &warnings);
+    std::vector<uint32_t> assignSurfaceModels(helios::WarningAggregator &warnings);
 
     //! Read a surface-layer parameter of a primitive, such as "specular_roughness": the value in its material if the material has it (material data take precedence, as elsewhere in Helios), otherwise its primitive data
     /**
@@ -2849,10 +2834,6 @@ protected:
      */
     void buildTextureData();
 
-    //! Build UUID-to-array-position mapping from geometry_data
-    //! Must be called after buildGeometryData() and before updateRadiativeProperties()
-    void buildUUIDMapping();
-
     //! Build backend-agnostic source data from radiation_sources
     void buildSourceData();
 
@@ -2874,7 +2855,57 @@ protected:
 
     //! For each primitive position with a spectral texture, the fraction of its opaque area in each class of its class map (class, fraction), as the backends sample the class map; empty for a primitive without one. Built with the geometry, since it
     //! depends only on the class map and the (u,v) coordinates.
-    std::vector<std::vector<std::pair<uint16_t, float>>> spectral_class_fractions;
+    //! Primitives that share a class map and (u,v) coordinates share one set of fractions, and no per-primitive storage is allocated until a primitive has a spectral texture.
+    class ClassFractionTable {
+    public:
+        using Fractions = std::vector<std::pair<uint16_t, float>>;
+
+        //! Empty the table for a geometry of `count` primitive positions
+        void reset(size_t count) {
+            primitive_count = count;
+            std::vector<uint32_t>().swap(set_of_position);
+            sets.clear();
+        }
+
+        //! Store a set of fractions, returning its index for assign()
+        uint32_t addSet(const Fractions &fractions) {
+            sets.push_back(fractions);
+            return uint32_t(sets.size() - 1);
+        }
+
+        //! Give the primitive at `position` the set at index `set`
+        void assign(size_t position, uint32_t set) {
+            if (set_of_position.empty()) {
+                set_of_position.assign(primitive_count, NO_SET);
+            }
+            set_of_position.at(position) = set;
+        }
+
+        //! The fractions of the primitive at `position`; empty for a primitive without a spectral texture
+        [[nodiscard]] const Fractions &at(size_t position) const {
+            static const Fractions no_fractions;
+            if (set_of_position.empty() || set_of_position.at(position) == NO_SET) {
+                return no_fractions;
+            }
+            return sets[set_of_position[position]];
+        }
+
+        //! Bytes of host memory held by the table (capacities, counting each set's fractions)
+        [[nodiscard]] size_t hostBytes() const {
+            size_t bytes = set_of_position.capacity() * sizeof(uint32_t) + sets.capacity() * sizeof(Fractions);
+            for (const Fractions &set: sets) {
+                bytes += set.capacity() * sizeof(typename Fractions::value_type);
+            }
+            return bytes;
+        }
+
+    private:
+        static constexpr uint32_t NO_SET = UINT32_MAX;
+        size_t primitive_count = 0;
+        std::vector<uint32_t> set_of_position;
+        std::vector<Fractions> sets;
+    };
+    ClassFractionTable spectral_class_fractions;
 
     //! The class fractions of the last geometry build, by class map file and then by a primitive's (u,v) coordinates (u0, v0, u1, v1, ...)
     /**
@@ -3042,6 +3073,10 @@ protected:
 
     //! Angle between adjacent facet normals above which a mesh edge is treated as a hard crease and flux is not averaged across it
     float cameraflux_smoothing_crease_angle = 30.f;
+
+    //! Whether camera flux smoothing was toggled after the geometry was built while the Context's geometry differed from that build, so that the topology could not be uploaded without
+    //! mixing the two; cleared when the geometry is rebuilt (see enableCameraFluxSmoothing() and runBand())
+    bool cameraflux_smoothing_topology_stale = false;
 
     //! Number of distinct shared vertices the smoothing topology refers to
     size_t smoothing_vertex_count = 0;

@@ -40,7 +40,7 @@ struct PlantSpatialStateVisitor {
 
 //! Motion of part of a plant away from where it grew: a rotation followed by a translation, with a uniform stretch for an organ whose own length has been changed
 /**
- * A position p goes to scale * rotation * p + translation. Only the centerline of an internode or petiole whose length is posed has a scale other than 1; everything it carries is moved rigidly.
+ * A position p goes to scale * rotation * p + translation. Only the centerline of an internode, petiole or peduncle whose length is posed has a scale other than 1; everything it carries is moved rigidly.
  * Held in double precision because the motion of an organ far out on the plant is the product of the motions of every joint between it and the base.
  */
 struct PoseRigidTransform {
@@ -70,17 +70,18 @@ struct PoseRigidTransform {
     [[nodiscard]] PoseRigidTransform composedWith(const PoseRigidTransform &inner) const;
 };
 
-//! Bend of a petiole along its length set by a joint pose (PlantJointPose::bend_degrees, PlantJointPose::bend_lateral_degrees), in the frame of the plant as it grew
+//! Bend of a petiole or a peduncle along its length set by a joint pose, in the frame of the plant as it grew
 /**
- * Each segment of the petiole's centerline is turned about \ref axis by the share of \ref angle that lies before it along the centerline's arclength.
+ * Set from PlantJointPose::bend_degrees and PlantJointPose::bend_lateral_degrees.
+ * Each segment of the organ's centerline is turned about \ref axis by the share of \ref angle that lies before it along the centerline's arclength.
  */
-struct PosePetioleBend {
+struct PoseCenterlineBend {
     //! Unit axis of the bend, in world coordinates of the plant as it grew
     double axis[3] = {1, 0, 0};
-    //! Turn accumulated from the base of the petiole to its tip, in radians; zero for a petiole that is not bent
+    //! Turn accumulated from the base of the organ to its tip, in radians; zero for an organ that is not bent
     double angle = 0;
 
-    bool operator==(const PosePetioleBend &other) const {
+    bool operator==(const PoseCenterlineBend &other) const {
         return angle == other.angle && (angle == 0 || (axis[0] == other.axis[0] && axis[1] == other.axis[1] && axis[2] == other.axis[2]));
     }
 };
@@ -116,10 +117,10 @@ struct PoseGroupState {
     PoseRigidTransform transform;
     //! Motion of the part from where it grew under the joint poses now being applied
     PoseRigidTransform pending_transform;
-    //! Bend of a petiole along its length, as last applied, before its motion (only a petiole is ever bent)
-    PosePetioleBend bend;
-    //! Bend of a petiole along its length under the joint poses now being applied
-    PosePetioleBend pending_bend;
+    //! Bend of a petiole or peduncle along its length, as last applied, before its motion; only a petiole or a peduncle is ever bent
+    PoseCenterlineBend bend;
+    //! Bend of a petiole or peduncle along its length under the joint poses now being applied
+    PoseCenterlineBend pending_bend;
     //! Whether the part has to be left to settle under gravity even where it stands as it grew
     /**
      * Set when something other than the pose has changed a leaf of the part while it was posed. What was recorded for the unposed plant is then the changed leaf with the droop of its posed orientation
@@ -128,7 +129,7 @@ struct PoseGroupState {
     bool resettle_at_rest = false;
 };
 
-//! What a pose remembers about one shoot. The vectors are indexed as the shoot's phytomers, and within a phytomer as its petioles and floral buds.
+//! What a pose remembers about one shoot. The vectors are indexed as the shoot's phytomers, and within a phytomer as its petioles and floral buds, and within a floral bud as its flowers or fruit.
 struct PoseShootState {
     //! How the shoot sits on its parent, which turns with the parent rather than with the shoot
     PoseGroupState attachment;
@@ -138,6 +139,8 @@ struct PoseShootState {
     std::vector<PoseGroupState> nodes;
     std::vector<std::vector<PoseGroupState>> petioles;
     std::vector<std::vector<std::vector<PoseGroupState>>> floral_buds;
+    //! One group for each flower or fruit of each floral bud, which turns with its own pedicel joint as well as with its peduncle
+    std::vector<std::vector<std::vector<std::vector<PoseGroupState>>>> floral_organs;
     //! Whether the shoot had an internode tube in the Context when the pose was recorded
     bool has_internode_tube = false;
     //! The shoot's internode tube, which is bent rather than moved rigidly because it spans every internode joint of the shoot
@@ -156,7 +159,7 @@ struct PlantPoseState {
 
 //! One rigid part of a plant, handed to the callback of PlantArchitecture::forEachPoseGroup()
 struct PoseGroupReference {
-    enum Kind { SHOOT_ATTACHMENT, SHOOT, INTERNODE, NODE, PETIOLE, FLORAL_BUD };
+    enum Kind { SHOOT_ATTACHMENT, SHOOT, INTERNODE, NODE, PETIOLE, FLORAL_BUD, FLORAL_ORGAN };
     Kind kind = SHOOT;
     PoseGroupState *state = nullptr;
     Shoot *shoot = nullptr;
@@ -165,6 +168,30 @@ struct PoseGroupReference {
     uint node_index = 0;
     uint petiole_index = 0;
     uint bud_index = 0;
+    //! Index of the flower or fruit within its floral bud, for a FLORAL_ORGAN part
+    uint flower_index = 0;
+};
+
+//! What a floral bud keeps of its geometry when it changes state, as recorded by Phytomer::captureFloralBudHold; see FloralPlacement
+struct FloralBudHold {
+    //! How the peduncle came to be where it is; never FloralPlacement::GROWN for a bud that keeps anything
+    FloralPlacement peduncle_placement = FloralPlacement::GROWN;
+    //! The peduncle's centerline, from its base at the bud outward, in world coordinates
+    std::vector<helios::vec3> centerline;
+    //! Radius at each node of the centerline
+    std::vector<float> radii;
+    //! State of the bud before the change, which says whether a flower or a fruit was held
+    BudState previous_state = BUD_DORMANT;
+    //! Attachment point of each flower or fruit the bud had
+    std::vector<helios::vec3> organ_bases;
+    //! Direction of each flower or fruit's prototype +x
+    std::vector<helios::vec3> organ_axes;
+    //! Direction of each flower or fruit's prototype +z
+    std::vector<helios::vec3> organ_normals;
+    //! How each flower or fruit came to be where it is
+    std::vector<FloralPlacement> organ_placements;
+    //! Scale of each flower or fruit relative to its prototype, before growth scaling
+    std::vector<float> organ_base_scales;
 };
 
 // ---- Flower and fruit placement along a peduncle ---- //
@@ -264,6 +291,12 @@ inline float polylineArclengthOfClosestPoint(const std::vector<helios::vec3> &po
         }
     }
     return nearest_arclength;
+}
+
+//! Unit tangent of a polyline, as polylineTangentAtArclength gives it, at the point of the polyline closest to a given point, for a polyline of at least two nodes
+inline helios::vec3 polylineTangentAtClosestPoint(const std::vector<helios::vec3> &polyline, const helios::vec3 &point) {
+    const std::vector<float> node_arclength = polylineNodeArclengths(polyline);
+    return polylineTangentAtArclength(polyline, node_arclength, polylineArclengthOfClosestPoint(polyline, node_arclength, point));
 }
 
 //! Look up a build parameter, falling back to a default if it was not given
@@ -792,8 +825,8 @@ inline constexpr BuildParameterDeclaration rice_tiller_count{"tiller_count", 0.f
  */
 [[nodiscard]] int riceTillerCount(const std::map<std::string, float> &build_parameters);
 
-//! Fruit-branch contact geometry and push-out solver, shared between PlantArchitecture::resolveFruitBranchCollisions() and its self-tests (see FruitCollision.cpp)
-namespace fruit_contact {
+//! Internode segments of a shoot as tapered capsules, shared by fruit-branch collision avoidance (FruitCollision.cpp) and PlantArchitecture::pruneSelfIntersectingShoots() (ShootIntersection.cpp)
+namespace branch_capsules {
 
     //! One internode segment, a capsule whose radius varies linearly along it
     struct BranchSegment {
@@ -802,6 +835,22 @@ namespace fruit_contact {
         float start_radius = 0;
         float end_radius = 0;
     };
+
+    //! Radius of a branch segment at the point of its axis nearest \a on_axis
+    [[nodiscard]] float radiusAt(const BranchSegment &segment, const helios::vec3 &on_axis);
+
+    //! Number of internode segments of a phytomer: its own tube nodes, preceded (after the first phytomer) by the last node of the phytomer below, as Phytomer::getInternodeNodePositions() lists them
+    [[nodiscard]] size_t internodeSegmentCount(const Shoot &shoot, uint node);
+
+    //! Segment \a s of a phytomer's internode, without copying the node lists
+    [[nodiscard]] BranchSegment internodeSegment(const Shoot &shoot, uint node, uint s);
+
+} // namespace branch_capsules
+
+//! Fruit-branch contact geometry and push-out solver, shared between PlantArchitecture::resolveFruitBranchCollisions() and its self-tests (see FruitCollision.cpp)
+namespace fruit_contact {
+
+    using branch_capsules::BranchSegment;
 
     //! World-space copy of one fruit's contact proxy (see FruitContactProxy), moved while a push-out is worked out
     struct WorldProxy {

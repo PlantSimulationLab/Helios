@@ -49,7 +49,9 @@ static const float MIN_TUBE_LENGTH_FOR_GEOMETRY = 1e-4f;
  * closed (each edge shared by exactly two faces), consistently oriented and facing outward (positive enclosed volume)
  * are given a one-sided copy of their material, labelled "<material>_closed" (or "<fruit_material_name>_closed" for an
  * internal material, whose label starts with "__"), with a numeric suffix if a different material already has that
- * label. Open parts, such as a calyx, a stem or a flat pod, keep their two-sided material.
+ * label. The copy of a named material takes its data too (such as reflectivity spectra), so the fruit's optical properties are unchanged. The copy of an automatic material
+ * (Context::isMaterialAutomatic()) takes none: data on an automatic material is refused by the models that read it (it would apply to every primitive of the same
+ * appearance), and copying it to a named material would turn it into accepted data. Open parts, such as a calyx, a stem or a flat pod, keep their two-sided material.
  */
 static void makeClosedFruitSurfacesOneSided(helios::Context *context_ptr, uint objID, const std::string &fruit_material_name) {
     const std::vector<uint> UUIDs = context_ptr->getObjectPrimitiveUUIDs(objID);
@@ -147,11 +149,15 @@ static void makeClosedFruitSurfacesOneSided(helios::Context *context_ptr, uint o
             }
             // The one-sided copy: an existing material of the same appearance under the label, or a new one.
             const std::string base_label = ((material.substr(0, 2) == "__") ? fruit_material_name : material) + "_closed";
+            const bool copies_data = !context_ptr->isMaterialAutomatic(context_ptr->getPrimitiveMaterialID(UUID));
+            auto sameData = [&](const std::string &label) {
+                return copies_data ? context_ptr->doMaterialsHaveSameData(label, material) : context_ptr->getMaterial(context_ptr->getMaterialIDFromLabel(label)).listMaterialData().empty();
+            };
             auto sameAppearance = [&](const std::string &label) {
                 return context_ptr->getMaterialTwosidedFlag(label) == 0 && context_ptr->getMaterialColor(label) == context_ptr->getMaterialColor(material) && context_ptr->getMaterialTexture(label) == context_ptr->getMaterialTexture(material) &&
                        context_ptr->isMaterialTextureColorOverridden(label) == context_ptr->isMaterialTextureColorOverridden(material) && context_ptr->getMaterialNormalMapKind(label) == context_ptr->getMaterialNormalMapKind(material) &&
                        context_ptr->getMaterialNormalMapFile(label) == context_ptr->getMaterialNormalMapFile(material) && context_ptr->getMaterialNormalMapStrength(label) == context_ptr->getMaterialNormalMapStrength(material) &&
-                       context_ptr->isMaterialNormalMapGreenFlipped(label) == context_ptr->isMaterialNormalMapGreenFlipped(material);
+                       context_ptr->isMaterialNormalMapGreenFlipped(label) == context_ptr->isMaterialNormalMapGreenFlipped(material) && sameData(label);
             };
             std::string closed_material = base_label;
             for (int suffix = 1; context_ptr->doesMaterialExist(closed_material) && !sameAppearance(closed_material); ++suffix) {
@@ -172,6 +178,10 @@ static void makeClosedFruitSurfacesOneSided(helios::Context *context_ptr, uint o
                     context_ptr->setMaterialBumpMap(closed_material, context_ptr->getMaterialNormalMapFile(material), context_ptr->getMaterialNormalMapStrength(material));
                 }
                 context_ptr->setMaterialTwosidedFlag(closed_material, 0);
+                // A named material's data (such as reflectivity and transmissivity spectra) go with it, so that the fruit's optical properties do not change
+                if (copies_data) {
+                    context_ptr->copyMaterialData(material, closed_material);
+                }
             }
             context_ptr->assignMaterialToPrimitive(UUID, closed_material);
         }
@@ -260,6 +270,26 @@ void PlantArchitecture::nameOrganMaterials(uint objID, const std::string &desire
 void PlantArchitecture::nameOrganMaterials(const std::vector<uint> &objIDs, const std::string &desired_base_name) {
     for (uint objID : objIDs) {
         nameOrganMaterials(objID, desired_base_name);
+    }
+}
+
+void PlantArchitecture::setLeafRenderingDefaults(uint objID) {
+    // Material data read by the Visualizer's path tracer (see the Visualizer documentation). Only named materials are given data: automatic
+    // materials are shared by every primitive of the same appearance, plant or not.
+    std::set<std::string> labels;
+    for (uint UUID : context_ptr->getObjectPrimitiveUUIDs(objID)) {
+        labels.insert(context_ptr->getPrimitiveMaterialLabel(UUID));
+    }
+    for (const std::string &label : labels) {
+        if (label.substr(0, 2) == "__") {
+            continue;
+        }
+        if (!context_ptr->doesMaterialDataExist(label, "render_transmission")) {
+            context_ptr->setMaterialData(label, "render_transmission", 0.4f);
+        }
+        if (!context_ptr->doesMaterialDataExist(label, "render_roughness")) {
+            context_ptr->setMaterialData(label, "render_roughness", 0.4f);
+        }
     }
 }
 
@@ -803,6 +833,7 @@ LeafPrototype::LeafPrototype(std::minstd_rand0 *generator) : generator(generator
     longitudinal_curvature_exponent.initialize(4.f, generator);
     lateral_curvature.initialize(0.f, generator);
     roll_fraction.initialize(0.f, generator);
+    sweep_curvature.initialize(0.f, generator);
     petiole_roll.initialize(0.f, generator);
     wave_period.initialize(0.f, generator);
     wave_amplitude.initialize(0.f, generator);
@@ -908,6 +939,7 @@ std::minstd_rand0 *LeafPrototype::setRandomGenerator(std::minstd_rand0 *rand_gen
     longitudinal_curvature_exponent.setRandomGenerator(rand_generator);
     lateral_curvature.setRandomGenerator(rand_generator);
     roll_fraction.setRandomGenerator(rand_generator);
+    sweep_curvature.setRandomGenerator(rand_generator);
     petiole_roll.setRandomGenerator(rand_generator);
     wave_period.setRandomGenerator(rand_generator);
     wave_amplitude.setRandomGenerator(rand_generator);
@@ -1076,6 +1108,9 @@ void PhytomerParameters::resample() {
     resampleIfDistributed(inflorescence.inflorescence_maturity_period);
     resampleIfDistributed(inflorescence.fruit_prototype_scale);
     resampleIfDistributed(inflorescence.fruit_gravity_factor_fraction);
+
+    // Drawn last of all, so that giving the leaf sweep a distribution does not shift the draws of any parameter that existed before it
+    resampleIfDistributed(leaf.prototype.sweep_curvature);
 }
 
 ShootParameters::ShootParameters() : ShootParameters(nullptr) {
@@ -1526,6 +1561,15 @@ void Phytomer::setFloralBudState(BudState state, FloralBud &fbud) {
         }
     }
 
+    // A peduncle, or flowers or fruit, posed on a plant whose pose has not been made permanent are held as a permanent pose would hold them
+    plantarchitecture_ptr->holdFloralBudPosedOnPlant(*this, fbud);
+
+    // What the bud keeps of its geometry, recorded before that geometry is deleted. A bud that dies keeps nothing.
+    std::unique_ptr<FloralBudHold> hold;
+    if (fbud.peduncle_placement != FloralPlacement::GROWN && state != BUD_DEAD) {
+        hold = std::make_unique<FloralBudHold>(captureFloralBudHold(fbud));
+    }
+
     // Delete geometry from previous reproductive state (if present)
     context_ptr->deleteObject(fbud.inflorescence_objIDs);
     fbud.inflorescence_objIDs.resize(0);
@@ -1542,11 +1586,19 @@ void Phytomer::setFloralBudState(BudState state, FloralBud &fbud) {
     fbud.contact_swing_angle = 0.f;
 
     fbud.state = state;
+    if (state == BUD_DEAD) {
+        fbud.peduncle_placement = FloralPlacement::GROWN;
+        fbud.prescribed_flower_count = 0;
+    }
+    // Prescribed sizes are those of flowers; a flower that becomes a fruit takes the fruit's size and grows
+    if (state == BUD_FRUITING || state == BUD_DEAD) {
+        fbud.flower_sizes_prescribed = false;
+    }
 
     if (state != BUD_DEAD) {
         // add new reproductive organs
 
-        updateInflorescence(fbud);
+        updateInflorescence(fbud, hold.get());
         fbud.time_counter = 0;
         if (fbud.state == BUD_FRUITING) {
             fbud.fruit_maturity_delay = plantarchitecture_ptr->samplePhenologicalDelay(plantarchitecture_ptr->plant_instances.at(this->plantID).fruit_maturity_duration);
@@ -3513,6 +3565,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
                     plantarchitecture_ptr->recordLeafPrototypeRestGeometry(phytomer_parameters.leaf.prototype, leaves_per_petiole, prototype, objID_leaf, leaf_flexibility);
                     std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot->shoot_type_label + "_leaf";
                     plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+                    plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
                     context_ptr->hideObject(objID_leaf);
                 }
             }
@@ -3538,6 +3591,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
                 recordBuiltLeafShape(objID_leaf);
                 std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot->shoot_type_label + "_leaf";
                 plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+                plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
             }
 
             // -- leaf scaling -- //
@@ -3648,10 +3702,7 @@ float Phytomer::calculatePhytomerVolume(uint node_number) const {
     return volume;
 }
 
-void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &fruit_base, const helios::vec3 &peduncle_axis, float pitch, float roll, float azimuth, float yaw_compound, float scale_factor, bool is_open_flower, float gravity_fraction) {
-    plantarchitecture_ptr->invalidateOrganIndex();
-
-    // Step 1: Create flower/fruit prototype based on current bud state
+uint Phytomer::makeInflorescenceObject(const FloralBud &fbud, bool is_open_flower) {
     const std::map<std::string, BuildParameterDistribution> &build_parameters = plantarchitecture_ptr->plant_instances.at(plantID).organ_build_parameters;
     uint objID_fruit;
     if (fbud.state == BUD_FRUITING) {
@@ -3685,6 +3736,15 @@ void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &
         }
     }
 
+    return objID_fruit;
+}
+
+void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &fruit_base, const helios::vec3 &peduncle_axis, float pitch, float roll, float azimuth, float yaw_compound, float scale_factor, bool is_open_flower, float gravity_fraction) {
+    plantarchitecture_ptr->invalidateOrganIndex();
+
+    // Step 1: Create flower/fruit prototype based on current bud state
+    const uint objID_fruit = makeInflorescenceObject(fbud, is_open_flower);
+
     // Step 2: Scale the flower/fruit
     vec3 fruit_scale = scale_factor * make_vec3(1, 1, 1);
     context_ptr->scaleObject(objID_fruit, fruit_scale);
@@ -3708,23 +3768,31 @@ void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &
         context_ptr->rotateObject(objID_fruit, yaw_compound, fruit_base, peduncle_axis);
     }
 
+    // The prototype's axis is +x and its up direction +z. Both are followed through the rotations above, so that the flower or fruit's orientation is recorded (AxisRotation::organ_axis and
+    // organ_normal) and so that step 6 knows where the fruit points. (Rotations below the thresholds above are followed but not applied; they differ by less than a microradian.)
+    float rotation_matrix[16];
+    vec3 fruit_axis = make_vec3(1, 0, 0);
+    vec3 fruit_normal = make_vec3(0, 0, 1);
+    auto followRotation = [&fruit_axis, &fruit_normal, &rotation_matrix]() {
+        vecmult(rotation_matrix, vec3(fruit_axis), fruit_axis);
+        vecmult(rotation_matrix, vec3(fruit_normal), fruit_normal);
+    };
+    makeRotationMatrix(roll, "x", rotation_matrix);
+    followRotation();
+    makeRotationMatrix(pitch, "y", rotation_matrix);
+    followRotation();
+    makeRotationMatrix(azimuth, "z", rotation_matrix);
+    followRotation();
+    if (std::abs(yaw_compound) > 1e-6) {
+        makeRotationMatrix(yaw_compound, peduncle_axis, rotation_matrix);
+        followRotation();
+    }
+    fruit_axis.normalize();
+
     // Step 6: Turn the fruit toward hanging, about the horizontal line through its base. This comes last so that no rotation about the
     // peduncle can undo it: applied before the compound rotation, a quarter turn about a horizontal peduncle swung a hanging fruit back
-    // out to the horizontal. The prototype's axis is +x; follow it through the rotations above to find where the fruit points.
+    // out to the horizontal.
     if (gravity_fraction > 0.f) {
-        float rotation_matrix[16];
-        vec3 fruit_axis = make_vec3(1, 0, 0);
-        makeRotationMatrix(roll, "x", rotation_matrix);
-        vecmult(rotation_matrix, vec3(fruit_axis), fruit_axis);
-        makeRotationMatrix(pitch, "y", rotation_matrix);
-        vecmult(rotation_matrix, vec3(fruit_axis), fruit_axis);
-        makeRotationMatrix(azimuth, "z", rotation_matrix);
-        vecmult(rotation_matrix, vec3(fruit_axis), fruit_axis);
-        if (std::abs(yaw_compound) > 1e-6) {
-            makeRotationMatrix(yaw_compound, peduncle_axis, rotation_matrix);
-            vecmult(rotation_matrix, vec3(fruit_axis), fruit_axis);
-        }
-        fruit_axis.normalize();
         const vec3 down = make_vec3(0, 0, -1);
         const float angle_from_down = acos_safe(fruit_axis * down);
         vec3 hinge = cross(fruit_axis, down);
@@ -3735,8 +3803,12 @@ void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &
         hinge.normalize();
         if (angle_from_down > 1e-6f) {
             context_ptr->rotateObject(objID_fruit, gravity_fraction * angle_from_down, fruit_base, hinge);
+            fruit_axis = rotatePointAboutLine(fruit_axis, nullorigin, hinge, gravity_fraction * angle_from_down);
+            fruit_normal = rotatePointAboutLine(fruit_normal, nullorigin, hinge, gravity_fraction * angle_from_down);
         }
     }
+    fruit_axis.normalize();
+    fruit_normal.normalize();
 
     // Step 7: Store in floral bud data structures
     fbud.inflorescence_objIDs.push_back(objID_fruit);
@@ -3749,6 +3821,8 @@ void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &
     flower_rotation.azimuth = azimuth;
     flower_rotation.peduncle_axis = peduncle_axis;
     flower_rotation.gravity_fraction = gravity_fraction;
+    flower_rotation.organ_axis = fruit_axis;
+    flower_rotation.organ_normal = fruit_normal;
     fbud.inflorescence_rotation.push_back(flower_rotation);
 
     fbud.inflorescence_base_scales.push_back(scale_factor);
@@ -3756,6 +3830,100 @@ void Phytomer::createInflorescenceGeometry(FloralBud &fbud, const helios::vec3 &
     assert(fbud.inflorescence_objIDs.size() == fbud.inflorescence_bases.size());
     assert(fbud.inflorescence_bases.size() == fbud.inflorescence_rotation.size());
     assert(fbud.inflorescence_rotation.size() == fbud.inflorescence_base_scales.size());
+}
+
+void Phytomer::placeInflorescenceAtFrame(FloralBud &fbud, const helios::vec3 &organ_base, const helios::vec3 &organ_axis, const helios::vec3 &organ_normal, float scale_factor, bool is_open_flower, FloralPlacement placement) {
+    plantarchitecture_ptr->invalidateOrganIndex();
+    if (organ_axis.magnitude() < 1e-6f || organ_normal.magnitude() < 1e-6f || std::fabs(normalize(organ_axis) * normalize(organ_normal)) > 1e-3f) {
+        helios_runtime_error("ERROR (Phytomer::placeInflorescenceAtFrame): The orientation given for a flower or fruit is not a pair of perpendicular directions. This is a bug in the plant architecture plug-in.");
+    }
+    const vec3 axis = normalize(organ_axis);
+    const uint2 storage_index = getFloralBudStorageIndex(fbud);
+    if (storage_index.x >= peduncle_vertices.size() || storage_index.y >= peduncle_vertices.at(storage_index.x).size() || peduncle_vertices.at(storage_index.x).at(storage_index.y).size() < 2) {
+        helios_runtime_error("ERROR (Phytomer::placeInflorescenceAtFrame): The floral bud has no stored peduncle centerline to attach a flower or fruit to. This is a bug in the plant architecture plug-in.");
+    }
+
+    const uint objID_organ = makeInflorescenceObject(fbud, is_open_flower);
+    context_ptr->scaleObject(objID_organ, scale_factor * make_vec3(1, 1, 1));
+
+    // The prototype's +x is turned onto the axis by the smallest turn, and the organ is then rolled about the axis until its +z is on the normal
+    vec3 turned_normal = make_vec3(0, 0, 1);
+    const vec3 x_axis = make_vec3(1, 0, 0);
+    vec3 turn_axis = cross(x_axis, axis);
+    const float turn_angle = acos_safe(std::clamp(x_axis * axis, -1.f, 1.f));
+    if (turn_axis.magnitude() < 1e-6f) {
+        // Along +x already, or straight against it, for which any line perpendicular to +x serves
+        turn_axis = make_vec3(0, 0, 1);
+    }
+    turn_axis.normalize();
+    if (turn_angle > 1e-7f) {
+        context_ptr->rotateObject(objID_organ, turn_angle, nullorigin, turn_axis);
+        turned_normal = rotatePointAboutLine(turned_normal, nullorigin, turn_axis, turn_angle);
+    }
+    vec3 normal = organ_normal - (organ_normal * axis) * axis;
+    normal.normalize();
+    const float roll_angle = std::atan2(cross(turned_normal, normal) * axis, turned_normal * normal);
+    if (std::fabs(roll_angle) > 1e-7f) {
+        context_ptr->rotateObject(objID_organ, roll_angle, nullorigin, axis);
+        turned_normal = rotatePointAboutLine(turned_normal, nullorigin, axis, roll_angle);
+    }
+    context_ptr->translateObject(objID_organ, organ_base);
+
+    // The direction of the peduncle where the organ is attached, at the point of the stored centerline nearest the attachment point
+    const vec3 peduncle_axis = polylineTangentAtClosestPoint(peduncle_vertices.at(storage_index.x).at(storage_index.y), organ_base);
+
+    AxisRotation organ_rotation;
+    organ_rotation.peduncle_axis = peduncle_axis;
+    organ_rotation.gravity_fraction = 0;
+    organ_rotation.organ_axis = axis;
+    organ_rotation.organ_normal = normalize(turned_normal);
+    organ_rotation.organ_placement = placement;
+
+    fbud.inflorescence_objIDs.push_back(objID_organ);
+    fbud.inflorescence_bases.push_back(organ_base);
+    fbud.inflorescence_rotation.push_back(organ_rotation);
+    fbud.inflorescence_base_scales.push_back(scale_factor);
+}
+
+FloralBudHold Phytomer::captureFloralBudHold(const FloralBud &fbud) const {
+    const uint2 storage_index = getFloralBudStorageIndex(fbud);
+    if (storage_index.x >= peduncle_vertices.size() || storage_index.y >= peduncle_vertices.at(storage_index.x).size() || peduncle_vertices.at(storage_index.x).at(storage_index.y).size() < 2) {
+        helios_runtime_error("ERROR (Phytomer::captureFloralBudHold): A floral bud whose peduncle is to be kept has no stored peduncle centerline. This is a bug in the plant architecture plug-in.");
+    }
+    FloralBudHold hold;
+    hold.peduncle_placement = fbud.peduncle_placement;
+    hold.previous_state = fbud.state;
+    hold.centerline = peduncle_vertices.at(storage_index.x).at(storage_index.y);
+    if (storage_index.x < peduncle_radii.size() && storage_index.y < peduncle_radii.at(storage_index.x).size()) {
+        hold.radii = peduncle_radii.at(storage_index.x).at(storage_index.y);
+    }
+    for (size_t organ = 0; organ < fbud.inflorescence_objIDs.size() && organ < fbud.inflorescence_bases.size() && organ < fbud.inflorescence_rotation.size(); organ++) {
+        const AxisRotation &rotation = fbud.inflorescence_rotation.at(organ);
+        vec3 axis = rotation.organ_axis;
+        vec3 normal = rotation.organ_normal;
+        // Every turn given by collision avoidance, fruit-branch tilts and solid-obstacle adjustment together, is about the organ's attachment point as it now stands
+        if (rotation.collision_turn_angle != 0.f) {
+            axis = rotatePointAboutLine(axis, nullorigin, rotation.collision_turn_axis, -rotation.collision_turn_angle);
+            normal = rotatePointAboutLine(normal, nullorigin, rotation.collision_turn_axis, -rotation.collision_turn_angle);
+        }
+        hold.organ_bases.push_back(fbud.inflorescence_bases.at(organ));
+        hold.organ_axes.push_back(axis);
+        hold.organ_normals.push_back(normal);
+        hold.organ_placements.push_back(rotation.organ_placement);
+        hold.organ_base_scales.push_back(organ < fbud.inflorescence_base_scales.size() ? fbud.inflorescence_base_scales.at(organ) : 1.f);
+    }
+    // A swing given by fruit-branch collision avoidance is about the bud's base, and carried the axes of the collision turns with it, so it is taken out after them
+    if (fbud.contact_swing_angle != 0.f) {
+        for (vec3 &node: hold.centerline) {
+            node = rotatePointAboutLine(node, fbud.base_position, fbud.contact_swing_axis, -fbud.contact_swing_angle);
+        }
+        for (size_t organ = 0; organ < hold.organ_bases.size(); organ++) {
+            hold.organ_bases.at(organ) = rotatePointAboutLine(hold.organ_bases.at(organ), fbud.base_position, fbud.contact_swing_axis, -fbud.contact_swing_angle);
+            hold.organ_axes.at(organ) = rotatePointAboutLine(hold.organ_axes.at(organ), nullorigin, fbud.contact_swing_axis, -fbud.contact_swing_angle);
+            hold.organ_normals.at(organ) = rotatePointAboutLine(hold.organ_normals.at(organ), nullorigin, fbud.contact_swing_axis, -fbud.contact_swing_angle);
+        }
+    }
+    return hold;
 }
 
 void PlantArchitecture::ensureInflorescencePrototypesInitialized(const PhytomerParameters &params, uint plantID) {
@@ -3917,7 +4085,7 @@ void Phytomer::updatePeduncleRadii() {
                     continue;
                 }
                 // setTubeRadii() regenerates the tube's primitives, so it is worth confirming there is actually a change to apply. The radius converges as the culm stops thickening, after which every
-                // remaining time step would otherwise rebuild the same geometry to the same dimensions.
+                // remaining time step would otherwise rebuild the same geometry to the same dimensions. A prescribed peduncle keeps the radii it was given.
                 bool radii_differ = false;
                 for (float existing_radius: existing_radii) {
                     if (std::abs(existing_radius - radius) > 1e-9f) {
@@ -3925,7 +4093,7 @@ void Phytomer::updatePeduncleRadii() {
                         break;
                     }
                 }
-                if (radii_differ) {
+                if (radii_differ && fbud.peduncle_placement != FloralPlacement::PRESCRIBED) {
                     context_ptr->setTubeRadii(objID, std::vector<float>(existing_radii.size(), radius));
                 }
 
@@ -3959,7 +4127,7 @@ void Phytomer::updatePeduncleRadii() {
     }
 }
 
-void Phytomer::updateInflorescence(FloralBud &fbud) {
+void Phytomer::updateInflorescence(FloralBud &fbud, const FloralBudHold *hold) {
     plantarchitecture_ptr->invalidateOrganIndex();
     // The peduncle is rebuilt here from the bud's base, so any swing it had been given out of a branch (see applyPeduncleSwing()) goes with it.
     fbud.contact_swing_axis = make_vec3(0, 0, 1);
@@ -3982,7 +4150,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
     peduncle_vertices.at(0) = fbud.base_position;
     std::vector<float> peduncle_radii(phytomer_parameters.peduncle.length_segments + 1);
     peduncle_radii.at(0) = getReconciledPeduncleRadius();
-    const std::vector<RGBcolor> peduncle_colors = getPeduncleNodeColors(phytomer_parameters.peduncle.length_segments + 1);
+    std::vector<RGBcolor> peduncle_colors = getPeduncleNodeColors(phytomer_parameters.peduncle.length_segments + 1);
 
     vec3 peduncle_axis = getAxisVector(1.f, getInternodeNodePositions());
 
@@ -4073,6 +4241,13 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
         this->peduncle_yaw.at(petiole_idx).resize(bud_idx + 1);
     }
     this->peduncle_length.at(petiole_idx).at(bud_idx) = peduncle_length;
+    if (hold != nullptr) {
+        float kept_length = 0;
+        for (size_t node = 1; node < hold->centerline.size(); node++) {
+            kept_length += (hold->centerline.at(node) - hold->centerline.at(node - 1)).magnitude();
+        }
+        this->peduncle_length.at(petiole_idx).at(bud_idx) = kept_length;
+    }
     this->peduncle_radius.at(petiole_idx).at(bud_idx) = phytomer_parameters.peduncle.radius.val();
     this->peduncle_pitch.at(petiole_idx).at(bud_idx) = phytomer_parameters.peduncle.pitch.val();
     this->peduncle_curvature.at(petiole_idx).at(bud_idx) = peduncle_curvature;
@@ -4085,6 +4260,31 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
         peduncle_vertices.at(i) = peduncle_vertices.at(i - 1) + dr_peduncle * peduncle_axis;
 
         peduncle_radii.at(i) = peduncle_radii.at(0);
+    }
+
+    // A peduncle that was posed or prescribed keeps its centerline in place of the one just generated. The generated one is still worked out above, so that the same random draws are made.
+    vec3 hold_shift = nullorigin;
+    if (hold != nullptr) {
+        if (hold->centerline.size() < 2) {
+            helios_runtime_error("ERROR (Phytomer::updateInflorescence): A floral bud that keeps its peduncle has no centerline to keep. This is a bug in the plant architecture plug-in.");
+        }
+        const vec3 base_offset = fbud.base_position - hold->centerline.front();
+        if (base_offset.magnitude() > 1e-4f) {
+            helios_runtime_error("ERROR (Phytomer::updateInflorescence): The peduncle a floral bud keeps starts " + std::to_string(base_offset.magnitude()) + " m from the bud. This is a bug in the plant architecture plug-in.");
+        }
+        const float reconciled_radius = peduncle_radii.at(0);
+        hold_shift = base_offset;
+        peduncle_vertices = hold->centerline;
+        for (vec3 &node: peduncle_vertices) {
+            node = node + base_offset;
+        }
+        if (hold->peduncle_placement == FloralPlacement::PRESCRIBED && hold->radii.size() == peduncle_vertices.size()) {
+            peduncle_radii = hold->radii;
+        } else {
+            peduncle_radii.assign(peduncle_vertices.size(), reconciled_radius);
+        }
+        peduncle_colors = getPeduncleNodeColors(peduncle_vertices.size());
+        fbud.peduncle_placement = hold->peduncle_placement;
     }
 
     if (build_context_geometry_peduncle) {
@@ -4119,6 +4319,18 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
     plantarchitecture_ptr->ensureInflorescencePrototypesInitialized(phytomer_parameters, plantID);
 
     int flowers_per_peduncle = phytomer_parameters.inflorescence.flowers_per_peduncle.val();
+    // A bud with flowers or fruit that were posed or prescribed keeps its number of them, so that each of those keeps where it was attached and how it was turned; the drawn number is not used. The
+    // other organs of such a bud are placed by the model along the peduncle the bud has kept.
+    const bool hold_has_placed_organs =
+            hold != nullptr && std::any_of(hold->organ_placements.begin(), hold->organ_placements.end(), [](FloralPlacement placement) { return placement != FloralPlacement::GROWN; });
+    if (fbud.prescribed_flower_count > 0) {
+        flowers_per_peduncle = static_cast<int>(fbud.prescribed_flower_count);
+    } else if (hold_has_placed_organs) {
+        flowers_per_peduncle = static_cast<int>(hold->organ_bases.size());
+    }
+    const bool holds_organs = hold_has_placed_organs && hold->organ_bases.size() == static_cast<size_t>(flowers_per_peduncle);
+    const bool was_flower = hold != nullptr && (hold->previous_state == BUD_FLOWER_CLOSED || hold->previous_state == BUD_FLOWER_OPEN);
+    const bool is_flower = fbud.state == BUD_FLOWER_CLOSED || fbud.state == BUD_FLOWER_OPEN;
     float flower_offset_val = clampFlowerOffset(flowers_per_peduncle, phytomer_parameters.petiole.petioles_per_internode, phytomer_parameters.inflorescence.flower_offset.val());
     for (int fruit = 0; fruit < flowers_per_peduncle; fruit++) {
         // Determine scale factor based on bud state
@@ -4186,8 +4398,17 @@ void Phytomer::updateInflorescence(FloralBud &fbud) {
         // Determine if flower is open
         bool is_open_flower = (fbud.state == BUD_FLOWER_OPEN);
 
-        // Call unified creation function
-        createInflorescenceGeometry(fbud, fruit_base, peduncle_axis, pitch_inflorescence, applied_roll, azimuth, yaw_compound, scale_factor, is_open_flower, gravity_fraction);
+        if (holds_organs && hold->organ_placements.at(fruit) != FloralPlacement::GROWN) {
+            // A prescribed organ keeps its size while it stays the same kind of organ; a flower that becomes a fruit takes the fruit's size
+            float organ_scale = scale_factor;
+            if (hold->organ_placements.at(fruit) == FloralPlacement::PRESCRIBED && was_flower == is_flower) {
+                organ_scale = hold->organ_base_scales.at(fruit);
+            }
+            placeInflorescenceAtFrame(fbud, hold->organ_bases.at(fruit) + hold_shift, hold->organ_axes.at(fruit), hold->organ_normals.at(fruit), organ_scale, is_open_flower, hold->organ_placements.at(fruit));
+        } else {
+            // Call unified creation function
+            createInflorescenceGeometry(fbud, fruit_base, peduncle_axis, pitch_inflorescence, applied_roll, azimuth, yaw_compound, scale_factor, is_open_flower, gravity_fraction);
+        }
     }
     phytomer_parameters.inflorescence.flowers_per_peduncle.resample();
     phytomer_parameters.peduncle.roll.resample();
@@ -5683,6 +5904,7 @@ void Phytomer::setPetioleLeafGeometry(uint petiole_index, const std::vector<heli
 
         const std::string material_base_name = plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot_ptr->shoot_type_label + "_leaf";
         plantarchitecture_ptr->nameOrganMaterials(objID_leaf_new, material_base_name);
+        plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf_new);
 
         if (context_ptr->doesObjectExist(leaf_objIDs.at(petiole_index).at(leaf))) {
             context_ptr->deleteObject(leaf_objIDs.at(petiole_index).at(leaf));
@@ -6120,19 +6342,30 @@ void Phytomer::setPetioleLeafShape(uint petiole_index, float aspect_ratio, float
     if (leaf_objIDs.at(petiole_index).empty()) {
         helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafShape): Petiole " + std::to_string(petiole_index) + " carries no leaves, so there is nothing to reshape.");
     }
+    // Every leaf is checked before any is changed, so that a shape one of them cannot take - such as a width at which a swept blade would fold its inner edge over - leaves the phytomer's values and all of
+    // its leaves as they were
+    std::vector<LeafShapeValues> shapes;
+    for (uint leaf = 0; leaf < leaf_objIDs.at(petiole_index).size(); leaf++) {
+        LeafShapeValues shape = getLeafShape(petiole_index, leaf);
+        if (hasLeafMidrib(petiole_index, leaf) && shape.longitudinal_curvature != longitudinal_curvature) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafShape): The blade of leaf object " + std::to_string(leaf_objIDs.at(petiole_index).at(leaf)) +
+                                 " is laid along a prescribed midrib, which takes the place of its longitudinal curvature, so the curvature cannot be changed. Call clearLeafMidrib() first.");
+        }
+        shape.aspect_ratio = aspect_ratio;
+        shape.longitudinal_curvature = longitudinal_curvature;
+        shape.lateral_curvature = lateral_curvature;
+        shape.midrib_fold_fraction = midrib_fold_fraction;
+        static_cast<void>(buildLeafBladeLattice(shape));
+        shapes.push_back(shape);
+    }
     LeafPrototype &prototype = phytomer_parameters.leaf.prototype;
     prototype.leaf_aspect_ratio = aspect_ratio;
     prototype.longitudinal_curvature = longitudinal_curvature;
     prototype.lateral_curvature = lateral_curvature;
     prototype.midrib_fold_fraction = midrib_fold_fraction;
     // Reshaped in place rather than rebuilt: rebuilding gave every leaf a new object, which discarded its object data (the nitrogen model's state among it) along with its ID.
-    for (uint leaf = 0; leaf < leaf_objIDs.at(petiole_index).size(); leaf++) {
-        LeafShapeValues shape = getLeafShape(petiole_index, leaf);
-        shape.aspect_ratio = aspect_ratio;
-        shape.longitudinal_curvature = longitudinal_curvature;
-        shape.lateral_curvature = lateral_curvature;
-        shape.midrib_fold_fraction = midrib_fold_fraction;
-        reshapeLeaf(petiole_index, leaf, shape);
+    for (uint leaf = 0; leaf < shapes.size(); leaf++) {
+        reshapeLeaf(petiole_index, leaf, shapes.at(leaf));
     }
 }
 
@@ -6151,6 +6384,35 @@ void Phytomer::setPetioleLeafRoll(uint petiole_index, float roll_fraction) {
         LeafShapeValues shape = getLeafShape(petiole_index, leaf);
         shape.roll_fraction = roll_fraction;
         reshapeLeaf(petiole_index, leaf, shape);
+    }
+}
+
+void Phytomer::setPetioleLeafSweep(uint petiole_index, float sweep_curvature) {
+    if (petiole_index >= leaf_objIDs.size()) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafSweep): Petiole index of " + std::to_string(petiole_index) + " was given, but this phytomer has " + std::to_string(leaf_objIDs.size()) + " petioles.");
+    }
+    if (!std::isfinite(sweep_curvature)) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafSweep): The sweep curvature must be a finite angle in radians, but " + std::to_string(sweep_curvature) + " was given.");
+    }
+    if (leaf_objIDs.at(petiole_index).empty()) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafSweep): Petiole " + std::to_string(petiole_index) + " carries no leaves, so there is nothing to sweep.");
+    }
+    // Every leaf is checked before any is changed, so that a sweep one of them cannot take leaves the phytomer's value and all of its leaves as they were
+    std::vector<LeafShapeValues> shapes;
+    for (uint leaf = 0; leaf < leaf_objIDs.at(petiole_index).size(); leaf++) {
+        LeafShapeValues shape = getLeafShape(petiole_index, leaf);
+        if (hasLeafMidrib(petiole_index, leaf) && shape.sweep_curvature != sweep_curvature) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafSweep): The blade of leaf object " + std::to_string(leaf_objIDs.at(petiole_index).at(leaf)) +
+                                 " is laid along a prescribed midrib, which takes the place of its sweep, so the sweep cannot be changed. Call clearLeafMidrib() first.");
+        }
+        shape.sweep_curvature = sweep_curvature;
+        // Raises the lattice builder's error for a sweep the blade cannot take, such as one that would fold its inner edge over
+        static_cast<void>(buildLeafBladeLattice(shape));
+        shapes.push_back(shape);
+    }
+    phytomer_parameters.leaf.prototype.sweep_curvature = sweep_curvature;
+    for (uint leaf = 0; leaf < shapes.size(); leaf++) {
+        reshapeLeaf(petiole_index, leaf, shapes.at(leaf));
     }
 }
 
@@ -6246,12 +6508,13 @@ void Phytomer::reshapeLeaf(uint petiole_index, uint leaf_index, const LeafShapeV
     const uint objID_leaf = leaf_objIDs.at(petiole_index).at(leaf_index);
 
     // A blade laid along a prescribed midrib takes its new cross-section along that midrib. Its stations are laid out in the proportions of the rest midrib's segments, which the longitudinal curvature sets,
-    // so that cannot change under it.
+    // so that cannot change under it. The midrib takes the place of the blade's sweep in the same way, so a new sweep would change nothing but the record of it.
     const bool has_midrib = hasLeafMidrib(petiole_index, leaf_index);
-    if (has_midrib && (shape_requested.longitudinal_curvature != current.longitudinal_curvature || shape_requested.longitudinal_curvature_exponent != current.longitudinal_curvature_exponent)) {
+    if (has_midrib &&
+        (shape_requested.longitudinal_curvature != current.longitudinal_curvature || shape_requested.longitudinal_curvature_exponent != current.longitudinal_curvature_exponent || shape_requested.sweep_curvature != current.sweep_curvature)) {
         helios_runtime_error("ERROR (PlantArchitecture::Phytomer::reshapeLeaf): The blade of leaf object " + std::to_string(objID_leaf) +
-                             " is laid along a prescribed midrib, which takes the place of its longitudinal curvature, so the curvature cannot be changed. Call clearLeafMidrib() first, or keep the "
-                             "longitudinal_curvature and longitudinal_curvature_exponent the leaf has.");
+                             " is laid along a prescribed midrib, which takes the place of its longitudinal curvature and its sweep, so neither can be changed. Call clearLeafMidrib() first, or keep the "
+                             "longitudinal_curvature, longitudinal_curvature_exponent and sweep_curvature the leaf has.");
     }
 
     LeafShapeValues shape = shape_requested;
@@ -6983,6 +7246,7 @@ void Phytomer::rebuildPetioleLeaves(uint petiole_index, uint leaf_count) {
         recordBuiltLeafShape(objID_leaf);
         labelLeafPrototype(objID_leaf);
         plantarchitecture_ptr->nameOrganMaterials(objID_leaf, material_base_name);
+        plantarchitecture_ptr->setLeafRenderingDefaults(objID_leaf);
         leaf_size_max.at(petiole_index).at(leaf) = size;
         context_ptr->scaleObject(objID_leaf, size * expansion * make_vec3(1, 1, 1));
 
@@ -7175,6 +7439,318 @@ void Phytomer::setPetioleNodePositions(uint petiole_index, const std::vector<hel
 
     petiole_path_prescribed.at(petiole_index) = true;
     lockPetioleScale(petiole_index);
+}
+
+void Phytomer::replacePeduncleCenterline(FloralBud &fbud, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii) {
+    plantarchitecture_ptr->invalidateOrganIndex();
+    const uint2 storage_index = getFloralBudStorageIndex(fbud);
+    if (storage_index.x >= peduncle_vertices.size() || storage_index.y >= peduncle_vertices.at(storage_index.x).size()) {
+        helios_runtime_error("ERROR (Phytomer::replacePeduncleCenterline): The floral bud has no stored peduncle centerline. This is a bug in the plant architecture plug-in.");
+    }
+    if (peduncle_node_positions.size() < 2 || peduncle_node_radii.size() != peduncle_node_positions.size()) {
+        helios_runtime_error("ERROR (Phytomer::replacePeduncleCenterline): A peduncle centerline needs at least two nodes and one radius for each. This is a bug in the plant architecture plug-in.");
+    }
+    std::vector<vec3> &centerline = peduncle_vertices.at(storage_index.x).at(storage_index.y);
+    const std::vector<vec3> previous_nodes = centerline;
+
+    // Each flower or fruit stays at the fraction of the peduncle's length it was attached at, and turns as the peduncle's direction there has turned, as a petiole's leaves do in carryLeavesAlongPetiole()
+    if (previous_nodes.size() >= 2) {
+        const std::vector<float> previous_arclength = polylineNodeArclengths(previous_nodes);
+        const std::vector<float> new_arclength = polylineNodeArclengths(peduncle_node_positions);
+        if (previous_arclength.back() > 0.f) {
+            for (size_t organ = 0; organ < fbud.inflorescence_bases.size() && organ < fbud.inflorescence_rotation.size() && organ < fbud.inflorescence_objIDs.size(); organ++) {
+                const vec3 previous_base = fbud.inflorescence_bases.at(organ);
+                const float fraction = std::clamp(polylineArclengthOfClosestPoint(previous_nodes, previous_arclength, previous_base) / previous_arclength.back(), 0.f, 1.f);
+                const vec3 previous_tangent = polylineTangentAtArclength(previous_nodes, previous_arclength, fraction * previous_arclength.back());
+                const vec3 new_tangent = polylineTangentAtArclength(peduncle_node_positions, new_arclength, fraction * new_arclength.back());
+                const vec3 new_base = polylinePointAtArclength(peduncle_node_positions, new_arclength, fraction * new_arclength.back());
+                const vec3 turn_axis = cross(previous_tangent, new_tangent);
+                const float turn_angle = std::atan2(turn_axis.magnitude(), previous_tangent * new_tangent);
+                const bool organ_turns = turn_angle > 1e-7f && turn_axis.magnitude() > 0.f;
+
+                const uint objID_organ = fbud.inflorescence_objIDs.at(organ);
+                AxisRotation &organ_rotation = fbud.inflorescence_rotation.at(organ);
+                if (organ_turns) {
+                    const vec3 unit_turn_axis = normalize(turn_axis);
+                    if (context_ptr->doesObjectExist(objID_organ)) {
+                        context_ptr->rotateObject(objID_organ, turn_angle, previous_base, unit_turn_axis);
+                    }
+                    organ_rotation.organ_axis = rotatePointAboutLine(organ_rotation.organ_axis, nullorigin, unit_turn_axis, turn_angle);
+                    organ_rotation.organ_normal = rotatePointAboutLine(organ_rotation.organ_normal, nullorigin, unit_turn_axis, turn_angle);
+                    organ_rotation.contact_tilt_axis = rotatePointAboutLine(organ_rotation.contact_tilt_axis, nullorigin, unit_turn_axis, turn_angle);
+                    organ_rotation.collision_turn_axis = rotatePointAboutLine(organ_rotation.collision_turn_axis, nullorigin, unit_turn_axis, turn_angle);
+                }
+                if (context_ptr->doesObjectExist(objID_organ)) {
+                    context_ptr->translateObject(objID_organ, new_base - previous_base);
+                }
+                organ_rotation.peduncle_axis = new_tangent;
+                fbud.inflorescence_bases.at(organ) = new_base;
+                plantarchitecture_ptr->fruit_contact_proxies.erase(objID_organ);
+            }
+        }
+    }
+
+    centerline = peduncle_node_positions;
+    if (storage_index.x >= peduncle_radii.size()) {
+        peduncle_radii.resize(storage_index.x + 1);
+    }
+    if (storage_index.y >= peduncle_radii.at(storage_index.x).size()) {
+        peduncle_radii.at(storage_index.x).resize(storage_index.y + 1);
+    }
+    peduncle_radii.at(storage_index.x).at(storage_index.y) = peduncle_node_radii;
+    if (storage_index.x < peduncle_length.size() && storage_index.y < peduncle_length.at(storage_index.x).size()) {
+        peduncle_length.at(storage_index.x).at(storage_index.y) = polylineNodeArclengths(peduncle_node_positions).back();
+    }
+
+    if (build_context_geometry_peduncle) {
+        context_ptr->deleteObject(fbud.peduncle_objIDs);
+        fbud.peduncle_objIDs.clear();
+        const uint Ndiv_peduncle_radius = std::max(uint(3), phytomer_parameters.peduncle.radial_subdivisions);
+        const uint objID_peduncle = context_ptr->addTubeObject(Ndiv_peduncle_radius, peduncle_node_positions, peduncle_node_radii, getPeduncleNodeColors(peduncle_node_positions.size()));
+        fbud.peduncle_objIDs.push_back(objID_peduncle);
+        context_ptr->setPrimitiveData(context_ptr->getObjectPrimitiveUUIDs(objID_peduncle), "object_label", "peduncle");
+        plantarchitecture_ptr->nameOrganMaterials(objID_peduncle, plantarchitecture_ptr->plant_instances.at(plantID).plant_name + "_" + parent_shoot_ptr->shoot_type_label + "_peduncle");
+        if (plantarchitecture_ptr->output_object_data.at("age")) {
+            context_ptr->setObjectData(objID_peduncle, "age", fbud.age);
+        }
+        if (plantarchitecture_ptr->output_object_data.at("rank")) {
+            context_ptr->setObjectData(objID_peduncle, "rank", rank);
+        }
+        if (plantarchitecture_ptr->output_object_data.at("plant_name")) {
+            context_ptr->setObjectData(objID_peduncle, "plant_name", plantarchitecture_ptr->plant_instances.at(plantID).plant_name);
+        }
+        if (plantarchitecture_ptr->output_object_data.at("peduncleID")) {
+            context_ptr->setObjectData(objID_peduncle, "peduncleID", (int) objID_peduncle);
+        }
+    }
+}
+
+void Phytomer::moveFloralOrganToFrame(FloralBud &fbud, size_t flower_index, const helios::vec3 &organ_base, const helios::vec3 &organ_axis, const helios::vec3 &organ_normal, float scale_change) {
+    plantarchitecture_ptr->invalidateOrganIndex();
+    if (flower_index >= fbud.inflorescence_objIDs.size() || flower_index >= fbud.inflorescence_bases.size() || flower_index >= fbud.inflorescence_rotation.size()) {
+        helios_runtime_error("ERROR (Phytomer::moveFloralOrganToFrame): Flower index " + std::to_string(flower_index) + " is out of range for a floral bud with " + std::to_string(fbud.inflorescence_objIDs.size()) + " flowers or fruit.");
+    }
+    const uint objID_organ = fbud.inflorescence_objIDs.at(flower_index);
+    AxisRotation &organ_rotation = fbud.inflorescence_rotation.at(flower_index);
+    const vec3 previous_base = fbud.inflorescence_bases.at(flower_index);
+    const vec3 axis = normalize(organ_axis);
+    vec3 normal = organ_normal - (organ_normal * axis) * axis;
+    normal.normalize();
+
+    // The organ's own axis is turned onto the new one by the smallest turn, and the organ is then rolled about it until its +z is on the new normal
+    const vec3 previous_axis = normalize(organ_rotation.organ_axis);
+    vec3 turned_normal = normalize(organ_rotation.organ_normal);
+    vec3 turn_axis = cross(previous_axis, axis);
+    const float turn_angle = std::atan2(turn_axis.magnitude(), previous_axis * axis);
+    if (turn_axis.magnitude() < 1e-7f) {
+        // In line with the new axis already, or straight against it, for which the organ's own +z is a line perpendicular to its axis to turn about
+        turn_axis = turned_normal;
+    }
+    turn_axis.normalize();
+    const bool exists = context_ptr->doesObjectExist(objID_organ);
+    if (turn_angle > 1e-7f) {
+        if (exists) {
+            context_ptr->rotateObject(objID_organ, turn_angle, previous_base, turn_axis);
+        }
+        turned_normal = rotatePointAboutLine(turned_normal, nullorigin, turn_axis, turn_angle);
+    }
+    const float roll_angle = std::atan2(cross(turned_normal, normal) * axis, turned_normal * normal);
+    if (std::fabs(roll_angle) > 1e-7f && exists) {
+        context_ptr->rotateObject(objID_organ, roll_angle, previous_base, axis);
+    }
+    if (exists) {
+        context_ptr->translateObject(objID_organ, organ_base - previous_base);
+        if (scale_change != 1.f) {
+            context_ptr->scaleObjectAboutPoint(objID_organ, scale_change * make_vec3(1, 1, 1), organ_base);
+        }
+    }
+    organ_rotation.organ_axis = axis;
+    organ_rotation.organ_normal = normal;
+    organ_rotation.contact_tilt_axis = make_vec3(0, 0, 1);
+    organ_rotation.contact_tilt_angle = 0;
+    organ_rotation.collision_turn_axis = make_vec3(0, 0, 1);
+    organ_rotation.collision_turn_angle = 0;
+    fbud.inflorescence_bases.at(flower_index) = organ_base;
+    plantarchitecture_ptr->fruit_contact_proxies.erase(objID_organ);
+}
+
+void Phytomer::setPeduncleNodePositions(uint petiole_index, uint bud_index, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii) {
+    if (!peduncleHasJoint(petiole_index, bud_index)) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): Floral bud " + std::to_string(bud_index) + " of petiole " + std::to_string(petiole_index) +
+                             " has no peduncle. Only a bud that is flowering or fruiting has a peduncle to prescribe.");
+    }
+    if (peduncle_node_positions.size() < 2) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): At least 2 node positions are required to define a peduncle, but " + std::to_string(peduncle_node_positions.size()) + " were given.");
+    }
+    if (peduncle_node_radii.size() != peduncle_node_positions.size()) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): Number of radii (" + std::to_string(peduncle_node_radii.size()) + ") must equal the number of node positions (" +
+                             std::to_string(peduncle_node_positions.size()) + ").");
+    }
+    for (size_t node = 0; node < peduncle_node_positions.size(); node++) {
+        const vec3 &position = peduncle_node_positions.at(node);
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): Node position " + std::to_string(node) + " is not finite.");
+        }
+        if (!(peduncle_node_radii.at(node) > 0.f) || !std::isfinite(peduncle_node_radii.at(node))) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): Peduncle radius at node " + std::to_string(node) + " is " + std::to_string(peduncle_node_radii.at(node)) + ", but all radii must be greater than zero.");
+        }
+        if (node + 1 < peduncle_node_positions.size() && (peduncle_node_positions.at(node + 1) - position).magnitude() < 1e-9f) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): Node positions " + std::to_string(node) + " and " + std::to_string(node + 1) + " are coincident, which does not define a peduncle axis.");
+        }
+    }
+
+    FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
+    // A peduncle is attached to its bud, so a first node far from the bud is a topology error rather than a placement preference
+    const float attachment_distance = (peduncle_node_positions.front() - fbud.base_position).magnitude();
+    const float attachment_tolerance = std::fmax(1e-3f, 2.f * getInternodeRadius(1.f));
+    if (attachment_distance > attachment_tolerance) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleNodePositions): The first peduncle node is " + std::to_string(attachment_distance) + " m from the base of its floral bud, which exceeds the attachment tolerance of " +
+                             std::to_string(attachment_tolerance) + " m. The peduncle would not be attached to the plant.");
+    }
+    // Seated on the bud's base exactly, with the rest of the measured path carried along
+    const vec3 base_shift = fbud.base_position - peduncle_node_positions.front();
+    std::vector<vec3> seated_positions = peduncle_node_positions;
+    for (vec3 &position: seated_positions) {
+        position += base_shift;
+    }
+    seated_positions.front() = fbud.base_position;
+
+    // A swing given by fruit-branch collision avoidance is replaced by the measured path, and the tilts of the organs become part of where they are
+    fbud.contact_swing_axis = make_vec3(0, 0, 1);
+    fbud.contact_swing_angle = 0;
+    replacePeduncleCenterline(fbud, seated_positions, peduncle_node_radii);
+    for (AxisRotation &organ_rotation: fbud.inflorescence_rotation) {
+        organ_rotation.contact_tilt_axis = make_vec3(0, 0, 1);
+        organ_rotation.contact_tilt_angle = 0;
+        organ_rotation.collision_turn_axis = make_vec3(0, 0, 1);
+        organ_rotation.collision_turn_angle = 0;
+    }
+    fbud.peduncle_placement = FloralPlacement::PRESCRIBED;
+}
+
+void Phytomer::setPeduncleFlowerGeometry(uint petiole_index, uint bud_index, const std::vector<helios::vec3> &flower_bases, const std::vector<AxisRotation> &flower_rotations, const std::vector<float> &flower_sizes) {
+    if (!peduncleHasJoint(petiole_index, bud_index)) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): Floral bud " + std::to_string(bud_index) + " of petiole " + std::to_string(petiole_index) +
+                             " has no peduncle. Only a bud that is flowering or fruiting has flowers or fruit to place.");
+    }
+    FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
+    const size_t organ_count = fbud.inflorescence_objIDs.size();
+    if (flower_bases.size() != organ_count || flower_rotations.size() != organ_count || flower_sizes.size() != organ_count) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): The floral bud carries " + std::to_string(organ_count) + " flowers or fruit, but " + std::to_string(flower_bases.size()) + " bases, " +
+                             std::to_string(flower_rotations.size()) + " rotations and " + std::to_string(flower_sizes.size()) + " sizes were given. One of each is needed for every flower or fruit; change the number with "
+                             "setPeduncleFlowerCount() first.");
+    }
+    const std::vector<vec3> &centerline = peduncle_vertices.at(petiole_index).at(bud_index);
+    float peduncle_radius = getReconciledPeduncleRadius();
+    if (petiole_index < peduncle_radii.size() && bud_index < peduncle_radii.at(petiole_index).size()) {
+        for (const float radius: peduncle_radii.at(petiole_index).at(bud_index)) {
+            peduncle_radius = std::max(peduncle_radius, radius);
+        }
+    }
+    const float attachment_tolerance = std::fmax(1e-3f, 2.f * peduncle_radius);
+    const std::vector<float> node_arclength = polylineNodeArclengths(centerline);
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        const vec3 &base = flower_bases.at(organ);
+        const AxisRotation &rotation = flower_rotations.at(organ);
+        if (!std::isfinite(base.x) || !std::isfinite(base.y) || !std::isfinite(base.z) || !std::isfinite(rotation.pitch) || !std::isfinite(rotation.yaw) || !std::isfinite(rotation.roll)) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): The base or rotation given for flower or fruit " + std::to_string(organ) + " is not finite.");
+        }
+        if (!(flower_sizes.at(organ) > 0.f) || !std::isfinite(flower_sizes.at(organ))) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): The size given for flower or fruit " + std::to_string(organ) + " is " + std::to_string(flower_sizes.at(organ)) + ", but it must be greater than zero.");
+        }
+        const float s = polylineArclengthOfClosestPoint(centerline, node_arclength, base);
+        const float distance = (polylinePointAtArclength(centerline, node_arclength, s) - base).magnitude();
+        if (distance > attachment_tolerance) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): The base given for flower or fruit " + std::to_string(organ) + " is " + std::to_string(distance) + " m from the peduncle, which exceeds the attachment tolerance of " +
+                                 std::to_string(attachment_tolerance) + " m. Prescribe the peduncle's centerline first with setPeduncleNodePositions().");
+        }
+    }
+
+    fbud.contact_swing_axis = make_vec3(0, 0, 1);
+    fbud.contact_swing_angle = 0;
+    const bool is_fruit = fbud.state == BUD_FRUITING;
+    for (size_t organ = 0; organ < organ_count; organ++) {
+        const vec3 &base = flower_bases.at(organ);
+        const AxisRotation &rotation = flower_rotations.at(organ);
+        // The rest frame: the direction t of the peduncle where the organ is attached, the horizontal h perpendicular to it, and n = t x h, built as Rz(azimuth) Ry(-elevation) acting on x, y and z
+        const vec3 tangent = polylineTangentAtClosestPoint(centerline, base);
+        const float horizontal = std::sqrt(tangent.x * tangent.x + tangent.y * tangent.y);
+        const float azimuth = horizontal > 1e-6f ? std::atan2(tangent.y, tangent.x) : 0.f;
+        const float elevation = std::atan2(tangent.z, horizontal);
+        // R = Rz(azimuth) Ry(-elevation) Rz(yaw) Ry(-pitch) Rx(roll), applied to the prototype's +x and +z
+        auto turn = [&](vec3 v) {
+            v = rotatePointAboutLine(v, nullorigin, make_vec3(1, 0, 0), rotation.roll);
+            v = rotatePointAboutLine(v, nullorigin, make_vec3(0, 1, 0), -rotation.pitch);
+            v = rotatePointAboutLine(v, nullorigin, make_vec3(0, 0, 1), rotation.yaw);
+            v = rotatePointAboutLine(v, nullorigin, make_vec3(0, 1, 0), -elevation);
+            return rotatePointAboutLine(v, nullorigin, make_vec3(0, 0, 1), azimuth);
+        };
+        const vec3 organ_axis = turn(make_vec3(1, 0, 0));
+        const vec3 organ_normal = turn(make_vec3(0, 0, 1));
+        const float present_scale = fbud.inflorescence_base_scales.at(organ) * (is_fruit ? fbud.current_fruit_scale_factor : 1.f);
+        if (!(present_scale > 0.f)) {
+            helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerGeometry): Flower or fruit " + std::to_string(organ) + " has no size to scale from. This is a bug in the plant architecture plug-in.");
+        }
+        moveFloralOrganToFrame(fbud, organ, base, organ_axis, organ_normal, flower_sizes.at(organ) / present_scale);
+        AxisRotation &organ_rotation = fbud.inflorescence_rotation.at(organ);
+        organ_rotation.peduncle_axis = tangent;
+        organ_rotation.gravity_fraction = 0;
+        organ_rotation.organ_placement = FloralPlacement::PRESCRIBED;
+        fbud.inflorescence_base_scales.at(organ) = flower_sizes.at(organ);
+    }
+    // The sizes now stand for the organs' present sizes, which are held
+    if (is_fruit) {
+        fbud.current_fruit_scale_factor = 1.f;
+        fbud.previous_fruit_scale_factor = 1.f;
+    }
+    fbud.flower_sizes_prescribed = true;
+    if (fbud.peduncle_placement == FloralPlacement::GROWN) {
+        fbud.peduncle_placement = FloralPlacement::KEPT;
+    }
+}
+
+void Phytomer::setPeduncleFlowerCount(uint petiole_index, uint bud_index, uint flower_count) {
+    if (!peduncleHasJoint(petiole_index, bud_index)) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerCount): Floral bud " + std::to_string(bud_index) + " of petiole " + std::to_string(petiole_index) +
+                             " has no peduncle. Only a bud that is flowering or fruiting has flowers or fruit to count.");
+    }
+    if (flower_count == 0) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPeduncleFlowerCount): A floral bud must carry at least one flower or fruit; to remove them, use removeFloralBud or let the bud die.");
+    }
+    FloralBud &fbud = floral_buds.at(petiole_index).at(bud_index);
+    plantarchitecture_ptr->invalidateOrganIndex();
+
+    // The peduncle is kept; the organs are rebuilt along it as the model places them
+    FloralBudHold hold = captureFloralBudHold(fbud);
+    hold.organ_bases.clear();
+    hold.organ_axes.clear();
+    hold.organ_normals.clear();
+    hold.organ_placements.clear();
+    hold.organ_base_scales.clear();
+    if (hold.peduncle_placement == FloralPlacement::GROWN) {
+        hold.peduncle_placement = FloralPlacement::KEPT;
+    }
+    for (const uint objID: fbud.inflorescence_objIDs) {
+        plantarchitecture_ptr->fruit_contact_proxies.erase(objID);
+    }
+    context_ptr->deleteObject(fbud.inflorescence_objIDs);
+    fbud.inflorescence_objIDs.clear();
+    fbud.inflorescence_bases.clear();
+    fbud.inflorescence_rotation.clear();
+    fbud.inflorescence_base_scales.clear();
+    if (build_context_geometry_peduncle) {
+        context_ptr->deleteObject(fbud.peduncle_objIDs);
+        fbud.peduncle_objIDs.clear();
+    }
+    fbud.prescribed_flower_count = flower_count;
+    fbud.flower_sizes_prescribed = false;
+    const float fruit_scale = fbud.current_fruit_scale_factor;
+    updateInflorescence(fbud, &hold);
+    // Fruit are built at full size, then scaled to the stage of growth the bud's fruit had reached
+    if (fbud.state == BUD_FRUITING) {
+        fbud.current_fruit_scale_factor = 1.f;
+        setInflorescenceScaleFraction(fbud, fruit_scale);
+    }
 }
 
 
@@ -7423,6 +7999,17 @@ void Shoot::buildShootPhytomers(float internode_radius, float internode_length, 
 
         // Adding the phytomer(s) to the shoot
         appendPhytomer(internode_radius * taper, internode_length, internode_length_scale_factor_fraction, leaf_scale_factor_fraction, shoot_parameters.phytomer_parameters);
+    }
+
+    // A tapered shoot can end thinner than its type's radius_initial (the library apple scaffolds end at 2.5 mm under a 4 mm type), and the
+    // phytomers it later grows at its apex are sized from that radius_initial, so the first of them stepped back up in width and girth growth
+    // never removed the step. The tip it was built with therefore bounds its apical growth, together with any bound it already carries from
+    // the axis it continues (appendShoot()). An untapered shoot is deliberately left unbounded: library plants build seedling stems thinner
+    // than their shoot type and rely on later growth returning to radius_initial. A tip of zero, as library trunks are given, is no bound.
+    const float built_tip_radius = phytomers.empty() ? 0.f : phytomers.back()->internode_radius_initial;
+    if (current_node_number > 1 && radius_taper > 0.f && built_tip_radius > 0.f) {
+        float &radius_cap = growth_state.internode_radius_cap;
+        radius_cap = radius_cap > 0.f ? std::fmin(radius_cap, built_tip_radius) : built_tip_radius;
     }
 }
 
@@ -7940,8 +8527,10 @@ uint PlantArchitecture::addEpicormicShoot(uint plantID, int parent_shoot_ID, flo
 
     const uint childID = addChildShoot(plantID, parent_shoot_ID, parent_node_index, current_node_number, base_rotation, internode_radius, internode_length_max, internode_length_scale_factor_fraction, leaf_scale_factor_fraction, radius_taper,
                                        shoot_type_label, 0);
+    // Shoot::buildShootPhytomers() has already bounded a tapered epicormic shoot at its built tip; the tighter of that and the bearing internode applies.
     if (bearing_radius_is_bound) {
-        plant_instances.at(plantID).shoot_tree.at(childID)->growth_state.internode_radius_cap = bearing_internode_radius;
+        float &radius_cap = plant_instances.at(plantID).shoot_tree.at(childID)->growth_state.internode_radius_cap;
+        radius_cap = radius_cap > 0.f ? std::fmin(radius_cap, bearing_internode_radius) : bearing_internode_radius;
     }
     return childID;
 }
@@ -8300,6 +8889,37 @@ void PlantArchitecture::setPetioleLeafCount(uint plantID, uint shootID, uint nod
     parent_shoot->phytomers.at(node_index)->setPetioleLeafCount(petiole_index, leaf_count);
 }
 
+void PlantArchitecture::setPeduncleNodePositions(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const std::vector<helios::vec3> &peduncle_node_positions, const std::vector<float> &peduncle_node_radii) {
+    PlantJointID joint;
+    joint.type = PLANT_JOINT_PEDUNCLE;
+    joint.shootID = shootID;
+    joint.node_index = node_index;
+    joint.petiole_index = petiole_index;
+    joint.bud_index = bud_index;
+    validatePlantJoint(plantID, joint, "setPeduncleNodePositions")->setPeduncleNodePositions(petiole_index, bud_index, peduncle_node_positions, peduncle_node_radii);
+}
+
+void PlantArchitecture::setPeduncleFlowerGeometry(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, const std::vector<helios::vec3> &flower_bases, const std::vector<AxisRotation> &flower_rotations,
+                                                  const std::vector<float> &flower_sizes) {
+    PlantJointID joint;
+    joint.type = PLANT_JOINT_PEDUNCLE;
+    joint.shootID = shootID;
+    joint.node_index = node_index;
+    joint.petiole_index = petiole_index;
+    joint.bud_index = bud_index;
+    validatePlantJoint(plantID, joint, "setPeduncleFlowerGeometry")->setPeduncleFlowerGeometry(petiole_index, bud_index, flower_bases, flower_rotations, flower_sizes);
+}
+
+void PlantArchitecture::setPeduncleFlowerCount(uint plantID, uint shootID, uint node_index, uint petiole_index, uint bud_index, uint flower_count) {
+    PlantJointID joint;
+    joint.type = PLANT_JOINT_PEDUNCLE;
+    joint.shootID = shootID;
+    joint.node_index = node_index;
+    joint.petiole_index = petiole_index;
+    joint.bud_index = bud_index;
+    validatePlantJoint(plantID, joint, "setPeduncleFlowerCount")->setPeduncleFlowerCount(petiole_index, bud_index, flower_count);
+}
+
 void PlantArchitecture::setPetioleShape(uint plantID, uint shootID, uint node_index, uint petiole_index, const helios::vec3 &outward_direction, float pitch_degrees, float curvature, float length) {
     validateShootID(plantID, shootID, "setPetioleShape");
 
@@ -8355,6 +8975,17 @@ void PlantArchitecture::setPetioleLeafRoll(uint plantID, uint shootID, uint node
     }
 
     parent_shoot->phytomers.at(node_index)->setPetioleLeafRoll(petiole_index, roll_fraction);
+}
+
+void PlantArchitecture::setPetioleLeafSweep(uint plantID, uint shootID, uint node_index, uint petiole_index, float sweep_curvature) {
+    validateShootID(plantID, shootID, "setPetioleLeafSweep");
+
+    const auto &parent_shoot = plant_instances.at(plantID).shoot_tree.at(shootID);
+    if (node_index >= parent_shoot->phytomers.size()) {
+        helios_runtime_error("ERROR (PlantArchitecture::setPetioleLeafSweep): Shoot " + std::to_string(shootID) + " does not have a node " + std::to_string(node_index) + "; it has " + std::to_string(parent_shoot->phytomers.size()) + " nodes.");
+    }
+
+    parent_shoot->phytomers.at(node_index)->setPetioleLeafSweep(petiole_index, sweep_curvature);
 }
 
 void PlantArchitecture::setPlantLeafRoll(uint plantID, float roll_fraction) {
@@ -11957,6 +12588,20 @@ uint PlantArchitecture::duplicatePlantInstance(uint plantID, const helios::vec3 
     }
 
     rejectPosedPlant(plantID, "duplicatePlantInstance");
+    // A copy rebuilds its flowers and fruit from the growth parameters, which do not describe a prescription, so a plant with prescribed flowers or fruit is refused rather than copied without them
+    for (const std::shared_ptr<Shoot> &shoot: plant_instances.at(plantID).shoot_tree) {
+        for (const std::shared_ptr<Phytomer> &phytomer: shoot->phytomers) {
+            for (const std::vector<FloralBud> &petiole_buds: phytomer->floral_buds) {
+                for (const FloralBud &fbud: petiole_buds) {
+                    if (fbud.peduncle_placement != FloralPlacement::GROWN || fbud.prescribed_flower_count > 0) {
+                        helios_runtime_error("ERROR (PlantArchitecture::duplicatePlantInstance): Plant " + std::to_string(plantID) + " has a floral bud on node " + std::to_string(phytomer->shoot_index.x) + " of shoot " +
+                                             std::to_string(shoot->ID) + " whose peduncle, flowers or fruit were prescribed (setPeduncleNodePositions(), setPeduncleFlowerGeometry() or setPeduncleFlowerCount()). A copy is "
+                                             "rebuilt from the plant's growth parameters, which do not describe a prescription, so it cannot be copied. Write the plant with writePlantStructureXML() and read it back instead.");
+                    }
+                }
+            }
+        }
+    }
 
     auto plant_shoot_tree = &plant_instances.at(plantID).shoot_tree;
 
@@ -12445,6 +13090,11 @@ void PlantArchitecture::advanceTime(const std::vector<uint> &plantIDs, float tim
         }
     }
 
+    // **** absorbed PAR collected since the last advance, for light-dependent leaf nitrogen **** //
+    if (nitrogen_model_enabled) {
+        updateLeafLightHistory(plantIDs, time_step_days);
+    }
+
     float dt_max_days;
     int Nsteps;
 
@@ -12759,7 +13409,8 @@ void PlantArchitecture::advanceTime(const std::vector<uint> &plantIDs, float tim
                             if (fbud.dd_to_inflorescence_maturity > 0) {
                                 dd_to_maturity = fbud.dd_to_inflorescence_maturity;
                             }
-                            if (fbud.state == BUD_FRUITING && fbud.time_counter > 0 && dd_to_maturity > 0 && fbud.dd_to_inflorescence_maturity != 0.f) {
+                            // A fruit whose size was prescribed keeps it (see setPeduncleFlowerGeometry())
+                            if (fbud.state == BUD_FRUITING && fbud.time_counter > 0 && dd_to_maturity > 0 && fbud.dd_to_inflorescence_maturity != 0.f && !fbud.flower_sizes_prescribed) {
                                 // Save current scale for nitrogen model growth tracking
                                 fbud.previous_fruit_scale_factor = fbud.current_fruit_scale_factor;
                                 float scale = fmin(1, 0.25f + 0.75f * fbud.time_counter / dd_to_maturity);
@@ -13088,6 +13739,7 @@ void PlantArchitecture::advanceTime(const std::vector<uint> &plantIDs, float tim
         // Only for the plants being advanced: the other plants have not aged, so they must not take up or move nitrogen
         if (nitrogen_model_enabled) {
             senesceLeafNitrogen(plantIDs, dt_max_days); // Senescing leaves → available pool
+            exportShadedLeafNitrogen(plantIDs, dt_max_days); // Leaves above their light-dependent target → available pool (light-dependent leaf nitrogen only)
             accumulateLeafNitrogen(plantIDs, dt_max_days); // Available pool → expanding leaves, then mature leaves (rate-limited)
             removeFruitNitrogen(plantIDs); // Available pool → fruit growth; the remainder is recorded as unmet demand
             remobilizeNitrogen(plantIDs, dt_max_days); // Mature leaves → unmet demand of expanding leaves and fruit, then of younger mature leaves (first-order)
@@ -13225,6 +13877,9 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                 vec3 fruit_base;
                 vec3 peduncle_axis;
                 const Phytomer *fruit_phytomer = nullptr;
+                // The fruit's floral bud and its index there, whose recorded orientation the rotations below turn with it
+                FloralBud *fruit_bud = nullptr;
+                size_t fruit_index_in_bud = 0;
                 uint fruit_petiole_index = 0;
                 uint fruit_bud_index = 0;
                 bool found_base = false;
@@ -13233,14 +13888,18 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                 for (const auto &shoot: plant_instance.second.shoot_tree) {
                     for (const auto &phytomer: shoot->phytomers) {
                         uint petiole_idx = 0;
-                        for (const auto &petiole: phytomer->floral_buds) {
-                            for (const auto &fbud: petiole) {
+                        for (auto &petiole: phytomer->floral_buds) {
+                            for (auto &fbud: petiole) {
                                 // Check if this floral bud contains our fruit
                                 for (size_t idx = 0; idx < fbud.inflorescence_objIDs.size(); idx++) {
                                     if (fbud.inflorescence_objIDs[idx] == fruit_objID && idx < fbud.inflorescence_bases.size()) {
                                         // Found it! Use the correct index to get the base position
                                         fruit_base = fbud.inflorescence_bases[idx];
                                         fruit_phytomer = phytomer.get();
+                                        if (idx < fbud.inflorescence_rotation.size()) {
+                                            fruit_bud = &fbud;
+                                            fruit_index_in_bud = idx;
+                                        }
                                         fruit_petiole_index = petiole_idx;
                                         fruit_bud_index = fbud.bud_index;
 
@@ -13273,6 +13932,10 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
 
                 if (!found_base) {
                     continue; // Couldn't find fruit base position
+                }
+                // A fruit placed from measurements stays where it was put (see setPeduncleFlowerGeometry())
+                if (fruit_bud != nullptr && fruit_bud->inflorescence_rotation.at(fruit_index_in_bud).organ_placement == FloralPlacement::PRESCRIBED) {
+                    continue;
                 }
 
                 // Calculate initial rotation estimate
@@ -13343,6 +14006,8 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                 // Iteratively rotate fruit until no collision
                 float rotation_step = initial_rotation;
                 float total_rotation = 0;
+                // Net turn given to the fruit about rotation_axis, in the sense of Context::rotateObject()
+                float net_rotation = 0;
                 const float max_rotation = deg2rad(120.0f); // Allow more rotation
                 const int max_iterations = 25; // More iterations
 
@@ -13364,6 +14029,7 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                     // Apply rotation about fruit base
                     // Negative rotation to lift fruit up (opposite of gravity)
                     context_ptr->rotateObject(fruit_objID, -rotation_step, fruit_base, rotation_axis);
+                    net_rotation -= rotation_step;
                     total_rotation += rotation_step;
 
                     // Check if still colliding
@@ -13388,6 +14054,7 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                         for (int fine_iter = 0; fine_iter < fine_tune_attempts; fine_iter++) {
                             // Try rotating back towards ground (positive rotation)
                             context_ptr->rotateObject(fruit_objID, fine_tune_step, fruit_base, rotation_axis);
+                            net_rotation += fine_tune_step;
 
                             // Check if still collision-free
                             fruit_UUIDs = context_ptr->getObjectPrimitiveUUIDs(fruit_objID);
@@ -13396,6 +14063,7 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                             if (!test_collisions.empty()) {
                                 // Collision detected - rotate back up and stop fine-tuning
                                 context_ptr->rotateObject(fruit_objID, -fine_tune_step, fruit_base, rotation_axis);
+                                net_rotation -= fine_tune_step;
                                 break;
                             } else {
                                 // Still collision-free, reduce total rotation count
@@ -13410,6 +14078,10 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
                     if (iter > 8) {
                         rotation_step *= 0.7f; // Less aggressive reduction
                     }
+                }
+
+                if (fruit_bud != nullptr && net_rotation != 0.f) {
+                    Phytomer::recordFloralOrganCollisionTurn(*fruit_bud, fruit_index_in_bud, rotation_axis, net_rotation);
                 }
 
                 if (!collisions.empty()) {
@@ -13432,7 +14104,8 @@ void PlantArchitecture::adjustFruitForObstacleCollision() {
         progress_bar.update();
     }
 
-    // The rotations above are not recorded in the floral buds, so any fruit-branch contact proxies describe poses the fruit no longer have. Dropped here, they are rebuilt from the meshes at the next check.
+    // The rotations above are recorded in the floral buds only as each fruit's orientation and combined collision turn (see Phytomer::recordFloralOrganCollisionTurn()), not as fruit-branch tilts, so
+    // any fruit-branch contact proxies describe poses the fruit no longer have. Dropped here, they are rebuilt from the meshes at the next check.
     fruit_contact_proxies.clear();
 
     // Ensure progress bar shows 100% completion

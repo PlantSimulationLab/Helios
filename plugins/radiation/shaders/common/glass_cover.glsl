@@ -24,6 +24,8 @@
 #ifndef GLASS_COVER_GLSL
 #define GLASS_COVER_GLSL
 
+#include "optical_row.glsl"
+
 // Maximum number of radiation bands supported for the per-band cover-transmittance accumulator.
 // Must match HELIOS_MAX_RADIATION_BANDS in OptiX8LaunchParams.h; the host fails fast if exceeded.
 #define GLASS_MAX_BANDS 32
@@ -83,8 +85,8 @@ vec3 glass_tau_rho_alpha(float cos_theta, float n, float KL) {
 
 // The helpers below read the translucent-cover material buffers, which the calling shader must declare before including
 // this file: band_map_buf.map[] (set 1, binding 10), is_glass_buf.is_glass[] (11), glass_n_buf.glass_n[] (12) and
-// glass_KL_buf.glass_KL[] (13). They index the source-0 slice [prim * material_band_count + global_band], as glass
-// properties do not depend on the source.
+// glass_KL_buf.glass_KL[] (13). They are indexed [row * material_band_count + global_band] (RayTracingMaterial::row_is_glass), where row is the
+// primitive's optical row (optical_row.glsl), as glass properties do not depend on the source.
 
 // Whether a primitive is a translucent cover for the rays of this launch. A single ray carries every launched band, so a
 // primitive that is glass in some launched bands but opaque in others cannot be both transmitted and blocked; it is a
@@ -95,7 +97,7 @@ bool glass_cover_all_bands(uint prim, uint band_count, uint material_band_count)
         return false;
     }
     for (uint band = 0u; band < band_count; ++band) {
-        if (is_glass_buf.is_glass[prim * material_band_count + band_map_buf.map[band]] == 0u) {
+        if (is_glass_buf.is_glass[optical_row(prim) * material_band_count + band_map_buf.map[band]] == 0u) {
             return false;
         }
     }
@@ -104,7 +106,7 @@ bool glass_cover_all_bands(uint prim, uint band_count, uint material_band_count)
 
 // Angular vec3(tau, rho, alpha) of a cover primitive in launched band `band`, for a ray at |cos(theta)| to its normal.
 vec3 glass_cover_tau_rho_alpha(uint prim, uint band, uint material_band_count, float cos_theta) {
-    uint gmi = prim * material_band_count + band_map_buf.map[band];
+    uint gmi = optical_row(prim) * material_band_count + band_map_buf.map[band];
     return glass_tau_rho_alpha(cos_theta, glass_n_buf.glass_n[gmi], glass_KL_buf.glass_KL[gmi]);
 }
 

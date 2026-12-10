@@ -17,6 +17,7 @@
 */
 
 #include "LeafOptics.h"
+#include <set>
 using namespace std;
 using namespace helios;
 
@@ -530,6 +531,22 @@ void LeafOptics::run(const std::vector<uint> &UUIDs, const LeafOpticsProperties 
     context->setPrimitiveData(UUIDs, "transmissivity_spectrum", leaf_transmissivity_label);
     setProperties(UUIDs, leafproperties);
 
+    // The radiation model reads a spectrum set on a named material ahead of primitive data, so the labels just set are hidden on primitives whose material has one
+    std::set<uint> materials_checked;
+    for (uint UUID: UUIDs) {
+        const uint materialID = context->getPrimitiveMaterialID(UUID);
+        if (!materials_checked.insert(materialID).second || context->isMaterialAutomatic(materialID)) {
+            continue;
+        }
+        const std::string material = context->getPrimitiveMaterialLabel(UUID);
+        for (const char *spectrum: {"reflectivity_spectrum", "transmissivity_spectrum", "fluspect_spectrum"}) {
+            if (context->doesMaterialDataExist(material, spectrum)) {
+                std::cout << "WARNING (LeafOptics::run): the material '" << material << "' of some of the primitives has the material data \"" << spectrum
+                          << "\", which the radiation model uses ahead of the primitive data set here. Use LeafOptics::runOnMaterial() to change the material's spectra, or clear its data." << std::endl;
+            }
+        }
+    }
+
     // Write Fluspect-B biochemistry parameters to global data under the same label
     // so the radiation plugin's SIF pipeline can look them up per primitive via the
     // "fluspect_spectrum" primitive-data key below. Field order is fixed by convention
@@ -709,6 +726,20 @@ void LeafOptics::run(const LeafOpticsProperties &leafproperties, const std::stri
     spectrum_parameters_map[label] = leafproperties;
 }
 
+void LeafOptics::runOnMaterial(const std::string &material_label, const LeafOpticsProperties &leafproperties, const std::string &label) {
+    if (!context->doesMaterialExist(material_label)) {
+        helios_runtime_error("ERROR (LeafOptics::runOnMaterial): the material '" + material_label + "' does not exist. Create it with Context::addMaterial() and assign it to the leaves first.");
+    }
+    if (context->isMaterialAutomatic(context->getMaterialIDFromLabel(material_label))) {
+        helios_runtime_error("ERROR (LeafOptics::runOnMaterial): the material '" + material_label +
+                             "' is an automatic material, shared by every primitive of the same color or texture, so spectra cannot be set on it. Assign the leaves a named material (Context::addMaterial()) first.");
+    }
+    run(leafproperties, label);
+    context->setMaterialData(material_label, "reflectivity_spectrum", "leaf_reflectivity_" + label);
+    context->setMaterialData(material_label, "transmissivity_spectrum", "leaf_transmissivity_" + label);
+    context->setMaterialData(material_label, "fluspect_spectrum", "fluspect_biochem_" + label);
+}
+
 
 void LeafOptics::PROSPECT(float numberlayers, float Chlorophyllcontent, float carotenoidcontent, float anthocyancontent, float brownpigments, float watermass, float drymass, float protein, float carbonconstituents,
                           std::vector<float> &reflectivities_fit, std::vector<float> &transmissivities_fit) {
@@ -885,14 +916,11 @@ void LeafOptics::getPropertiesFromSpectrum(const std::vector<uint> &UUIDs) {
     const std::string prefix = "leaf_reflectivity_";
 
     for (uint UUID: UUIDs) {
-        // Check if primitive has reflectivity_spectrum data
-        if (!context->doesPrimitiveDataExist(UUID, "reflectivity_spectrum")) {
+        // The spectrum label, from the primitive's material or else its primitive data, as the radiation model reads it
+        std::string spectrum_label;
+        if (getMaterialFirstData(context, UUID, "reflectivity_spectrum", spectrum_label, "LeafOptics::getPropertiesFromSpectrum") == MaterialFirstSource::NONE) {
             continue; // Skip silently if no spectrum data
         }
-
-        // Get the spectrum label
-        std::string spectrum_label;
-        context->getPrimitiveData(UUID, "reflectivity_spectrum", spectrum_label);
 
         // Check if this is a LeafOptics-generated spectrum (starts with prefix)
         if (spectrum_label.find(prefix) != 0) {

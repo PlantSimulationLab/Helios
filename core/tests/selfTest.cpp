@@ -32,6 +32,7 @@ double errtol = 1e-6;
 #include "Test_XML.h"
 #include "Test_context.h"
 #include "Test_data.h"
+#include "Test_datastore.h"
 #include "Test_functions.h"
 #include "Test_utilities.h"
 

@@ -124,6 +124,15 @@ public:
      */
     [[nodiscard]] size_t getLayoutRevision() const;
 
+    //! A number that changes whenever the geometry that can cast a shadow changes
+    /**
+     * The geometry that casts shadows is the visible triangles and rectangles in Cartesian coordinates that are not part of the sky. The number changes when
+     * such an element is added, deleted, moved, hidden or shown, or when its texture or texture coordinates change, since a texture can mask part of an
+     * element out, or when a change of color makes it opaque or translucent. Any other recoloring, and any change to lines, points, sky geometry or geometry in window coordinates, leaves it unchanged. A shadow map
+     * drawn from a fixed position, such as that of a light source, stays valid while this is unchanged.
+     */
+    [[nodiscard]] size_t getShadowCasterRevision() const;
+
     [[nodiscard]] bool doesGeometryExist(size_t UUID) const;
 
     [[nodiscard]] std::vector<size_t> getAllGeometryIDs() const;
@@ -607,6 +616,16 @@ private:
 
     //! \sa getLayoutRevision()
     size_t layout_revision = 0;
+
+    //! \sa getShadowCasterRevision()
+    size_t shadow_caster_revision = 0;
+
+    //! Record a change to a geometry element that alters the shadow it casts, if it is of a kind that casts one
+    /**
+     * \param[in] UUID Identifier of the element, which must be registered.
+     * \sa getShadowCasterRevision()
+     */
+    void noteShadowCasterChange(size_t UUID);
 
     /**
      * \brief Defragments the internal geometry buffers by removing unused or deleted primitives.

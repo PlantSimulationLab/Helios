@@ -51,10 +51,12 @@ void GeometryHandler::addGeometry(size_t UUID, const VisualizerGeometryType &geo
     std::vector<helios::vec3> vertices_copy = vertices; // make a copy so it can be modified
 
     bool geometry_is_new = false;
+    bool geometry_was_deleted = false;
     if (!doesGeometryExist(UUID)) {
         registerUUID(UUID, geometry_type);
         geometry_is_new = true;
     } else if (getDeleteFlag(UUID)) {
+        geometry_was_deleted = true;
         // Deleted geometry keeps its slot until the buffers are defragmented, so this ID still has one. Updating the slot in place
         // without clearing its flags left the re-added geometry deleted and invisible: a Context primitive deleted from the
         // Visualizer and later added back (for example hidden, then shown) was never drawn again.
@@ -85,6 +87,29 @@ void GeometryHandler::addGeometry(size_t UUID, const VisualizerGeometryType &geo
     size_t texture_flag_index = UUID_map.at(UUID).texture_flag_index;
     size_t texture_ID_index = UUID_map.at(UUID).texture_ID_index;
     size_t size_index = UUID_map.at(UUID).size_index;
+
+    // Everything about an element that decides the shadow it casts: where it is, the texture that may mask part of it out, and whether it is opaque. Adding
+    // an element that already exists again, as a Context primitive is whenever anything about it changes, leaves the shadows as they were unless one of
+    // these changed. Only triangles and rectangles cast shadows.
+    // At most four vertices of three coordinates and two texture coordinates each, and three more values
+    using ShadowCastingState = std::array<float, 4 * 3 + 4 * 2 + 3>;
+    auto shadowCastingState = [&]() {
+        const PrimitiveIndexMap &element = UUID_map.at(UUID);
+        ShadowCastingState state{};
+        size_t filled = 0;
+        for (size_t i = 0; i < 3 * size_t(vertex_count); i++) {
+            state[filled++] = vertex_data[geometry_type].at(element.vertex_index + i);
+        }
+        for (size_t i = 0; i < 2 * size_t(vertex_count); i++) {
+            state[filled++] = uv_data[geometry_type].at(element.uv_index + i);
+        }
+        state[filled++] = static_cast<float>(texture_flag_data[geometry_type].at(element.texture_flag_index));
+        state[filled++] = static_cast<float>(texture_ID_data[geometry_type].at(element.texture_ID_index));
+        state[filled++] = color_data[geometry_type].at(element.color_index + 3) >= 1.f ? 1.f : 0.f;
+        return state;
+    };
+    const bool compare_shadow_casting_state = !geometry_is_new && !geometry_was_deleted && (geometry_type == GEOMETRY_TYPE_TRIANGLE || geometry_type == GEOMETRY_TYPE_RECTANGLE);
+    const ShadowCastingState shadow_casting_state_before = compare_shadow_casting_state ? shadowCastingState() : ShadowCastingState{};
 
     // (u,v) coordinates given without a texture place a normal map on an untextured primitive: they are stored for the normal map, and the primitive is colored by its RGB color
     const bool uv_only = textureID < 0 && !has_glyph_texture;
@@ -233,6 +258,9 @@ void GeometryHandler::addGeometry(size_t UUID, const VisualizerGeometryType &geo
         size_data[geometry_type].at(size_index) = size;
     }
 
+    if (!compare_shadow_casting_state || shadowCastingState() != shadow_casting_state_before) {
+        noteShadowCasterChange(UUID);
+    }
     markDirty(UUID);
 }
 
@@ -384,6 +412,7 @@ void GeometryHandler::setVertices(size_t UUID, const std::vector<helios::vec3> &
         vertex_normal_data[index_map.geometry_type].at(vertex_normal_ind + 3 * i + 2) = normal.z;
     }
 
+    noteShadowCasterChange(UUID);
     markDirty(UUID);
 }
 
@@ -523,11 +552,18 @@ void GeometryHandler::setColor(size_t UUID, const helios::RGBAcolor &color) {
 
     const size_t color_ind = index_map.color_index;
 
+    // A translucent rectangle is drawn without writing depth, so it casts no shadow: a change of color matters to the shadows only when it makes an
+    // element translucent or opaque.
+    const bool was_opaque = color_data[index_map.geometry_type].at(color_ind + 3) >= 1.f;
+
     color_data[index_map.geometry_type].at(color_ind + 0) = color.r;
     color_data[index_map.geometry_type].at(color_ind + 1) = color.g;
     color_data[index_map.geometry_type].at(color_ind + 2) = color.b;
     color_data[index_map.geometry_type].at(color_ind + 3) = color.a;
 
+    if (was_opaque != (color.a >= 1.f)) {
+        noteShadowCasterChange(UUID);
+    }
     markDirty(UUID);
 }
 
@@ -582,6 +618,7 @@ void GeometryHandler::setUVs(size_t UUID, const std::vector<helios::vec2> &uvs) 
         ii += 2;
     }
 
+    noteShadowCasterChange(UUID); // the texture coordinates place the part of the element its texture masks out
     markDirty(UUID);
 }
 
@@ -601,7 +638,7 @@ std::vector<helios::vec2> GeometryHandler::getUVs(size_t UUID) const {
 
     for (int i = 0; i < vertex_count; i++) {
         uvs.at(i).x = uv_data.at(index_map.geometry_type).at(uv_ind + i * 2);
-        uvs.at(i).x = uv_data.at(index_map.geometry_type).at(uv_ind + i * 2 + 1);
+        uvs.at(i).y = uv_data.at(index_map.geometry_type).at(uv_ind + i * 2 + 1);
     }
 
     return uvs;
@@ -631,6 +668,7 @@ void GeometryHandler::setTextureID(size_t UUID, int textureID) {
 
     texture_ID_data.at(index_map.geometry_type).at(texture_ind) = textureID;
 
+    noteShadowCasterChange(UUID); // a texture can mask part of the element out
     markDirty(UUID);
 }
 
@@ -675,6 +713,7 @@ void GeometryHandler::overrideTextureColor(size_t UUID) {
         texture_flag_data.at(index_map.geometry_type).at(texture_flag_ind) = 2;
     }
 
+    noteShadowCasterChange(UUID);
     markDirty(UUID);
 }
 
@@ -696,6 +735,7 @@ void GeometryHandler::useTextureColor(size_t UUID) {
     // \todo This might be a problem in the case that the primitive does not have a texture image. In this case, we would want to set to 0.
     texture_flag_data.at(index_map.geometry_type).at(texture_flag_ind) = 1;
 
+    noteShadowCasterChange(UUID);
     markDirty(UUID);
 }
 
@@ -718,6 +758,7 @@ void GeometryHandler::setVisibility(size_t UUID, bool isvisible) {
 
     visible_flag_data.at(index_map.geometry_type).at(visibile_ind) = static_cast<char>(isvisible);
 
+    noteShadowCasterChange(UUID);
     markDirty(UUID);
 }
 
@@ -852,6 +893,7 @@ void GeometryHandler::deleteGeometry(size_t UUID) {
     visible_flag_data.at(index_map.geometry_type).at(index_map.visible_index) = false;
     layout_revision++;
 
+    noteShadowCasterChange(UUID);
     markDirty(UUID);
 
     deleted_primitive_count++;
@@ -893,6 +935,7 @@ void GeometryHandler::clearAllGeometry() {
 
     UUID_map.clear();
     layout_revision++;
+    shadow_caster_revision++;
 
     deleted_primitive_count = 0;
 
@@ -916,6 +959,7 @@ void GeometryHandler::clearContextGeometry() {
                 // visible_flag_data.at(geometry_type).at(i) = false;
                 deleted_primitive_count++;
                 layout_revision++;
+                shadow_caster_revision++;
             }
         }
     }
@@ -1243,6 +1287,24 @@ void GeometryHandler::clearDirtyUUIDs() {
 
 size_t GeometryHandler::getLayoutRevision() const {
     return layout_revision;
+}
+
+size_t GeometryHandler::getShadowCasterRevision() const {
+    return shadow_caster_revision;
+}
+
+void GeometryHandler::noteShadowCasterChange(size_t UUID) {
+    const PrimitiveIndexMap &index_map = UUID_map.at(UUID);
+    const VisualizerGeometryType geometry_type = index_map.geometry_type;
+    if (geometry_type != GEOMETRY_TYPE_TRIANGLE && geometry_type != GEOMETRY_TYPE_RECTANGLE) {
+        return; // lines and points are not drawn into shadow maps
+    }
+    // Geometry in window coordinates and sky geometry is not drawn into shadow maps either. The navigation gizmo, in window coordinates, is deleted and
+    // added again each time the camera moves, which must not count as a change to what casts shadows.
+    if (coordinate_flag_data.at(geometry_type).at(index_map.coordinate_flag_index) != 1 || sky_geometry_flag_data.at(geometry_type).at(index_map.sky_geometry_flag_index) != 0) {
+        return;
+    }
+    shadow_caster_revision++;
 }
 
 bool GeometryHandler::doesBufferNeedFullUpdate() const {

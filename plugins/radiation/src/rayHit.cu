@@ -139,14 +139,18 @@ static __device__ __inline__ bool coverInAllLaunchedBands(uint position) {
     if (glass_enabled == 0u) {
         return false;
     }
-    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nprimitives, Nbands_global); // one slot per source plus the diffuse/scatter slot
+    // The periodic-boundary faces have positions Nprimitives and above; they have no material entries and are never covers
+    if (position >= Nprimitives) {
+        return false;
+    }
+    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nrows, Nbands_global); // one slot per source plus the diffuse/scatter slot
     bool any_band_launched = false;
     for (int b_global = 0; b_global < Nbands_global; b_global++) {
         if (band_launch_flag[b_global] == 0) {
             continue;
         }
         any_band_launched = true;
-        if (is_glass[mat_indexer(0, position, b_global)] == 0.f) {
+        if (is_glass[mat_indexer(0, d_opticalRow(position), b_global)] == 0.f) {
             return false;
         }
     }
@@ -155,8 +159,8 @@ static __device__ __inline__ bool coverInAllLaunchedBands(uint position) {
 
 //! Angular (tau, rho, alpha) of a cover primitive in one band, for a ray at |cos(theta)| to its normal.
 static __device__ __inline__ float3 coverTauRhoAlpha(uint position, int b_global, float cos_theta) {
-    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nprimitives, Nbands_global); // one slot per source plus the diffuse/scatter slot
-    size_t mat_ind = mat_indexer(0, position, b_global);
+    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nrows, Nbands_global); // one slot per source plus the diffuse/scatter slot
+    size_t mat_ind = mat_indexer(0, d_opticalRow(position), b_global);
     return glass_tau_rho_alpha(cos_theta, glass_n[mat_ind], glass_KL[mat_ind]);
 }
 
@@ -236,7 +240,7 @@ static __device__ __inline__ int surfaceLayerTable(uint pos, uint b_global) {
     if (surface_layer_enabled == 0) {
         return -1;
     }
-    const uint model = surface_model[pos];
+    const uint model = surface_model[d_opticalRow(pos)];
     if (model == 0) {
         return -1;
     }
@@ -431,13 +435,13 @@ static __device__ __inline__ bool isSmoothedPrimitive(uint pos) {
 //! face toward a source is reflected by the viewed face if it is that face and transmitted to it otherwise; a surface layer, whose albedo table starts at `layer` (-1 for none), keeps 1 - a(mu) of it in
 //! the body. The direct flux is that of radiation field `field` (see d_dualField()).
 static __device__ __inline__ float shadedDirectBodyFlux(uint pos, uint b_launch, uint b_global, int layer, const float3 &viewed_normal, const float3 &shading_normal, const float3 &point, bool soften, uint field) {
-    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
     float flux = 0.f;
     for (uint s = 0; s < Nsources; s++) {
         const float incident = radiation_specular[d_directFluxIndex(s, pos, field, b_launch)];
         const float3 to_source = d_directionToSource(s, point);
         const bool viewed_face_toward_source = dot(viewed_normal, to_source) > 0.f;
-        const size_t material = cam_mat_indexer(s, pos, b_global, camera_ID);
+        const size_t material = cam_mat_indexer(s, d_opticalRow(pos), b_global, camera_ID);
         const float rho = rho_cam[material];
         const float tau = tau_cam[material];
         if (rho > 0.f) {
@@ -468,7 +472,7 @@ static __device__ __inline__ float d_spectralDirectClassFlux(uint position, uint
         const float other_value = d_faceDirect(viewed_face_toward_source ? 0.f : incident, to_source, -viewed_normal, -shading_normal, soften);
         const float same_body = layer >= 0 ? 1.f - surfaceLayerAlbedo(layer, fmaxf(0.f, dot(shading_normal, to_source))) : 1.f;
         const float other_body = layer >= 0 ? 1.f - surfaceLayerAlbedo(layer, fmaxf(0.f, -dot(shading_normal, to_source))) : 1.f;
-        flux += d_spectralPaletteValueCam(7, source_slot, entry, b_global, camera) * same_value * same_body + d_spectralPaletteValueCam(8, source_slot, entry, b_global, camera) * other_value * other_body;
+        flux += d_spectralPaletteRhoCam(source_slot, entry, b_global, camera) * same_value * same_body + d_spectralPaletteTauCam(source_slot, entry, b_global, camera) * other_value * other_body;
     }
     return flux;
 }
@@ -535,8 +539,8 @@ static __device__ __forceinline__ void gatherFromSurface(uint origin_position, u
 
     // Create indexers for buffer access
     RadiationBufferIndexer rad_indexer(Nprimitives, Nbands_launch);
-    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nprimitives, Nbands_global); // one slot per source plus the diffuse/scatter slot
-    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nrows, Nbands_global); // one slot per source plus the diffuse/scatter slot
+    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
     const size_t slot_stride = (size_t) Nflux_slots * Nbands_launch; // one [flux slot][band] block of the outgoing, scattered and camera buffers
 
     // Note: hit_position is the primitive that the ray reached (i.e., where energy is coming from), and origin_position the primitive the ray originated from (i.e., where the energy is being recieved)
@@ -648,7 +652,7 @@ static __device__ __forceinline__ void gatherFromSurface(uint origin_position, u
                     bool hit_face_unused;
                     rescattered = coverTauRhoAlpha(hit_position, b_global, coverNormalFaceCos(hit_position, ray.direction, hit_face_unused)).y;
                 } else {
-                    const size_t hit_radprop_ind = mat_indexer(prd.source_ID, hit_position, b_global);
+                    const size_t hit_radprop_ind = mat_indexer(prd.source_ID, d_opticalRow(hit_position), b_global);
                     rescattered = rho[hit_radprop_ind] + tau[hit_radprop_ind];
                     if (hit_layer >= 0) {
                         const float hit_albedo = surfaceLayerAlbedo(hit_layer, hit_cos);
@@ -680,9 +684,9 @@ static __device__ __forceinline__ void gatherFromSurface(uint origin_position, u
             }
 
             // Use BufferIndexer for material properties: [source][primitive][band]
-            size_t radprop_ind_global = mat_indexer(prd.source_ID, origin_position, b_global);
-            float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(5, prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
-            float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(6, prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
+            size_t radprop_ind_global = mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global);
+            float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRho(prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
+            float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTau(prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
 
             // A surface layer reflects layer_albedo of what arrives; the body absorbs and scatters the rest
             const int layer = surfaceLayerTable(origin_position, b_global);
@@ -733,9 +737,9 @@ static __device__ __forceinline__ void gatherFromSurface(uint origin_position, u
                 size_t cam_scatter_stride = slot_stride;
                 for (unsigned int cam = 0; cam < Ncameras; cam++) {
                     // Use BufferIndexer for camera material: [source][primitive][band][camera]
-                    size_t indc = cam_mat_indexer(prd.source_ID, origin_position, b_global, cam);
-                    float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(7, prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
-                    float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(8, prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
+                    size_t indc = cam_mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global, cam);
+                    float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRhoCam(prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
+                    float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTauCam(prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
                     size_t ind_cam = cam * cam_scatter_stride + ind_slot;
                     if ((t_rho_cam > 0 || t_tau_cam > 0) && body_strength != 0) {
                         if (prd.face) { // reflection from top, transmission from bottom
@@ -830,7 +834,7 @@ static __device__ __inline__ void d_pixelDirectRadiation(uint hit_UUID, uint pos
         class_flux[b] = 0.f;
         lobe[b] = 0.f;
     }
-    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
     const int twosided = twosided_flag[pos];
 
     for (uint s = 0; s < Nsources; s++) {
@@ -937,12 +941,12 @@ static __device__ __inline__ void d_pixelDirectRadiation(uint hit_UUID, uint pos
             if (reaching <= 0.f) {
                 continue;
             }
-            const size_t material = cam_mat_indexer(s, pos, b_global, camera_ID);
+            const size_t material = cam_mat_indexer(s, d_opticalRow(pos), b_global, camera_ID);
             const int layer = surfaceLayerTable(pos, b_global);
             const float body_fraction = layer >= 0 ? 1.f - surfaceLayerAlbedo(layer, mu) : 1.f;
             body[slot] += (reaches_viewed_face ? rho_cam[material] : tau_cam[material]) * reaching * body_fraction;
             if (entry != 0xFFFFFFFFu) {
-                class_flux[slot] += d_spectralPaletteValueCam(reaches_viewed_face ? 7 : 8, s, entry, b_global, camera_ID) * reaching * body_fraction;
+                class_flux[slot] += (reaches_viewed_face ? d_spectralPaletteRhoCam(s, entry, b_global, camera_ID) : d_spectralPaletteTauCam(s, entry, b_global, camera_ID)) * reaching * body_fraction;
             }
             if (layer >= 0 && reaches_viewed_face && specular_reflection_enabled != 0) {
                 const float camera_weight = source_fluxes_cam[((size_t) s * Nbands_launch + uint(b)) * Ncameras + camera_ID];
@@ -1248,11 +1252,11 @@ RT_PROGRAM void closest_hit_camera() {
                 float rho_d, tau_d;
                 if (class_applies) {
                     const uint entry = spectral_palette[spectral_palette[3] + hit_position] + (hit_class_slot - spectral_camera_flux[3 + flux_position]);
-                    rho_d = d_spectralPaletteValueCam(7, Nsources, entry, b_global, camera_ID);
-                    tau_d = d_spectralPaletteValueCam(8, Nsources, entry, b_global, camera_ID);
+                    rho_d = d_spectralPaletteRhoCam(Nsources, entry, b_global, camera_ID);
+                    tau_d = d_spectralPaletteTauCam(Nsources, entry, b_global, camera_ID);
                 } else {
-                    CameraMaterialIndexer diffuse_slot_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
-                    const size_t material = diffuse_slot_indexer(Nsources, hit_position, b_global, camera_ID);
+                    CameraMaterialIndexer diffuse_slot_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
+                    const size_t material = diffuse_slot_indexer(Nsources, d_opticalRow(hit_position), b_global, camera_ID);
                     rho_d = rho_cam[material];
                     tau_d = tau_cam[material];
                 }
@@ -1447,9 +1451,9 @@ static __device__ __forceinline__ void bookDirectOnOrigin(const uint field_count
 
     // Create indexers
     RadiationBufferIndexer rad_indexer(Nprimitives, Nbands_launch);
-    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nprimitives, Nbands_global); // one slot per source plus the diffuse/scatter slot
+    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nrows, Nbands_global); // one slot per source plus the diffuse/scatter slot
     SourceFluxIndexer source_flux_indexer(Nsources, Nbands_launch);
-    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
 
     // A translucent cover books what reaches it with its angular glass properties, not rho/tau.
     bool origin_face_unused;
@@ -1468,9 +1472,9 @@ static __device__ __forceinline__ void bookDirectOnOrigin(const uint field_count
         size_t ind_origin = rad_indexer(origin_position, b);
 
         // Use BufferIndexer: [source][primitive][band]
-        size_t radprop_ind_global = mat_indexer(prd.source_ID, origin_position, b_global);
-        float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(5, prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
-        float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(6, prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
+        size_t radprop_ind_global = mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global);
+        float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRho(prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
+        float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTau(prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
 
         // Use BufferIndexer: [source][band]
         size_t flux_idx = source_flux_indexer(prd.source_ID, b);
@@ -1542,9 +1546,9 @@ static __device__ __forceinline__ void bookDirectOnOrigin(const uint field_count
                     size_t cam_scatter_stride = slot_stride;
                     for (unsigned int cam = 0; cam < Ncameras; cam++) {
                         // Use BufferIndexer: [source][primitive][band][camera]
-                        size_t indc = cam_mat_indexer(prd.source_ID, origin_position, b_global, cam);
-                        float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(7, prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
-                        float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(8, prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
+                        size_t indc = cam_mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global, cam);
+                        float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRhoCam(prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
+                        float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTauCam(prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
                         size_t ind_cam = cam * cam_scatter_stride + ind_slot;
                         if ((t_rho_cam > 0 || t_tau_cam > 0) && body_strength > 0) {
                             if (prd.face) { // reflection from top, transmission from bottom
@@ -1623,8 +1627,8 @@ static __device__ __forceinline__ void bookSkyOnOrigin(uint origin_position, con
 
     // Create indexers
     RadiationBufferIndexer rad_indexer(Nprimitives, Nbands_launch);
-    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nprimitives, Nbands_global); // one slot per source plus the diffuse/scatter slot
-    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nprimitives, Nbands_global, Ncameras);
+    MaterialPropertyIndexer mat_indexer(Nsources + 1, Nrows, Nbands_global); // one slot per source plus the diffuse/scatter slot
+    CameraMaterialIndexer cam_mat_indexer(Nsources + 1, Nrows, Nbands_global, Ncameras);
 
     // A translucent cover books what reaches it with its angular glass properties, not rho/tau.
     bool origin_face_unused;
@@ -1653,9 +1657,9 @@ static __device__ __forceinline__ void bookSkyOnOrigin(uint origin_position, con
             size_t ind_origin = rad_indexer(origin_position, b);
 
             // Use BufferIndexer: [source][primitive][band]
-            size_t radprop_ind_global = mat_indexer(prd.source_ID, origin_position, b_global);
-            float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(5, prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
-            float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValue(6, prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
+            size_t radprop_ind_global = mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global);
+            float t_rho = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRho(prd.source_ID, prd.palette_entry, b_global) : rho[radprop_ind_global];
+            float t_tau = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTau(prd.source_ID, prd.palette_entry, b_global) : tau[radprop_ind_global];
 
             // Attenuation from any translucent covers (glass/plastic) the sky ray passed through, per band.
             float cover_tau = (b < HELIOS_MAX_RADIATION_BANDS) ? prd.cover_transmittance[b] : 1.f;
@@ -1712,9 +1716,9 @@ static __device__ __forceinline__ void bookSkyOnOrigin(uint origin_position, con
                         size_t cam_scatter_stride = slot_stride;
                         for (unsigned int cam = 0; cam < Ncameras; cam++) {
                             // Use BufferIndexer: [source][primitive][band][camera]
-                            size_t indc = cam_mat_indexer(prd.source_ID, origin_position, b_global, cam);
-                            float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(7, prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
-                            float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteValueCam(8, prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
+                            size_t indc = cam_mat_indexer(prd.source_ID, d_opticalRow(origin_position), b_global, cam);
+                            float t_rho_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteRhoCam(prd.source_ID, prd.palette_entry, b_global, cam) : rho_cam[indc];
+                            float t_tau_cam = d_spectralPaletteApplies(prd.palette_entry, b_global) ? d_spectralPaletteTauCam(prd.source_ID, prd.palette_entry, b_global, cam) : tau_cam[indc];
                             size_t ind_cam = cam * cam_scatter_stride + ind_slot;
                             if ((t_rho_cam > 0 || t_tau_cam > 0) && prd.strength > 0) {
                                 if (prd.face) { // reflection from top, transmission from bottom

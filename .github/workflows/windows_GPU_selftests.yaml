@@ -122,6 +122,11 @@ jobs:
 
       - name: Bash script
         shell: bash
+        # The T4 runs in TCC mode, in which Windows gives it no Vulkan (vkEnumeratePhysicalDevices fails),
+        # so the Visualizer's path tracer, whose only GPU backend is Vulkan, cannot be required to use it
+        # here. Every other GPU requirement still holds; the Linux GPU runner still requires Vulkan.
+        env:
+          HELIOS_REQUIRE_GPU_NO_VULKAN: "1"
         run: |
           cd utilities
           # --requiregpu turns a would-be GPU test skip into a failure, proving Helios can

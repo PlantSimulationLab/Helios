@@ -1,0 +1,71 @@
+#version 450
+// The surface seen through the centre of each pixel (PathTracerVulkanBackend::renderFirstHit, a port of PathTracer::renderFirstHit()):
+// its UUID, depth along the viewing direction, linear albedo and shading normal on the side facing the camera.
+
+#extension GL_GOOGLE_include_directive : require
+#ifdef TRAVERSAL_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 64) in;
+
+#define TRAVERSAL_STATUS_BINDING 13
+#define TRAVERSAL_ACCELERATION_STRUCTURE_BINDING 15
+#include "common/traversal.glsl"
+#include "common/scene.glsl"
+
+layout(std430, set = 0, binding = 14) writeonly buffer FirstHits {
+    vec4 data[];
+} first_hits_buf; // 2 per pixel of the batch: (albedo, depth or -1), (normal, UUID + 1 bits or 0)
+
+// The camera, computed on the host as the CPU tracer computes it (PathTracer::cameraBasis()); vec4s only, so that the layout is that of
+// the host struct
+layout(push_constant) uniform Camera {
+    vec4 position; // xyz
+    vec4 forward; // unit viewing direction
+    vec4 right;
+    vec4 up;
+    vec4 projection; // tan(fov / 2), principal point x and y in normalized device coordinates, width / height
+    uvec4 image; // width, height, first pixel of the batch, pixels in the batch
+} camera;
+
+// PathTracer::cameraRayDirection(): the ray through (column, row) in continuous pixel coordinates, scaled to unit length along the view
+vec3 cameraRayDirection(float column, float row) {
+    float width = float(camera.image.x);
+    float height = float(camera.image.y);
+    float x_ndc = 2.0 * column / width - 1.0;
+    float y_ndc = 1.0 - 2.0 * row / height;
+    float a = (x_ndc - camera.projection.y) * camera.projection.w * camera.projection.x;
+    float b = (y_ndc - camera.projection.z) * camera.projection.x;
+    return camera.forward.xyz + a * camera.right.xyz + b * camera.up.xyz;
+}
+
+void main() {
+    uint local_pixel = gl_GlobalInvocationID.x;
+    if (local_pixel >= camera.image.w) {
+        return;
+    }
+    uint pixel = camera.image.z + local_pixel;
+    uint row = pixel / camera.image.x;
+    uint column = pixel % camera.image.x;
+    vec3 direction = cameraRayDirection(float(column) + 0.5, float(row) + 0.5);
+    float direction_length = length(direction);
+    float distance;
+    uint slot = traceSceneRay(camera.position.xyz, direction / direction_length, false, distance);
+    if (slot == TRAVERSAL_MISS) {
+        first_hits_buf.data[2u * local_pixel] = vec4(0.0, 0.0, 0.0, -1.0);
+        first_hits_buf.data[2u * local_pixel + 1u] = vec4(0.0, 0.0, 0.0, uintBitsToFloat(0u));
+        return;
+    }
+    uint record = traversalSlotPrimitive(slot);
+    bool is_voxel = recordWord(record, RECORD_TYPE) == PRIMITIVE_VOXEL;
+    vec3 hit_point = camera.position.xyz + (distance / direction_length) * direction;
+    vec3 albedo = surfaceAlbedo(record, hit_point);
+    vec3 hit_normal = is_voxel ? traversalHitNormal(slot, hit_point) : recordVector(record, RECORD_FACET_NORMAL);
+    vec3 normal = is_voxel ? hit_normal : surfaceShadingNormal(record, hit_point, surfaceSmoothNormal(record, hit_point));
+    if (dot(hit_normal, direction) > 0.0) {
+        normal = -normal; // the face seen is the facet's back, whose shading normal is the negation
+    }
+    first_hits_buf.data[2u * local_pixel] = vec4(albedo, distance / direction_length);
+    first_hits_buf.data[2u * local_pixel + 1u] = vec4(normal, uintBitsToFloat(recordWord(record, RECORD_UUID) + 1u));
+}

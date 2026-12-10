@@ -154,6 +154,17 @@ public:
      */
     void run(const LeafOpticsProperties &leafproperties, const std::string &label);
 
+    //! Run the LeafOptics model and assign the spectra to a named material, so that every primitive using the material has them
+    /**
+     * The spectra are created as global data as by run(), and their labels are set once on the material as the material data "reflectivity_spectrum", "transmissivity_spectrum" and "fluspect_spectrum", which the radiation model reads
+     * for every primitive of the material, ahead of primitive data with the same labels. For a large canopy this takes much less memory than setting the labels on each primitive.
+     * \param[in] material_label Label of a named material (see Context::addMaterial()). Automatic materials (labels beginning with "__auto_", and the default material) are shared by every primitive of the same color or texture and are refused; a "__copy_" material, a primitive's own copy of a named material, is accepted.
+     * \param[in] leafproperties LeafOptics properties.
+     * \param[in] label label of spectra that will be created. This label will be appended to "leaf_reflectivity_" and "leaf_transmissivity_" (e.g., "leaf_reflectivity_bean" if the label is "bean").
+     * \note Spectral textures from class maps (\ref LeafOpticsClassMaps) and the optional output primitive data are per primitive, so they are not made here; use run() with the primitives' UUIDs for them.
+     */
+    void runOnMaterial(const std::string &material_label, const LeafOpticsProperties &leafproperties, const std::string &label);
+
     //! LeafOptics model kernel
     /**
      * \param[in] numberlayers number of layers in the leaf

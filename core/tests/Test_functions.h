@@ -558,6 +558,31 @@ TEST_CASE("String, File Path, and Parsing Utilities") {
         std::filesystem::remove_all(temp_dir);
         std::filesystem::remove_all(temp_dir.string() + "_nonexistent");
     }
+    SUBCASE("validateOutputPath creates missing nested directories and reports ones it cannot create") {
+        const std::filesystem::path test_root = std::filesystem::temp_directory_path() / "helios_test_validatepath_nested";
+        std::filesystem::remove_all(test_root);
+        std::filesystem::create_directories(test_root);
+
+        // Several missing levels above the output file are all created
+        std::string nested_file = (test_root / "level1" / "level2" / "output.txt").string();
+        bool nested_valid = false;
+        DOCTEST_CHECK_NOTHROW(nested_valid = validateOutputPath(nested_file, {".txt"}));
+        DOCTEST_CHECK(nested_valid);
+        DOCTEST_CHECK(std::filesystem::is_directory(test_root / "level1" / "level2"));
+
+        // A regular file where a directory is needed cannot be turned into a directory: the path is invalid, without an exception
+        const std::filesystem::path blocking_file = test_root / "blocking_file";
+        {
+            std::ofstream blocking_stream(blocking_file);
+            blocking_stream << "not a directory";
+        }
+        std::string blocked_file = (blocking_file / "subdirectory" / "output.txt").string();
+        bool blocked_valid = true;
+        DOCTEST_CHECK_NOTHROW(blocked_valid = validateOutputPath(blocked_file, {".txt"}));
+        DOCTEST_CHECK_FALSE(blocked_valid);
+
+        std::filesystem::remove_all(test_root);
+    }
     SUBCASE("Primitive Type Parsing") {
         float f;
         DOCTEST_CHECK(parse_float("1.23", f));
@@ -1930,6 +1955,37 @@ TEST_CASE("EXIF writer byte layout") {
         DOCTEST_CHECK(lat_dec == doctest::Approx(38.5).epsilon(1e-5));
         DOCTEST_CHECK(lon_dec == doctest::Approx(121.7).epsilon(1e-5));
     }
+}
+
+TEST_CASE("EXR images written by writeEXR read back exactly") {
+    const std::string filename = (std::filesystem::temp_directory_path() / "helios_test_round_trip.exr").string();
+    const uint width = 3;
+    const uint height = 2;
+    // Distinct values in every channel and pixel, including negative, tiny and large ones that a half-float channel could not hold
+    const std::vector<float> red = {0.f, 1.f, 2.5f, -3.f, 1e-6f, 12345.678f};
+    const std::vector<float> green = {0.25f, 0.5f, 0.75f, 1.f, 1.25f, 1.5f};
+    const std::vector<float> blue = {10.f, 20.f, 30.f, 40.f, 50.f, 60.f};
+    const std::vector<float> depth = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    helios::writeEXR(filename, width, height, {red, green, blue, depth}, {"R", "G", "B", "depth.Z"});
+
+    uint read_width = 0, read_height = 0;
+    std::vector<std::vector<float>> channels;
+    std::vector<std::string> names;
+    helios::readEXR(filename, read_width, read_height, channels, names);
+    std::filesystem::remove(filename);
+    DOCTEST_CHECK(read_width == width);
+    DOCTEST_CHECK(read_height == height);
+    // writeEXR stores channels in alphabetical order
+    DOCTEST_REQUIRE(names == std::vector<std::string>{"B", "G", "R", "depth.Z"});
+    DOCTEST_CHECK(channels[0] == blue);
+    DOCTEST_CHECK(channels[1] == green);
+    DOCTEST_CHECK(channels[2] == red);
+    DOCTEST_CHECK(channels[3] == depth);
+
+    std::vector<std::vector<float>> unused_channels;
+    std::vector<std::string> unused_names;
+    DOCTEST_CHECK_THROWS_AS(helios::readEXR("helios_test_missing_file.exr", read_width, read_height, unused_channels, unused_names), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(helios::readEXR("", read_width, read_height, unused_channels, unused_names), std::runtime_error);
 }
 
 TEST_CASE("Single-channel PNG images keep their integer values") {

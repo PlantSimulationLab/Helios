@@ -24,9 +24,12 @@
  * classes of every texel, rows from the top, two 16-bit classes per word (the lower half first).
  *
  * Set 1, binding 18 holds the palettes (see RayTracingMaterial::palette_offset): a header of the number of palette entries E (0
- * when no primitive has a spectral texture), the global band count, the camera count, and the starts of the first palette entry of
- * each primitive (0xFFFFFFFF for none), of a flag per global band (1 where rays use the palette), and of the reflectivity,
- * transmissivity, camera-weighted reflectivity and camera-weighted transmissivity tables, as float bits.
+ * when no primitive has a spectral texture), the global band count, the camera count, the starts of the first palette entry of
+ * each primitive (0xFFFFFFFF for none) and of a flag per global band (1 where rays use the palette), the optical row of palette
+ * entry 0 and the number of optical rows. A palette entry's reflectivity and transmissivity are those of its optical row in the
+ * material buffers (RayTracingMaterial::palette_first_row): a shader that declares the reflectivity and transmissivity buffers
+ * (reflectivity_buf, transmissivity_buf) defines SPECTRAL_PALETTE_MATERIALS before including this file, and one that declares the
+ * camera-weighted buffers (reflectivity_cam_buf, transmissivity_cam_buf) defines SPECTRAL_PALETTE_CAMERA_MATERIALS.
  *
  * Set 2, binding 16 receives the radiation reaching each face of each primitive with a spectral texture, per [face (top, bottom)][source
  * slot][flux slot][launch band] (see RayTracingResults::spectral_incident), when there are cameras and some primitive has a spectral texture. A flux slot is a primitive in a radiation field (see
@@ -118,32 +121,36 @@ bool spectral_palette_applies(uint entry, uint global_band) {
     return entry != NO_PALETTE_ENTRY && palette_buf.words[palette_buf.words[4] + global_band] != 0u;
 }
 
-float spectral_palette_value(uint table, uint slot, uint entry, uint global_band) {
-    uint num_entries = palette_buf.words[0];
+// Index in the material buffers of the class of palette entry `entry` in material slot `slot`: the entry's optical row
+uint spectral_palette_index(uint slot, uint entry, uint global_band) {
     uint num_bands = palette_buf.words[1];
-    return uintBitsToFloat(palette_buf.words[palette_buf.words[table] + (slot * num_entries + entry) * num_bands + global_band]);
+    uint row = palette_buf.words[5] + entry;
+    uint num_rows = palette_buf.words[6];
+    return (slot * num_rows + row) * num_bands + global_band;
 }
 
-float spectral_palette_value_cam(uint table, uint slot, uint entry, uint global_band, uint camera) {
-    uint num_entries = palette_buf.words[0];
-    uint num_bands = palette_buf.words[1];
-    uint num_cameras = palette_buf.words[2];
-    return uintBitsToFloat(palette_buf.words[palette_buf.words[table] + ((slot * num_entries + entry) * num_bands + global_band) * num_cameras + camera]);
+// Its index in the camera-weighted material buffers
+uint spectral_palette_index_cam(uint slot, uint entry, uint global_band, uint camera) {
+    return spectral_palette_index(slot, entry, global_band) * palette_buf.words[2] + camera;
 }
 
 // Reflectivity, transmissivity and their camera-weighted values of the class of palette entry `entry` in material slot `slot`
+#ifdef SPECTRAL_PALETTE_MATERIALS
 float spectral_palette_rho(uint slot, uint entry, uint global_band) {
-    return spectral_palette_value(5u, slot, entry, global_band);
+    return reflectivity_buf.reflectivity[spectral_palette_index(slot, entry, global_band)];
 }
 float spectral_palette_tau(uint slot, uint entry, uint global_band) {
-    return spectral_palette_value(6u, slot, entry, global_band);
+    return transmissivity_buf.transmissivity[spectral_palette_index(slot, entry, global_band)];
 }
+#endif
+#ifdef SPECTRAL_PALETTE_CAMERA_MATERIALS
 float spectral_palette_rho_cam(uint slot, uint entry, uint global_band, uint camera) {
-    return spectral_palette_value_cam(7u, slot, entry, global_band, camera);
+    return reflectivity_cam_buf.reflectivity_cam[spectral_palette_index_cam(slot, entry, global_band, camera)];
 }
 float spectral_palette_tau_cam(uint slot, uint entry, uint global_band, uint camera) {
-    return spectral_palette_value_cam(8u, slot, entry, global_band, camera);
+    return transmissivity_cam_buf.transmissivity_cam[spectral_palette_index_cam(slot, entry, global_band, camera)];
 }
+#endif
 
 // Whether primitive prim_idx has a spectral texture (with the palette of the current materials)
 bool spectral_texture_on(uint prim_idx) {
@@ -186,6 +193,7 @@ bool spectral_vertex_on() {
 // and the class's reflectivity and transmissivity of material slot sky_slot (the sky and other surfaces) times the radiation reaching the two faces from there
 // (layer 0). The camera adds the direct radiation of the sources, which it takes from the facet itself. The slot is that of flux slot flux_position of the primitive, and field_vertex_offset the
 // number of vertices before those of its radiation field (see buffer_indexing.glsl).
+#ifdef SPECTRAL_PALETTE_CAMERA_MATERIALS
 float spectral_smoothed_class_flux(uint prim_idx, uint flux_position, uint slot, bool top_face, uint launch_band, uint global_band, ivec4 v, vec4 w, uint sky_slot, uint field_vertex_offset) {
     uint layers = spectral_vertex_buf.words[0];
     uint num_bands = spectral_vertex_buf.words[1];
@@ -207,5 +215,6 @@ float spectral_smoothed_class_flux(uint prim_idx, uint flux_position, uint slot,
     }
     return value[same_face][1] + spectral_palette_rho_cam(sky_slot, entry, global_band, camera) * value[same_face][0] + spectral_palette_tau_cam(sky_slot, entry, global_band, camera) * value[1u - same_face][0];
 }
+#endif // SPECTRAL_PALETTE_CAMERA_MATERIALS
 
 #endif // SPECTRAL_TEXTURE_GLSL

@@ -437,28 +437,39 @@ static __forceinline__ __device__ float normalMapDiffuseRelief(uint32_t pos, boo
     return (8.f / 3.f) * dot(m_t, weighted);
 }
 
+// Optical row of the primitive at a position: the reflectivity, transmissivity and glass arrays hold one entry per row (see RayTracingMaterial::optical_row),
+// and a null row table means each primitive has its own row, at its position
+static __forceinline__ __device__ uint32_t opticalRow(uint32_t position) {
+    return params.optical_row != nullptr ? params.optical_row[position] : position;
+}
+
+// Optical row of a spectral palette entry: the entries follow the primitives' rows (see RayTracingMaterial::palette_first_row)
+static __forceinline__ __device__ uint32_t paletteRow(uint32_t entry) {
+    return params.palette_first_row + entry;
+}
+
 // Reflectivity, transmissivity and their camera-weighted values of the primitive a ray left, at the point it left from
 static __forceinline__ __device__ float originRho(const PerRayData *prd, uint32_t radprop_ind, uint32_t b_global) {
     if (prd->palette_entry != 0xFFFFFFFFu && params.palette_band_active[b_global] != 0u) {
-        return params.palette_rho[prd->source_ID * params.Npalette_entries * params.Nbands_global + prd->palette_entry * params.Nbands_global + b_global];
+        return params.rho[(size_t(prd->source_ID) * params.Nrows + paletteRow(prd->palette_entry)) * params.Nbands_global + b_global];
     }
     return params.rho[radprop_ind];
 }
 static __forceinline__ __device__ float originTau(const PerRayData *prd, uint32_t radprop_ind, uint32_t b_global) {
     if (prd->palette_entry != 0xFFFFFFFFu && params.palette_band_active[b_global] != 0u) {
-        return params.palette_tau[prd->source_ID * params.Npalette_entries * params.Nbands_global + prd->palette_entry * params.Nbands_global + b_global];
+        return params.tau[(size_t(prd->source_ID) * params.Nrows + paletteRow(prd->palette_entry)) * params.Nbands_global + b_global];
     }
     return params.tau[radprop_ind];
 }
 static __forceinline__ __device__ float originRhoCam(const PerRayData *prd, uint32_t cam_ind, uint32_t b_global, uint32_t camera) {
     if (prd->palette_entry != 0xFFFFFFFFu && params.palette_band_active[b_global] != 0u) {
-        return params.palette_rho_cam[((prd->source_ID * params.Npalette_entries + prd->palette_entry) * params.Nbands_global + b_global) * params.Ncameras + camera];
+        return params.rho_cam[((size_t(prd->source_ID) * params.Nrows + paletteRow(prd->palette_entry)) * params.Nbands_global + b_global) * params.Ncameras + camera];
     }
     return params.rho_cam[cam_ind];
 }
 static __forceinline__ __device__ float originTauCam(const PerRayData *prd, uint32_t cam_ind, uint32_t b_global, uint32_t camera) {
     if (prd->palette_entry != 0xFFFFFFFFu && params.palette_band_active[b_global] != 0u) {
-        return params.palette_tau_cam[((prd->source_ID * params.Npalette_entries + prd->palette_entry) * params.Nbands_global + b_global) * params.Ncameras + camera];
+        return params.tau_cam[((size_t(prd->source_ID) * params.Nrows + paletteRow(prd->palette_entry)) * params.Nbands_global + b_global) * params.Ncameras + camera];
     }
     return params.tau_cam[cam_ind];
 }
@@ -877,18 +888,20 @@ static __forceinline__ __device__ float coverCosTheta(uint32_t hit_position, con
 // properties do not depend on the source, so the source-0 slice of the material buffers is read.
 static __forceinline__ __device__ bool coverInAllLaunchedBands(uint32_t position) {
     if (params.is_glass == nullptr || params.band_launch_flag == nullptr) return false;
+    // The periodic-boundary faces share the hit group and have positions Nprimitives and above; they have no optical row and are never covers
+    if (position >= params.Nprimitives) return false;
     bool any_band_launched = false;
     for (uint32_t b_global = 0; b_global < params.Nbands_global; b_global++) {
         if (!params.band_launch_flag[b_global]) continue;
         any_band_launched = true;
-        if (params.is_glass[position * params.Nbands_global + b_global] == 0) return false;
+        if (params.is_glass[opticalRow(position) * params.Nbands_global + b_global] == 0) return false;
     }
     return any_band_launched;
 }
 
 // Angular (tau, rho, alpha) of a cover primitive in one band, for a ray at |cos(theta)| to its normal.
 static __forceinline__ __device__ float3 coverTauRhoAlpha(uint32_t position, uint32_t b_global, float cos_theta) {
-    const uint32_t mat_ind = position * params.Nbands_global + b_global;
+    const uint32_t mat_ind = opticalRow(position) * params.Nbands_global + b_global;
     return glass_tau_rho_alpha(cos_theta, params.glass_n[mat_ind], params.glass_KL[mat_ind]);
 }
 
@@ -978,7 +991,7 @@ static __forceinline__ __device__ void accumulateWhiteReference(const PerRayData
 //! Albedo table of the surface layer of the primitive at position pos in global band b_global, or nullptr if it has none there
 static __forceinline__ __device__ const float *surfaceLayerTable(uint32_t pos, uint32_t b_global) {
     if (params.surface_model == nullptr) return nullptr;
-    const uint32_t model = params.surface_model[pos];
+    const uint32_t model = params.surface_model[opticalRow(pos)];
     if (model == 0u) return nullptr;
     const uint32_t table = params.surface_model_band_table[(model - 1u) * params.Nbands_global + b_global];
     if (table == 0xFFFFFFFFu) return nullptr;
@@ -1172,7 +1185,7 @@ static __forceinline__ __device__ float shadedDirectBodyFlux(uint32_t pos, uint3
         const float incident = params.radiation_specular[directFluxIndex(s, pos, field, b_launch)];
         const float3 to_source = directionToSource(s, point);
         const bool viewed_face_toward_source = dot(viewed_normal, to_source) > 0.f;
-        const size_t material = ((size_t(s) * params.Nprimitives + pos) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+        const size_t material = ((size_t(s) * params.Nrows + opticalRow(pos)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
         const float rho = params.rho_cam[material];
         const float tau = params.tau_cam ? params.tau_cam[material] : 0.f;
         if (rho > 0.f) {
@@ -1346,7 +1359,7 @@ static __forceinline__ __device__ void pixelDirectRadiation(uint32_t hit_uuid, u
             if (reaching <= 0.f) {
                 continue;
             }
-            const size_t material = ((size_t(s) * params.Nprimitives + pos) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+            const size_t material = ((size_t(s) * params.Nrows + opticalRow(pos)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
             const float *layer = surfaceLayerTable(pos, b_global);
             const float body_fraction = layer ? 1.f - surfaceLayerAlbedo(layer, mu) : 1.f;
             if (reaches_viewed_face) {
@@ -1355,8 +1368,8 @@ static __forceinline__ __device__ void pixelDirectRadiation(uint32_t hit_uuid, u
                 body[slot] += params.tau_cam[material] * reaching * body_fraction;
             }
             if (entry != 0xFFFFFFFFu) {
-                const size_t ind_cam = ((size_t(s) * params.Npalette_entries + entry) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
-                class_flux[slot] += (reaches_viewed_face ? params.palette_rho_cam[ind_cam] : params.palette_tau_cam[ind_cam]) * reaching * body_fraction;
+                const size_t ind_cam = ((size_t(s) * params.Nrows + paletteRow(entry)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+                class_flux[slot] += (reaches_viewed_face ? params.rho_cam[ind_cam] : params.tau_cam[ind_cam]) * reaching * body_fraction;
             }
             if (layer && reaches_viewed_face && params.specular_reflection_enabled != 0u) {
                 const float camera_weight = params.source_fluxes_cam[(s * Nbands_l + uint32_t(b)) * params.Ncameras + params.camera_ID];
@@ -1424,9 +1437,9 @@ static __forceinline__ __device__ void bookDirectOnOrigin(const PerRayData *prd,
         // radiation_in layout: [prim * Nbands_launch + band_launch]
         const uint32_t ind_origin = origin_position * Nbands_launch + (uint32_t)b;
 
-        // rho/tau layout: [source * Nprims * Nbands_global + prim * Nbands_global + band_global]
-        const uint32_t radprop_ind = prd->source_ID * Nprims * Nbands_global
-                                   + origin_position * Nbands_global
+        // rho/tau layout: [source * Nrows * Nbands_global + row * Nbands_global + band_global], row = opticalRow(prim)
+        const uint32_t radprop_ind = prd->source_ID * params.Nrows * Nbands_global
+                                   + opticalRow(origin_position) * Nbands_global
                                    + b_global;
         const float t_rho = originRho(prd, radprop_ind, b_global);
         const float t_tau = originTau(prd, radprop_ind, b_global);
@@ -1497,8 +1510,8 @@ static __forceinline__ __device__ void bookDirectOnOrigin(const PerRayData *prd,
                     const uint32_t Ncameras   = params.Ncameras;
                     const uint32_t cam_stride = slot_stride;
                     for (uint32_t cam = 0; cam < Ncameras; cam++) {
-                        const uint32_t rc_idx     = prd->source_ID * Nprims * Nbands_global * Ncameras
-                                                  + origin_position * Nbands_global * Ncameras
+                        const uint32_t rc_idx     = prd->source_ID * params.Nrows * Nbands_global * Ncameras
+                                                  + opticalRow(origin_position) * Nbands_global * Ncameras
                                                   + b_global * Ncameras + cam;
                         const float t_rho_cam = originRhoCam(prd, rc_idx, b_global, cam);
                         const float t_tau_cam = params.tau_cam ? originTauCam(prd, rc_idx, b_global, cam) : 0.f;
@@ -1582,8 +1595,8 @@ static __forceinline__ __device__ void bookSkyOnOrigin(const PerRayData *prd, co
         const float strength     = sky_strength - reference_flux * (float)prd->strength * cover_tau;
 
         const uint32_t ind_origin   = origin_position * Nbands_launch + (uint32_t)b;
-        const uint32_t radprop_ind  = prd->source_ID * Nprims * Nbands_global
-                                    + origin_position * Nbands_global + b_global;
+        const uint32_t radprop_ind  = prd->source_ID * params.Nrows * Nbands_global
+                                    + opticalRow(origin_position) * Nbands_global + b_global;
         const float t_rho = originRho(prd, radprop_ind, b_global);
         const float t_tau = originTau(prd, radprop_ind, b_global);
 
@@ -1633,8 +1646,8 @@ static __forceinline__ __device__ void bookSkyOnOrigin(const PerRayData *prd, co
                     const uint32_t Ncameras   = params.Ncameras;
                     const uint32_t cam_stride = slot_stride;
                     for (uint32_t cam = 0; cam < Ncameras; cam++) {
-                        const uint32_t rc_idx     = prd->source_ID * Nprims * Nbands_global * Ncameras
-                                                  + origin_position * Nbands_global * Ncameras
+                        const uint32_t rc_idx     = prd->source_ID * params.Nrows * Nbands_global * Ncameras
+                                                  + opticalRow(origin_position) * Nbands_global * Ncameras
                                                   + b_global * Ncameras + cam;
                         const float t_rho_cam = originRhoCam(prd, rc_idx, b_global, cam);
                         const float t_tau_cam = params.tau_cam ? originTauCam(prd, rc_idx, b_global, cam) : 0.f;
@@ -2086,14 +2099,14 @@ static __forceinline__ __device__ void gatherFromSurface(const PerRayData *prd, 
     // The angle-dependent terms of a hit primitive's surface layer see the ray at the angle of its shading normal; a Lambertian surface sends out the same radiance at every angle, so only a
     // layered primitive with a normal map needs the shading normal here
     const uint32_t hit_map = normalMapOf(hit_position);
-    const bool hit_shaded = hit_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[hit_position] != 0u;
+    const bool hit_shaded = hit_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[opticalRow(hit_position)] != 0u;
     float3 hit_normal_top = make_float3(0.f, 0.f, 1.f);
     float3 hit_shading_top = hit_normal_top;
     if (hit_shaded) {
         hit_shading_top = hitShadingNormalTopAt(hit_position, hit_map, false, hit_normal_top, attr_u, attr_v);
     }
     // Only a primitive with a surface layer uses the angle, so the others skip reading their transform for it
-    const bool hit_has_layer = params.surface_model != nullptr && params.surface_model[hit_position] != 0u;
+    const bool hit_has_layer = params.surface_model != nullptr && params.surface_model[opticalRow(hit_position)] != 0u;
     const float hit_cos = hit_shaded ? fabsf(dot(hit_shading_top, optixGetWorldRayDirection())) : (hit_has_layer ? primitiveNormalCos(hit_position, optixGetWorldRayDirection()) : 0.f);
 
     int b = -1;
@@ -2152,7 +2165,7 @@ static __forceinline__ __device__ void gatherFromSurface(const PerRayData *prd, 
                 if (coverInAllLaunchedBands(hit_position)) {
                     rescattered = coverTauRhoAlpha(hit_position, b_global, coverCosTheta(hit_position, optixGetWorldRayDirection())).y;
                 } else {
-                    const uint32_t hit_radprop_ind = prd->source_ID * Nprims * Nbands_global + hit_position * Nbands_global + b_global;
+                    const uint32_t hit_radprop_ind = prd->source_ID * params.Nrows * Nbands_global + opticalRow(hit_position) * Nbands_global + b_global;
                     rescattered = params.rho[hit_radprop_ind] + params.tau[hit_radprop_ind];
                     if (hit_layer) {
                         const float hit_albedo = surfaceLayerAlbedo(hit_layer, hit_cos);
@@ -2169,8 +2182,8 @@ static __forceinline__ __device__ void gatherFromSurface(const PerRayData *prd, 
             const double strength  = outgoing_of_field[source_field] * prd->strength * cover_tau;
             if (strength == 0.0) continue;
 
-            const uint32_t radprop_ind = prd->source_ID * Nprims * Nbands_global
-                                       + origin_position * Nbands_global + b_global;
+            const uint32_t radprop_ind = prd->source_ID * params.Nrows * Nbands_global
+                                       + opticalRow(origin_position) * Nbands_global + b_global;
             const float t_rho = originRho(prd, radprop_ind, b_global);
             const float t_tau = originTau(prd, radprop_ind, b_global);
 
@@ -2218,8 +2231,8 @@ static __forceinline__ __device__ void gatherFromSurface(const PerRayData *prd, 
                 const uint32_t Ncameras   = params.Ncameras;
                 const uint32_t cam_stride = slot_stride;
                 for (uint32_t cam = 0; cam < Ncameras; cam++) {
-                    const uint32_t rc_idx     = prd->source_ID * Nprims * Nbands_global * Ncameras
-                                              + origin_position * Nbands_global * Ncameras
+                    const uint32_t rc_idx     = prd->source_ID * params.Nrows * Nbands_global * Ncameras
+                                              + opticalRow(origin_position) * Nbands_global * Ncameras
                                               + b_global * Ncameras + cam;
                     const float t_rho_cam = originRhoCam(prd, rc_idx, b_global, cam);
                     const float t_tau_cam = params.tau_cam ? originTauCam(prd, rc_idx, b_global, cam) : 0.f;
@@ -2500,8 +2513,8 @@ extern "C" __global__ void __closesthit__camera() {
                 // The vertices carry the radiation from the sky and other surfaces (layer 0, the last source slot) and the emitted radiation (layer 1). The direct radiation of the sources (slots below
                 // Nsources) is evaluated for this pixel sample, through the class's spectra (see pixelDirectRadiation()).
                 outgoing_flux = vertexValue(same_face, 1); // emitted
-                const size_t ind_cam = ((size_t(params.Nsources) * params.Npalette_entries + hit_entry) * params.Nbands_global + b_global) * params.Ncameras + camera;
-                outgoing_flux += params.palette_rho_cam[ind_cam] * vertexValue(same_face, 0) + params.palette_tau_cam[ind_cam] * vertexValue(1u - same_face, 0);
+                const size_t ind_cam = ((size_t(params.Nsources) * params.Nrows + paletteRow(hit_entry)) * params.Nbands_global + b_global) * params.Ncameras + camera;
+                outgoing_flux += params.rho_cam[ind_cam] * vertexValue(same_face, 0) + params.tau_cam[ind_cam] * vertexValue(1u - same_face, 0);
                 if (per_pixel_direct) {
                     outgoing_flux += pixel_class[b - pixel_band_begin];
                 }
@@ -2517,7 +2530,7 @@ extern "C" __global__ void __closesthit__camera() {
                     // A surface layer keeps 1 - a(mu) of the radiation reaching each face in the body, as in shadedDirectBodyFlux()
                     const float *class_layer = surfaceLayerTable(hit_position, b_global);
                     for (uint32_t slot = 0; slot < params.Nsources; slot++) {
-                        const size_t ind_cam = ((size_t(slot) * params.Npalette_entries + hit_entry) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+                        const size_t ind_cam = ((size_t(slot) * params.Nrows + paletteRow(hit_entry)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
                         const float3 to_source = directionToSource(slot, hit_point);
                         const float incident = params.radiation_specular[directFluxIndex(slot, hit_position, field, b)];
                         const bool viewed_face_toward_source = dot(normal, to_source) > 0.f;
@@ -2525,7 +2538,7 @@ extern "C" __global__ void __closesthit__camera() {
                         const float other_value = faceDirect(viewed_face_toward_source ? 0.f : incident, to_source, back_normal, back_shading_normal, true);
                         const float same_body = class_layer ? 1.f - surfaceLayerAlbedo(class_layer, fmaxf(0.f, dot(shading_normal, to_source))) : 1.f;
                         const float other_body = class_layer ? 1.f - surfaceLayerAlbedo(class_layer, fmaxf(0.f, dot(back_shading_normal, to_source))) : 1.f;
-                        outgoing_flux += params.palette_rho_cam[ind_cam] * same_value * same_body + params.palette_tau_cam[ind_cam] * other_value * other_body;
+                        outgoing_flux += params.rho_cam[ind_cam] * same_value * same_body + params.tau_cam[ind_cam] * other_value * other_body;
                     }
                 }
             }
@@ -2535,11 +2548,11 @@ extern "C" __global__ void __closesthit__camera() {
             const uint32_t b_global = globalBandIndex(b);
             float rho_d, tau_d;
             if (class_applies) {
-                const size_t ind_cam = ((size_t(params.Nsources) * params.Npalette_entries + hit_entry) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
-                rho_d = params.palette_rho_cam[ind_cam];
-                tau_d = params.palette_tau_cam[ind_cam];
+                const size_t ind_cam = ((size_t(params.Nsources) * params.Nrows + paletteRow(hit_entry)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+                rho_d = params.rho_cam[ind_cam];
+                tau_d = params.tau_cam[ind_cam];
             } else {
-                const size_t material = ((size_t(params.Nsources) * Nprims + hit_position) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
+                const size_t material = ((size_t(params.Nsources) * params.Nrows + opticalRow(hit_position)) * params.Nbands_global + b_global) * params.Ncameras + params.camera_ID;
                 rho_d = params.rho_cam[material];
                 tau_d = params.tau_cam ? params.tau_cam[material] : 0.f;
             }
@@ -2842,7 +2855,7 @@ static __forceinline__ __device__ void raygenDirect() {
 
             // The shading normal of a normal map at the launch point, which only a surface layer's angle-dependent split of the light uses here
             const uint32_t origin_map = normalMapOf(prim_pos);
-            const bool origin_has_normal = origin_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[prim_pos] != 0u;
+            const bool origin_has_normal = origin_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[opticalRow(prim_pos)] != 0u;
             float3 origin_shading_normal = normal;
             if (origin_has_normal) {
                 origin_shading_normal = normalMapShadingNormalAt(prim_pos, ptype, origin_map, T, normal, sp, false);
@@ -3066,7 +3079,7 @@ static __forceinline__ __device__ void raygenDiffuse() {
             const float3 ray_dir = d_rotatePoint(ray_dir_canonical, acos_safe(normal.z), atan2f(normal.y, normal.x));
             const uint32_t origin_map = normalMapOf(prim_pos);
             float origin_lobe_cos = fabsf(dot(ray_dir, normal));
-            if (origin_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[prim_pos] != 0u) {
+            if (origin_map != helios_nm::NO_MAP && params.surface_model != nullptr && params.surface_model[opticalRow(prim_pos)] != 0u) {
                 origin_lobe_cos = fabsf(dot(ray_dir, normalMapShadingNormalAt(prim_pos, ptype, origin_map, T, normal, sp, false)));
             }
 

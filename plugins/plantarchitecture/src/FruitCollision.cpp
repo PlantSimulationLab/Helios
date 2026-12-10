@@ -70,46 +70,18 @@ namespace {
 
     // ---- Branch capsules ---- //
 
-    using fruit_contact::BranchSegment;
+    using branch_capsules::BranchSegment;
+    using branch_capsules::internodeSegment;
+    using branch_capsules::internodeSegmentCount;
     using fruit_contact::Contact;
     using FruitWorldProxy = fruit_contact::WorldProxy;
-
-    //! Radius of a branch segment at the point of its axis nearest \a on_axis
-    float branchRadiusAt(const BranchSegment &segment, const vec3 &on_axis) {
-        const vec3 axis = segment.end - segment.start;
-        const float length_squared = axis * axis;
-        const float t = (length_squared > 0.f) ? clamp(((on_axis - segment.start) * axis) / length_squared, 0.f, 1.f) : 0.f;
-        return segment.start_radius + t * (segment.end_radius - segment.start_radius);
-    }
 
     //! Distance from a point to a branch segment's axis, with the nearest axis point and the branch radius there
     float branchAxisDistance(const vec3 &point, const BranchSegment &segment, vec3 &on_axis, float &radius_at) {
         vec3 on_point;
         const float distance_squared = collision::closestPointsOnSegments(point, point, segment.start, segment.end, on_point, on_axis);
-        radius_at = branchRadiusAt(segment, on_axis);
+        radius_at = branch_capsules::radiusAt(segment, on_axis);
         return std::sqrt(distance_squared);
-    }
-
-    //! Number of internode segments of a phytomer: its own tube nodes, preceded (after the first phytomer) by the last node of the phytomer below, as Phytomer::getInternodeNodePositions() lists them
-    size_t internodeSegmentCount(const Shoot &shoot, uint node) {
-        const size_t own_nodes = shoot.shoot_internode_vertices.at(node).size();
-        if (node == 0) {
-            return own_nodes > 0 ? own_nodes - 1 : 0;
-        }
-        return own_nodes;
-    }
-
-    //! Segment \a s of a phytomer's internode, without copying the node lists
-    BranchSegment internodeSegment(const Shoot &shoot, uint node, uint s) {
-        const std::vector<vec3> &vertices = shoot.shoot_internode_vertices.at(node);
-        const std::vector<float> &radii = shoot.shoot_internode_radii.at(node);
-        if (node == 0) {
-            return {vertices.at(s), vertices.at(s + 1), radii.at(s), radii.at(s + 1)};
-        }
-        if (s == 0) {
-            return {shoot.shoot_internode_vertices.at(node - 1).back(), vertices.at(0), shoot.shoot_internode_radii.at(node - 1).back(), radii.at(0)};
-        }
-        return {vertices.at(s - 1), vertices.at(s), radii.at(s - 1), radii.at(s)};
     }
 
     //! Current geometry of a cached candidate segment; false if the shoot, phytomer or segment no longer exists
@@ -238,7 +210,7 @@ namespace {
             for (size_t v = 0; v + 2 < proxy.triangle_vertices.size(); v += 3) {
                 vec3 on_segment, on_triangle;
                 const float distance_squared = collision::closestPointsSegmentTriangle(segment.start, segment.end, proxy.triangle_vertices[v], proxy.triangle_vertices[v + 1], proxy.triangle_vertices[v + 2], on_segment, on_triangle);
-                consider(branchRadiusAt(segment, on_segment) + clearance - std::sqrt(distance_squared), on_triangle, pushDirection(proxy.bounding_center, on_segment, segment));
+                consider(branch_capsules::radiusAt(segment, on_segment) + clearance - std::sqrt(distance_squared), on_triangle, pushDirection(proxy.bounding_center, on_segment, segment));
             }
             // The triangles see a branch only where it reaches the fruit's surface, so a segment lying wholly inside the fruit would pass unseen. Its ends are therefore also tested against the chain
             // spheres, which enclose the fruit. This is conservative: an end just outside the fruit but inside a sphere also counts.
@@ -275,6 +247,33 @@ namespace {
     }
 
 } // namespace
+
+float branch_capsules::radiusAt(const BranchSegment &segment, const vec3 &on_axis) {
+    const vec3 axis = segment.end - segment.start;
+    const float length_squared = axis * axis;
+    const float t = (length_squared > 0.f) ? clamp(((on_axis - segment.start) * axis) / length_squared, 0.f, 1.f) : 0.f;
+    return segment.start_radius + t * (segment.end_radius - segment.start_radius);
+}
+
+size_t branch_capsules::internodeSegmentCount(const Shoot &shoot, uint node) {
+    const size_t own_nodes = shoot.shoot_internode_vertices.at(node).size();
+    if (node == 0) {
+        return own_nodes > 0 ? own_nodes - 1 : 0;
+    }
+    return own_nodes;
+}
+
+branch_capsules::BranchSegment branch_capsules::internodeSegment(const Shoot &shoot, uint node, uint s) {
+    const std::vector<vec3> &vertices = shoot.shoot_internode_vertices.at(node);
+    const std::vector<float> &radii = shoot.shoot_internode_radii.at(node);
+    if (node == 0) {
+        return {vertices.at(s), vertices.at(s + 1), radii.at(s), radii.at(s + 1)};
+    }
+    if (s == 0) {
+        return {shoot.shoot_internode_vertices.at(node - 1).back(), vertices.at(0), shoot.shoot_internode_radii.at(node - 1).back(), radii.at(0)};
+    }
+    return {vertices.at(s - 1), vertices.at(s), radii.at(s - 1), radii.at(s)};
+}
 
 fruit_contact::Contact fruit_contact::deepestContact(const std::vector<WorldProxy> &fruit, const std::vector<BranchSegment> &segments, float clearance) {
     Contact worst;
@@ -377,6 +376,9 @@ void Phytomer::applyPeduncleSwing(FloralBud &fbud, const helios::vec3 &axis, flo
         rotation.peduncle_axis = rotatePointAboutLine(rotation.peduncle_axis, nullorigin, unit_axis, angle);
         // A tilt about the fruit's attachment point, carried along with the peduncle, is the same tilt about an axis turned with it
         rotation.contact_tilt_axis = rotatePointAboutLine(rotation.contact_tilt_axis, nullorigin, unit_axis, angle);
+        rotation.organ_axis = rotatePointAboutLine(rotation.organ_axis, nullorigin, unit_axis, angle);
+        rotation.organ_normal = rotatePointAboutLine(rotation.organ_normal, nullorigin, unit_axis, angle);
+        rotation.collision_turn_axis = rotatePointAboutLine(rotation.collision_turn_axis, nullorigin, unit_axis, angle);
     }
 
     // The proxies are kept in the frame of the fruit's attachment point, which turns with the swing
@@ -428,10 +430,26 @@ void Phytomer::applyFruitContactTilt(FloralBud &fbud, size_t fruit_index, const 
         }
     }
 
+    recordFloralOrganCollisionTurn(fbud, fruit_index, unit_axis, angle);
     AxisRotation &rotation = fbud.inflorescence_rotation.at(fruit_index);
     const Quaternion previous = (rotation.contact_tilt_angle != 0.f) ? quaternionFromAxisAngle(rotation.contact_tilt_axis, rotation.contact_tilt_angle) : Quaternion{};
     const Quaternion total = quaternionProduct(quaternionFromAxisAngle(unit_axis, angle), previous);
     quaternionToAxisAngle(total, unit_axis, rotation.contact_tilt_axis, rotation.contact_tilt_angle);
+}
+
+void Phytomer::recordFloralOrganCollisionTurn(FloralBud &fbud, size_t fruit_index, const helios::vec3 &axis, float angle) {
+    if (fruit_index >= fbud.inflorescence_rotation.size()) {
+        helios_runtime_error("ERROR (Phytomer::recordFloralOrganCollisionTurn): Fruit index " + std::to_string(fruit_index) + " is out of range for a floral bud carrying " + std::to_string(fbud.inflorescence_rotation.size()) + " flowers/fruit.");
+    }
+    if (angle == 0.f) {
+        return;
+    }
+    const vec3 unit_axis = normalize(axis);
+    AxisRotation &rotation = fbud.inflorescence_rotation.at(fruit_index);
+    rotation.organ_axis = rotatePointAboutLine(rotation.organ_axis, nullorigin, unit_axis, angle);
+    rotation.organ_normal = rotatePointAboutLine(rotation.organ_normal, nullorigin, unit_axis, angle);
+    const Quaternion previous = (rotation.collision_turn_angle != 0.f) ? quaternionFromAxisAngle(rotation.collision_turn_axis, rotation.collision_turn_angle) : Quaternion{};
+    quaternionToAxisAngle(quaternionProduct(quaternionFromAxisAngle(unit_axis, angle), previous), unit_axis, rotation.collision_turn_axis, rotation.collision_turn_angle);
 }
 
 // ------------------------------------------------------------------------------------------------------------------ //
@@ -632,6 +650,11 @@ void PlantArchitecture::resolveFruitBranchCollisions(uint plantID, float dt_days
             for (std::vector<FloralBud> &petiole_buds: phytomer->floral_buds) {
                 for (FloralBud &fbud: petiole_buds) {
                     if (fbud.state != BUD_FRUITING || fbud.inflorescence_objIDs.empty()) {
+                        continue;
+                    }
+                    // Fruit placed from measurements stay where they were put (see setPeduncleNodePositions(), setPeduncleFlowerGeometry() and setPeduncleFlowerCount())
+                    if (fbud.peduncle_placement == FloralPlacement::PRESCRIBED || fbud.prescribed_flower_count > 0 ||
+                        std::any_of(fbud.inflorescence_rotation.begin(), fbud.inflorescence_rotation.end(), [](const AxisRotation &rotation) { return rotation.organ_placement == FloralPlacement::PRESCRIBED; })) {
                         continue;
                     }
 

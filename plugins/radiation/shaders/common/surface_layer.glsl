@@ -21,18 +21,16 @@
  * body), sending it out in the first component with shape 1 - a(mu). Both components are stored in the outgoing and scattered
  * buffers, the second after the first, and in the camera buffers after all the cameras' first components.
  *
- * The data are packed in one buffer of uint words (VulkanComputeBackend::surface_layer_buffer): a header of the table size
- * (0 when no primitive has a layer), the global band count, and the starts of the band tables and of the albedo tables; then
- * the surface model of each primitive, the albedo table of each model in each band, and the tables as float bits (each the
+ * The data are packed in one buffer of uint words (VulkanComputeBackend::surface_layer_buffer): a header of 8 words, the table
+ * size (0 when no primitive has a layer), the global band count, the starts of the band tables and of the albedo tables, and
+ * the start and number of the optical rows (see optical_row.glsl); then from word 8 the surface model of each optical row, the albedo table of each model in each band, and the tables as float bits (each the
  * table size values of a(mu), then abar, the refractive index and the roughness).
  */
 
 #ifndef SURFACE_LAYER_GLSL
 #define SURFACE_LAYER_GLSL
 
-layout(set = 1, binding = 17) readonly buffer SurfaceLayerBuffer {
-    uint words[];
-} surface_layer_buf;
+#include "optical_row.glsl"
 
 // Whether any primitive has a surface layer. The same for every invocation, so subgroup operations may depend on it.
 bool surface_layers_enabled() {
@@ -41,7 +39,7 @@ bool surface_layers_enabled() {
 
 // Whether primitive prim has a surface layer (in some band)
 bool surface_layer_present(uint prim) {
-    return surface_layer_buf.words[0] != 0u && surface_layer_buf.words[4u + prim] != 0u;
+    return surface_layer_buf.words[0] != 0u && surface_layer_buf.words[8u + optical_row(prim)] != 0u;
 }
 
 // Start of the albedo table of the surface layer of primitive prim in global band global_band, or -1 if it has none there
@@ -50,7 +48,7 @@ int surface_layer_table(uint prim, uint global_band) {
     if (table_size == 0u) {
         return -1;
     }
-    uint model = surface_layer_buf.words[4u + prim];
+    uint model = surface_layer_buf.words[8u + optical_row(prim)];
     if (model == 0u) {
         return -1;
     }

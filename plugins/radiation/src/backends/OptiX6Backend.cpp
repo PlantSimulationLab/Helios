@@ -18,6 +18,7 @@
 
 #include "OptiX6Backend.h"
 #include "Context.h"
+#include <algorithm>
 #include <chrono>
 
 using namespace helios;
@@ -351,14 +352,20 @@ void OptiX6Backend::initialize() {
     addBuffer("primitive_positions", primitive_positions_RTbuffer, primitive_positions_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_UNSIGNED_INT, 1);
     addBuffer("object_subdivisions", object_subdivisions_RTbuffer, object_subdivisions_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_INT2, 1);
 
-    // Material property buffers
+    // Material property buffers, indexed by optical row (see RayTracingMaterial::optical_row)
+    addBuffer("optical_row", optical_row_RTbuffer, optical_row_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_UNSIGNED_INT, 1);
+    initializeBuffer1Dui(optical_row_RTbuffer, std::vector<uint>(1, 0u));
+    RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, "Nrows", &Nrows_RTvariable));
+    RT_CHECK_ERROR(rtVariableSet1ui(Nrows_RTvariable, 0u));
+    RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, "optical_rows_identity", &optical_rows_identity_RTvariable));
+    RT_CHECK_ERROR(rtVariableSet1ui(optical_rows_identity_RTvariable, 1u));
     addBuffer("rho", rho_RTbuffer, rho_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("tau", tau_RTbuffer, tau_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("rho_cam", rho_cam_RTbuffer, rho_cam_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("tau_cam", tau_cam_RTbuffer, tau_cam_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("white_reference_cam", white_reference_cam_RTbuffer, white_reference_cam_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
 
-    // Translucent cover (glass/plastic) material buffers (same [source][primitive][band] layout as rho/tau).
+    // Translucent cover (glass/plastic) material buffers, [optical row][band].
     // is_glass is uploaded as float (1.0/0.0) widened from the host char vector.
     addBuffer("glass_n", glass_n_RTbuffer, glass_n_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("glass_KL", glass_KL_RTbuffer, glass_KL_RTvariable, RT_BUFFER_INPUT, RT_FORMAT_FLOAT, 1);
@@ -382,7 +389,7 @@ void OptiX6Backend::initialize() {
     initializeBuffer1Dui(normal_map_slots_RTbuffer, std::vector<uint>{0xFFFFFFFFu});
     addBuffer("normal_map_moments", normal_map_moments_RTbuffer, normal_map_moments_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
     zeroBuffer1D(normal_map_moments_RTbuffer, 1);
-    initializeBuffer1Dui(spectral_palette_RTbuffer, std::vector<uint>(9, 0u));
+    initializeBuffer1Dui(spectral_palette_RTbuffer, std::vector<uint>(7, 0u));
     addBuffer("spectral_incident", spectral_incident_RTbuffer, spectral_incident_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
     zeroBuffer1D(spectral_incident_RTbuffer, 1);
     RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, "spectral_incident_enabled", &spectral_incident_enabled_RTvariable));
@@ -918,13 +925,13 @@ void OptiX6Backend::launchPixelLabelRays(const RayTracingLaunchParams &params) {
     RT_CHECK_ERROR(rtContextLaunch3D(OptiX_Context, ENTRY_PIXEL_LABEL, 1, params.camera_resolution.x, params.camera_resolution.y));
 }
 
-void OptiX6Backend::getRadiationResults(RayTracingResults &results) {
+void OptiX6Backend::getRadiationResults(RayTracingResults &results, uint32_t fields) {
     if (!is_initialized) {
         helios_runtime_error("ERROR (OptiX6Backend::getRadiationResults): Backend not initialized.");
     }
 
-    // Extract results from OptiX buffers
-    buffersToResults(results);
+    // Extract the requested results from OptiX buffers
+    buffersToResults(results, fields);
 
     // Set dimension information
     results.num_primitives = current_primitive_count;
@@ -1771,8 +1778,8 @@ void OptiX6Backend::geometryToBuffers(const RayTracingGeometry &geometry) {
     }
 
     // Primitive IDs: append bbox UUIDs for OptiX
-    if (!geometry.primitive_IDs.empty()) {
-        std::vector<uint> ids_with_bbox = geometry.primitive_IDs;
+    if (!geometry.primitive_UUIDs.empty()) {
+        std::vector<uint> ids_with_bbox = geometry.primitive_UUIDs;
         for (size_t i = 0; i < geometry.bbox_count; i++) {
             ids_with_bbox.push_back(geometry.bbox_UUID_base + i);
         }
@@ -1969,36 +1976,43 @@ void OptiX6Backend::geometryToBuffers(const RayTracingGeometry &geometry) {
 }
 
 void OptiX6Backend::materialsToBuffers(const RayTracingMaterial &materials) {
-    // Upload material properties to OptiX buffers
-    // Indexing: [source * Nbands * Nprims + prim * Nbands + band]
-    // This matches CUDA formula: Nprimitives * Nbands_global * source_ID + Nbands_global * origin_UUID + b_global
+    // The material buffers hold one entry per optical row, [slot][row][band] (and [camera] for the camera-weighted ones), and the device looks up each primitive's row in
+    // optical_row (see RayTracingMaterial::optical_row)
+    if (!materials.optical_row.empty() && materials.optical_row.size() != current_primitive_count) {
+        helios_runtime_error("ERROR (OptiX6Backend::updateMaterials): The optical rows describe " + std::to_string(materials.optical_row.size()) + " primitives, but the geometry has " + std::to_string(current_primitive_count) + ".");
+    }
+    if (materials.optical_row.empty()) {
+        initializeBuffer1Dui(optical_row_RTbuffer, std::vector<uint>(1, 0u));
+    } else {
+        initializeBuffer1Dui(optical_row_RTbuffer, std::vector<uint>(materials.optical_row.begin(), materials.optical_row.end()));
+    }
+    RT_CHECK_ERROR(rtVariableSet1ui(optical_rows_identity_RTvariable, materials.optical_row.empty() ? 1u : 0u));
+    RT_CHECK_ERROR(rtVariableSet1ui(Nrows_RTvariable, uint(materials.num_rows)));
 
-    if (!materials.reflectivity.empty()) {
-        initializeBuffer1Df(rho_RTbuffer, materials.reflectivity);
+    if (!materials.row_reflectivity.empty()) {
+        initializeBuffer1Df(rho_RTbuffer, materials.row_reflectivity);
     }
 
-    if (!materials.transmissivity.empty()) {
-        initializeBuffer1Df(tau_RTbuffer, materials.transmissivity);
+    if (!materials.row_transmissivity.empty()) {
+        initializeBuffer1Df(tau_RTbuffer, materials.row_transmissivity);
     }
 
-    if (!materials.reflectivity_cam.empty()) {
-        initializeBuffer1Df(rho_cam_RTbuffer, materials.reflectivity_cam);
+    if (!materials.row_reflectivity_cam.empty()) {
+        initializeBuffer1Df(rho_cam_RTbuffer, materials.row_reflectivity_cam);
     }
 
-    if (!materials.transmissivity_cam.empty()) {
-        initializeBuffer1Df(tau_cam_RTbuffer, materials.transmissivity_cam);
+    if (!materials.row_transmissivity_cam.empty()) {
+        initializeBuffer1Df(tau_cam_RTbuffer, materials.row_transmissivity_cam);
     }
 
     if (!materials.white_reference_cam.empty()) {
         initializeBuffer1Df(white_reference_cam_RTbuffer, materials.white_reference_cam);
     }
 
-
-    // Translucent cover (glass/plastic) material buffers. The host vectors are always full-size
-    // ([source][primitive][band]); upload them unconditionally so the device buffers are validly
-    // sized, and gate the any-hit work with glass_enabled.
+    // Translucent cover (glass/plastic) material buffers, [row][band]. The host sends them only when some primitive is glass; the device reads them only when
+    // glass_enabled is set, and they are one-element placeholders otherwise.
     bool any_glass = false;
-    for (char g: materials.is_glass) {
+    for (char g: materials.row_is_glass) {
         if (g != 0) {
             any_glass = true;
             break;
@@ -2013,24 +2027,25 @@ void OptiX6Backend::materialsToBuffers(const RayTracingMaterial &materials) {
             helios_runtime_error("ERROR (OptiX6Backend): translucent cover (glass) materials are in use with " + std::to_string(materials.num_bands) + " radiation bands, which exceeds the compile-time maximum of " +
                                  std::to_string(max_radiation_bands) + " (HELIOS_MAX_RADIATION_BANDS). Reduce the number of bands or increase the cap.");
         }
-    }
-    if (!materials.glass_n.empty()) {
-        initializeBuffer1Df(glass_n_RTbuffer, materials.glass_n);
-    }
-    if (!materials.glass_KL.empty()) {
-        initializeBuffer1Df(glass_KL_RTbuffer, materials.glass_KL);
-    }
-    if (!materials.is_glass.empty()) {
+        const size_t expected_glass_size = materials.num_rows * materials.num_bands;
+        if (materials.row_is_glass.size() != expected_glass_size || materials.row_glass_n.size() != expected_glass_size || materials.row_glass_KL.size() != expected_glass_size) {
+            helios_runtime_error("ERROR (OptiX6Backend::updateMaterials): The glass arrays hold " + std::to_string(materials.row_is_glass.size()) + " values, but " + std::to_string(expected_glass_size) + " (rows x bands) are required.");
+        }
+        initializeBuffer1Df(glass_n_RTbuffer, materials.row_glass_n);
+        initializeBuffer1Df(glass_KL_RTbuffer, materials.row_glass_KL);
         // Widen char -> float (1.0/0.0) for the float-typed device buffer.
-        std::vector<float> is_glass_f(materials.is_glass.begin(), materials.is_glass.end());
-        initializeBuffer1Df(is_glass_RTbuffer, is_glass_f);
+        initializeBuffer1Df(is_glass_RTbuffer, std::vector<float>(materials.row_is_glass.begin(), materials.row_is_glass.end()));
+    } else {
+        zeroBuffer1D(glass_n_RTbuffer, 1);
+        zeroBuffer1D(glass_KL_RTbuffer, 1);
+        zeroBuffer1D(is_glass_RTbuffer, 1);
     }
     RT_CHECK_ERROR(rtVariableSet1ui(glass_enabled_RTvariable, any_glass ? 1u : 0u));
 
-    // Specular surface layers, and the second outgoing component they need
+    // Specular surface layers (a surface model per optical row), and the second outgoing component they need
     outgoing_components = materials.surface_layer_enabled ? 2 : 1;
     if (materials.surface_layer_enabled) {
-        initializeBuffer1Dui(surface_model_RTbuffer, materials.surface_model);
+        initializeBuffer1Dui(surface_model_RTbuffer, materials.row_surface_model);
         initializeBuffer1Dui(surface_model_band_table_RTbuffer, materials.surface_model_band_table);
         initializeBuffer1Df(surface_layer_tables_RTbuffer, materials.surface_layer_tables);
     } else {
@@ -2041,7 +2056,7 @@ void OptiX6Backend::materialsToBuffers(const RayTracingMaterial &materials) {
     RT_CHECK_ERROR(rtVariableSet1ui(surface_layer_enabled_RTvariable, materials.surface_layer_enabled ? 1u : 0u));
     RT_CHECK_ERROR(rtVariableSet1ui(surface_layer_table_size_RTvariable, materials.surface_layer_table_size));
 
-    // Spectral texture palettes. The radiation reaching their primitives is booked only once zeroCameraScatterBuffers() has sized its buffer.
+    // Spectral texture palettes, whose entries are optical rows of the material buffers. The radiation reaching their primitives is booked only once zeroCameraScatterBuffers() has sized its buffer.
     initializeBuffer1Dui(spectral_palette_RTbuffer, packSpectralPalettes(materials));
     palette_entry_count = materials.num_palette_entries;
     spectral_incident_count = 0;
@@ -2173,25 +2188,37 @@ void OptiX6Backend::launchParamsToVariables(const RayTracingLaunchParams &params
     RT_CHECK_ERROR(rtVariableSet1ui(camera_direct_all_RTvariable, params.camera_direct_all));
 }
 
-void OptiX6Backend::buffersToResults(RayTracingResults &results) {
-    // Extract radiation results from OptiX buffers
-
-    results.radiation_in = getOptiXbufferData(radiation_in_RTbuffer);
-    results.radiation_out_top = getOptiXbufferData(radiation_out_top_RTbuffer);
-    results.radiation_out_bottom = getOptiXbufferData(radiation_out_bottom_RTbuffer);
-    results.scatter_buff_top = getOptiXbufferData(scatter_buff_top_RTbuffer);
-    results.scatter_buff_bottom = getOptiXbufferData(scatter_buff_bottom_RTbuffer);
-
-    // Extract camera scatter buffers (if cameras present)
-    // Use current_camera_count since results.num_cameras not set yet
-    if (current_camera_count > 0) {
-        results.scatter_buff_top_cam = getOptiXbufferData(scatter_buff_top_cam_RTbuffer);
-        results.scatter_buff_bottom_cam = getOptiXbufferData(scatter_buff_bottom_cam_RTbuffer);
-    }
+void OptiX6Backend::buffersToResults(RayTracingResults &results, uint32_t fields) {
+    // Extract the requested radiation results from OptiX buffers; the others are left empty
+    results.radiation_in.clear();
+    results.radiation_out_top.clear();
+    results.radiation_out_bottom.clear();
+    results.scatter_buff_top.clear();
+    results.scatter_buff_bottom.clear();
+    results.scatter_buff_top_cam.clear();
+    results.scatter_buff_bottom_cam.clear();
     results.spectral_incident.clear();
-    if (spectral_incident_count > 0) {
-        results.spectral_incident = getOptiXbufferData(spectral_incident_RTbuffer);
+
+    if (fields & RESULT_RADIATION_IN) {
+        results.radiation_in = getOptiXbufferData(radiation_in_RTbuffer);
+    }
+    if (fields & RESULT_RADIATION_OUT) {
+        results.radiation_out_top = getOptiXbufferData(radiation_out_top_RTbuffer);
+        results.radiation_out_bottom = getOptiXbufferData(radiation_out_bottom_RTbuffer);
+    }
+    if (fields & RESULT_SCATTER) {
+        results.scatter_buff_top = getOptiXbufferData(scatter_buff_top_RTbuffer);
+        results.scatter_buff_bottom = getOptiXbufferData(scatter_buff_bottom_RTbuffer);
     }
 
-    results.radiation_specular = getOptiXbufferData(radiation_specular_RTbuffer);
+    // Camera scatter buffers (if cameras present); current_camera_count since results.num_cameras is not set yet
+    if (fields & RESULT_CAMERA_SCATTER) {
+        if (current_camera_count > 0) {
+            results.scatter_buff_top_cam = getOptiXbufferData(scatter_buff_top_cam_RTbuffer);
+            results.scatter_buff_bottom_cam = getOptiXbufferData(scatter_buff_bottom_cam_RTbuffer);
+        }
+        if (spectral_incident_count > 0) {
+            results.spectral_incident = getOptiXbufferData(spectral_incident_RTbuffer);
+        }
+    }
 }

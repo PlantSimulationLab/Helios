@@ -55,10 +55,12 @@ plugin_header() {
         lidar) echo "LiDAR.h" ;;
         parameteroptimization) echo "ParameterOptimization.h" ;;
         photosynthesis) echo "PhotosynthesisModel.h" ;;
+        physicsengine) echo "PhysicsEngine.h" ;;
         plantarchitecture) echo "PlantArchitecture.h" ;;
         planthydraulics) echo "PlantHydraulicsModel.h" ;;
         projectbuilder) echo "ProjectBuilder.h" ;;
         radiation) echo "RadiationModel.h" ;;
+        robotics) echo "Robot.h" ;;
         simplecanopy) echo "SimpleCanopyModel.h" ;;
         soiltransport) echo "SoilTransportModel.h" ;;
         solarposition) echo "SolarPosition.h" ;;

@@ -115,7 +115,7 @@ namespace helios {
         void launchPixelLabelRays(const RayTracingLaunchParams &params) override;
 
         // ========== Results Retrieval ==========
-        void getRadiationResults(RayTracingResults &results) override;
+        void getRadiationResults(RayTracingResults &results, uint32_t fields = RESULT_ALL) override;
         void getCameraResults(std::vector<float> &pixel_data, std::vector<uint> &pixel_labels, std::vector<float> &pixel_depths, uint camera_id, const helios::int2 &resolution) override;
         void getWhiteReferenceResults(std::vector<float> &white_reference_top, std::vector<float> &white_reference_bottom) override;
         void getRadiationInTopResults(std::vector<float> &radiation_in_top) override;
@@ -226,9 +226,6 @@ namespace helios {
         bool owns_device; // true = we own device, false = borrowed from test singleton
         BVHBuilder bvh_builder;
 
-        // BVH data
-        std::vector<BVHNode> bvh_nodes;
-
         // Vulkan buffers (managed by VMA)
         struct Buffer {
             VkBuffer buffer = VK_NULL_HANDLE;
@@ -269,9 +266,10 @@ namespace helios {
         Buffer reflectivity_cam_buffer;
         Buffer transmissivity_cam_buffer;
         Buffer white_reference_cam_buffer; //!< Camera-weighted reflectivity of a white surface [source][band][camera]
-        //! Specular surface layers (see RayTracingMaterial::surface_model), packed as uint words: a 4-word header (table size, or 0 when no
-        //! primitive has a layer; band count; start of the band tables; start of the albedo tables), then the surface model of each
-        //! primitive, the albedo table of each model in each band, and the tables (float bits)
+        //! Specular surface layers (see RayTracingMaterial::row_surface_model) and optical rows (RayTracingMaterial::optical_row), packed as uint words: an 8-word header (table size,
+        //! or 0 when no primitive has a layer; band count; start of the band tables; start of the albedo tables; start of the optical rows, or 0 when each primitive's row is its
+        //! index; number of optical rows; two unused), then the surface model of each optical row, the albedo table of each model in each band, the tables (float bits) and the
+        //! optical row of each primitive (see shaders/common/optical_row.glsl)
         Buffer surface_layer_buffer;
         Buffer camera_info_buffer; //!< The camera being traced and the number of cameras, two uint words written before each camera launch, so the camera shader can index the camera-weighted materials
         //! The periodic copies of the domain rays track (set 0 binding 22): tile-tracking flag, repeat limits (x, y), z-range of the repeated geometry, escape offset, the camera's periodic copy (x, y),
@@ -485,6 +483,31 @@ namespace helios {
          * @brief Download data from buffer
          */
         void downloadBufferData(const Buffer &buffer, void *data, size_t size);
+
+        //! Copy a host-visible result buffer to host memory, after all submitted compute work has finished
+        /**
+         * The result buffers are host-visible (VMA_MEMORY_USAGE_AUTO_PREFER_HOST) and mapped directly. Device-local result buffers read through a staging buffer
+         * were measured about 4% slower per runBand() on a discrete NVIDIA GPU, with no lower host memory use.
+         */
+        /**
+         * \param[in] buffer Buffer to read.
+         * \param[out] data Destination of at least size bytes.
+         * \param[in] size Bytes to read.
+         * \param[in] buffer_name Name of the buffer, for the error raised if it cannot be mapped.
+         */
+        void readResultBuffer(const Buffer &buffer, void *data, size_t size, const char *buffer_name);
+
+        //! Copy host memory into a host-visible result buffer, after all submitted compute work has finished
+        /**
+         * \param[in,out] buffer Buffer to write.
+         * \param[in] data Source of size bytes.
+         * \param[in] size Bytes to write.
+         * \param[in] buffer_name Name of the buffer, for the error raised if it cannot be mapped.
+         */
+        void writeResultBuffer(Buffer &buffer, const void *data, size_t size, const char *buffer_name);
+
+        //! Copy the first size bytes of one buffer to another on the device, after all submitted compute work has finished
+        void copyBufferOnDevice(const Buffer &src, Buffer &dst, size_t size);
 
         //! Add the scene's flux slots of a buffer to its background field's, which after a direct launch hold only what the excluded primitives kept from the scene as it is
         /**

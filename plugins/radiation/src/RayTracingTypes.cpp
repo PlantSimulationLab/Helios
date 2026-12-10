@@ -93,44 +93,39 @@ namespace helios {
             helios_runtime_error("RayTracingGeometry validation failed: twosided_flags.size()=" + std::to_string(twosided_flags.size()) + " != primitive_count=" + std::to_string(primitive_count));
         }
 
-        if (solid_fractions.size() != primitive_count) {
+        if (per_type_geometry && solid_fractions.size() != primitive_count) {
             helios_runtime_error("RayTracingGeometry validation failed: solid_fractions.size()=" + std::to_string(solid_fractions.size()) + " != primitive_count=" + std::to_string(primitive_count));
         }
 
         // ========== Object ID Validation ==========
 
-        if (object_IDs.size() != primitive_count) {
+        if (per_type_geometry && object_IDs.size() != primitive_count) {
             helios_runtime_error("RayTracingGeometry validation failed: object_IDs.size()=" + std::to_string(object_IDs.size()) + " != primitive_count=" + std::to_string(primitive_count));
-        }
-
-        if (primitive_IDs.size() != primitive_count) {
-            helios_runtime_error("RayTracingGeometry validation failed: primitive_IDs.size()=" + std::to_string(primitive_IDs.size()) + " != primitive_count=" + std::to_string(primitive_count) +
-                                 " (COMMON BUG: Did you size by Nobjects instead of Nprimitives?)");
         }
 
         // ========== Per-Type Buffer Sizing ==========
 
-        if (patches.UUIDs.size() != patch_count) {
+        if (per_type_geometry && patches.UUIDs.size() != patch_count) {
             helios_runtime_error("RayTracingGeometry validation failed: patches.UUIDs.size()=" + std::to_string(patches.UUIDs.size()) + " != patch_count=" + std::to_string(patch_count));
         }
 
-        if (patches.vertices.size() != patch_count * 4) {
+        if (per_type_geometry && patches.vertices.size() != patch_count * 4) {
             helios_runtime_error("RayTracingGeometry validation failed: patches.vertices.size()=" + std::to_string(patches.vertices.size()) + " != patch_count*4=" + std::to_string(patch_count * 4));
         }
 
-        if (triangles.UUIDs.size() != triangle_count) {
+        if (per_type_geometry && triangles.UUIDs.size() != triangle_count) {
             helios_runtime_error("RayTracingGeometry validation failed: triangles.UUIDs.size()=" + std::to_string(triangles.UUIDs.size()) + " != triangle_count=" + std::to_string(triangle_count));
         }
 
-        if (triangles.vertices.size() != triangle_count * 3) {
+        if (per_type_geometry && triangles.vertices.size() != triangle_count * 3) {
             helios_runtime_error("RayTracingGeometry validation failed: triangles.vertices.size()=" + std::to_string(triangles.vertices.size()) + " != triangle_count*3=" + std::to_string(triangle_count * 3));
         }
 
-        if (tiles.UUIDs.size() != tile_count) {
+        if (per_type_geometry && tiles.UUIDs.size() != tile_count) {
             helios_runtime_error("RayTracingGeometry validation failed: tiles.UUIDs.size()=" + std::to_string(tiles.UUIDs.size()) + " != tile_count=" + std::to_string(tile_count));
         }
 
-        if (tiles.vertices.size() != tile_count * 4) {
+        if (per_type_geometry && tiles.vertices.size() != tile_count * 4) {
             helios_runtime_error("RayTracingGeometry validation failed: tiles.vertices.size()=" + std::to_string(tiles.vertices.size()) + " != tile_count*4=" + std::to_string(tile_count * 4));
         }
 
@@ -353,17 +348,10 @@ namespace helios {
     }
 
     std::vector<uint32_t> packSpectralPalettes(const RayTracingMaterial &materials) {
-        std::vector<uint32_t> packed(9, 0u);
+        std::vector<uint32_t> packed(7, 0u);
         if (materials.num_palette_entries == 0) {
             return packed;
         }
-        auto append_floats = [&packed](const std::vector<float> &values) {
-            for (float value: values) {
-                uint32_t bits;
-                std::memcpy(&bits, &value, sizeof(bits));
-                packed.push_back(bits);
-            }
-        };
         packed.at(0) = uint32_t(materials.num_palette_entries);
         packed.at(1) = uint32_t(materials.num_bands);
         packed.at(2) = uint32_t(materials.num_cameras);
@@ -371,14 +359,8 @@ namespace helios {
         packed.insert(packed.end(), materials.palette_offset.begin(), materials.palette_offset.end());
         packed.at(4) = uint32_t(packed.size());
         packed.insert(packed.end(), materials.palette_band_active.begin(), materials.palette_band_active.end());
-        packed.at(5) = uint32_t(packed.size());
-        append_floats(materials.palette_reflectivity);
-        packed.at(6) = uint32_t(packed.size());
-        append_floats(materials.palette_transmissivity);
-        packed.at(7) = uint32_t(packed.size());
-        append_floats(materials.palette_reflectivity_cam);
-        packed.at(8) = uint32_t(packed.size());
-        append_floats(materials.palette_transmissivity_cam);
+        packed.at(5) = uint32_t(materials.palette_first_row);
+        packed.at(6) = uint32_t(materials.num_rows);
         return packed;
     }
 

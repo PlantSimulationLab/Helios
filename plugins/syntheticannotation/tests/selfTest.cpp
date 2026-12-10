@@ -1035,8 +1035,8 @@ TEST_CASE("SyntheticAnnotation writes ID mapping and per-class bounding boxes") 
 TEST_CASE("SyntheticAnnotation annotation outputs share a top-down image orientation") {
     // Regression test: the annotation outputs disagreed about which way is up.
     //
-    // getWindowPixelsRGB() returns the framebuffer bottom-up. The segmentation masks flip it to
-    // top-down, but pixelID_combined.txt emitted raw buffer order and getGroupRectangularBBox()
+    // getWindowPixelsRGB() returned the framebuffer bottom-up at the time (it now returns it
+    // top-down). The segmentation masks flipped it to top-down, but pixelID_combined.txt emitted raw buffer order and getGroupRectangularBBox()
     // measured its row extent without flipping. The result was that the YOLO y_center was
     // measured from the bottom of the image -- the format requires the top -- and
     // pixelID_combined.txt came out vertically mirrored relative to the masks and the RGB image.

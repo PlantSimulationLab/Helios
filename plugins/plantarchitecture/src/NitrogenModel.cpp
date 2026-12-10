@@ -60,6 +60,35 @@ namespace {
         return petiole_index < phytomer.current_leaf_scale_factor.size() && phytomer.current_leaf_scale_factor.at(petiole_index) < 1.f;
     }
 
+    //! Saturating response, from 0 in darkness toward 1 in bright light, of leaf protein synthesis to the PAR a leaf absorbs per day (Pao et al. 2019)
+    float leafLightSaturation(const NitrogenParameters &N_params, float daily_PAR_mol_m2_d) {
+        const float Q = std::max(0.f, daily_PAR_mol_m2_d);
+        return Q / (Q + N_params.leaf_N_light_half_saturation);
+    }
+
+    //! Nitrogen per area (g N/m^2) a leaf builds toward at a running mean absorbed PAR per day: minimum_leaf_N_area in darkness, approaching target_leaf_N_area in bright light
+    float lightNitrogenTarget(const NitrogenParameters &N_params, float mean_daily_PAR_mol_m2_d) {
+        return N_params.minimum_leaf_N_area + (N_params.target_leaf_N_area - N_params.minimum_leaf_N_area) * leafLightSaturation(N_params, mean_daily_PAR_mol_m2_d);
+    }
+
+    //! Reject light-dependent leaf nitrogen parameters that cannot describe a plant
+    void validateLightNitrogenParameters(const NitrogenParameters &N_params, uint plantID) {
+        const std::string plant = " for plant " + std::to_string(plantID) + ".";
+        if (!(N_params.leaf_N_light_half_saturation > 0)) {
+            helios_runtime_error("ERROR (PlantArchitecture::advanceTime): NitrogenParameters::leaf_N_light_half_saturation (" + std::to_string(N_params.leaf_N_light_half_saturation) + ") must be positive" + plant);
+        }
+        if (!(N_params.leaf_light_history_time_constant > 0)) {
+            helios_runtime_error("ERROR (PlantArchitecture::advanceTime): NitrogenParameters::leaf_light_history_time_constant (" + std::to_string(N_params.leaf_light_history_time_constant) + ") must be positive" + plant);
+        }
+        if (!(N_params.leaf_N_shade_export_rate >= 0)) {
+            helios_runtime_error("ERROR (PlantArchitecture::advanceTime): NitrogenParameters::leaf_N_shade_export_rate (" + std::to_string(N_params.leaf_N_shade_export_rate) + ") must be non-negative" + plant);
+        }
+        if (!(N_params.minimum_leaf_N_area >= 0) || !(N_params.target_leaf_N_area >= N_params.minimum_leaf_N_area)) {
+            helios_runtime_error("ERROR (PlantArchitecture::advanceTime): with NitrogenParameters::light_dependent_leaf_N, target_leaf_N_area (" + std::to_string(N_params.target_leaf_N_area) +
+                                 ") must be at least minimum_leaf_N_area (" + std::to_string(N_params.minimum_leaf_N_area) + "), which must be non-negative" + plant);
+        }
+    }
+
 } // namespace
 
 // ==================== Enable/Disable Methods ==================== //
@@ -141,6 +170,8 @@ void PlantArchitecture::initializePlantNitrogenPools(uint plantID, float initial
                     // Initialize leaf N content per area (g N/m²)
                     shoot->leaf_nitrogen_gN_m2[leaf_objID] = initial_leaf_N_area;
                     shoot->leaf_N_area_basis_m2[leaf_objID] = leaf_area;
+                    // Written now, rather than at the next advanceTime(), so that plug-ins reading leaf nitrogen (LeafOptics, PhotosynthesisModel) see the initialized value
+                    context_ptr->setObjectData(leaf_objID, "leaf_nitrogen_gN_m2", initial_leaf_N_area);
 
                     // Track total N added (for cumulative uptake)
                     float total_N_added = initial_leaf_N_area * leaf_area;
@@ -198,6 +229,239 @@ float PlantArchitecture::getPlantRootNitrogen(uint plantID) const {
         helios_runtime_error("ERROR (PlantArchitecture::getPlantRootNitrogen): Plant ID " + std::to_string(plantID) + " does not exist.");
     }
     return plant_instances.at(plantID).root_nitrogen_pool_gN;
+}
+
+// ==================== Leaf Light History (Light-Dependent Leaf Nitrogen) ==================== //
+
+void PlantArchitecture::accumulateLeafPAR(float duration_hours) {
+    if (!(duration_hours > 0)) {
+        helios_runtime_error("ERROR (PlantArchitecture::accumulateLeafPAR): duration_hours (" + std::to_string(duration_hours) + ") must be positive.");
+    }
+
+    // Absorbed PAR in W/m^2 to mol/m^2 over the interval, with the 4.57 umol/J the Photosynthesis plugin uses for the same data.
+    const float mol_m2_per_W_m2 = 4.57e-6f * 3600.f * duration_hours;
+    bool flux_type_checked = false;
+
+    if (!nitrogen_model_enabled) {
+        return; // nothing would use the light, and it would be counted as a single advance's worth when the model is turned on
+    }
+
+    for (auto &[plantID, plant]: plant_instances) {
+        if (!plant.nitrogen_parameters.light_dependent_leaf_N) {
+            continue;
+        }
+        bool plant_has_leaves = false;
+        bool plant_has_PAR = false;
+        for (auto &shoot: plant.shoot_tree) {
+            for (auto &phytomer: shoot->phytomers) {
+                for (const auto &petiole_leaves: phytomer->leaf_objIDs) {
+                    for (uint leaf_objID: petiole_leaves) {
+                        if (!context_ptr->doesObjectExist(leaf_objID)) {
+                            continue;
+                        }
+                        plant_has_leaves = true;
+
+                        // Area-weighted over the blade: a petiolule is not part of the area the leaf's nitrogen is expressed per (getLeafBladeArea()).
+                        const std::vector<uint> UUIDs = context_ptr->getObjectPrimitiveUUIDs(leaf_objID);
+                        std::vector<uint> petiolule_UUIDs = context_ptr->filterPrimitivesByData(UUIDs, "object_label", "petiolule");
+                        std::sort(petiolule_UUIDs.begin(), petiolule_UUIDs.end());
+                        float flux_area = 0;
+                        float area = 0;
+                        for (uint UUID: UUIDs) {
+                            if (!context_ptr->doesPrimitiveDataExist(UUID, "radiation_flux_PAR") || std::binary_search(petiolule_UUIDs.begin(), petiolule_UUIDs.end(), UUID)) {
+                                continue;
+                            }
+                            if (!flux_type_checked) {
+                                if (context_ptr->getPrimitiveDataType("radiation_flux_PAR") != HELIOS_TYPE_FLOAT) {
+                                    helios_runtime_error("ERROR (PlantArchitecture::accumulateLeafPAR): Primitive data \"radiation_flux_PAR\" must be of type float (absorbed PAR in W/m^2).");
+                                }
+                                flux_type_checked = true;
+                            }
+                            float flux;
+                            context_ptr->getPrimitiveData(UUID, "radiation_flux_PAR", flux);
+                            const float primitive_area = context_ptr->getPrimitiveArea(UUID);
+                            flux_area += std::max(0.f, flux) * primitive_area;
+                            area += primitive_area;
+                        }
+                        if (area <= 0) {
+                            continue; // no light data on this leaf, e.g. grown since the radiation model was last updated
+                        }
+                        plant_has_PAR = true;
+                        shoot->leaf_PAR_accumulated_mol_m2[leaf_objID] += flux_area / area * mol_m2_per_W_m2;
+                    }
+                }
+            }
+        }
+
+        if (plant_has_leaves && !plant_has_PAR) {
+            helios_runtime_error("ERROR (PlantArchitecture::accumulateLeafPAR): Plant " + std::to_string(plantID) +
+                                 " uses light-dependent leaf nitrogen, but none of its leaves carries \"radiation_flux_PAR\" primitive data. Run the radiation model with a band labelled \"PAR\", or "
+                                 "set \"radiation_flux_PAR\" (absorbed PAR, W/m^2) on the leaf primitives, before calling accumulateLeafPAR().");
+        }
+        plant.PAR_accumulated_hours += duration_hours;
+    }
+}
+
+void PlantArchitecture::updateLeafLightHistory(const std::vector<uint> &plantIDs, float elapsed_days) {
+    for (uint plantID: plantIDs) {
+        PlantInstance &plant = plant_instances.at(plantID);
+        const NitrogenParameters &N_params = plant.nitrogen_parameters;
+
+        // Light collected for a plant that does not use it is discarded, so it is not counted later as one advance's worth if the option is turned on.
+        auto discardCollectedLight = [&plant]() {
+            for (auto &shoot: plant.shoot_tree) {
+                shoot->leaf_PAR_accumulated_mol_m2.clear();
+            }
+            plant.PAR_accumulated_hours = 0;
+        };
+        if (!N_params.light_dependent_leaf_N) {
+            discardCollectedLight();
+            continue;
+        }
+        validateLightNitrogenParameters(N_params, plantID);
+        if (elapsed_days <= 0) {
+            continue;
+        }
+        bool plant_has_leaves = false;
+        for (const auto &shoot: plant.shoot_tree) {
+            for (const auto &phytomer: shoot->phytomers) {
+                for (const auto &petiole_leaves: phytomer->leaf_objIDs) {
+                    for (uint leaf_objID: petiole_leaves) {
+                        plant_has_leaves = plant_has_leaves || context_ptr->doesObjectExist(leaf_objID);
+                    }
+                }
+            }
+        }
+        if (!plant_has_leaves) {
+            discardCollectedLight(); // a leafless plant, such as a dormant deciduous one, needs no light
+            continue;
+        }
+        if (plant.PAR_accumulated_hours <= 0) {
+            helios_runtime_error("ERROR (PlantArchitecture::advanceTime): Plant " + std::to_string(plantID) +
+                                 " uses light-dependent leaf nitrogen (NitrogenParameters::light_dependent_leaf_N), but no absorbed PAR was collected since it was last advanced. Call "
+                                 "accumulateLeafPAR() after each radiation calculation between calls to advanceTime().");
+        }
+
+        // The PAR a leaf absorbed per day over this advance drives its accumulation rate, and a running mean of it -- an exponentially weighted mean with time constant tau, the
+        // same memory first-order protein turnover gives (Pao et al. 2019) -- sets its target. Leaf nitrogen follows the light of the past week or two, not of the moment
+        // (Niinemets & Keenan 2012; Prieto et al. 2012).
+        const float weight = 1.f - std::exp(-elapsed_days / N_params.leaf_light_history_time_constant);
+        struct UnobservedLeaf {
+            Shoot *shoot;
+            uint leaf_objID;
+        };
+        std::vector<UnobservedLeaf> unobserved;
+        float daily_PAR_area = 0;
+        float mean_PAR_area = 0;
+        float observed_area = 0;
+        for (auto &shoot: plant.shoot_tree) {
+            for (auto &phytomer: shoot->phytomers) {
+                for (const auto &petiole_leaves: phytomer->leaf_objIDs) {
+                    for (uint leaf_objID: petiole_leaves) {
+                        if (!context_ptr->doesObjectExist(leaf_objID)) {
+                            continue;
+                        }
+                        const auto collected = shoot->leaf_PAR_accumulated_mol_m2.find(leaf_objID);
+                        if (collected == shoot->leaf_PAR_accumulated_mol_m2.end()) {
+                            unobserved.push_back({shoot.get(), leaf_objID});
+                            continue;
+                        }
+                        const float daily_PAR = collected->second / elapsed_days;
+                        shoot->leaf_daily_PAR_mol_m2_d[leaf_objID] = daily_PAR;
+                        const auto [mean, first_observation] = shoot->leaf_mean_daily_PAR_mol_m2_d.emplace(leaf_objID, daily_PAR);
+                        if (!first_observation) {
+                            mean->second += (daily_PAR - mean->second) * weight;
+                        }
+                        const float area = getLeafBladeArea(leaf_objID);
+                        daily_PAR_area += daily_PAR * area;
+                        mean_PAR_area += mean->second * area;
+                        observed_area += area;
+                    }
+                }
+            }
+        }
+
+        // A leaf with no light this advance -- grown since the radiation model was last updated -- is given the plant's area-weighted mean light if it has no history of its own,
+        // and keeps its own running mean if it has.
+        for (const UnobservedLeaf &leaf: unobserved) {
+            const auto mean = leaf.shoot->leaf_mean_daily_PAR_mol_m2_d.find(leaf.leaf_objID);
+            if (mean != leaf.shoot->leaf_mean_daily_PAR_mol_m2_d.end()) {
+                leaf.shoot->leaf_daily_PAR_mol_m2_d[leaf.leaf_objID] = mean->second;
+            } else if (observed_area > 0) {
+                leaf.shoot->leaf_daily_PAR_mol_m2_d[leaf.leaf_objID] = daily_PAR_area / observed_area;
+                leaf.shoot->leaf_mean_daily_PAR_mol_m2_d[leaf.leaf_objID] = mean_PAR_area / observed_area;
+            }
+        }
+
+        discardCollectedLight();
+    }
+}
+
+float PlantArchitecture::leafLightNitrogenTarget(const PlantInstance &plant, const Shoot &shoot, uint leaf_objID) const {
+    const NitrogenParameters &N_params = plant.nitrogen_parameters;
+    if (!N_params.light_dependent_leaf_N) {
+        return -1.f;
+    }
+    const auto mean = shoot.leaf_mean_daily_PAR_mol_m2_d.find(leaf_objID);
+    if (mean == shoot.leaf_mean_daily_PAR_mol_m2_d.end()) {
+        return -1.f;
+    }
+    float target = lightNitrogenTarget(N_params, mean->second);
+    // A fully expanded leaf moved into more light cannot build much beyond what it was built for: its thickness, and so the room for chloroplasts, was fixed as it expanded
+    // (Oguchi et al. 2003). Moving into shade has no such limit.
+    const auto cap = shoot.leaf_N_light_cap_gN_m2.find(leaf_objID);
+    if (cap != shoot.leaf_N_light_cap_gN_m2.end()) {
+        target = std::min(target, cap->second);
+    }
+    return target;
+}
+
+void PlantArchitecture::exportShadedLeafNitrogen(const std::vector<uint> &plantIDs, float dt) {
+    for (uint plantID: plantIDs) {
+        PlantInstance &plant = plant_instances.at(plantID);
+        const NitrogenParameters &N_params = plant.nitrogen_parameters;
+        if (!N_params.light_dependent_leaf_N) {
+            continue;
+        }
+
+        // A leaf holding more nitrogen than its light now supports -- typically one overtopped by newer leaves -- degrades photosynthetic protein faster than it makes it, and
+        // the nitrogen returns to the plant whether or not the plant is short of it (Pons et al. 2001; Pao et al. 2019). Released to the available pool, it is allocated in
+        // this same step to leaves below their own targets, which builds the decline of nitrogen per area down a canopy.
+        const float release_fraction = 1.f - std::exp(-N_params.leaf_N_shade_export_rate * dt);
+        for (auto &shoot: plant.shoot_tree) {
+            for (auto &phytomer: shoot->phytomers) {
+                for (const auto &petiole_leaves: phytomer->leaf_objIDs) {
+                    for (uint leaf_objID: petiole_leaves) {
+                        if (shoot->leaf_N_at_senescence_onset.count(leaf_objID) > 0) {
+                            continue; // a senescing leaf already resorbs on its own schedule
+                        }
+                        const auto leaf_N = shoot->leaf_nitrogen_gN_m2.find(leaf_objID);
+                        const auto area_basis = shoot->leaf_N_area_basis_m2.find(leaf_objID);
+                        if (leaf_N == shoot->leaf_nitrogen_gN_m2.end() || area_basis == shoot->leaf_N_area_basis_m2.end() || !context_ptr->doesObjectExist(leaf_objID)) {
+                            continue;
+                        }
+                        // Compare the target with what the leaf holds over its current area: a leaf that has grown since its nitrogen was last stated holds the same
+                        // nitrogen spread over more area (the dilution accumulateLeafNitrogen() would otherwise apply only after this step).
+                        const float leaf_area = getLeafBladeArea(leaf_objID);
+                        if (leaf_area <= 0) {
+                            continue;
+                        }
+                        if (area_basis->second > 0) {
+                            leaf_N->second *= area_basis->second / leaf_area;
+                        }
+                        area_basis->second = leaf_area;
+                        const float target = leafLightNitrogenTarget(plant, *shoot, leaf_objID);
+                        if (target < 0 || leaf_N->second <= target) {
+                            continue;
+                        }
+                        const float released_N_area = (leaf_N->second - target) * release_fraction;
+                        leaf_N->second -= released_N_area;
+                        plant.available_nitrogen_pool_gN += released_N_area * leaf_area;
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ==================== Leaf Senescence ==================== //
@@ -298,7 +562,32 @@ void PlantArchitecture::accumulateLeafNitrogen(const std::vector<uint> &plantIDs
                             continue; // a senescing leaf exports nitrogen; it does not take any up
                         }
 
-                        const float N_area_demand = std::min(std::max(0.0f, N_params.target_leaf_N_area - current_N_area), max_N_area_this_step);
+                        // With light-dependent leaf nitrogen, the leaf builds toward the target its light supports, at a rate its light drives: protein synthesis rises with the
+                        // light a leaf absorbs, saturating (Bertheloot et al. 2011; Pao et al. 2019), so a shaded leaf fills more slowly and levels off lower.
+                        float leaf_target_N_area = N_params.target_leaf_N_area;
+                        float leaf_max_N_area_this_step = max_N_area_this_step;
+                        if (N_params.light_dependent_leaf_N) {
+                            const auto mean_PAR = shoot->leaf_mean_daily_PAR_mol_m2_d.find(leaf_objID);
+                            if (mean_PAR == shoot->leaf_mean_daily_PAR_mol_m2_d.end()) {
+                                continue; // no light history yet: it takes up nitrogen from the next advance on
+                            }
+                            if (expanding) {
+                                shoot->leaf_expanding_with_light_history.insert(leaf_objID);
+                            } else if (shoot->leaf_expanding_with_light_history.erase(leaf_objID) > 0) {
+                                // The most a leaf that has just stopped expanding can build toward is its target now. A leaf already fully expanded when its light was
+                                // first recorded is not capped: its light while it expanded is unknown, and one day's light would be a poor stand-in for it.
+                                shoot->leaf_N_light_cap_gN_m2.emplace(leaf_objID, lightNitrogenTarget(N_params, mean_PAR->second));
+                            }
+                            leaf_target_N_area = leafLightNitrogenTarget(plant, *shoot, leaf_objID);
+                            const auto daily_PAR = shoot->leaf_daily_PAR_mol_m2_d.find(leaf_objID);
+                            leaf_max_N_area_this_step *= leafLightSaturation(N_params, daily_PAR != shoot->leaf_daily_PAR_mol_m2_d.end() ? daily_PAR->second : mean_PAR->second);
+                        }
+
+                        // A leaf takes up nitrogen as its blade is built, so an expanding leaf asks for all it needs to hold its target on the area it has
+                        // reached. Capping it at max_N_accumulation_rate as well left new leaves diluted by their own growth, far below the target, and filling
+                        // over a week or more after they had finished expanding, however plentiful the supply. Only a mature leaf filling up is rate-limited.
+                        const float N_area_shortfall = std::max(0.0f, leaf_target_N_area - current_N_area);
+                        const float N_area_demand = expanding ? N_area_shortfall : std::min(N_area_shortfall, leaf_max_N_area_this_step);
                         if (N_area_demand <= 0) {
                             continue;
                         }
@@ -349,20 +638,25 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
         // Mature leaves are the sources, oldest first -- the leaves a shortage yellows first. Release is first-order
         // in time: each can give up at most leaf_remobilization_rate * dt of its nitrogen above the minimum this
         // step, so the amount moved follows elapsed time rather than the number of steps taken.
+        //
+        // With light-dependent leaf nitrogen the order is by light rather than age: the leaves the plant gives up first are its most shaded, and nitrogen moves only toward
+        // better-lit leaves. Which leaves lose nitrogen under shortage is set by their light relative to the rest of the plant (Pons et al. 2001; Boonman et al. 2007); in a
+        // canopy age and shade go together, which is what the order by age stands in for. "Precedence" below is the leaf's age, or minus its running mean light.
         struct LeafNitrogenSource {
             Shoot *shoot;
             uint leaf_objID;
             float area;
-            float age;
+            float precedence; //!< sources of higher precedence are drawn on first, and only by sinks of lower precedence
             float available_gN;
         };
         struct MatureLeafNitrogenSink {
             Shoot *shoot;
             uint leaf_objID;
             float area;
-            float age;
+            float precedence;
             float demand_gN;
         };
+        const bool by_light = N_params.light_dependent_leaf_N;
         const float release_fraction = std::clamp(N_params.leaf_remobilization_rate * dt, 0.f, 1.f);
         std::vector<LeafNitrogenSource> sources;
         std::vector<LeafNitrogenDemand> expanding_sinks;
@@ -381,6 +675,14 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
                         if (leaf_area <= 0) {
                             continue;
                         }
+                        float precedence = phytomer->age;
+                        if (by_light) {
+                            const auto mean_PAR = shoot->leaf_mean_daily_PAR_mol_m2_d.find(leaf_objID);
+                            if (mean_PAR == shoot->leaf_mean_daily_PAR_mol_m2_d.end()) {
+                                continue; // no light history yet, so neither a sink (it had no demand) nor a source that can be ranked
+                            }
+                            precedence = -mean_PAR->second;
+                        }
 
                         const auto unmet = shoot->leaf_N_unmet_demand_gN.find(leaf_objID);
                         if (unmet != shoot->leaf_N_unmet_demand_gN.end() && unmet->second > 0) {
@@ -388,7 +690,7 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
                                 expanding_sinks.push_back({shoot.get(), leaf_objID, leaf_area, unmet->second});
                                 expanding_unmet_gN += unmet->second;
                             } else {
-                                mature_sinks.push_back({shoot.get(), leaf_objID, leaf_area, phytomer->age, unmet->second});
+                                mature_sinks.push_back({shoot.get(), leaf_objID, leaf_area, precedence, unmet->second});
                                 mature_unmet_gN += unmet->second;
                             }
                         }
@@ -402,7 +704,7 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
                         }
                         const float available_gN = release_fraction * std::max(0.0f, leaf_N->second - N_params.minimum_leaf_N_area) * leaf_area;
                         if (available_gN > 0) {
-                            sources.push_back({shoot.get(), leaf_objID, leaf_area, phytomer->age, available_gN});
+                            sources.push_back({shoot.get(), leaf_objID, leaf_area, precedence, available_gN});
                         }
                     }
                 }
@@ -414,10 +716,10 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
         if (expanding_unmet_gN + fruit_unmet_gN + mature_unmet_gN <= 0 || sources.empty()) {
             continue;
         }
-        std::stable_sort(sources.begin(), sources.end(), [](const LeafNitrogenSource &a, const LeafNitrogenSource &b) { return a.age > b.age; });
+        std::stable_sort(sources.begin(), sources.end(), [](const LeafNitrogenSource &a, const LeafNitrogenSource &b) { return a.precedence > b.precedence; });
 
         // Expanding leaves and fruit are served first, from any mature leaf. What is collected is delivered in
-        // proportion to unmet demand, which was already capped at max_N_accumulation_rate * dt per leaf. The fruit's
+        // proportion to unmet demand (capped at max_N_accumulation_rate * dt per unit area for mature leaves only). The fruit's
         // share is added to the plant's fruit nitrogen.
         const float growing_unmet_gN = expanding_unmet_gN + fruit_unmet_gN;
         if (growing_unmet_gN > 0) {
@@ -445,12 +747,13 @@ void PlantArchitecture::remobilizeNitrogen(const std::vector<uint> &plantIDs, fl
         // only from leaves older than itself. Nitrogen therefore moves up the canopy, toward the young leaves where
         // nitrogen per area is highest in the field (Bertheloot et al. 2008), and never back down, as it would if
         // every starved leaf could take from every other.
-        std::stable_sort(mature_sinks.begin(), mature_sinks.end(), [](const MatureLeafNitrogenSink &a, const MatureLeafNitrogenSink &b) { return a.age < b.age; });
+        // With light-dependent leaf nitrogen it is the best-lit leaf first, and only from leaves more shaded than itself.
+        std::stable_sort(mature_sinks.begin(), mature_sinks.end(), [](const MatureLeafNitrogenSink &a, const MatureLeafNitrogenSink &b) { return a.precedence < b.precedence; });
         for (const MatureLeafNitrogenSink &sink: mature_sinks) {
             float remaining_gN = sink.demand_gN;
             for (LeafNitrogenSource &source: sources) {
-                if (remaining_gN <= 0 || source.age <= sink.age) {
-                    break; // sources are oldest first, so none of the rest is older than this sink
+                if (remaining_gN <= 0 || source.precedence <= sink.precedence) {
+                    break; // sources are in order of precedence, so none of the rest precedes this sink
                 }
                 const float withdrawn_gN = std::min(source.available_gN, remaining_gN);
                 if (withdrawn_gN <= 0) {
@@ -476,6 +779,11 @@ void PlantArchitecture::updateNitrogenStressFactor(const std::vector<uint> &plan
         float total_N = 0; // Total nitrogen (g N)
         float total_area = 0; // Total leaf area (m²)
         int num_leaves = 0;
+        // With light-dependent leaf nitrogen each leaf is measured against its own target: a shade leaf at the lower nitrogen its light supports is not short of nitrogen.
+        const bool by_light = N_params.light_dependent_leaf_N;
+        float total_target_N = 0; // nitrogen the leaves would hold at their light-dependent targets (g N)
+        float light_N = 0; // nitrogen of the leaves that have a light-dependent target (g N)
+        int num_light_leaves = 0;
 
         for (auto &shoot: plant.shoot_tree) {
             for (auto &phytomer: shoot->phytomers) {
@@ -497,6 +805,17 @@ void PlantArchitecture::updateNitrogenStressFactor(const std::vector<uint> &plan
                         // Write leaf nitrogen per area to object data for visualization
                         context_ptr->setObjectData(leaf_objID, "leaf_nitrogen_gN_m2", leaf_N_area);
 
+                        if (by_light) {
+                            const float target = leafLightNitrogenTarget(plant, *shoot, leaf_objID);
+                            if (target >= 0) {
+                                context_ptr->setObjectData(leaf_objID, "leaf_nitrogen_target_gN_m2", target);
+                                context_ptr->setObjectData(leaf_objID, "leaf_mean_daily_PAR_mol_m2_d", shoot->leaf_mean_daily_PAR_mol_m2_d.at(leaf_objID));
+                                total_target_N += target * leaf_area;
+                                light_N += leaf_N_area * leaf_area;
+                                num_light_leaves++;
+                            }
+                        }
+
                         total_N += leaf_N_area * leaf_area; // g N
                         total_area += leaf_area; // m²
                         num_leaves++;
@@ -514,6 +833,12 @@ void PlantArchitecture::updateNitrogenStressFactor(const std::vector<uint> &plan
 
         // Calculate stress factor: simple ratio
         float stress_factor = std::min(1.0f, avg_leaf_N_area / N_params.target_leaf_N_area);
+        if (by_light) {
+            if (num_light_leaves == 0) {
+                continue; // no leaf has a light history yet
+            }
+            stress_factor = (total_target_N > 0) ? std::min(1.0f, light_N / total_target_N) : 1.f; // targets of zero (dark leaves, minimum_leaf_N_area = 0) are always met
+        }
 
         // Clamp to [0, 1]
         stress_factor = std::clamp(stress_factor, 0.0f, 1.0f);
@@ -617,6 +942,11 @@ void PlantArchitecture::resorbLeafNitrogen(PlantInstance &plant, Shoot &shoot, c
             shoot.leaf_N_unmet_demand_gN.erase(leaf_objID);
             shoot.leaf_N_area_basis_m2.erase(leaf_objID);
             shoot.leaf_N_at_senescence_onset.erase(leaf_objID);
+            shoot.leaf_PAR_accumulated_mol_m2.erase(leaf_objID);
+            shoot.leaf_daily_PAR_mol_m2_d.erase(leaf_objID);
+            shoot.leaf_mean_daily_PAR_mol_m2_d.erase(leaf_objID);
+            shoot.leaf_N_light_cap_gN_m2.erase(leaf_objID);
+            shoot.leaf_expanding_with_light_history.erase(leaf_objID);
         }
     }
 }

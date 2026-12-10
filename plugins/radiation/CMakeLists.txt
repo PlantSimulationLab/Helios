@@ -185,7 +185,7 @@ endif()
 
 # Try to find Vulkan headers and libraries
 # Search order: bundled headers → system Vulkan SDK
-set(_VULKAN_BUNDLED_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/lib/vulkan/include")
+set(_VULKAN_BUNDLED_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../core/lib/vulkan/include")
 
 set(HAVE_VULKAN FALSE)
 set(VULKAN_BACKEND_SOURCES "")
@@ -220,7 +220,7 @@ if(EXISTS "${_VULKAN_BUNDLED_INCLUDE}/vulkan/vulkan.h")
 		# On Windows, vulkan-1.dll is installed by GPU drivers in System32
 		# but the import library (vulkan-1.lib) is only in the Vulkan SDK.
 		# Generate an import library from a bundled .def file.
-		set(_VULKAN_DEF "${CMAKE_CURRENT_SOURCE_DIR}/lib/vulkan/vulkan-1.def")
+		set(_VULKAN_DEF "${CMAKE_CURRENT_SOURCE_DIR}/../../core/lib/vulkan/vulkan-1.def")
 		set(_VULKAN_IMPLIB "${CMAKE_BINARY_DIR}/lib/vulkan-1.lib")
 		if(EXISTS "${_VULKAN_DEF}" AND MSVC)
 			file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
@@ -635,6 +635,7 @@ set(SHADER_COMMON_INCLUDES
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/intersections.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/texture_mask.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/sky_distribution.glsl
+	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/optical_row.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/glass_cover.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/surface_layer.glsl
 	${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/spectral_texture.glsl

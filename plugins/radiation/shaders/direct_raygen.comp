@@ -166,7 +166,7 @@ layout(set = 1, binding = 4) readonly buffer SourceFluxesBuffer {
 } source_fluxes_buf;
 
 layout(set = 1, binding = 5) readonly buffer ReflectivityBuffer {
-    float reflectivity[]; // [primitive * band_count + band]
+    float reflectivity[]; // [(slot * optical_row_count() + optical_row(primitive)) * material_band_count + band]
 } reflectivity_buf;
 
 layout(set = 1, binding = 6) readonly buffer TransmissivityBuffer {
@@ -276,6 +276,8 @@ layout(set = 4, binding = 0) buffer RayCountersBuffer {
 #include "common/periodic_boundary.glsl"
 #include "common/texture_mask.glsl"
 #include "common/surface_layer.glsl"
+#define SPECTRAL_PALETTE_MATERIALS // declared above; see spectral_texture.glsl
+#define SPECTRAL_PALETTE_CAMERA_MATERIALS // declared above; see spectral_texture.glsl
 #include "common/spectral_texture.glsl"
 #include "common/normal_map.glsl"
 
@@ -607,7 +609,7 @@ void main() {
                     // sees its own rho/tau. Dropping the source term here silently applied source 0's
                     // properties to every source.
                     uint global_b = band_map_buf.map[band];
-                    uint mat_idx = (src_idx * pc.primitive_count + prim_idx) * pc.material_band_count + global_b;
+                    uint mat_idx = (src_idx * optical_row_count() + optical_row(prim_idx)) * pc.material_band_count + global_b;
                     bool use_palette = spectral_palette_applies(origin_palette_entry, global_b);
                     float rho = use_palette ? spectral_palette_rho(src_idx, origin_palette_entry, global_b) : reflectivity_buf.reflectivity[mat_idx];
                     float tau = use_palette ? spectral_palette_tau(src_idx, origin_palette_entry, global_b) : transmissivity_buf.transmissivity[mat_idx];
@@ -708,7 +710,7 @@ void main() {
                         // constant, so control flow stays uniform and subgroupAdd is reached by every
                         // active invocation in the subgroup.
                         for (uint cam = 0u; cam < pc.camera_count; cam++) {
-                            uint cam_mat_idx = ((src_idx * pc.primitive_count + prim_idx) * pc.material_band_count + global_b) * pc.camera_count + cam;
+                            uint cam_mat_idx = ((src_idx * optical_row_count() + optical_row(prim_idx)) * pc.material_band_count + global_b) * pc.camera_count + cam;
                             float rho_cam = use_palette ? spectral_palette_rho_cam(src_idx, origin_palette_entry, global_b, cam) : reflectivity_cam_buf.reflectivity_cam[cam_mat_idx];
                             float tau_cam = use_palette ? spectral_palette_tau_cam(src_idx, origin_palette_entry, global_b, cam) : transmissivity_cam_buf.transmissivity_cam[cam_mat_idx];
                             if (layer >= 0) {

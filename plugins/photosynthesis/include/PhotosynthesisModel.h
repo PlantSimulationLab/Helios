@@ -720,6 +720,52 @@ private:
     friend class PhotosynthesisModel;
 };
 
+//! Scaling of a leaf's photosynthetic capacities with its nitrogen content per unit leaf area
+/**
+ * The capacities at the 25 C reference temperature are scaled by the leaf's photosynthetic nitrogen relative to that of the leaves the base model coefficients were calibrated on:
+ * f = (N - N_structural) / (N_reference - N_structural), where N is the leaf's nitrogen per unit area. Vcmax, Rd and TPU (and, for the C4 model, Vpmax and the PEP regeneration rate Vpr)
+ * are multiplied by f, and Jmax by f raised to Jmax_exponent. A leaf holding more nitrogen than the reference leaves (f > 1) gets capacities above the base coefficients. Temperature-response shapes, the quantum efficiency, the light-response
+ * curvature and the mesophyll conductance are unchanged.
+ * \sa PhotosynthesisModel::enableLeafNitrogenScaling()
+ */
+struct LeafNitrogenPhotosynthesisScaling {
+
+    //! Constructor
+    /**
+     * \param[in] N_reference_gN_m2 Nitrogen per unit leaf area (g N/m^2) of the leaves the base model coefficients describe. A leaf with this nitrogen gets the base coefficients unchanged.
+     * \param[in] N_structural_gN_m2 Nitrogen per unit leaf area (g N/m^2) held outside the photosynthetic machinery. A leaf with this much nitrogen or less has no photosynthetic capacity.
+     */
+    LeafNitrogenPhotosynthesisScaling(float N_reference_gN_m2, float N_structural_gN_m2) : N_reference_gN_m2(N_reference_gN_m2), N_structural_gN_m2(N_structural_gN_m2) {
+        validate("LeafNitrogenPhotosynthesisScaling");
+    }
+
+    //! Nitrogen per unit leaf area of the leaves the base model coefficients describe (g N/m^2)
+    float N_reference_gN_m2;
+
+    //! Nitrogen per unit leaf area held outside the photosynthetic machinery (g N/m^2)
+    float N_structural_gN_m2;
+
+    //! Exponent applied to the nitrogen scaling factor for Jmax
+    /**
+     * The default of 1 keeps the ratio of Jmax to Vcmax of the base coefficients. Walker et al. (2014, Ecology and Evolution 4:3218) found Jmax to scale with Vcmax raised to the power 0.89 across species.
+     */
+    float Jmax_exponent = 1.f;
+
+    //! Raise an error naming the caller if the parameters are not usable
+    void validate(const std::string &caller) const {
+        if (!std::isfinite(N_structural_gN_m2) || N_structural_gN_m2 < 0.f) {
+            helios::helios_runtime_error("ERROR (" + caller + "): N_structural_gN_m2 must be finite and non-negative. Received " + std::to_string(N_structural_gN_m2) + " g N/m^2.");
+        }
+        if (!std::isfinite(N_reference_gN_m2) || N_reference_gN_m2 <= N_structural_gN_m2) {
+            helios::helios_runtime_error("ERROR (" + caller + "): N_reference_gN_m2 (" + std::to_string(N_reference_gN_m2) + " g N/m^2) must be finite and greater than N_structural_gN_m2 (" + std::to_string(N_structural_gN_m2) +
+                                         " g N/m^2), since the capacities are scaled by the leaf's photosynthetic nitrogen relative to that of the reference leaves.");
+        }
+        if (!std::isfinite(Jmax_exponent) || Jmax_exponent <= 0.f) {
+            helios::helios_runtime_error("ERROR (" + caller + "): Jmax_exponent must be finite and positive. Received " + std::to_string(Jmax_exponent) + ".");
+        }
+    }
+};
+
 
 class PhotosynthesisModel {
 public:
@@ -872,6 +918,27 @@ public:
      */
     C4ModelCoefficients getC4CoefficientsFromLibrary(const std::string &species);
 
+    //! Scale the photosynthetic capacities of a set of primitives with their leaf nitrogen content
+    /**
+     * At each run(), the Farquhar or C4 coefficients that apply to each of these primitives are scaled by its nitrogen per unit leaf area as described in \ref LeafNitrogenPhotosynthesisScaling.
+     * The nitrogen is read from the primitive data "leaf_nitrogen_gN_m2" if the primitive has it, and otherwise from the object data "leaf_nitrogen_gN_m2" of its parent object, which the
+     * PlantArchitecture nitrogen model writes for each leaf. A primitive with neither raises an error at run(). A leaf whose nitrogen is at or below N_structural_gN_m2 has no photosynthetic
+     * capacity, and this is reported as a warning.
+     * \param[in] scaling Reference and structural leaf nitrogen of the scaling
+     * \param[in] UUIDs Universal unique identifiers of the primitives to scale. Calling again for a primitive replaces its scaling.
+     * \note Scaling applies to the Farquhar and C4 models only; a primitive with scaling raises an error at run() under the empirical model. Primitives added later, such as new leaves of a growing plant, are
+     * not scaled until this is called for them. Do not also scale the coefficients by the PlantArchitecture "nitrogen_stress_factor", which would count the leaf nitrogen twice.
+     * \note getFarquharModelCoefficients() and getC4ModelCoefficients() return the coefficients before scaling. The scaled values at 25 C can be written with optionalOutputPrimitiveData() using the labels
+     * "Vcmax25", "Jmax25" and (C4 model) "Vpmax25".
+     */
+    void enableLeafNitrogenScaling(const LeafNitrogenPhotosynthesisScaling &scaling, const std::vector<uint> &UUIDs);
+
+    //! Stop scaling the photosynthetic capacities of a set of primitives with their leaf nitrogen content
+    /**
+     * \param[in] UUIDs Universal unique identifiers of the primitives. Primitives without leaf nitrogen scaling are ignored.
+     */
+    void disableLeafNitrogenScaling(const std::vector<uint> &UUIDs);
+
     //! Run the model for all UUIDs in the Context
     void run();
 
@@ -913,7 +980,8 @@ public:
      * \param[in] label Name of primitive data. Available labels for the Farquhar model: "Ci" (intercellular CO2), "limitation_state" (0=Rubisco-limited, 1=electron transport-limited), "Gamma_CO2" (CO2 compensation point), "electron_transport_ratio"
      * (relative light saturation Ja/Je of van der Tol et al. 2014: electron transport used by carbon metabolism divided by its light-limited potential; 1 in the dark and falling as light saturates photosynthesis; drives the RadiationModel SIF
      * fluorescence yield), "electron_transport_rate" (potential electron transport rate J at the leaf's light and temperature, umol/m^2/s), "dark_respiration" (day respiration Rd at the leaf temperature, umol/m^2/s). Additional labels for the C4
-     * model: "Ci", "limitation_state" (1=enzyme-limited, 2=electron-transport-limited), "Cm" (mesophyll cytosolic CO2), "Vp" (PEP carboxylation rate), "electron_transport_ratio".
+     * model: "Ci", "limitation_state" (1=enzyme-limited, 2=electron-transport-limited), "Cm" (mesophyll cytosolic CO2), "Vp" (PEP carboxylation rate), "electron_transport_ratio". For both the Farquhar and C4
+     * models: "Vcmax25" and "Jmax25" (Vcmax and Jmax at 25 C that the primitive was evaluated with, after any leaf nitrogen scaling, umol/m^2/s); for the C4 model also "Vpmax25".
      * \note "electron_transport_rate" and "dark_respiration" are also written automatically for the Farquhar model when the StomatalConductanceModel Buckley et al. (2026) model is in use (global data "buckley2026_stomatal_model_enabled" is 1), since
      * that model needs them.
      */
@@ -969,6 +1037,27 @@ private:
     EmpiricalModelCoefficients getCoefficientsForPrimitive_Empirical(uint UUID) const;
     FarquharModelCoefficients getCoefficientsForPrimitive_Farquhar(uint UUID) const;
     C4ModelCoefficients getCoefficientsForPrimitive_C4(uint UUID) const;
+
+    //! Leaf nitrogen scaling of the photosynthetic capacities, for the primitives that have it
+    std::unordered_map<uint, LeafNitrogenPhotosynthesisScaling> leaf_nitrogen_scaling;
+
+    //! Nitrogen per unit leaf area of a primitive (g N/m^2), from its primitive data or else its parent object's object data "leaf_nitrogen_gN_m2"; raises an error if neither exists
+    float getLeafNitrogenOfPrimitive(uint UUID) const;
+
+    //! Nitrogen scaling factors of a primitive's capacities; returns false if the primitive has no leaf nitrogen scaling
+    /**
+     * \param[in] UUID Universal unique identifier of the primitive
+     * \param[in,out] warnings Receives a warning if the leaf nitrogen is at or below the structural nitrogen
+     * \param[out] capacity_factor Scaling factor of Vcmax, Rd, TPU, Vpmax and Vpr, clamped at zero
+     * \param[out] Jmax_factor Scaling factor of Jmax
+     */
+    bool leafNitrogenScalingFactors(uint UUID, helios::WarningAggregator &warnings, float &capacity_factor, float &Jmax_factor) const;
+
+    //! Apply any leaf nitrogen scaling of a primitive to its Farquhar coefficients; returns true if the primitive was left with no photosynthetic capacity
+    bool applyLeafNitrogenScaling(uint UUID, FarquharModelCoefficients &coeffs, helios::WarningAggregator &warnings) const;
+
+    //! Apply any leaf nitrogen scaling of a primitive to its C4 coefficients; returns true if the primitive was left with no photosynthetic capacity
+    bool applyLeafNitrogenScaling(uint UUID, C4ModelCoefficients &coeffs, helios::WarningAggregator &warnings) const;
 
     //! Storage for previous timestep Ci values for temporal continuity (O(1) lookup performance)
     std::unordered_map<uint, float> previous_Ci;

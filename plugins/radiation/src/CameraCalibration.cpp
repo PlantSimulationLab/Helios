@@ -606,9 +606,8 @@ void CameraCalibration::preprocessSpectra(const std::vector<std::string> &source
     // Check if object spectra in global data has been added to UUIDs but are not in the provided object labels;
     std::vector<uint> exist_UUIDs = context->getAllUUIDs();
     for (uint UUID: exist_UUIDs) {
-        if (context->doesPrimitiveDataExist(UUID, "reflectivity_spectrum")) {
-            std::string spectralreflectivitylabel;
-            context->getPrimitiveData(UUID, "reflectivity_spectrum", spectralreflectivitylabel);
+        std::string spectralreflectivitylabel;
+        if (getMaterialFirstData(context, UUID, "reflectivity_spectrum", spectralreflectivitylabel, "CameraCalibration::preprocessSpectra") != MaterialFirstSource::NONE) {
             if (context->doesGlobalDataExist(spectralreflectivitylabel.c_str())) {
                 if (std::find(objectlabels.begin(), objectlabels.end(), spectralreflectivitylabel) == objectlabels.end()) {
                     objectlabels.push_back(spectralreflectivitylabel);
@@ -620,9 +619,8 @@ void CameraCalibration::preprocessSpectra(const std::vector<std::string> &source
             }
         }
 
-        if (context->doesPrimitiveDataExist(UUID, "transmissivity_spectrum")) {
-            std::string spectraltransmissivitylabel;
-            context->getPrimitiveData(UUID, "transmissivity_spectrum", spectraltransmissivitylabel);
+        std::string spectraltransmissivitylabel;
+        if (getMaterialFirstData(context, UUID, "transmissivity_spectrum", spectraltransmissivitylabel, "CameraCalibration::preprocessSpectra") != MaterialFirstSource::NONE) {
             if (context->doesGlobalDataExist(spectraltransmissivitylabel.c_str())) {
                 if (std::find(objectlabels.begin(), objectlabels.end(), spectraltransmissivitylabel) == objectlabels.end()) {
                     objectlabels.push_back(spectraltransmissivitylabel);

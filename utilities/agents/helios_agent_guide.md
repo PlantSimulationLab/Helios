@@ -32,6 +32,20 @@ to be missing something or to misbehave, stop and tell the user.
    `printWindow()`, radiation camera images) and inspect it: scene in frame, not black, blank, or
    saturated, plausible sky, lighting, and colors. Fix problems before reporting.
 
+## Choosing how to render images
+
+Helios makes images in three ways. Pick by what the image is for, and ask the user if that is unclear.
+
+- **Visualizer OpenGL view** (`Visualizer::printWindow()`, `plotInteractive()`): fast, for previews
+  and interactive viewing. Start here while a scene is still being built and needs many test renders.
+- **Visualizer path tracer** (`Visualizer::renderPathTraced()`): high-quality, realistic still
+  images when only an RGB image is needed. Primitive colors act as RGB reflectances, not spectra, so
+  its pixel values are not radiometric measurements.
+- **Radiation camera** (`RadiationModel::addRadiationCamera()`): multispectral or thermal images,
+  or images coupled to the simulated physics, such as leaf optics, leaf nitrogen, temperatures from
+  the energy balance, or the radiation model's absorbed fluxes. It needs a GPU backend and the most
+  set-up (see the radiation camera pitfalls below).
+
 ## Conventions
 
 - **Coordinates:** right-handed, z up, +y North, +x East; azimuth clockwise from North.
@@ -58,6 +72,12 @@ to be missing something or to misbehave, stop and tell the user.
   through and see nothing) and makes the plant spacing wrong. After building the scene, crop to the
   ground's extent with `Context::cropDomain()` / `cropDomainX()` / `cropDomainY()`, or make the ground
   cover every primitive.
+- **Set optical properties on named materials in large scenes.** `reflectivity_spectrum`,
+  `transmissivity_spectrum`, `reflectivity_<band>`, `transmissivity_<band>`, `emissivity_<band>` and the
+  surface-layer data can be set once with `Context::setMaterialData()` on a material assigned to the
+  primitives, instead of on every primitive. The material's value wins over primitive data with the same
+  label. Automatic materials (labels starting `__auto_`, and the default) refuse such data at run time:
+  create and assign a named material first.
 - **Primitives left out of `EnergyBalanceModel::run()` still emit longwave.** The radiation model
   emits from every primitive at its `temperature` primitive data, and at 300 K where none is set.
   Stems or panicles excluded from the energy balance therefore radiate at a fixed 300 K all season.
@@ -82,6 +102,15 @@ to be missing something or to misbehave, stop and tell the user.
   culprit is the ground: one large patch or a coarse tile shows little or no shadow. Build the
   ground with `Context::addAdaptiveTileObject()`, which refines sub-patches toward a target point
   (`AdaptiveTileRefinement::target`, `subpatch_size_min` / `subpatch_size_max`), not a uniform tile.
+- **Give the default ground texture its relief map.** When a ground uses the default dirt texture,
+  `plugins/visualizer/textures/dirt.jpg`, also call
+  `Context::setPrimitiveNormalMap(ground_UUIDs, "plugins/visualizer/textures/dirt_normal.png")`
+  on its primitives, or it shades as a flat photo. `dirt_height.png` beside it is the same relief as
+  a bump map (`setPrimitiveBumpMap(..., 8.f)`). Use one or the other, not both: a primitive holds a
+  single map, so a second call replaces the first. Use the per-primitive setters, because
+  `setMaterialNormalMap()` refuses the automatic `__` materials that textured tiles get. The same
+  three files are in `plugins/canopygenerator/textures/`, but a plug-in's assets are only in the
+  build when that plug-in is in `PLUGINS`, so prefer the Visualizer copies.
 - **Run the executable from `build/`** (or one directory below it), or set the `HELIOS_BUILD`
   environment variable to the build directory. Plugin assets are resolved relative to the working
   directory, so running from elsewhere fails with "Could not resolve asset file".
@@ -99,4 +128,15 @@ to be missing something or to misbehave, stop and tell the user.
   `getObjectCenter()` for the center; never read the origin out of the matrix.
 - **Helios azimuth is measured from +y toward +x**, and `LiDARcloud::addScan()` clamps a negative
   minimum azimuth to 0; a scan aimed along +x has azimuths around pi/2.
+- **Visualizer rectangle and disk light sources emit upward (+z) until rotated**
+  (`Visualizer::addRectangleLightSource()`, `addDiskLightSource()`), from one face only, as the
+  radiation model's do. Pass a rotation of `(pi, 0, 0)` to point one down at the scene; left
+  unrotated above a canopy, it lights nothing below it.
+- **Visualizer light source intensity is surface brightness, not total output**
+  (`Visualizer::setLightSourceIntensity()`). A source lights a surface by the fraction of the
+  surface's view it fills, so a small or distant source at the default intensity of 1 looks dark: a
+  sphere of radius R at distance d needs an intensity of (d/R)^2 to match the directional light.
 - **No display:** construct the `Visualizer` with `headless = true`.
+- **`Visualizer::printWindow()` writes JPEG unless told otherwise:** a file name ending in `.png`
+  raises an error unless you also pass `"png"` as the image format, e.g.
+  `printWindow("view.png", "png")`.

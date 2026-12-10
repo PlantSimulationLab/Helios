@@ -2392,3 +2392,40 @@ DOCTEST_TEST_CASE("LeafOptics PROSPECT Direct Entry Point Validates Inputs") {
 int LeafOptics::selfTest(int argc, char **argv) {
     return helios::runDoctestWithValidation(argc, argv);
 }
+
+DOCTEST_TEST_CASE("LeafOptics assigns spectra to a named material") {
+    Context context_test;
+    LeafOptics leafoptics(&context_test);
+    leafoptics.disableMessages();
+
+    LeafOpticsProperties props;
+    props.chlorophyllcontent = 35.0f;
+    const uint UUID = context_test.addPatch();
+    context_test.addMaterial("leaf");
+    context_test.assignMaterialToPrimitive(UUID, "leaf");
+
+    leafoptics.runOnMaterial("leaf", props, "material_test");
+
+    std::string label;
+    context_test.getMaterialData("leaf", "reflectivity_spectrum", label);
+    DOCTEST_CHECK(label == "leaf_reflectivity_material_test");
+    context_test.getMaterialData("leaf", "transmissivity_spectrum", label);
+    DOCTEST_CHECK(label == "leaf_transmissivity_material_test");
+    context_test.getMaterialData("leaf", "fluspect_spectrum", label);
+    DOCTEST_CHECK(label == "fluspect_biochem_material_test");
+    DOCTEST_CHECK(context_test.doesGlobalDataExist("leaf_reflectivity_material_test"));
+    DOCTEST_CHECK(!context_test.doesPrimitiveDataExist(UUID, "reflectivity_spectrum"));
+
+    // The parameters are found from the material's spectrum
+    leafoptics.optionalOutputPrimitiveData("chlorophyll");
+    leafoptics.getPropertiesFromSpectrum(std::vector<uint>{UUID});
+    float chlorophyll = 0.f;
+    DOCTEST_REQUIRE(context_test.doesPrimitiveDataExist(UUID, "chlorophyll"));
+    context_test.getPrimitiveData(UUID, "chlorophyll", chlorophyll);
+    DOCTEST_CHECK(chlorophyll == doctest::Approx(35.0f));
+
+    // A missing or automatic material is refused
+    DOCTEST_CHECK_THROWS_AS(leafoptics.runOnMaterial("no_such_material", props, "x"), std::runtime_error);
+    const uint UUID_auto = context_test.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), RGB::red);
+    DOCTEST_CHECK_THROWS_AS(leafoptics.runOnMaterial(context_test.getPrimitiveMaterialLabel(UUID_auto), props, "x"), std::runtime_error);
+}

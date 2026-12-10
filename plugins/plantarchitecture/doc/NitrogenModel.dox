@@ -11,7 +11,7 @@ The nitrogen model is an optional feature in the PlantArchitecture plugin that s
 - Matches remote sensing approaches which measure area-based nitrogen
 - Simplifies calculations by working directly with leaf area without biomass conversion
 
-The model integrates loosely with other plugins through a single output variable (`nitrogen_stress_factor`, range 0-1) written to plant object data. No plugin reads it automatically: calling code can use it to scale parameters such as Vcmax/Jmax or growth rates (see \ref NitroPhotosyn). Leaf nitrogen itself is also written per leaf (`leaf_nitrogen_gN_m2`), which the LeafOptics plugin reads directly.
+The model integrates loosely with other plugins through object data. Leaf nitrogen is written per leaf (`leaf_nitrogen_gN_m2`), which the LeafOptics plugin reads to set leaf spectra and the Photosynthesis plugin can read to scale each leaf's photosynthetic capacities (see \ref NitroPhotosyn). A plant-level `nitrogen_stress_factor` (range 0-1) is also written to plant object data; no plugin reads it automatically, and calling code can use it to scale quantities such as growth rates.
 
 Key features of the nitrogen model include:
 - Area-based nitrogen tracking (g N/m²) for simplicity and PROSPECT compatibility
@@ -21,6 +21,7 @@ Key features of the nitrogen model include:
 - Remobilization from mature leaves (oldest first) to expanding leaves and fruit, and then to younger mature leaves below target, whenever the plant is nitrogen-limited, first-order in time
 - Leaf senescence: over the last part of its lifespan a leaf returns most of its nitrogen to the plant and yellows before it is shed, earlier under nitrogen stress
 - Fruit nitrogen removal during fruit growth
+- Optional light-dependent leaf nitrogen: each leaf's nitrogen target and uptake rate follow the light it has absorbed over the past days, so shaded leaves fill more slowly, level off lower, and give nitrogen back when they become shaded (\ref NitroLight)
 - Single output: nitrogen stress factor (0-1) for use by other plugins
 
 \section NitroEnable Enabling the Nitrogen Model
@@ -56,7 +57,7 @@ Parameters in the \ref NitrogenParameters structure are organized into several c
 | **Allocation** |||||
 || root_allocation_fraction | 0.15 | - | Fraction of applied nitrogen allocated to root pool (0-1). Remainder goes to available pool. |
 | **Rate Limiting** |||||
-|| max_N_accumulation_rate | 0.1 | g N/m²/day | Maximum rate at which leaves can accumulate nitrogen per unit area per day. Prevents instantaneous uptake. |
+|| max_N_accumulation_rate | 0.1 | g N/m²/day | Maximum rate at which mature (fully expanded) leaves can accumulate nitrogen per unit area per day. Prevents instantaneous uptake. Expanding leaves are not limited by it. |
 | **Remobilization** |||||
 || leaf_remobilization_rate | 0.03 | 1/day | First-order rate at which a mature leaf releases its nitrogen above `minimum_leaf_N_area` while the plant cannot meet the demand of its expanding leaves, fruit, and younger mature leaves below target. |
 || leaf_remobilization_efficiency | 0.70 | - | Fraction of a leaf's nitrogen above `minimum_leaf_N_area`, when it begins to senesce, that it resorbs into the plant by the time it is shed at `max_leaf_lifespan` (0-1). |
@@ -65,6 +66,13 @@ Parameters in the \ref NitrogenParameters structure are organized into several c
 || stress_senescence_advance_fraction | 0.30 | - | Fraction of `max_leaf_lifespan` by which senescence begins earlier at full nitrogen stress, scaled by (1 - `nitrogen_stress_factor`). Its sum with `leaf_senescence_duration_fraction` must not exceed 1. |
 | **Fruit Nitrogen** |||||
 || fruit_N_area | 1.0 | g N/m² | Nitrogen content per unit fruit surface area. Used to calculate N demand during fruit growth. |
+| **Light-Dependent Leaf Nitrogen** (see \ref NitroLight) |||||
+|| light_dependent_leaf_N | false | - | Make each leaf's nitrogen target and accumulation rate depend on the PAR it absorbs. Requires \ref PlantArchitecture::accumulateLeafPAR() between calls to \ref PlantArchitecture::advanceTime(). |
+|| leaf_N_light_half_saturation | 6.5 | mol/m²/day | Absorbed PAR per day at which a leaf's target and accumulation rate are halfway between their values in darkness and at saturating light. |
+|| leaf_light_history_time_constant | 5 | days | Time constant of the running mean of absorbed PAR that sets a leaf's target. |
+|| leaf_N_shade_export_rate | 0.1 | 1/day | First-order rate at which a leaf releases the nitrogen it holds above its light-dependent target. |
+
+With `light_dependent_leaf_N` enabled, three of the parameters above change meaning: `target_leaf_N_area` becomes the target approached at saturating light, `minimum_leaf_N_area` the target of a leaf that absorbs no light, and `max_N_accumulation_rate` the accumulation rate at saturating light.
 
 \subsection NitroParamSet Setting Parameters
 
@@ -164,16 +172,18 @@ When \ref PlantArchitecture::advanceTime() is called, the nitrogen model perform
 Nitrogen from the available pool is transferred to individual leaves in a rate-limited manner:
 
 - A leaf holds a fixed amount of nitrogen as it grows: before demand is computed, its nitrogen per area is diluted by the area it has gained since the last step. Expansion lowers an expanding leaf's nitrogen per area, and only uptake or remobilization adds to what it holds
-- Each leaf's demand per area is `target_leaf_N_area - current_N_area`, capped at `max_N_accumulation_rate` × dt, and multiplied by its area
+- Each leaf's demand per area is `target_leaf_N_area - current_N_area`, multiplied by its area. For a mature leaf it is capped at `max_N_accumulation_rate` × dt; a leaf still expanding takes up nitrogen as its blade is built, so its demand is not capped, and with enough supply it holds its target through expansion
 - <b>Expanding leaves are served first.</b> A leaf counts as expanding until it reaches its full size. Their combined demand is met from the available pool, and when the pool cannot cover it every expanding leaf receives the same fraction of its demand
 - <b>Mature leaves below target are topped up only from what the expanding leaves leave over</b>, again in proportion to demand
 - Whatever a leaf, expanding or mature, could not get from the pool is recorded as unmet demand, for remobilization to supply (step 3)
 
 Newly acquired nitrogen is allocated to new leaves in plants (Hikosaka 2005), and a supply shared in proportion to demand matches the relative allocation used by crop models such as APSIM (Brown et al. 2019). Serving mature leaves only from the surplus means a shortage is borne by them, not by the leaves being built, while a mature leaf can still green up again once nitrogen is added.
 
-This rate-limiting prevents instantaneous equilibration and creates realistic lag times between nitrogen application and full uptake.
+This rate-limiting of mature leaves prevents instantaneous equilibration and creates realistic lag times between nitrogen application and full uptake by the existing canopy.
 
 <b>Key simplification:</b> No biomass calculation or SLA parameter needed. The model works directly with leaf areas.
+
+With light-dependent leaf nitrogen (\ref NitroLight), each leaf's target and (for a mature leaf) its rate cap are set by its own light instead of `target_leaf_N_area` and `max_N_accumulation_rate`, and a leaf with no light history yet takes up nothing until it has one.
 
 \subsection NitroFruit 2. Fruit Nitrogen Removal
 
@@ -202,6 +212,8 @@ When the plant cannot meet its demand from uptake -- leaves or fruit were left s
 
 <b>Sinks:</b> first, the unmet demand of expanding leaves and fruit, served in proportion to it from any source. Then mature leaves still below `target_leaf_N_area`, youngest first, each drawing on what the sources have left, and only from sources older than itself. A leaf that expanded while the plant had nothing to give it, and was diluted by its own growth, is therefore topped up from the leaves below it once it is fully expanded, and nitrogen only ever moves from older leaves to younger ones. A leaf never receives more than its accumulation-rate cap allows in the step.
 
+With light-dependent leaf nitrogen (\ref NitroLight) the order is by light instead of age: the most shaded mature leaves are the first sources, and a mature leaf below its target draws only from leaves more shaded than itself.
+
 <b>Physiological basis:</b>
 - Under nitrogen limitation, mature leaves export nitrogen to expanding leaves during vegetative growth, and to seeds during reproduction (Masclaux-Daubresse et al. 2010); remobilization is driven by sink development and plant nitrogen status rather than leaf age as such (Hikosaka 2005)
 - It is gradual: in nitrogen-limited plants, mature leaves exported 5-16 % of their nitrogen to young leaves over ten days (Diaz et al. 2008), and crop models use a few percent per day
@@ -226,10 +238,134 @@ After nitrogen dynamics, the model calculates a single output metric:
 - Stress factor is clamped to [0, 1] range
 - Written to plant object data with label `"nitrogen_stress_factor"`
 
+With light-dependent leaf nitrogen (\ref NitroLight) each leaf is measured against its own target: stress factor = min(1, Σ(N_area × area) / Σ(target × area)), over the leaves that have a light history. A shaded leaf at the lower nitrogen its light supports is not short of nitrogen, so a well-supplied canopy reports 1 however much of it is shaded.
+
 <b>Stress factor interpretation:</b>
 - 1.0 = No nitrogen stress (plants at or above target nitrogen)
 - 0.5 = Moderate nitrogen stress (50% of target nitrogen)
 - 0.0 = Severe nitrogen stress (no nitrogen available)
+
+\section NitroLight Light-Dependent Leaf Nitrogen
+
+By default every leaf builds toward the same `target_leaf_N_area` at the same rate. In a plant, the nitrogen a leaf holds per unit area follows the light it receives: sunlit leaves at the top of a canopy hold the most, and nitrogen per area falls down the canopy as the light does. Setting `NitrogenParameters::light_dependent_leaf_N` makes each leaf's nitrogen follow the PAR it absorbs. Shaded leaves then take up nitrogen more slowly, level off at a lower nitrogen per area, and give nitrogen back to the plant when they become shaded. Because the LeafOptics plugin reads `leaf_nitrogen_gN_m2` per leaf (\ref NitroPROSPECT), the chlorophyll and optical properties of each leaf follow as well.
+
+\subsection NitroLightPhysiology Physiological Basis
+
+- <b>Each leaf's nitrogen follows the light it has absorbed over the past days.</b> Leaf traits adjust to integrated light, not to the light of the moment (Niinemets & Keenan 2012). In grapevine, the mean light a leaf received over the previous ten days explained 73 % of the variation in its nitrogen per area (Prieto et al. 2012). In 3D studies of maize and walnut canopies, a leaf's own light was the main control on its nitrogen (Drouet & Bonhomme 1999; Frak et al. 2002). The model therefore uses each leaf's own absorbed light, as an absolute amount and not relative to the rest of the plant.
+- <b>Light drives the synthesis of photosynthetic protein, and the protein turns over.</b> Most leaf nitrogen is in photosynthetic proteins. Their synthesis rises with the light the leaf absorbs and saturates, while they are degraded continuously at a first-order rate. Process models of leaf nitrogen use this structure, for wheat (NEMA, Bertheloot et al. 2011) and for cucumber (Pao et al. 2019). It has three consequences, which the model reproduces:
+  - a shaded leaf fills more slowly;
+  - the steady state, synthesis divided by degradation, is a saturating function of light, so a shaded leaf levels off lower;
+  - a leaf that becomes shaded degrades protein faster than it makes it, and returns the nitrogen to the plant.
+- <b>Memory of a few days.</b> In herbaceous leaves the photosynthetic proteins turn over within a few days (an e-folding time of roughly 3-5 days at 20-25 °C in Pao et al. 2019). A first-order turnover is the same as an exponentially weighted running mean of past light, which is what the model keeps.
+- <b>A mature leaf cannot build far beyond the light it grew in.</b> A leaf's thickness, and so its room for chloroplasts, is fixed as it expands. A fully expanded leaf moved into more light raises its photosynthetic capacity only until its chloroplasts fill the space available (Oguchi et al. 2003). A leaf moved into shade has no such limit.
+- <b>Which leaves give up nitrogen under shortage depends on their light relative to the plant.</b> Shading one leaf of a plant lowers its cytokinin supply and triggers nitrogen loss from it, and adding cytokinin prevents this (Pons et al. 2001; Boonman et al. 2007).
+- <b>The canopy gradient that results is shallower than the light gradient.</b> Across 393 canopies, nitrogen per area declined down the canopy at about half the rate light did (Hikosaka et al. 2016).
+
+\subsection NitroLightEquations What the Model Does
+
+Let \f$Q\f$ be the PAR a leaf absorbed per day over the last advance (mol m\f$^{-2}\f$ d\f$^{-1}\f$) and \f$\bar{Q}\f$ its running mean. At each call to \ref PlantArchitecture::advanceTime() of length \f$\Delta t\f$ days, the mean is updated as
+
+\f[ \bar{Q} \leftarrow \bar{Q} + (Q - \bar{Q})\left(1 - e^{-\Delta t/\tau}\right) \f]
+
+where \f$\tau\f$ is `leaf_light_history_time_constant`. On a leaf's first day of light, \f$\bar{Q}\f$ starts at \f$Q\f$. The leaf's target is
+
+\f[ N_{target} = N_{min} + (N_{max} - N_{min})\,\frac{\bar{Q}}{\bar{Q} + K} \f]
+
+with \f$N_{min}\f$ = `minimum_leaf_N_area`, \f$N_{max}\f$ = `target_leaf_N_area` and \f$K\f$ = `leaf_N_light_half_saturation`. A leaf that finishes expanding while its light is being recorded can never again exceed the target it had in the step it stopped expanding. A leaf that was already fully expanded when its light was first recorded, such as every mature leaf of a plant built at an age before the option was turned on, is not limited this way, since the light it expanded in is unknown. A mature leaf below its target takes up nitrogen at no more than
+
+\f[ r_{max}\,\frac{Q}{Q + K} \f]
+
+per day, where \f$r_{max}\f$ = `max_N_accumulation_rate`. A leaf above its target releases \f$(N - N_{target})(1 - e^{-k\,dt})\f$ to the available pool in each step, with \f$k\f$ = `leaf_N_shade_export_rate`, whether or not the plant is short of nitrogen. That nitrogen is allocated in the same step, like any other supply, to leaves below their targets. A senescing leaf follows its own resorption schedule (\ref NitroResorb) instead.
+
+With the defaults (\f$N_{min}\f$ = 0.5, \f$N_{max}\f$ = 1.5 g m\f$^{-2}\f$, \f$K\f$ = 6.5 mol m\f$^{-2}\f$ d\f$^{-1}\f$), a leaf absorbing 30 mol m\f$^{-2}\f$ d\f$^{-1}\f$ (full sun) has a target of 1.32 g m\f$^{-2}\f$, one absorbing 3 mol m\f$^{-2}\f$ d\f$^{-1}\f$ 0.82, and one absorbing 1 mol m\f$^{-2}\f$ d\f$^{-1}\f$ 0.63. Measured sun leaves of C3 crops commonly hold 1.8-2.5 g N m\f$^{-2}\f$ and deeply shaded leaves 0.5-1.0. Raise `target_leaf_N_area` to about 2.5 to match them; it is approached only in very bright light.
+
+The rest of the model is unchanged, except that, with this option:
+- under nitrogen shortage, remobilization draws on the most shaded mature leaves first rather than the oldest (\ref NitroRemob). A mature leaf below its target draws only on leaves more shaded than itself, so leaves that all receive the same light do not supply one another;
+- the stress factor measures each leaf against its own target (\ref NitroStress).
+
+<b>Light basis.</b> All the light quantities are <b>absorbed</b> PAR, because that is what the radiation model writes as `radiation_flux_PAR`. The half-saturation default comes from light intercepted by leaves (Pao et al. 2019). A leaf absorbs about 85 % of the PAR incident on it, so the incident value is about 1.2 times the absorbed one. Through LeafOptics, a leaf's nitrogen changes its chlorophyll and so how much light it absorbs, which feeds back on its target. The feedback is weak, because absorptance saturates with chlorophyll.
+
+\subsection NitroLightInput Supplying Leaf Light
+
+The model never calls the radiation plugin and does not need it to be built. Like the carbohydrate model, which reads `net_photosynthesis` (\ref PlantArchitecture::accumulateHourlyLeafPhotosynthesis()), it reads primitive data:
+
+1. After each radiation calculation (typically each hour), call \ref PlantArchitecture::accumulateLeafPAR() "accumulateLeafPAR(duration_hours)". It reads `radiation_flux_PAR` (absorbed PAR, W m\f$^{-2}\f$) from each leaf's primitives, averages it over the leaf blade weighted by primitive area, converts it with 4.57 µmol J\f$^{-1}\f$ (as the Photosynthesis plugin does), and adds `flux × duration_hours × 3600` to the leaf's total since the last advance. Hours with no light can be skipped, since they add nothing.
+2. \ref PlantArchitecture::advanceTime() divides each leaf's total by the length of the advance to get \f$Q\f$, updates \f$\bar{Q}\f$, and starts a new total.
+
+A leaf whose primitives carry no `radiation_flux_PAR`, typically one grown since the radiation geometry was last updated, is given the plant's mean light, weighted by leaf area, at the next advance. A leaf that had a light history keeps its own. Only plants that use this option collect light, and only while the nitrogen model is enabled: for any other plant accumulateLeafPAR() does nothing.
+
+Two situations are errors, because both would otherwise drive every leaf silently toward the dark target:
+- advancing a plant that uses this option, and has leaves, without having collected any light since its last advance (a leafless plant, such as a dormant deciduous one, needs none);
+- calling accumulateLeafPAR(), with the nitrogen model enabled, when none of a light-dependent plant's leaves carries `radiation_flux_PAR`.
+
+<b>Advance by whole days.</b> A leaf's uptake rate follows the PAR it absorbed per day over each advance, so advance the plants by one day or more at a time (`advanceTime(1.f)` or longer). An advance of a few hours would set the rate from the light of those hours alone, and an advance over the night would need light collected for it.
+
+With the radiation model:
+
+~~~~~~{.cpp}
+#include "PlantArchitecture.h"
+#include "RadiationModel.h"
+#include "SolarPosition.h"
+
+Context context;
+PlantArchitecture plantarch(&context);
+plantarch.loadPlantModelFromLibrary("bean");
+std::vector<uint> plantIDs = plantarch.buildPlantCanopyFromLibrary(make_vec3(0, 0, 0), make_vec2(0.3, 0.3), make_int2(4, 4), 20);
+
+plantarch.enableNitrogenModel();
+NitrogenParameters N_params;
+N_params.light_dependent_leaf_N = true;
+N_params.target_leaf_N_area = 2.5f; // approached only in very bright light
+plantarch.setPlantNitrogenParameters(plantIDs, N_params);
+plantarch.initializeNitrogenPools(1.0f);
+
+RadiationModel radiation(&context);
+radiation.addRadiationBand("PAR");
+radiation.disableEmission("PAR");
+uint sun = radiation.addSunSphereRadiationSource();
+SolarPosition solar(&context);
+
+for (int day = 150; day < 200; day++) {
+    context.setDate(day, 2024);
+    radiation.updateGeometry(); // the plants grew during the last advance
+    for (int hour = 6; hour <= 18; hour++) {
+        context.setTime(0, hour);
+        radiation.setSourcePosition(sun, solar.getSunDirectionVector());
+        radiation.setSourceFlux(sun, "PAR", solar.getDirectSolarFluxPAR());
+        radiation.setDiffuseRadiationFlux("PAR", solar.getDiffuseSolarFluxPAR());
+        radiation.runBand("PAR"); // writes "radiation_flux_PAR" on every primitive
+        plantarch.accumulateLeafPAR(1.f);
+    }
+    plantarch.addPlantNitrogen(plantIDs, 0.01f);
+    plantarch.advanceTime(1.f);
+}
+~~~~~~
+
+Because each advance here is a whole day, the hours of darkness (before 06:00 and after 18:00) need no accumulateLeafPAR() call: what matters is the total PAR over the day, and \ref PlantArchitecture::advanceTime() divides it by the length of the advance. A real simulation would also set the atmospheric conditions (`SolarPosition::setAtmosphericConditions()`) and, for a plot cut from a field, enforce a periodic boundary (`RadiationModel::enforcePeriodicBoundary()`).
+
+Without the radiation model, calling code writes `radiation_flux_PAR` itself, for example from Beer's law with the cumulative leaf area above each leaf:
+
+~~~~~~{.cpp}
+const float daily_PAR_above_canopy = 40.f;                          // mol/m^2/day absorbed by a leaf at the top
+const float flux_W_m2 = daily_PAR_above_canopy / (4.57e-6f * 3600.f * 12.f); // the same light spread over a 12 h day
+for (uint objID : plantarch.getPlantLeafObjectIDs(plantIDs)) {
+    float LAI_above = /* leaf area index above this leaf */ 0.f;
+    float flux = flux_W_m2 * std::exp(-0.5f * LAI_above);
+    for (uint UUID : context.getObjectPrimitiveUUIDs(objID)) {
+        context.setPrimitiveData(UUID, "radiation_flux_PAR", flux);
+    }
+}
+plantarch.accumulateLeafPAR(12.f);
+plantarch.advanceTime(1.f);
+~~~~~~
+
+\subsection NitroLightOutput Outputs
+
+With the option enabled, each leaf object also carries:
+- `leaf_nitrogen_target_gN_m2` (float, g N m\f$^{-2}\f$): its current light-dependent target;
+- `leaf_mean_daily_PAR_mol_m2_d` (float, mol m\f$^{-2}\f$ d\f$^{-1}\f$): the running mean of the PAR it absorbs per day.
+
+They are written at each advance, with `leaf_nitrogen_gN_m2`, for leaves that have a light history.
 
 \section NitroIntegration Integration with Other Plugins
 
@@ -237,23 +373,19 @@ The nitrogen model outputs a single variable that other plugins can optionally r
 
 \subsection NitroPhotosyn Photosynthesis Integration
 
-The Photosynthesis plugin does not read the nitrogen stress factor itself. Calling code that wants nitrogen to limit photosynthesis can read it and scale the photosynthetic parameters before running the model:
+The Photosynthesis plugin can scale the Farquhar or C4 coefficients of each leaf by the leaf's own nitrogen, read from the `leaf_nitrogen_gN_m2` object data this model writes. The capacities are scaled by the leaf's photosynthetic nitrogen relative to that of the leaves the coefficients were calibrated on, so leaves that hold more nitrogen (for example, sunlit leaves under light-dependent leaf nitrogen, \ref NitroLight) get higher capacities. See \ref PhotoLeafNitrogen for the equations and parameters.
 
 ~~~~~~
-// In calling code, before PhotosynthesisModel::run()
-float N_stress = 1.0f;  // Default: no stress
+plantarchitecture.enableNitrogenModel();
+plantarchitecture.initializeNitrogenPools(1.5f); // writes "leaf_nitrogen_gN_m2" for each leaf
 
-if (context->doesObjectDataExist(objID, "nitrogen_stress_factor")) {
-    context->getObjectData(objID, "nitrogen_stress_factor", N_stress);
-    N_stress = std::clamp(N_stress, 0.0f, 1.0f);
-}
-
-// Scale photosynthetic parameters
-coeffs.Vcmax *= N_stress;
-coeffs.Jmax *= N_stress;
+PhotosynthesisModel photosynthesis(&context);
+photosynthesis.setFarquharCoefficientsFromLibrary("Bean");
+// Leaf N per area of the leaves the coefficients describe, and the structural leaf N (g N/m^2; values for illustration)
+photosynthesis.enableLeafNitrogenScaling(LeafNitrogenPhotosynthesisScaling(1.8f, 0.4f), plantarchitecture.getAllLeafUUIDs());
 ~~~~~~
 
-Without such a step, nitrogen affects leaf optics (through LeafOptics) but not photosynthesis or growth.
+The structural nitrogen given to the scaling should lie below `minimum_leaf_N_area`, or the leaves held at that minimum have no photosynthetic capacity. Do not also scale the coefficients by `nitrogen_stress_factor`, which would count the leaf nitrogen twice.
 
 \subsection NitroPROSPECT PROSPECT Leaf Optics Integration
 
@@ -320,9 +452,11 @@ int main() {
     // Initialize nitrogen pools (area basis - no SLA needed!)
     plantarch.initializeNitrogenPools(1.2f);  // 1.2 g N/m² initial
 
-    // Setup photosynthesis (it does not read the N stress factor; scale Vcmax/Jmax yourself if wanted)
+    // Setup photosynthesis, with each leaf's capacities scaled by its own nitrogen
+    // (N per area of the leaves the coefficients describe, and the structural N, in g N/m²; values for illustration)
     PhotosynthesisModel photosynthesis(&context);
     photosynthesis.setFarquharCoefficientsFromLibrary("bean");
+    const LeafNitrogenPhotosynthesisScaling N_scaling(1.8f, 0.4f);
 
     // Time loop
     for (int day = 100; day <= 250; day++) {
@@ -339,8 +473,10 @@ int main() {
         // PlantArchitecture accumulates N in leaves and updates stress factor
         plantarch.advanceTime(1.0f);
 
-        // Photosynthesis does not read the stress factor; scale Vcmax/Jmax here first if wanted
-        photosynthesis.run();
+        // New leaves appear as the plant grows, so the scaling is enabled for the current leaves before each run
+        std::vector<uint> leaf_UUIDs = plantarch.getAllLeafUUIDs();
+        photosynthesis.enableLeafNitrogenScaling(N_scaling, leaf_UUIDs);
+        photosynthesis.run(leaf_UUIDs);
 
         // Optional: query nitrogen status
         std::vector<uint> plant_objIDs = plantarch.getAllPlantObjectIDs(plantIDs[0]);
@@ -412,7 +548,8 @@ The nitrogen model is intentionally simplified and has several limitations:
 4. **Static LMA assumption**: Model assumes N_area is relatively constant; does not track LMA dynamics
 5. **No temperature effects**: All rates are constant regardless of temperature
 6. **No nitrogen loss mechanisms**: No volatilization, leaching, or denitrification
-7. **Simplified senescence**: The onset of leaf senescence depends only on leaf age and whole-plant nitrogen stress, not on the light a leaf receives or its position in the canopy
+7. **Simplified senescence**: The onset of leaf senescence depends only on leaf age and whole-plant nitrogen stress, not on the light a leaf receives or its position in the canopy. With light-dependent leaf nitrogen a shaded leaf gives up its nitrogen above its light target, but deep shade does not make it senesce or shed early
+8. **Light-dependent leaf nitrogen is calibrated from few studies**: The half-saturation default comes from one cucumber study (Pao et al. 2019) and the time constants from a handful of others. The steepness of the canopy nitrogen gradient also varies with plant nitrogen status and species (Lötscher et al. 2003), which the fixed half-saturation does not capture
 
 These limitations were intentional design choices to keep the model simple and maintainable while capturing the most important nitrogen dynamics.
 
@@ -438,6 +575,30 @@ The nitrogen model implementation is based on published research:
 
 9. <b>PROSPECT and area-based nitrogen:</b> N-PROSPECT models use Leaf Nitrogen Density (LND, µg/cm²) as input, which is equivalent to area-based nitrogen content.
 
+<b>Light-dependent leaf nitrogen:</b>
+
+10. Niinemets & Keenan (2012). "Measures of light in studies on light-driven plant plasticity in artificial environments." Frontiers in Plant Science 3: 156.
+
+11. Prieto et al. (2012). "A leaf gas exchange model that accounts for intra-canopy variability by considering leaf nitrogen content and local acclimation to radiation in grapevine (Vitis vinifera L.)." Plant, Cell & Environment 35(7): 1313-1328.
+
+12. Pao et al. (2019). "Environmental triggers for photosynthetic protein turnover determine the optimal nitrogen distribution and partitioning in the canopy." Journal of Experimental Botany 70(9): 2419-2434.
+
+13. Bertheloot et al. (2011). "NEMA, a functional-structural model of nitrogen economy within wheat culms after flowering. I. Model description." Annals of Botany 108(6): 1085-1096.
+
+14. Drouet & Bonhomme (1999). "Do variations in local leaf irradiance explain changes to leaf nitrogen within row maize canopies?" Annals of Botany 84(1): 61-69.
+
+15. Frak et al. (2002). "Spatial distribution of leaf nitrogen and photosynthetic capacity within the foliage of individual trees: disentangling the effects of local light quality, leaf irradiance, and transpiration." Journal of Experimental Botany 53(378): 2207-2216.
+
+16. Oguchi et al. (2003). "Does the photosynthetic light-acclimation need change in leaf anatomy?" Plant, Cell & Environment 26(4): 505-512.
+
+17. Pons et al. (2001). "Acclimation of plants to light gradients in leaf canopies: evidence for a possible role for cytokinins transported in the transpiration stream." Journal of Experimental Botany 52(360): 1563-1574.
+
+18. Boonman et al. (2007). "Cytokinin import rate as a signal for photosynthetic acclimation to canopy light gradients." Plant Physiology 143(4): 1841-1852.
+
+19. Hikosaka et al. (2016). "A meta-analysis of leaf nitrogen distribution within plant canopies." Annals of Botany 118(2): 239-247.
+
+20. Lötscher et al. (2003). "Vertical leaf nitrogen distribution in relation to nitrogen status in grassland plants." Annals of Botany 92(5): 679-688.
+
 \section NitroTrouble Troubleshooting
 
 \subsection NitroNoStress No Nitrogen Stress Factor Output
@@ -452,7 +613,7 @@ The nitrogen model implementation is based on published research:
 
 \subsection NitroInstant Nitrogen Uptake Too Fast/Slow
 
-<b>Problem:</b> Leaves reach target nitrogen too quickly or too slowly after application.
+<b>Problem:</b> Mature leaves reach target nitrogen too quickly or too slowly after application (expanding leaves are not rate-limited).
 
 <b>Solutions:</b>
 - Adjust `max_N_accumulation_rate` parameter (increase for faster, decrease for slower)
@@ -469,6 +630,23 @@ The nitrogen model implementation is based on published research:
 - The plant needs fully expanded leaves (sources) and something short of nitrogen to receive it: expanding leaves, growing fruit, or a mature leaf below target that is younger than the source
 - Old leaves must have nitrogen above `minimum_leaf_N_area` to donate
 - Check that `leaf_remobilization_rate` is not zero; at the default 0.03/day a leaf releases about 3 % of its remobilizable nitrogen per day, so the effect builds over days to weeks
+
+\subsection NitroLightTrouble Light-Dependent Leaf Nitrogen Errors
+
+<b>Problem:</b> advanceTime() reports that no absorbed PAR was collected, or accumulateLeafPAR() reports that no leaf carries `radiation_flux_PAR`.
+
+<b>Solutions:</b>
+- Call \ref PlantArchitecture::accumulateLeafPAR() after each radiation calculation and before \ref PlantArchitecture::advanceTime()
+- With the radiation model, the band must be labelled "PAR", so that the model writes `radiation_flux_PAR`, and the leaves must be in its geometry (call `RadiationModel::updateGeometry()` after the plants grow)
+- Without it, write `radiation_flux_PAR` (absorbed PAR, W/m², type float) on the leaf primitives yourself
+- To go back to light-independent behavior, set `light_dependent_leaf_N = false`
+
+<b>Problem:</b> Every leaf sits near `minimum_leaf_N_area`.
+
+<b>Solutions:</b>
+- Check `leaf_mean_daily_PAR_mol_m2_d`: a full-sun leaf absorbs about 25-45 mol/m²/day in summer. Much less means too little light is being collected
+- Check that accumulateLeafPAR() is called for every daylight interval of the advance, and that `duration_hours` is the length of the interval each flux stands for
+- Check that the radiation model's "PAR" band is driven with a PAR flux in W/m² (for example \ref SolarPosition::getDirectSolarFluxPAR() "getDirectSolarFluxPAR()"), not a flux in another unit
 
 \subsection NitroUnits Parameter Unit Confusion
 

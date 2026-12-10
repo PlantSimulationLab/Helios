@@ -46,11 +46,12 @@ namespace helios {
         std::vector<float> transform_matrices; //!< Transform matrices (16 floats per primitive, row-major)
         std::vector<uint> primitive_types; //!< Primitive type: 0=patch, 1=triangle, 2=disk, 3=tile, 5=bbox (4 is unused)
         std::vector<uint> primitive_UUIDs; //!< UUID for each primitive (for result mapping)
-        std::vector<uint> primitive_IDs; //!< Primitive ID within parent object (for sub-patch calculations)
-        std::vector<uint> object_IDs; //!< Parent object ID for each primitive
+        std::vector<uint> object_IDs; //!< Parent object ID for each primitive (only when per_type_geometry is set)
         std::vector<helios::int2> object_subdivisions; //!< Object subdivisions (for mapping)
         std::vector<char> twosided_flags; //!< Two-sided flag (1=two-sided, 0=one-sided)
-        std::vector<float> solid_fractions; //!< Solid fraction (0-1, for porous surfaces)
+        std::vector<float> solid_fractions; //!< Solid fraction (0-1, for porous surfaces; only when per_type_geometry is set)
+        //! Whether the per-type vertex and UUID lists (patches, triangles, tiles), object_IDs and solid_fractions are filled; they are only for backends that ask for them (RayTracingBackend::needsPerTypeGeometry())
+        bool per_type_geometry = true;
         std::vector<float> primitive_areas; //!< One-sided surface area of each primitive (host side only: totals the power launched in scattering iterations)
 
         // Camera flux smoothing topology (empty unless smoothing is enabled)
@@ -147,9 +148,6 @@ namespace helios {
         size_t bbox_count = 0; //!< Number of bounding boxes
         uint bbox_UUID_base = 0; //!< Starting UUID for bboxes (max_real_UUID + 1)
 
-        // UUID ↔ Position mapping utility (CPU-side type-safe conversion)
-        UUIDPositionMapper mapper;
-
         // ========== Helper Methods for Backend Implementation ==========
 
         /**
@@ -209,34 +207,58 @@ namespace helios {
     /**
      * @brief Material properties for ray tracing
      *
-     * Indexing: materials are indexed as [slot * Nprims * Nbands + prim * Nbands + band]
-     * (i.e. MaterialPropertyIndexer(Nsources + 1, Nprims, Nbands)(slot, prim, band); band is the
+     * Indexing: materials are indexed as [slot * Nrows * Nbands + row * Nbands + band], where row = row(primitive position)
+     * (i.e. MaterialPropertyIndexer(Nsources + 1, Nrows, Nbands)(slot, row, band); band is the
      * fastest-varying dimension). There are Nsources + 1 slots: slot s < Nsources holds the properties
      * weighted by source s's spectrum, read by that source's direct rays, and slot Nsources holds the
      * properties weighted by the band's combined incident spectrum, read by diffuse, scattered and
      * emitted rays.
-     * For camera materials: CameraMaterialIndexer(Nsources + 1, Nprims, Nbands, Ncameras).
+     * For camera materials: CameraMaterialIndexer(Nsources + 1, Nrows, Nbands, Ncameras).
      */
     struct RayTracingMaterial {
-        std::vector<float> reflectivity; //!< Reflectivity per [slot][primitive][band]
-        std::vector<float> transmissivity; //!< Transmissivity per [slot][primitive][band]
-        std::vector<float> reflectivity_cam; //!< Camera-weighted reflectivity
-        std::vector<float> transmissivity_cam; //!< Camera-weighted transmissivity
+        // The reflectivity, transmissivity, translucent-cover and surface-model arrays hold one entry per optical row rather than per primitive. Primitives whose resolved optical
+        // properties are the same - the same spectra, band values, glass and surface layer, whether set on their material or as primitive data - share one row, so a scene of
+        // millions of primitives with a few distinct sets of properties needs a few rows. Primitives with a spectral texture have rows of their own (the row holds their classes' area-weighted
+        // mean), and voxels, which take no reflectivity or transmissivity, share one. The entries of the
+        // spectral palettes follow the primitives' rows (see palette_first_row). Every array is named row_* so that code indexing it by primitive position does not compile.
+        //! Optical row of each primitive; empty when every primitive has its own row, at its position (see row())
+        std::vector<uint32_t> optical_row;
+        size_t num_rows = 0; //!< Number of optical rows: the primitives' rows, then one per palette entry
+        //! Optical row of the primitive at a position
+        [[nodiscard]] size_t row(size_t position) const {
+            return optical_row.empty() ? position : optical_row[position];
+        }
+
+        //! Index in row_reflectivity and row_transmissivity of the primitive at a position, in material slot `slot` and global band `band`
+        [[nodiscard]] size_t primitiveIndex(size_t slot, size_t position, size_t band) const {
+            return (slot * num_rows + row(position)) * num_bands + band;
+        }
+        //! Index in row_reflectivity_cam and row_transmissivity_cam of the primitive at a position, in material slot `slot`, global band `band` and camera `camera`
+        [[nodiscard]] size_t primitiveCamIndex(size_t slot, size_t position, size_t band, size_t camera) const {
+            return primitiveIndex(slot, position, band) * num_cameras + camera;
+        }
+
+        std::vector<float> row_reflectivity; //!< Reflectivity per [slot][row][band]
+        std::vector<float> row_transmissivity; //!< Transmissivity per [slot][row][band]
+        std::vector<float> row_reflectivity_cam; //!< Camera-weighted reflectivity per [slot][row][band][camera]
+        std::vector<float> row_transmissivity_cam; //!< Camera-weighted transmissivity per [slot][row][band][camera]
+        //! Emissivity per [row][band], as checked against the reflectivity and transmissivity (host only: read by the emission of runBand())
+        std::vector<float> row_emissivity;
         //! Camera-weighted reflectivity of a spectrally flat, perfectly white surface, per [slot][band][camera] (band is the global band index)
         /**
-         * This is the value reflectivity_cam takes for a reflectivity spectrum equal to 1 at every wavelength. The direct and diffuse launches weight the light arriving at each primitive by it to
+         * This is the value row_reflectivity_cam takes for a reflectivity spectrum equal to 1 at every wavelength. The direct and diffuse launches weight the light arriving at each primitive by it to
          * accumulate the white reference that a camera's "auto" white balance is computed from.
          */
         std::vector<float> white_reference_cam;
         //! Whether any primitive has a surface layer, whose reflection lobe of the direct radiation needs the direct flux reaching each primitive (radiation_specular, allocated only then)
         bool specular_reflection_enabled = false;
 
-        // Translucent cover (glass/plastic) material. When is_glass != 0 for a [slot][primitive][band]
-        // entry, the angular transmittance/reflectance is computed on-device from glass_n and glass_KL
-        // via the Fresnel+Bouguer model, overriding reflectivity/transmissivity for that entry.
-        std::vector<float> glass_n; //!< Refractive index per [slot][primitive][band] (0 = not glass)
-        std::vector<float> glass_KL; //!< Absorption product K*L per [slot][primitive][band] (0 = lossless)
-        std::vector<char> is_glass; //!< Glass-material flag per [slot][primitive][band] (0 = off, 1 = on)
+        // Translucent cover (glass/plastic) material. When row_is_glass != 0 for a [row][band] entry, the angular transmittance/reflectance is computed on-device from
+        // row_glass_n and row_glass_KL via the Fresnel+Bouguer model, overriding the reflectivity/transmissivity for that entry. Glass does not depend on the source, so
+        // these arrays have no slot dimension. They are empty when no primitive is glass in any band.
+        std::vector<float> row_glass_n; //!< Refractive index per [row][band] (0 = not glass)
+        std::vector<float> row_glass_KL; //!< Absorption product K*L per [row][band] (0 = lossless)
+        std::vector<char> row_is_glass; //!< Glass-material flag per [row][band] (0 = off, 1 = on)
 
         // Specular surface layer (primitive or material data "specular_roughness" and "specular_n"). A primitive with a surface
         // layer reflects a(mu) of the radiation reaching it at its surface, where a(mu) is the directional albedo of a Fresnel +
@@ -245,7 +267,7 @@ namespace helios {
         // reflectance is R(mu) = a(mu) + rho_b (1 - a(mu)), the transmittance T(mu) = tau_b (1 - a(mu)) and the emissivity
         // eps(mu) = (1 - rho_b - tau_b)(1 - a(mu)). Each face sends out two components: one with angular shape 1 - a(mu)
         // (body reflection, transmission and emission) and one with shape a(mu) (the surface layer's reflection).
-        std::vector<uint32_t> surface_model; //!< Surface model per primitive: 0 = Lambertian (no surface layer), m > 0 = model m - 1
+        std::vector<uint32_t> row_surface_model; //!< Surface model per optical row: 0 = Lambertian (no surface layer), m > 0 = model m - 1 (0 for the palette entries' rows)
         //! Albedo table of surface model m in global band b, [m * num_bands + b], or UINT32_MAX where that model has no layer in the band
         std::vector<uint32_t> surface_model_band_table;
         //! Directional albedo tables: each holds surface_layer_table_size values of a(mu) at mu = i / (surface_layer_table_size - 1), followed by its hemispherical mean abar = 2 int a(mu) mu dmu, the layer's refractive index and its roughness
@@ -253,18 +275,23 @@ namespace helios {
         uint32_t surface_layer_table_size = 65; //!< Number of mu values in each albedo table
         //! Whether any primitive has a surface layer in some band. The outgoing and scattered radiation buffers then hold a second component (see RayTracingResults).
         bool surface_layer_enabled = false;
+        //! Surface model of the primitive at a position
+        [[nodiscard]] uint32_t surfaceModel(size_t position) const {
+            return row_surface_model.empty() ? 0u : row_surface_model[row(position)];
+        }
 
-        // Spectral texture palettes. The palettes of every primitive with a class map are laid end to end; class k of a primitive's
-        // class map is entry palette_offset[primitive] + k - 1. A ray leaving such a primitive from a texel of class k > 0 uses that
-        // entry instead of the primitive's own reflectivity and transmissivity, which hold its area-weighted mean.
-        std::vector<float> palette_reflectivity; //!< Reflectivity per [slot][entry][band]
-        std::vector<float> palette_transmissivity; //!< Transmissivity per [slot][entry][band]
-        std::vector<float> palette_reflectivity_cam; //!< Camera-weighted reflectivity per [slot][entry][band][camera]
-        std::vector<float> palette_transmissivity_cam; //!< Camera-weighted transmissivity per [slot][entry][band][camera]
+        // Spectral texture palettes. The palettes of every primitive with a class map are laid end to end; class k of a primitive's class map is entry
+        // palette_offset[primitive] + k - 1, whose values are optical row palette_first_row + entry. A ray leaving such a primitive from a texel of class k > 0 uses
+        // that row instead of the primitive's own, which holds its area-weighted mean.
         std::vector<uint32_t> palette_offset; //!< First palette entry of each primitive (UINT32_MAX if it has no class map)
         //! Per global band: 1 where rays use the palette, 0 where they use the primitive's own values (bands with emission, whose emissivity is per primitive)
         std::vector<uint32_t> palette_band_active;
         size_t num_palette_entries = 0; //!< Number of palette entries
+        size_t palette_first_row = 0; //!< Optical row of palette entry 0
+        //! Optical row of a palette entry
+        [[nodiscard]] size_t paletteRow(size_t entry) const {
+            return palette_first_row + entry;
+        }
 
         size_t num_bands = 0; //!< Number of spectral bands
         size_t num_sources = 0; //!< Number of radiation sources (the material arrays have one more slot than this)
@@ -360,7 +387,7 @@ namespace helios {
      * @brief Output data from ray tracing
      *
      * Indexing: results are indexed as [primitive * Nbands + band]
-     * For specular: [source * Ncameras * Nprims * Nbands + camera * Nprims * Nbands + prim * Nbands + band]
+     * A backend fills only the fields requested of RayTracingBackend::getRadiationResults() (see RayTracingResultField) and leaves the others empty.
      */
     struct RayTracingResults {
         std::vector<float> radiation_in; //!< Absorbed radiation per [primitive][band]
@@ -370,7 +397,6 @@ namespace helios {
         std::vector<float> scatter_buff_bottom; //!< Scattered radiation buffer (bottom) for multi-bounce
         std::vector<float> scatter_buff_top_cam; //!< Camera-weighted scattered radiation buffer (top) per [camera][primitive][band]
         std::vector<float> scatter_buff_bottom_cam; //!< Camera-weighted scattered radiation buffer (bottom) per [camera][primitive][band]
-        std::vector<float> radiation_specular; //!< Direct flux reaching primitives with a surface layer, per [source][primitive][band]
         //! Radiation reaching each face of each primitive with a spectral texture, per [face (top, then bottom)][source slot][primitive][launch band], from which cameras
         //! compute the outgoing radiation of each class. Empty unless there are cameras and some primitive has a spectral texture.
         std::vector<float> spectral_incident;
@@ -379,6 +405,15 @@ namespace helios {
         size_t num_bands = 0; //!< Number of bands
         size_t num_sources = 0; //!< Number of sources
         size_t num_cameras = 0; //!< Number of cameras
+    };
+
+    //! Fields of RayTracingResults to download with RayTracingBackend::getRadiationResults(), combined with |. Each is a full copy of a GPU buffer, so a caller asks only for those it reads.
+    enum RayTracingResultField : uint32_t {
+        RESULT_RADIATION_IN = 1u << 0, //!< radiation_in
+        RESULT_RADIATION_OUT = 1u << 1, //!< radiation_out_top and radiation_out_bottom
+        RESULT_SCATTER = 1u << 2, //!< scatter_buff_top and scatter_buff_bottom
+        RESULT_CAMERA_SCATTER = 1u << 3, //!< scatter_buff_top_cam, scatter_buff_bottom_cam and spectral_incident
+        RESULT_ALL = 0xFFFFFFFFu //!< Every field
     };
 
     //! Directional albedo of a specular surface layer: a dielectric interface of refractive index n with GGX microfacet roughness alpha
@@ -411,9 +446,10 @@ namespace helios {
 
     //! The spectral texture palettes of a material packed into one array of words, for backends that read them from a single buffer
     /**
-     * The layout is described in shaders/common/spectral_texture.glsl: a header of 9 words (the number of palette entries, 0 when no
-     * primitive has a spectral texture; the global band count; the camera count; and the starts of the per-primitive offsets, of the
-     * per-band flags and of the four tables), then those arrays, the tables as float bits.
+     * The layout is described in shaders/common/spectral_texture.glsl: a header of 7 words (the number of palette entries, 0 when no
+     * primitive has a spectral texture; the global band count; the camera count; the starts of the per-primitive offsets and of the
+     * per-band flags; the optical row of palette entry 0; and the number of optical rows), then those arrays. The entries' values are
+     * those optical rows of the material buffers (see RayTracingMaterial::palette_first_row).
      * \param[in] materials Material whose palette_* fields are packed
      */
     std::vector<uint32_t> packSpectralPalettes(const RayTracingMaterial &materials);

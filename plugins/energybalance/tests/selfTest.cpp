@@ -961,6 +961,41 @@ DOCTEST_TEST_CASE("EnergyBalanceModel single emission-enabled band selects its e
     DOCTEST_CHECK(output.find("multiple_emission_bands") == std::string::npos);
 }
 
+DOCTEST_TEST_CASE("EnergyBalanceModel reads the emissivity from a named material") {
+    // The emissivity may be set once on a material instead of on every primitive, and the material's value takes precedence over the primitive's, as in the RadiationModel
+    for (bool also_on_primitive: {false, true}) {
+        DOCTEST_CAPTURE(also_on_primitive);
+        for (bool emission_info: {true, false}) {
+            DOCTEST_CAPTURE(emission_info);
+            Context context;
+            uint UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+            const float R = 500.f;
+            context.setPrimitiveData(UUID, "radiation_flux_LW", R);
+            context.setPrimitiveData(UUID, "air_temperature", 300.f);
+            context.setPrimitiveData(UUID, "boundarylayer_conductance", 0.f); // gH = 0 => pure radiative equilibrium
+            context.addMaterial("eb_leaf");
+            context.setMaterialData("eb_leaf", "emissivity_LW", 0.8f);
+            context.assignMaterialToPrimitive(UUID, "eb_leaf");
+            if (also_on_primitive) {
+                context.setPrimitiveData(UUID, "emissivity_LW", 0.5f);
+            }
+            if (emission_info) {
+                context.setGlobalData("emission_enabled_LW", uint(1));
+            }
+
+            EnergyBalanceModel model(&context);
+            model.disableMessages();
+            model.addRadiationBand("LW");
+            model.run();
+
+            float T;
+            context.getPrimitiveData(UUID, "temperature", T);
+            const float T_expected = float(pow(R / (2.f * 0.8f * 5.67e-8f), 0.25));
+            DOCTEST_CHECK(T == doctest::Approx(T_expected).epsilon(err_tol));
+        }
+    }
+}
+
 DOCTEST_TEST_CASE("EnergyBalanceModel emission band without scattering emits as a blackbody") {
     // With a scattering depth of 0, the RadiationModel treats surfaces as black in an emission band and emits sigma*T^4 regardless of "emissivity_<band>", so the energy balance must also use an emissivity of 1.
     Context context;

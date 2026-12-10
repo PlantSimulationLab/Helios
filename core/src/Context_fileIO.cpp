@@ -1889,7 +1889,18 @@ std::vector<uint> Context::loadXML(const char *filename, bool quiet) {
             }
         }
 
-        getPrimitivePointer_private(ID)->setTransformationMatrix(transform);
+        // A triangle stores its vertices; files written since it does so carry them exactly in <vertices>. Older files give only the matrix, from which the vertices are
+        // computed (to float rounding).
+        pugi::xml_node vertices_node_tri = tri.child("vertices");
+        if (!vertices_node_tri.empty()) {
+            std::vector<vec3> vertices_xml;
+            if (XMLparser::parse_data_vec3(vertices_node_tri, vertices_xml) != 0 || vertices_xml.size() != 3) {
+                helios_runtime_error("ERROR (Context::loadXML): Triangle <vertices> node must contain exactly 3 vertices (9 values).");
+            }
+            getTrianglePointer_private(ID)->setVertices(vertices_xml.at(0), vertices_xml.at(1), vertices_xml.at(2));
+        } else {
+            getPrimitivePointer_private(ID)->setTransformationMatrix(transform);
+        }
 
         // Apply texture (u,v) coordinates. The material-format branch creates the triangle without UVs,
         // so this must be done explicitly to preserve them across a writeXML()/loadXML() round-trip.
@@ -3629,11 +3640,18 @@ void Context::writeXML_private(const char *filename, const std::vector<uint> &UU
             float transform[16];
             prim->getTransformationMatrix(transform);
 
+            // The matrix lets earlier versions read the file; the vertices, which the triangle stores, are read back exactly
             outfile << "\t<transform>";
             for (float i: transform) {
                 outfile << i << " ";
             }
             outfile << "</transform>" << "\n";
+            const std::vector<vec3> triangle_vertices = prim->getVertices();
+            outfile << "\t<vertices>";
+            for (size_t i = 0; i < triangle_vertices.size(); i++) {
+                outfile << triangle_vertices[i].x << " " << triangle_vertices[i].y << " " << triangle_vertices[i].z << (i + 1 < triangle_vertices.size() ? " " : "");
+            }
+            outfile << "</vertices>" << "\n";
 
             std::vector<vec2> uv = getTrianglePointer_private(p)->getTextureUV();
             if (!uv.empty()) {
@@ -5738,9 +5756,11 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
     }
 
     if (!file_path.empty() && !std::filesystem::exists(file_path)) {
-        if (!std::filesystem::create_directory(file_path)) {
-            std::cerr << "failed. Directory " << file_path << " does not exist and it could not be created - OBJ file will not be written." << std::endl;
-            return;
+        std::error_code directory_error;
+        std::filesystem::create_directories(file_path, directory_error);
+        if (directory_error) {
+            helios_runtime_error("ERROR (Context::writeOBJ): Output directory '" + file_path + "' does not exist and could not be created (" + directory_error.message() +
+                                 "). Check that every component of the path that exists is a directory and that you have write permission.");
         }
     }
 
@@ -6169,8 +6189,14 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
 
     std::ofstream objfstream;
     objfstream.open(objfilename);
+    if (!objfstream.is_open()) {
+        helios_runtime_error("ERROR (Context::writeOBJ): Could not open file '" + objfilename + "' for writing. Check that the directory exists and that you have write permission.");
+    }
     std::ofstream mtlfstream;
     mtlfstream.open(mtlfilename);
+    if (!mtlfstream.is_open()) {
+        helios_runtime_error("ERROR (Context::writeOBJ): Could not open file '" + mtlfilename + "' for writing. Check that the directory exists and that you have write permission.");
+    }
 
     objfstream << "# Helios auto-generated OBJ File" << std::endl;
     objfstream << "# baileylab.ucdavis.edu/software/helios" << std::endl;
@@ -6520,6 +6546,9 @@ void Context::writeOBJ(const std::string &filename, const std::vector<uint> &UUI
         std::filesystem::path dat_path = std::filesystem::path(file_path) / (file_stem + "_" + std::string(label) + ".dat");
         std::string datfilename = dat_path.string();
         std::ofstream datout(datfilename);
+        if (!datout.is_open()) {
+            helios_runtime_error("ERROR (Context::writeOBJ): Could not open file '" + datfilename + "' for writing. Check that the directory exists and that you have write permission.");
+        }
 
         const HeliosDataType type = getPrimitiveDataType(label.c_str());
         for (uint UUID: dat_row_UUIDs) {

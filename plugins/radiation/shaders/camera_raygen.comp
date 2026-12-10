@@ -164,6 +164,7 @@ layout(set = 3, binding = 8) readonly buffer BandEmissionFlagBuffer  { uint  ban
 #include "common/glass_cover.glsl"
 #include "common/surface_layer.glsl"
 #include "common/texture_mask.glsl"
+#define SPECTRAL_PALETTE_CAMERA_MATERIALS // declared above; see spectral_texture.glsl
 #include "common/spectral_texture.glsl"
 #include "common/normal_map.glsl"
 
@@ -325,7 +326,7 @@ float shaded_direct_body_flux(uint prim, uint b, uint global_band, int layer, ve
         float incident = radiation_specular_buf.radiation_specular[direct_flux_index(s, prim, field, b)];
         vec3 to_source = direction_to_source(s, point);
         bool viewed_face_toward_source = dot(viewed_normal, to_source) > 0.0;
-        uint material = ((s * pc.primitive_count + prim) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera_info_buf.camera_index;
+        uint material = ((s * optical_row_count() + optical_row(prim)) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera_info_buf.camera_index;
         float rho = reflectivity_cam_buf.reflectivity_cam[material];
         float tau = transmissivity_cam_buf.transmissivity_cam[material];
         if (rho > 0.0) {
@@ -454,7 +455,7 @@ void pixel_direct_radiation(uint prim, vec3 viewed_normal, vec3 base_normal, vec
             if (reaching <= 0.0) {
                 continue;
             }
-            uint material = ((s * pc.primitive_count + prim) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera;
+            uint material = ((s * optical_row_count() + optical_row(prim)) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera;
             int layer = surface_layer_table(prim, global_band);
             float body_fraction = layer >= 0 ? 1.0 - surface_layer_albedo(layer, mu) : 1.0;
             body[slot] += (reaches_viewed_face ? reflectivity_cam_buf.reflectivity_cam[material] : transmissivity_cam_buf.transmissivity_cam[material]) * reaching * body_fraction;
@@ -708,7 +709,7 @@ void shade_camera_hit(uint pixel_index, vec3 ray_origin, vec3 ray_dir, float clo
                 rho_d = spectral_palette_rho_cam(pc.source_count, entry, global_band, camera_info_buf.camera_index);
                 tau_d = spectral_palette_tau_cam(pc.source_count, entry, global_band, camera_info_buf.camera_index);
             } else {
-                uint material = ((pc.source_count * pc.primitive_count + hit_prim) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera_info_buf.camera_index;
+                uint material = ((pc.source_count * optical_row_count() + optical_row(hit_prim)) * pc.material_band_count + global_band) * camera_info_buf.camera_count + camera_info_buf.camera_index;
                 rho_d = reflectivity_cam_buf.reflectivity_cam[material];
                 tau_d = transmissivity_cam_buf.transmissivity_cam[material];
             }

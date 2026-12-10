@@ -102,7 +102,7 @@ namespace helios {
         void launchPixelLabelRays(const RayTracingLaunchParams &params) override;
 
         // Results retrieval
-        void getRadiationResults(RayTracingResults &results) override;
+        void getRadiationResults(RayTracingResults &results, uint32_t fields = RESULT_ALL) override;
         void getCameraResults(std::vector<float> &pixel_data, std::vector<uint> &pixel_labels, std::vector<float> &pixel_depths, uint camera_id, const helios::int2 &resolution) override;
         void getWhiteReferenceResults(std::vector<float> &white_reference_top, std::vector<float> &white_reference_bottom) override;
         void getRadiationInTopResults(std::vector<float> &radiation_in_top) override;
@@ -132,6 +132,10 @@ namespace helios {
         // Diagnostics
         void queryGPUMemory() const override;
         std::string getBackendName() const override;
+
+        bool needsPerTypeGeometry() const override {
+            return true;
+        }
 
     private:
         // OptiX context and core objects
@@ -267,7 +271,11 @@ namespace helios {
         RTbuffer is_glass_RTbuffer;
         RTvariable is_glass_RTvariable;
         RTvariable glass_enabled_RTvariable;
-        RTbuffer surface_model_RTbuffer; //!< Surface model per primitive (see RayTracingMaterial::surface_model)
+        RTbuffer optical_row_RTbuffer; //!< Optical row of each primitive (see RayTracingMaterial::optical_row), or a one-element placeholder when each primitive's row is its position
+        RTvariable optical_row_RTvariable;
+        RTvariable Nrows_RTvariable; //!< Number of optical rows of the material buffers
+        RTvariable optical_rows_identity_RTvariable; //!< 1 when each primitive's optical row is its position
+        RTbuffer surface_model_RTbuffer; //!< Surface model per optical row (see RayTracingMaterial::row_surface_model)
         RTvariable surface_model_RTvariable;
         RTbuffer surface_model_band_table_RTbuffer; //!< Albedo table of each surface model in each band
         RTvariable surface_model_band_table_RTvariable;
@@ -489,7 +497,7 @@ namespace helios {
         void requireSpecularBufferSized(const char *caller, const RayTracingLaunchParams &params);
 
         // Extraction methods: OptiX → backend-agnostic
-        void buffersToResults(RayTracingResults &results);
+        void buffersToResults(RayTracingResults &results, uint32_t fields);
 
         // Internal state tracking
         bool is_initialized = false;

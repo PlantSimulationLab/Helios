@@ -228,7 +228,7 @@ private:
      * A single pass over the framebuffer accumulates one box per decoded ID, rather than rescanning
      * the whole image once per object.
      *
-     * \param[in] pixels RGB framebuffer returned by Visualizer::getWindowPixelsRGB(), bottom-up
+     * \param[in] pixels RGB framebuffer returned by Visualizer::getWindowPixelsRGB(), top-down
      * \param[in] framebuffer_width Framebuffer width in pixels
      * \param[in] framebuffer_height Framebuffer height in pixels
      * \return Map from object ID code to its bounding box (xmin, xmax, ymin, ymax, origin at the
@@ -240,7 +240,7 @@ private:
     //! Build a binary mask for each labeled object visible in the rendered ID image
     /**
      * The masks are in top-down image order, which is the orientation the annotation formats
-     * require. getWindowPixelsRGB() returns the framebuffer bottom-up, so the flip is applied here.
+     * require and the order Visualizer::getWindowPixelsRGB() returns the framebuffer in.
      * Objects covering fewer than the minimum number of pixels are omitted.
      *
      * \param[in] pixels Framebuffer contents from the object ID rendering pass.

@@ -40,9 +40,44 @@ uniform vec3 cameraForward;
 
 uniform vec3 lightDirection;
 
+//Color of the directional light. It tints the light that arrives directly from that light (the diffuse and specular terms),
+//not the ambient light.
+uniform vec3 lightColor;
+
+//Tint of the ambient light, fixed at the default color of the directional light.
+const vec3 AMBIENT_TINT = vec3(1.0, 0.9, 0.8);
+
 uniform int lightingModel;
 
 uniform float lightIntensity;
+
+//Sphere, rectangle and disk light sources (Visualizer::addSphereLightSource() and the like). The count must match
+//Visualizer::max_light_sources.
+const int MAX_LIGHT_SOURCES = 25;
+//Values of Visualizer::LightSourceType
+const int LIGHT_SOURCE_SPHERE = 0;
+const int LIGHT_SOURCE_RECTANGLE = 1;
+const int LIGHT_SOURCE_DISK = 2;
+uniform int lightSourceCount;
+//Position of the center of each source (xyz) and its type (w).
+uniform vec4 lightSourcePositionType[MAX_LIGHT_SOURCES];
+//Unit vectors along the local x- and y-axis of each source (xyz) and its half-length along that axis (w). A rectangle or disk
+//lies in the plane of the two axes and emits from the side their cross product points to. For a sphere or disk both
+//half-lengths are the radius.
+uniform vec4 lightSourceAxisU[MAX_LIGHT_SOURCES];
+uniform vec4 lightSourceAxisV[MAX_LIGHT_SOURCES];
+//Radiance of the surface of each source: its color times its intensity.
+uniform vec3 lightSourceRadiance[MAX_LIGHT_SOURCES];
+//Shadow maps of the light sources (Visualizer::renderLightSourceShadowMaps()). Each source that casts shadows has six layers,
+//the faces of a cube around it whose axes are the local axes of the source, holding the distance from the center of the source
+//to the nearest geometry in each direction as a fraction of a far distance.
+uniform sampler2DArrayShadow lightSourceShadowMap;
+//The same texture read as plain depths, without the comparison, to find how far in front of a surface what shadows it is.
+uniform sampler2DArray lightSourceShadowDepth;
+//With these two, this shader reads 15 textures, one fewer than the 16 that OpenGL 3.3 guarantees a fragment shader.
+//For each source: the first of its six layers, or -1 if it casts no shadows (x); the far distance (y); and the width of one
+//texel of its map at unit distance from the source (z).
+uniform vec3 lightSourceShadowParameters[MAX_LIGHT_SOURCES];
 
 //Multiplier applied to vertex-interpolated colors. Normally 1.5, which brightens ordinary
 //renders. Visualizer::enableExactColorMode() sets it to 1.0 so that a color written into the
@@ -280,6 +315,322 @@ float shadowVisibility(vec3 position, vec3 normal){
     return 1.0; // beyond the last cascade, where no geometry casts a shadow
 }
 
+const float PI = 3.14159265358979;
+
+//Form factor of a sphere as seen from a surface: the light the surface receives from a uniformly bright sphere, as a fraction of
+//what it would receive if that brightness filled its whole view. cosTheta is the cosine of the angle between the surface
+//normal and the direction to the center of the sphere, and sinSigmaSqr the squared sine of the angle the sphere's radius
+//subtends, (radius/distance)^2. A sphere wholly above the surface's horizon gives sinSigmaSqr*cosTheta; one the horizon cuts
+//is integrated over the part above it (Snyder 1996, "Area Light Sources for Real-Time Graphics"), so the light fades smoothly
+//to zero as the sphere sets rather than at the moment its center does. The result stays bounded as the distance goes to zero.
+float sphereFormFactor(float cosTheta, float sinSigmaSqr){
+    if( sinSigmaSqr <= 0.0 ){
+        return 0.0;
+    }
+    sinSigmaSqr = min(sinSigmaSqr, 0.9999);
+    if( cosTheta*cosTheta > sinSigmaSqr ){
+        return sinSigmaSqr*max(cosTheta, 0.0);
+    }
+    float sinTheta = sqrt(1.0 - cosTheta*cosTheta);
+    float cotSigma = sqrt(1.0/sinSigmaSqr - 1.0);
+    float y = clamp(-cotSigma*cosTheta/sinTheta, -1.0, 1.0);
+    float q = sinTheta*sqrt(1.0 - y*y);
+    return max(0.0, ((cosTheta*acos(y) - cotSigma*q)*sinSigmaSqr + atan(q, cotSigma))/PI);
+}
+
+//Unit vector along v, or zero where v has no length (a surface point that coincides with a corner of a light source).
+vec3 unitOrZero(vec3 v){
+    float lengthSqr = dot(v, v);
+    return lengthSqr > 1e-12 ? v*inversesqrt(lengthSqr) : vec3(0.0);
+}
+
+//Contribution of one edge of a polygon to its vector form factor, for unit vectors a and b from the surface point to the ends
+//of the edge: the normal of the plane through the edge and the point, scaled by the angle the edge subtends.
+vec3 polygonEdgeIntegral(vec3 a, vec3 b){
+    float cosAngle = clamp(dot(a, b), -0.9999, 0.9999);
+    return cross(a, b)*(acos(cosAngle)*inversesqrt(1.0 - cosAngle*cosAngle));
+}
+
+//Corners of a rectangle, and of the octagon that stands in for a disk, in units of the half-lengths of the source along its
+//local axes. The octagon has the area of the disk it replaces, which keeps the light it gives close to the disk's.
+const vec2 LIGHT_SOURCE_RECTANGLE_CORNERS[4] = vec2[]( vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0) );
+const float LIGHT_SOURCE_OCTAGON_RADIUS = 1.0539;
+const vec2 LIGHT_SOURCE_OCTAGON_CORNERS[8] = vec2[](
+vec2(1.0, 0.0), vec2(0.7071, 0.7071), vec2(0.0, 1.0), vec2(-0.7071, 0.7071),
+vec2(-1.0, 0.0), vec2(-0.7071, -0.7071), vec2(0.0, -1.0), vec2(0.7071, -0.7071)
+);
+
+//Where a light source is and how large it looks from the surface point P. Returns false when the source cannot light the
+//point at all. direction is the unit vector from P toward the source, and sinSigmaSqr the squared sine of the angular radius
+//of the sphere that lights a surface as the source does: sphereFormFactor(dot(N, direction), sinSigmaSqr) is then the form
+//factor of the source for a surface of normal N.
+//
+//A sphere is that sphere. A rectangle or disk emits from one side only, and is replaced by the sphere with the same vector
+//form factor (the sum of polygonEdgeIntegral() over its edges), which gives its form factor exactly wherever the whole source
+//is above the surface's horizon and closely where the horizon cuts it (Heitz 2017, "Geometric Derivation of the Irradiance of
+//Polygonal Lights").
+bool lightSourceExtent(int light, vec3 P, out vec3 direction, out float sinSigmaSqr){
+    int type = int(lightSourcePositionType[light].w);
+    vec3 center = lightSourcePositionType[light].xyz;
+    vec3 toCenter = center - P;
+    if( type == LIGHT_SOURCE_SPHERE ){
+        float radius = lightSourceAxisU[light].w;
+        float distanceSqr = max(dot(toCenter, toCenter), 1e-12);
+        direction = toCenter*inversesqrt(distanceSqr);
+        sinSigmaSqr = radius*radius/distanceSqr;
+        return true;
+    }
+
+    vec3 axisU = lightSourceAxisU[light].xyz;
+    vec3 axisV = lightSourceAxisV[light].xyz;
+    if( dot(toCenter, cross(axisU, axisV)) >= 0.0 ){
+        return false; //the point is behind the emitting face, or in its plane
+    }
+    vec3 extentU = axisU*lightSourceAxisU[light].w;
+    vec3 extentV = axisV*lightSourceAxisV[light].w;
+    int cornerCount = 4;
+    if( type == LIGHT_SOURCE_DISK ){
+        cornerCount = 8;
+        extentU *= LIGHT_SOURCE_OCTAGON_RADIUS;
+        extentV *= LIGHT_SOURCE_OCTAGON_RADIUS;
+    }
+
+    vec3 formFactor = vec3(0.0);
+    vec3 firstCorner = vec3(0.0);
+    vec3 previousCorner = vec3(0.0);
+    for( int i=0; i<cornerCount; i++ ){
+        vec2 corner = type == LIGHT_SOURCE_DISK ? LIGHT_SOURCE_OCTAGON_CORNERS[i] : LIGHT_SOURCE_RECTANGLE_CORNERS[i];
+        vec3 toCorner = unitOrZero(toCenter + corner.x*extentU + corner.y*extentV);
+        if( i == 0 ){
+            firstCorner = toCorner;
+        }else{
+            formFactor += polygonEdgeIntegral(previousCorner, toCorner);
+        }
+        previousCorner = toCorner;
+    }
+    formFactor += polygonEdgeIntegral(previousCorner, firstCorner);
+    formFactor /= 2.0*PI;
+
+    sinSigmaSqr = length(formFactor);
+    if( sinSigmaSqr <= 0.0 ){
+        return false;
+    }
+    //The sum points toward the source or away from it according to the order of the corners as seen from P
+    direction = formFactor/sinSigmaSqr*sign(dot(formFactor, toCenter));
+    return dot(formFactor, toCenter) != 0.0;
+}
+
+//Unit vector from the surface point P toward the point of a light source nearest the ray along reflection, the mirror
+//reflection of the view direction. The specular highlight of a source is evaluated as if all of its light came from that
+//point (Karis 2013, "Real Shading in Unreal Engine 4"), so the highlight takes the shape and size of the source.
+vec3 lightSourceRepresentativeDirection(int light, vec3 P, vec3 reflection){
+    int type = int(lightSourcePositionType[light].w);
+    vec3 toCenter = lightSourcePositionType[light].xyz - P;
+    if( type == LIGHT_SOURCE_SPHERE ){
+        float radius = lightSourceAxisU[light].w;
+        vec3 centerToRay = dot(toCenter, reflection)*reflection - toCenter;
+        float centerToRayLength = max(length(centerToRay), 1e-12);
+        return unitOrZero(toCenter + centerToRay*min(radius/centerToRayLength, 1.0));
+    }
+
+    vec3 axisU = lightSourceAxisU[light].xyz;
+    vec3 axisV = lightSourceAxisV[light].xyz;
+    vec3 sourceNormal = cross(axisU, axisV);
+    //Where the reflected ray meets the plane of the source; if it leaves the plane behind, the point of the ray nearest the
+    //center of the source instead
+    float planeDistance = dot(toCenter, sourceNormal);
+    float rayAlongNormal = dot(reflection, sourceNormal);
+    float rayDistance = planeDistance*rayAlongNormal > 0.0 ? planeDistance/rayAlongNormal : max(dot(toCenter, reflection), 0.0);
+    vec3 fromCenter = reflection*rayDistance - toCenter;
+    vec2 local = vec2(dot(fromCenter, axisU), dot(fromCenter, axisV));
+    if( type == LIGHT_SOURCE_DISK ){
+        float radius = lightSourceAxisU[light].w;
+        local *= min(radius/max(length(local), 1e-12), 1.0);
+    }else{
+        vec2 halfSize = vec2(lightSourceAxisU[light].w, lightSourceAxisV[light].w);
+        local = clamp(local, -halfSize, halfSize);
+    }
+    return unitOrZero(toCenter + local.x*axisU + local.y*axisV);
+}
+
+//Where in the shadow map of a source the direction fromSource is found: the place on a face of the cube (xy) and the layer that
+//face is in (z). The face is the one along the local axis of the source that the direction is nearest to, and the place on it
+//is given by the components along the other two axes, which is how Visualizer::renderLightSourceShadowMaps() draws each face.
+vec3 lightSourceShadowCoordinate(int light, vec3 fromSource){
+    vec3 axisU = lightSourceAxisU[light].xyz;
+    vec3 axisV = lightSourceAxisV[light].xyz;
+    vec3 local = vec3(dot(fromSource, axisU), dot(fromSource, axisV), dot(fromSource, cross(axisU, axisV)));
+    vec3 magnitude = abs(local);
+    float face;
+    vec2 onFace;
+    if( magnitude.x >= magnitude.y && magnitude.x >= magnitude.z ){
+        face = local.x > 0.0 ? 0.0 : 1.0;
+        onFace = local.yz/magnitude.x;
+    }else if( magnitude.y >= magnitude.z ){
+        face = local.y > 0.0 ? 2.0 : 3.0;
+        onFace = local.xz/magnitude.y;
+    }else{
+        face = local.z > 0.0 ? 4.0 : 5.0;
+        onFace = local.xy/magnitude.z;
+    }
+    return vec3(0.5*onFace + 0.5, lightSourceShadowParameters[light].x + face);
+}
+
+//Points spread evenly over the unit disk (a Vogel spiral), turned by a different angle at each pixel. A penumbra is the
+//average of a few lookups over an area that can be many texels wide; with the same points at every pixel the gaps between
+//them show as bands, and turning them trades the bands for a fine grain.
+const int LIGHT_SOURCE_BLOCKER_TAP_COUNT = 16;
+const int LIGHT_SOURCE_SHADOW_TAP_COUNT = 32;
+vec2 diskPoint(int index, int count, float turn){
+    float angle = float(index)*2.39996323 + turn;
+    return sqrt((float(index) + 0.5)/float(count))*vec2(cos(angle), sin(angle));
+}
+
+//The widest penumbra drawn, as a multiple of the size of the source. A penumbra is as wide as the source times the ratio of
+//the distance from what casts the shadow to the surface it falls on, to the distance from the source to what casts it. The
+//search for what casts the shadow has to cover the widest penumbra there could be, and a wider search finds less of what is
+//there with the same number of lookups, so the ratio is capped: the shadow of something nearer the source than a third of
+//the way to the surface is drawn sharper than it would be.
+const float LIGHT_SOURCE_PENUMBRA_MAX_RATIO = 2.0;
+
+//Fraction of the light of a source that reaches the surface point P of surface normal Ng, with the penumbra a source of some
+//size gives: the edge of a shadow is sharp where what casts it touches the surface and widens with the distance between them
+//and with the size of the source (percentage-closer soft shadows, Fernando 2005).
+//
+//The shadow map is drawn from the center of the source. From there, something that hides a point of the source a distance l
+//from its center appears displaced over the surface by l times the ratio above. The depths in the map over the area that
+//displacement can cover, the source's own outline scaled by the largest ratio, are searched for any nearer the source than
+//the surface, and their average gives the ratio. The lit fraction is then the fraction of the source's outline scaled by
+//that ratio that the map shows to be unshadowed. Every lookup is at a point on the plane of the surface around P and is
+//compared at its own distance from the source, so that a flat surface does not shadow itself and the lookups cross from one
+//face of the cube to the next without a seam.
+//
+//Two things keep a lit surface from shadowing itself where the map is too coarse to tell it from its own stored depth: the
+//points are lifted off the surface along its normal, and each comparison is made a little nearer the source. Both are in
+//proportion to the width of a texel of the map where it meets the surface, and the second grows with the slope of the surface
+//to the light, across which the stored depth changes fastest.
+float lightSourceShadowVisibility(int light, vec3 P, vec3 Ng){
+    if( lightSourceShadowParameters[light].x < 0.0 ){
+        return 1.0;
+    }
+    vec3 center = lightSourcePositionType[light].xyz;
+    float farDistance = lightSourceShadowParameters[light].y;
+    vec3 toSource = center - P;
+    float distanceToSource = max(length(toSource), 1e-12);
+    vec3 towardSource = toSource/distanceToSource;
+    float cosIncidence = dot(Ng, towardSource);
+    if( cosIncidence <= 0.0 ){
+        return 1.0; //the surface faces away from the center of the source, which the map is drawn from
+    }
+    float texelWidth = lightSourceShadowParameters[light].z*distanceToSource;
+    float slope = sqrt(max(0.0, 1.0 - cosIncidence*cosIncidence))/max(cosIncidence, 0.05);
+    float biasDistance = texelWidth*(1.0 + 2.0*slope);
+    vec3 origin = P + Ng*(texelWidth*1.5);
+
+    //Any two unit vectors that span the plane of the surface
+    vec3 tangent = normalize(cross(Ng, abs(Ng.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 bitangent = cross(Ng, tangent);
+
+    //The outline of the source as two vectors from its center: its own axes for a rectangle or disk, and for a sphere, which
+    //looks the same from every side, two across the line of sight. A disk of points scaled a little covers the area of a
+    //rectangle.
+    int type = int(lightSourcePositionType[light].w);
+    vec3 outlineU;
+    vec3 outlineV;
+    if( type == LIGHT_SOURCE_SPHERE ){
+        float radius = lightSourceAxisU[light].w;
+        outlineU = normalize(cross(towardSource, abs(towardSource.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)))*radius;
+        outlineV = cross(towardSource, outlineU);
+    }else{
+        float cover = type == LIGHT_SOURCE_RECTANGLE ? 1.128 : 1.0;
+        outlineU = lightSourceAxisU[light].xyz*(lightSourceAxisU[light].w*cover);
+        outlineV = lightSourceAxisV[light].xyz*(lightSourceAxisV[light].w*cover);
+    }
+    //Carried along the line to the source onto the plane of the surface, which stretches them where the light is slanting.
+    //The stretch is bounded, since at a grazing angle it has no limit.
+    float carry = 1.0/max(cosIncidence, 0.25);
+    outlineU -= towardSource*(dot(outlineU, Ng)*carry);
+    outlineV -= towardSource*(dot(outlineV, Ng)*carry);
+
+    float turn = 6.2831853*fract(52.9829189*fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+
+    //How far in front of the surface, as a fraction of the distance from the source, what shadows it is
+    float blockerDepthRatio = 0.0;
+    int blockerCount = 0;
+    for( int i=0; i<LIGHT_SOURCE_BLOCKER_TAP_COUNT; i++ ){
+        vec2 offset = diskPoint(i, LIGHT_SOURCE_BLOCKER_TAP_COUNT, turn)*LIGHT_SOURCE_PENUMBRA_MAX_RATIO;
+        vec3 fromSource = origin + outlineU*offset.x + outlineV*offset.y - center;
+        float distanceFromSource = length(fromSource);
+        float blockerDistance = texture(lightSourceShadowDepth, lightSourceShadowCoordinate(light, fromSource)).r*farDistance;
+        if( blockerDistance < distanceFromSource - biasDistance ){
+            blockerDepthRatio += blockerDistance/distanceFromSource;
+            blockerCount++;
+        }
+    }
+    if( blockerCount == 0 ){
+        return 1.0;
+    }
+    blockerDepthRatio /= float(blockerCount);
+    float penumbraRatio = min((1.0 - blockerDepthRatio)/max(blockerDepthRatio, 1e-6), LIGHT_SOURCE_PENUMBRA_MAX_RATIO);
+
+    //The edge of the sharpest shadow is still softened over a texel or two of the map, as that of the directional light is
+    float sharpestRadius = SHADOW_PCF_RADIUS*texelWidth;
+    float lit = 0.0;
+    for( int i=0; i<LIGHT_SOURCE_SHADOW_TAP_COUNT; i++ ){
+        vec2 offset = diskPoint(i, LIGHT_SOURCE_SHADOW_TAP_COUNT, turn);
+        vec3 fromSource = origin + (outlineU*offset.x + outlineV*offset.y)*penumbraRatio + (tangent*offset.x + bitangent*offset.y)*sharpestRadius - center;
+        float depth = (length(fromSource) - biasDistance)/farDistance;
+        lit += texture(lightSourceShadowMap, vec4(lightSourceShadowCoordinate(light, fromSource), depth));
+    }
+    return lit/float(LIGHT_SOURCE_SHADOW_TAP_COUNT);
+}
+
+//Light reflected toward the viewer from the sphere, rectangle and disk light sources, by a surface point P of shading normal N
+//and surface normal Ng seen along the unit vector V. The diffuse term is the weight diffuse times the form factor of each source
+//(see lightSourceExtent()), which takes the place of the N.L of a directional light: it carries the falloff with distance, the
+//angle of the surface and the size of the source, and it stays finite as the surface approaches the source.
+//
+//The specular term is the GGX lobe toward the representative point of the source, scaled by the fraction of the view the source
+//fills. A source of some size spreads its highlight wider than a point would, which is accounted for by the ratio of the
+//squared roughness to the squared roughness widened by half the sine of the source's angular radius; this makes the highlight
+//of a small distant source that of a directional light of the same irradiance, and bounds that of a large near one by the
+//radiance of the source, which is what a mirror would show.
+//
+//With the LIGHTING_PHONG_SHADOWED lighting model, the light of a source that casts shadows is cut by the fraction of it that
+//geometry blocks (lightSourceShadowVisibility()).
+vec3 lightSourceShading(vec3 P, vec3 N, vec3 Ng, bool normalMapped, vec3 V, vec3 albedo, float diffuse, float specularRoughness, float specularN){
+    vec3 reflection = reflect(-V, N);
+    vec3 shaded = vec3(0.0);
+    for( int light=0; light<MAX_LIGHT_SOURCES; light++ ){
+        if( light >= lightSourceCount ){
+            break;
+        }
+        vec3 direction;
+        float sinSigmaSqr;
+        if( !lightSourceExtent(light, P, direction, sinSigmaSqr) ){
+            continue;
+        }
+        sinSigmaSqr = min(sinSigmaSqr, 1.0);
+        float terminator = normalMapped ? shadowTerminatorTerm(Ng, N, direction) : 1.0;
+        float formFactor = sphereFormFactor(dot(N, direction), sinSigmaSqr);
+
+        float specular = 0.0;
+        if( specularN > 1.0 ){
+            vec3 representative = lightSourceRepresentativeDirection(light, P, reflection);
+            float widenedRoughness = min(1.0, specularRoughness + 0.5*sqrt(sinSigmaSqr));
+            float widening = specularRoughness*specularRoughness/(widenedRoughness*widenedRoughness);
+            specular = min(ggxSpecular(N, representative, V, specularRoughness, specularN)*sinSigmaSqr*widening, 1.0);
+        }
+
+        vec3 reflected = lightSourceRadiance[light]*terminator*(diffuse*formFactor*albedo + vec3(specular));
+        //The shadow lookup is the costly part, and is skipped where there is no light for a shadow to remove
+        if( reflected.r + reflected.g + reflected.b > 0.0 ){
+            shaded += reflected*lightSourceShadowVisibility(light, P, Ng);
+        }
+    }
+    return shaded;
+}
+
 uniform samplerBuffer color_texture_object;
 uniform samplerBuffer normal_texture_object;
 uniform isamplerBuffer texture_flag_texture_object;
@@ -337,7 +688,14 @@ void main(){
     //geometricNormal is the true surface orientation and drives everything sun-dependent: the
     //diffuse and specular terms and the shadow-map lookup. It is never flipped, so a leaf turned
     //away from the sun receives no direct light no matter where it is viewed from.
-    vec3 geometricNormal = normalize(smoothShading==1 ? interpolatedNormal : normal);
+    //
+    //A line or point has no surface and carries a normal of zero. Normalizing that gives a normal
+    //that is not a number, and with it a color that is not one, which some graphics drivers draw
+    //black. It is left at zero instead: nothing then reaches it directly from a light, and it takes
+    //the ambient light of a surface facing neither up nor down.
+    vec3 authoredNormal = smoothShading==1 ? interpolatedNormal : normal;
+    bool hasNormal = dot(authoredNormal, authoredNormal) > 0.0;
+    vec3 geometricNormal = hasNormal ? normalize(authoredNormal) : vec3(0.0);
 
     //viewFacingNormal points toward the camera and drives only the hemispheric ambient term, so
     //that the unlit back of a single-sided primitive picks up ambient light from the side it is
@@ -405,7 +763,6 @@ void main(){
 
     // Apply lighting only to non-sky geometry
     if( lightingModel>0 && coordinateFlag==1 && skyGeometryFlag==0 ){ //Blinn-Phong lighting model
-        vec3 intensity = lightIntensity*vec3(1.0,0.9,0.8);
         vec3 albedo = color.rgb;
 
         //Per-material parameters, falling back to the global ones when this primitive's
@@ -428,7 +785,7 @@ void main(){
         //the geometric normal, since it asks whether light reaches the surface, not how it shades.
         vec3 shadingNormal = geometricNormal;
         bool normalMapped = false;
-        if( normalMapsEnabled==1 && materialIndex >= 0 && materialIndex < phongMaterialTableSize ){
+        if( normalMapsEnabled==1 && hasNormal && materialIndex >= 0 && materialIndex < phongMaterialTableSize ){
             float normalMapLayer = texelFetch(normalMapMaterialTable, materialIndex).r;
             if( normalMapLayer >= 0.0 ){
                 shadingNormal = normalMappedNormal(geometricNormal, normalMapLayer);
@@ -468,7 +825,12 @@ void main(){
             specular = vec3(ggxSpecular(N, ld, viewDirection, specularRoughness, specularN)*terminator);
         }
 
-        color = vec4( intensity*( ambient + visibility*(diffuse + specular) ), color.a );
+        color.rgb = lightIntensity*( AMBIENT_TINT*ambient + lightColor*(visibility*(diffuse + specular)) );
+
+        //Sphere, rectangle and disk light sources. Lines and points have no normal to be lit by.
+        if( lightSourceCount > 0 && hasNormal ){
+            color.rgb += lightSourceShading(worldPosition, N, geometricNormal, normalMapped, viewDirection, albedo, phongDiffuse, specularRoughness, specularN);
+        }
     }
 
     // Linear-light output stage: expose, tone-map, and re-encode to sRGB. Only fragments that were

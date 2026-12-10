@@ -158,14 +158,11 @@ void Context::decrementObjectDataLabelCounter(const std::string &object_data_lab
 // ------ Primitive Data -------- //
 
 HeliosDataType Primitive::getPrimitiveDataType(const char *label) const {
-
-#ifdef HELIOS_DEBUG
-    if (!doesPrimitiveDataExist(label)) {
+    const HeliosDataType type = data_store.type(DataLabelRegistry::find(label));
+    if (type == HELIOS_TYPE_UNKNOWN) {
         helios_runtime_error("ERROR (Primitive::getPrimitiveDataType): Primitive data " + std::string(label) + " does not exist for primitive " + std::to_string(UUID));
     }
-#endif
-
-    return primitive_data_types.at(label);
+    return type;
 }
 
 HeliosDataType Context::getPrimitiveDataType(const char *label) const {
@@ -178,108 +175,41 @@ HeliosDataType Context::getPrimitiveDataType(const char *label) const {
 }
 
 uint Primitive::getPrimitiveDataSize(const char *label) const {
-
-#ifdef HELIOS_DEBUG
-    if (!doesPrimitiveDataExist(label)) {
+    const DataLabelID id = DataLabelRegistry::find(label);
+    if (!data_store.exists(id)) {
         helios_runtime_error("ERROR (Primitive::getPrimitiveDataSize): Primitive data " + std::string(label) + " does not exist for primitive " + std::to_string(UUID));
     }
-#endif
-
-    const HeliosDataType &type = primitive_data_types.at(label);
-
-    if (type == HELIOS_TYPE_INT) {
-        return primitive_data_int.at(label).size();
-    } else if (type == HELIOS_TYPE_UINT) {
-        return primitive_data_uint.at(label).size();
-    } else if (type == HELIOS_TYPE_FLOAT) {
-        return primitive_data_float.at(label).size();
-    } else if (type == HELIOS_TYPE_DOUBLE) {
-        return primitive_data_double.at(label).size();
-    } else if (type == HELIOS_TYPE_VEC2) {
-        return primitive_data_vec2.at(label).size();
-    } else if (type == HELIOS_TYPE_VEC3) {
-        return primitive_data_vec3.at(label).size();
-    } else if (type == HELIOS_TYPE_VEC4) {
-        return primitive_data_vec4.at(label).size();
-    } else if (type == HELIOS_TYPE_INT2) {
-        return primitive_data_int2.at(label).size();
-    } else if (type == HELIOS_TYPE_INT3) {
-        return primitive_data_int3.at(label).size();
-    } else if (type == HELIOS_TYPE_INT4) {
-        return primitive_data_int4.at(label).size();
-    } else if (type == HELIOS_TYPE_STRING) {
-        return primitive_data_string.at(label).size();
-    } else {
-        assert(false);
-    }
-
-    return 0;
+    return data_store.size(id);
 }
 
 void Primitive::clearPrimitiveData(const char *label) {
-
-    if (!doesPrimitiveDataExist(label)) {
-        return;
+    if (data_store.erase(DataLabelRegistry::find(label))) {
+        markDirty();
     }
-
-    HeliosDataType type = primitive_data_types.at(label);
-
-    if (type == HELIOS_TYPE_INT) {
-        primitive_data_int.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_UINT) {
-        primitive_data_uint.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_FLOAT) {
-        primitive_data_float.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_DOUBLE) {
-        primitive_data_double.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_VEC2) {
-        primitive_data_vec2.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_VEC3) {
-        primitive_data_vec3.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_VEC4) {
-        primitive_data_vec4.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_INT2) {
-        primitive_data_int2.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_INT3) {
-        primitive_data_int3.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_INT4) {
-        primitive_data_int4.erase(label);
-        primitive_data_types.erase(label);
-    } else if (type == HELIOS_TYPE_STRING) {
-        primitive_data_string.erase(label);
-        primitive_data_types.erase(label);
-    } else {
-        assert(false);
-    }
-    markDirty();
 }
 
 bool Primitive::doesPrimitiveDataExist(const char *label) const {
-    if (primitive_data_types.find(std::string(label)) == primitive_data_types.end()) {
-        return false;
-    }
-    return true;
+    return data_store.exists(DataLabelRegistry::find(label));
 }
 
 std::vector<std::string> Primitive::listPrimitiveData() const {
+    return data_store.sortedLabels();
+}
 
-    std::vector<std::string> labels;
-    labels.reserve(primitive_data_types.size());
-
-    for (const auto &[label, type]: primitive_data_types) {
-        labels.push_back(label);
+void helios::throwDataReadError(const char *function, const char *owner, uint owner_id, const char *label, DataStore::Status status, const char *requested_type) {
+    std::string owner_name(owner);
+    if (!owner_name.empty()) {
+        owner_name[0] = char(std::toupper(owner_name[0]));
     }
-
-    return labels;
+    if (status == DataStore::Status::MISSING) {
+        helios_runtime_error("ERROR (" + std::string(function) + "): " + owner_name + " data " + std::string(label) + " does not exist for " + owner + " " + std::to_string(owner_id) + ".");
+    } else if (status == DataStore::Status::TYPE_MISMATCH) {
+        helios_runtime_error("ERROR (" + std::string(function) + "): Attempted to get data for type " + requested_type + ", but data " + std::string(label) + " for " + owner + " " + std::to_string(owner_id) + " does not have type " + requested_type +
+                             ".");
+    } else {
+        helios_runtime_error("ERROR (" + std::string(function) + "): " + owner_name + " data " + std::string(label) + " for " + owner + " " + std::to_string(owner_id) + " holds no values, so a single value cannot be read from it.");
+    }
+    std::abort(); // not reached: helios_runtime_error() throws
 }
 
 HeliosDataType Context::getPrimitiveDataType(uint UUID, const char *label) const {
@@ -420,35 +350,24 @@ void Context::copyPrimitiveData(uint sourceUUID, uint destinationUUID) {
     }
 #endif
 
-    // Resolved once. Every assignment below used to look both primitives up again by UUID, so copying one
-    // primitive's data cost more than twenty hash lookups of the two pointers it already had. Plants are
-    // built by copying prototype primitives, so this runs once per primitive of every leaf in a canopy.
+    // Resolved once: plants are built by copying prototype primitives, so this runs once per primitive of every leaf in a canopy
     Primitive *source = primitives.at(sourceUUID);
     Primitive *destination = primitives.at(destinationUUID);
 
-    for (const auto &[label, type]: destination->primitive_data_types) {
-        decrementPrimitiveDataLabelCounter(label);
-        markPrimitiveDataModified(label);
-    }
+    destination->data_store.forEach([&](DataLabelID label, HeliosDataType) {
+        const std::string &name = DataLabelRegistry::name(label);
+        decrementPrimitiveDataLabelCounter(name);
+        markPrimitiveDataModified(name);
+    });
 
-    destination->primitive_data_types = source->primitive_data_types;
+    // Copying the store shares its arrays and long strings with the source
+    destination->data_store = source->data_store;
 
-    destination->primitive_data_int = source->primitive_data_int;
-    destination->primitive_data_uint = source->primitive_data_uint;
-    destination->primitive_data_float = source->primitive_data_float;
-    destination->primitive_data_double = source->primitive_data_double;
-    destination->primitive_data_vec2 = source->primitive_data_vec2;
-    destination->primitive_data_vec3 = source->primitive_data_vec3;
-    destination->primitive_data_vec4 = source->primitive_data_vec4;
-    destination->primitive_data_int2 = source->primitive_data_int2;
-    destination->primitive_data_int3 = source->primitive_data_int3;
-    destination->primitive_data_int4 = source->primitive_data_int4;
-    destination->primitive_data_string = source->primitive_data_string;
-
-    for (const auto &[label, type]: destination->primitive_data_types) {
-        incrementPrimitiveDataLabelCounter(label);
-        markPrimitiveDataModified(label);
-    }
+    destination->data_store.forEach([&](DataLabelID label, HeliosDataType) {
+        const std::string &name = DataLabelRegistry::name(label);
+        incrementPrimitiveDataLabelCounter(name);
+        markPrimitiveDataModified(name);
+    });
 
     destination->markDirty();
 }
@@ -478,43 +397,22 @@ void Context::duplicatePrimitiveData(uint UUID, const char *old_label, const cha
     }
 #endif
 
-    HeliosDataType type = getPrimitiveDataType(old_label);
+    Primitive *primitive = primitives.at(UUID);
+    const DataLabelID old_id = DataLabelRegistry::find(old_label);
+    const HeliosDataType type = primitive->data_store.type(old_id);
+    if (type == HELIOS_TYPE_UNKNOWN) {
+        helios_runtime_error("ERROR (Context::duplicatePrimitiveData): Primitive data of " + std::string(old_label) + " does not exist for primitive " + std::to_string(UUID) + ".");
+    }
 
-    if (!primitives.at(UUID)->doesPrimitiveDataExist(new_label)) {
+    if (!primitive->doesPrimitiveDataExist(new_label)) {
         incrementPrimitiveDataLabelCounter(new_label);
     }
     // The label-only Context::getPrimitiveDataType() answers from the Context-wide registry, not from the primitive, so a label introduced here has to be registered there too. Without it the data exists on
     // the primitive while the Context reports the label does not exist, which breaks every caller that resolves a type by label -- writeXML() among them.
     registerOrValidatePrimitiveDataType(new_label, type);
     markPrimitiveDataModified(new_label);
-    primitives.at(UUID)->primitive_data_types[new_label] = type;
-    if (type == HELIOS_TYPE_INT) {
-        primitives.at(UUID)->primitive_data_int[new_label] = primitives.at(UUID)->primitive_data_int.at(old_label);
-    } else if (type == HELIOS_TYPE_UINT) {
-        primitives.at(UUID)->primitive_data_uint[new_label] = primitives.at(UUID)->primitive_data_uint.at(old_label);
-    } else if (type == HELIOS_TYPE_FLOAT) {
-        primitives.at(UUID)->primitive_data_float[new_label] = primitives.at(UUID)->primitive_data_float.at(old_label);
-    } else if (type == HELIOS_TYPE_DOUBLE) {
-        primitives.at(UUID)->primitive_data_double[new_label] = primitives.at(UUID)->primitive_data_double.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC2) {
-        primitives.at(UUID)->primitive_data_vec2[new_label] = primitives.at(UUID)->primitive_data_vec2.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC3) {
-        primitives.at(UUID)->primitive_data_vec3[new_label] = primitives.at(UUID)->primitive_data_vec3.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC4) {
-        primitives.at(UUID)->primitive_data_vec4[new_label] = primitives.at(UUID)->primitive_data_vec4.at(old_label);
-    } else if (type == HELIOS_TYPE_INT2) {
-        primitives.at(UUID)->primitive_data_int2[new_label] = primitives.at(UUID)->primitive_data_int2.at(old_label);
-    } else if (type == HELIOS_TYPE_INT3) {
-        primitives.at(UUID)->primitive_data_int3[new_label] = primitives.at(UUID)->primitive_data_int3.at(old_label);
-    } else if (type == HELIOS_TYPE_INT4) {
-        primitives.at(UUID)->primitive_data_int4[new_label] = primitives.at(UUID)->primitive_data_int4.at(old_label);
-    } else if (type == HELIOS_TYPE_STRING) {
-        primitives.at(UUID)->primitive_data_string[new_label] = primitives.at(UUID)->primitive_data_string.at(old_label);
-    } else {
-        assert(false);
-    }
-
-    primitives.at(UUID)->markDirty();
+    primitive->data_store.duplicate(old_id, DataLabelRegistry::intern(new_label));
+    primitive->markDirty();
 }
 
 std::vector<std::string> Context::listPrimitiveData(uint UUID) const {
@@ -522,42 +420,23 @@ std::vector<std::string> Context::listPrimitiveData(uint UUID) const {
 }
 
 void Context::duplicatePrimitiveData(const char *existing_data_label, const char *copy_data_label) {
+    const DataLabelID existing_id = DataLabelRegistry::find(existing_data_label);
+    if (existing_id == INVALID_DATA_LABEL) {
+        return;
+    }
+    const DataLabelID copy_id = DataLabelRegistry::intern(copy_data_label);
     for (auto &[UUID, primitive]: primitives) {
-        if (primitive->doesPrimitiveDataExist(existing_data_label)) {
-            const HeliosDataType type = primitive->getPrimitiveDataType(existing_data_label);
-            if (!primitive->doesPrimitiveDataExist(copy_data_label)) {
-                incrementPrimitiveDataLabelCounter(copy_data_label);
-            }
-            registerOrValidatePrimitiveDataType(copy_data_label, type);
-            markPrimitiveDataModified(copy_data_label);
-            primitive->primitive_data_types[copy_data_label] = type;
-            if (type == HELIOS_TYPE_FLOAT) {
-                primitive->primitive_data_float[copy_data_label] = primitive->primitive_data_float.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_DOUBLE) {
-                primitive->primitive_data_double[copy_data_label] = primitive->primitive_data_double.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_INT) {
-                primitive->primitive_data_int[copy_data_label] = primitive->primitive_data_int.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_UINT) {
-                primitive->primitive_data_uint[copy_data_label] = primitive->primitive_data_uint.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_VEC2) {
-                primitive->primitive_data_vec2[copy_data_label] = primitive->primitive_data_vec2.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_VEC3) {
-                primitive->primitive_data_vec3[copy_data_label] = primitive->primitive_data_vec3.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_VEC4) {
-                primitive->primitive_data_vec4[copy_data_label] = primitive->primitive_data_vec4.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_INT2) {
-                primitive->primitive_data_int2[copy_data_label] = primitive->primitive_data_int2.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_INT3) {
-                primitive->primitive_data_int3[copy_data_label] = primitive->primitive_data_int3.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_INT4) {
-                primitive->primitive_data_int4[copy_data_label] = primitive->primitive_data_int4.at(existing_data_label);
-            } else if (type == HELIOS_TYPE_STRING) {
-                primitive->primitive_data_string[copy_data_label] = primitive->primitive_data_string.at(existing_data_label);
-            } else {
-                helios_runtime_error("ERROR (Context::duplicatePrimitiveData): Unsupported primitive data type for label '" + std::string(existing_data_label) + "'.");
-            }
-            primitive->markDirty();
+        const HeliosDataType type = primitive->data_store.type(existing_id);
+        if (type == HELIOS_TYPE_UNKNOWN) {
+            continue;
         }
+        if (!primitive->data_store.exists(copy_id)) {
+            incrementPrimitiveDataLabelCounter(copy_data_label);
+        }
+        registerOrValidatePrimitiveDataType(copy_data_label, type);
+        markPrimitiveDataModified(copy_data_label);
+        primitive->data_store.duplicate(existing_id, copy_id);
+        primitive->markDirty();
     }
 }
 
@@ -1187,6 +1066,7 @@ void Context::scalePrimitiveData(const std::vector<uint> &UUIDs, const std::stri
 
     markPrimitiveDataModified(label);
 
+    const DataLabelID label_id = DataLabelRegistry::find(label);
     uint primitives_not_exist = 0;
     uint primitive_data_not_exist = 0;
     for (uint UUID: UUIDs) {
@@ -1194,41 +1074,48 @@ void Context::scalePrimitiveData(const std::vector<uint> &UUIDs, const std::stri
             primitives_not_exist++;
             continue;
         }
-        if (!doesPrimitiveDataExist(UUID, label.c_str())) {
+        Primitive *primitive = primitives.at(UUID);
+        const HeliosDataType data_type = primitive->data_store.type(label_id);
+        if (data_type == HELIOS_TYPE_UNKNOWN) {
             primitive_data_not_exist++;
             continue;
         }
-        HeliosDataType data_type = getPrimitiveDataType(label.c_str());
+        uint32_t count = 0;
         if (data_type == HELIOS_TYPE_FLOAT) {
-            for (float &data: primitives.at(UUID)->primitive_data_float[label]) {
-                data *= scaling_factor;
+            float *values = primitive->data_store.mutableValues<float>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i] *= scaling_factor;
             }
         } else if (data_type == HELIOS_TYPE_DOUBLE) {
-            for (double &data: primitives.at(UUID)->primitive_data_double[label]) {
-                data *= scaling_factor;
+            double *values = primitive->data_store.mutableValues<double>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i] *= scaling_factor;
             }
         } else if (data_type == HELIOS_TYPE_VEC2) {
-            for (auto &data: primitives.at(UUID)->primitive_data_vec2[label]) {
-                data.x *= scaling_factor;
-                data.y *= scaling_factor;
+            vec2 *values = primitive->data_store.mutableValues<vec2>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i].x *= scaling_factor;
+                values[i].y *= scaling_factor;
             }
         } else if (data_type == HELIOS_TYPE_VEC3) {
-            for (auto &data: primitives.at(UUID)->primitive_data_vec3[label]) {
-                data.x *= scaling_factor;
-                data.y *= scaling_factor;
-                data.z *= scaling_factor;
+            vec3 *values = primitive->data_store.mutableValues<vec3>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i].x *= scaling_factor;
+                values[i].y *= scaling_factor;
+                values[i].z *= scaling_factor;
             }
         } else if (data_type == HELIOS_TYPE_VEC4) {
-            for (auto &data: primitives.at(UUID)->primitive_data_vec4[label]) {
-                data.x *= scaling_factor;
-                data.y *= scaling_factor;
-                data.z *= scaling_factor;
-                data.w *= scaling_factor;
+            vec4 *values = primitive->data_store.mutableValues<vec4>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i].x *= scaling_factor;
+                values[i].y *= scaling_factor;
+                values[i].z *= scaling_factor;
+                values[i].w *= scaling_factor;
             }
         } else {
             helios_runtime_error("ERROR (Context::scalePrimitiveData): This operation only supports primitive data of type float, double, vec2, vec3, and vec4.");
         }
-        primitives.at(UUID)->markDirty();
+        primitive->markDirty();
     }
 
     if (primitives_not_exist > 0) {
@@ -1243,11 +1130,13 @@ void Context::scalePrimitiveData(const std::string &label, float scaling_factor)
     scalePrimitiveData(getAllUUIDs(), label, scaling_factor);
 }
 
-void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char *label, int increment) {
+template<typename T>
+void Context::incrementPrimitiveDataValues(const std::vector<uint> &UUIDs, const char *label, T increment, const char *type_name) {
 
     markPrimitiveDataModified(label);
 
     WarningAggregator warnings;
+    const DataLabelID label_id = DataLabelRegistry::find(label);
 
     for (uint UUID: UUIDs) {
 
@@ -1255,100 +1144,36 @@ void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char 
             helios_runtime_error("ERROR (Context::incrementPrimitiveData): Primitive data " + std::string(label) + " does not exist in the Context for primitive " + std::to_string(UUID) + ".");
         }
 
-        uint size = getPrimitiveDataSize(UUID, label);
-
-        if (primitives.at(UUID)->primitive_data_types.at(label) == HELIOS_TYPE_INT) {
-            for (uint i = 0; i < size; i++) {
-                primitives.at(UUID)->primitive_data_int.at(label).at(i) += increment;
+        Primitive *primitive = primitives.at(UUID);
+        if (primitive->data_store.type(label_id) == detail::DataTypeOf<T>::value) {
+            uint32_t count = 0;
+            T *values = primitive->data_store.mutableValues<T>(label_id, count);
+            for (uint32_t i = 0; i < count; i++) {
+                values[i] += increment;
             }
-            primitives.at(UUID)->markDirty();
+            primitive->markDirty();
         } else {
-            warnings.addWarning("increment_type_mismatch", "Attempted to increment primitive data for type int, but data '" + std::string(label) + "' does not have type int.");
+            warnings.addWarning("increment_type_mismatch", "Attempted to increment primitive data for type " + std::string(type_name) + ", but data '" + std::string(label) + "' does not have type " + type_name + ".");
         }
     }
 
     warnings.report(std::cerr);
+}
+
+void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char *label, int increment) {
+    incrementPrimitiveDataValues(UUIDs, label, increment, "int");
 }
 
 void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char *label, uint increment) {
-
-    markPrimitiveDataModified(label);
-
-    WarningAggregator warnings;
-
-    for (uint UUID: UUIDs) {
-
-        if (!doesPrimitiveDataExist(UUID, label)) {
-            helios_runtime_error("ERROR (Context::incrementPrimitiveData): Primitive data " + std::string(label) + " does not exist in the Context for primitive " + std::to_string(UUID) + ".");
-        }
-
-        uint size = getPrimitiveDataSize(UUID, label);
-
-        if (primitives.at(UUID)->primitive_data_types.at(label) == HELIOS_TYPE_UINT) {
-            for (uint i = 0; i < size; i++) {
-                primitives.at(UUID)->primitive_data_uint.at(label).at(i) += increment;
-            }
-            primitives.at(UUID)->markDirty();
-        } else {
-            warnings.addWarning("increment_type_mismatch", "Attempted to increment Primitive data for type uint, but data '" + std::string(label) + "' does not have type uint.");
-        }
-    }
-
-    warnings.report(std::cerr);
+    incrementPrimitiveDataValues(UUIDs, label, increment, "uint");
 }
 
 void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char *label, float increment) {
-
-    markPrimitiveDataModified(label);
-
-    WarningAggregator warnings;
-
-    for (uint UUID: UUIDs) {
-
-        if (!doesPrimitiveDataExist(UUID, label)) {
-            helios_runtime_error("ERROR (Context::incrementPrimitiveData): Primitive data " + std::string(label) + " does not exist in the Context for primitive " + std::to_string(UUID) + ".");
-        }
-
-        uint size = getPrimitiveDataSize(UUID, label);
-
-        if (primitives.at(UUID)->primitive_data_types.at(label) == HELIOS_TYPE_FLOAT) {
-            for (uint i = 0; i < size; i++) {
-                primitives.at(UUID)->primitive_data_float.at(label).at(i) += increment;
-            }
-            primitives.at(UUID)->markDirty();
-        } else {
-            warnings.addWarning("increment_type_mismatch", "Attempted to increment Primitive data for type float, but data '" + std::string(label) + "' does not have type float.");
-        }
-    }
-
-    warnings.report(std::cerr);
+    incrementPrimitiveDataValues(UUIDs, label, increment, "float");
 }
 
 void Context::incrementPrimitiveData(const std::vector<uint> &UUIDs, const char *label, double increment) {
-
-    markPrimitiveDataModified(label);
-
-    WarningAggregator warnings;
-
-    for (uint UUID: UUIDs) {
-
-        if (!doesPrimitiveDataExist(UUID, label)) {
-            helios_runtime_error("ERROR (Context::incrementPrimitiveData): Primitive data " + std::string(label) + " does not exist in the Context for primitive " + std::to_string(UUID) + ".");
-        }
-
-        uint size = getPrimitiveDataSize(UUID, label);
-
-        if (primitives.at(UUID)->primitive_data_types.at(label) == HELIOS_TYPE_DOUBLE) {
-            for (uint i = 0; i < size; i++) {
-                primitives.at(UUID)->primitive_data_double.at(label).at(i) += increment;
-            }
-            primitives.at(UUID)->markDirty();
-        } else {
-            warnings.addWarning("increment_type_mismatch", "Attempted to increment Primitive data for type double, but data '" + std::string(label) + "' does not have type double.");
-        }
-    }
-
-    warnings.report(std::cerr);
+    incrementPrimitiveDataValues(UUIDs, label, increment, "double");
 }
 
 void Context::aggregatePrimitiveDataSum(const std::vector<uint> &UUIDs, const std::vector<std::string> &primitive_data_labels, const std::string &result_primitive_data_label) {
@@ -1990,28 +1815,15 @@ void Context::copyObjectData(uint source_objID, uint destination_objID) {
     }
 #endif
 
-    const auto &dest_labels = objects.at(destination_objID)->object_data_types;
-    for (const auto &[label, type]: dest_labels) {
-        decrementObjectDataLabelCounter(label);
-    }
+    CompoundObject *source = objects.at(source_objID);
+    CompoundObject *destination = objects.at(destination_objID);
 
-    objects.at(destination_objID)->object_data_types = objects.at(source_objID)->object_data_types;
+    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) { decrementObjectDataLabelCounter(DataLabelRegistry::name(label)); });
 
-    objects.at(destination_objID)->object_data_int = objects.at(source_objID)->object_data_int;
-    objects.at(destination_objID)->object_data_uint = objects.at(source_objID)->object_data_uint;
-    objects.at(destination_objID)->object_data_float = objects.at(source_objID)->object_data_float;
-    objects.at(destination_objID)->object_data_double = objects.at(source_objID)->object_data_double;
-    objects.at(destination_objID)->object_data_vec2 = objects.at(source_objID)->object_data_vec2;
-    objects.at(destination_objID)->object_data_vec3 = objects.at(source_objID)->object_data_vec3;
-    objects.at(destination_objID)->object_data_vec4 = objects.at(source_objID)->object_data_vec4;
-    objects.at(destination_objID)->object_data_int2 = objects.at(source_objID)->object_data_int2;
-    objects.at(destination_objID)->object_data_int3 = objects.at(source_objID)->object_data_int3;
-    objects.at(destination_objID)->object_data_int4 = objects.at(source_objID)->object_data_int4;
-    objects.at(destination_objID)->object_data_string = objects.at(source_objID)->object_data_string;
+    // Copying the store shares its arrays and long strings with the source
+    destination->object_data = source->object_data;
 
-    for (const auto &[lbl, type]: objects.at(destination_objID)->object_data_types) {
-        incrementObjectDataLabelCounter(lbl);
-    }
+    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) { incrementObjectDataLabelCounter(DataLabelRegistry::name(label)); });
 }
 
 void Context::duplicateObjectData(uint objID, const char *old_label, const char *new_label) {
@@ -2024,42 +1836,21 @@ void Context::duplicateObjectData(uint objID, const char *old_label, const char 
     }
 #endif
 
-    HeliosDataType type = getObjectDataType(old_label);
+    CompoundObject *object = objects.at(objID);
+    const DataLabelID old_id = DataLabelRegistry::find(old_label);
+    const HeliosDataType type = object->object_data.type(old_id);
+    if (type == HELIOS_TYPE_UNKNOWN) {
+        helios_runtime_error("ERROR (Context::duplicateObjectData): Object ID of " + std::to_string(objID) + " does not have data with label " + std::string(old_label) + ".");
+    }
 
-    if (!objects.at(objID)->doesObjectDataExist(new_label)) {
+    if (!object->doesObjectDataExist(new_label)) {
         incrementObjectDataLabelCounter(new_label);
     }
     // The label-only Context::getObjectDataType() answers from the Context-wide registry, not from the object, so a label introduced here has to be registered there too, as duplicatePrimitiveData() does.
     // Without it the data exists on the object while the Context reports the label does not exist, and the label is free to take a value of another type on a different object.
     registerOrValidateObjectDataType(new_label, type);
-    objects.at(objID)->object_data_types[new_label] = type;
-    if (type == HELIOS_TYPE_INT) {
-        objects.at(objID)->object_data_int[new_label] = objects.at(objID)->object_data_int.at(old_label);
-    } else if (type == HELIOS_TYPE_UINT) {
-        objects.at(objID)->object_data_uint[new_label] = objects.at(objID)->object_data_uint.at(old_label);
-    } else if (type == HELIOS_TYPE_FLOAT) {
-        objects.at(objID)->object_data_float[new_label] = objects.at(objID)->object_data_float.at(old_label);
-    } else if (type == HELIOS_TYPE_DOUBLE) {
-        objects.at(objID)->object_data_double[new_label] = objects.at(objID)->object_data_double.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC2) {
-        objects.at(objID)->object_data_vec2[new_label] = objects.at(objID)->object_data_vec2.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC3) {
-        objects.at(objID)->object_data_vec3[new_label] = objects.at(objID)->object_data_vec3.at(old_label);
-    } else if (type == HELIOS_TYPE_VEC4) {
-        objects.at(objID)->object_data_vec4[new_label] = objects.at(objID)->object_data_vec4.at(old_label);
-    } else if (type == HELIOS_TYPE_INT2) {
-        objects.at(objID)->object_data_int2[new_label] = objects.at(objID)->object_data_int2.at(old_label);
-    } else if (type == HELIOS_TYPE_INT3) {
-        objects.at(objID)->object_data_int3[new_label] = objects.at(objID)->object_data_int3.at(old_label);
-    } else if (type == HELIOS_TYPE_INT4) {
-        objects.at(objID)->object_data_int4[new_label] = objects.at(objID)->object_data_int4.at(old_label);
-    } else if (type == HELIOS_TYPE_STRING) {
-        objects.at(objID)->object_data_string[new_label] = objects.at(objID)->object_data_string.at(old_label);
-    } else {
-        assert(false);
-    }
+    object->object_data.duplicate(old_id, DataLabelRegistry::intern(new_label));
 }
-
 
 void Context::renameObjectData(uint objID, const char *old_label, const char *new_label) {
 
@@ -2176,120 +1967,31 @@ std::vector<std::string> Context::listObjectData(uint ObjID) const {
 }
 
 HeliosDataType CompoundObject::getObjectDataType(const char *label) const {
-
-#ifdef HELIOS_DEBUG
-    if (!doesObjectDataExist(label)) {
+    const HeliosDataType type = object_data.type(DataLabelRegistry::find(label));
+    if (type == HELIOS_TYPE_UNKNOWN) {
         helios_runtime_error("ERROR (CompoundObject::getObjectDataType): Object data " + std::string(label) + " does not exist for object " + std::to_string(OID));
     }
-#endif
-
-    return object_data_types.at(label);
+    return type;
 }
 
 uint CompoundObject::getObjectDataSize(const char *label) const {
-
-#ifdef HELIOS_DEBUG
-    if (!doesObjectDataExist(label)) {
+    const DataLabelID id = DataLabelRegistry::find(label);
+    if (!object_data.exists(id)) {
         helios_runtime_error("ERROR (CompoundObject::getObjectDataSize): Object data " + std::string(label) + " does not exist for object " + std::to_string(OID));
     }
-#endif
-
-    HeliosDataType qtype = object_data_types.at(label);
-
-    if (qtype == HELIOS_TYPE_INT) {
-        return object_data_int.at(label).size();
-    } else if (qtype == HELIOS_TYPE_UINT) {
-        return object_data_uint.at(label).size();
-    } else if (qtype == HELIOS_TYPE_FLOAT) {
-        return object_data_float.at(label).size();
-    } else if (qtype == HELIOS_TYPE_DOUBLE) {
-        return object_data_double.at(label).size();
-    } else if (qtype == HELIOS_TYPE_VEC2) {
-        return object_data_vec2.at(label).size();
-    } else if (qtype == HELIOS_TYPE_VEC3) {
-        return object_data_vec3.at(label).size();
-    } else if (qtype == HELIOS_TYPE_VEC4) {
-        return object_data_vec4.at(label).size();
-    } else if (qtype == HELIOS_TYPE_INT2) {
-        return object_data_int2.at(label).size();
-    } else if (qtype == HELIOS_TYPE_INT3) {
-        return object_data_int3.at(label).size();
-    } else if (qtype == HELIOS_TYPE_INT4) {
-        return object_data_int4.at(label).size();
-    } else if (qtype == HELIOS_TYPE_STRING) {
-        return object_data_string.at(label).size();
-    } else {
-        assert(false);
-    }
-
-    return 0;
+    return object_data.size(id);
 }
 
 void CompoundObject::clearObjectData(const char *label) {
-
-    if (!doesObjectDataExist(label)) {
-        return;
-    }
-
-    const HeliosDataType &qtype = object_data_types.at(label);
-
-    if (qtype == HELIOS_TYPE_INT) {
-        object_data_int.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_UINT) {
-        object_data_uint.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_FLOAT) {
-        object_data_float.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_DOUBLE) {
-        object_data_double.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_VEC2) {
-        object_data_vec2.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_VEC3) {
-        object_data_vec3.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_VEC4) {
-        object_data_vec4.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_INT2) {
-        object_data_int2.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_INT3) {
-        object_data_int3.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_INT4) {
-        object_data_int4.erase(label);
-        object_data_types.erase(label);
-    } else if (qtype == HELIOS_TYPE_STRING) {
-        object_data_string.erase(label);
-        object_data_types.erase(label);
-    } else {
-        assert(false);
-    }
+    object_data.erase(DataLabelRegistry::find(label));
 }
 
 bool CompoundObject::doesObjectDataExist(const char *label) const {
-
-    if (object_data_types.find(std::string(label)) == object_data_types.end()) {
-        return false;
-    } else {
-        return true;
-    }
+    return object_data.exists(DataLabelRegistry::find(label));
 }
 
 std::vector<std::string> CompoundObject::listObjectData() const {
-
-    std::vector<std::string> labels;
-    labels.reserve(object_data_types.size());
-
-    for (const auto &[label, type]: object_data_types) {
-        labels.push_back(label);
-    }
-
-    return labels;
+    return object_data.sortedLabels();
 }
 
 std::vector<uint> Context::filterObjectsByData(const std::vector<uint> &objIDs, const std::string &object_data_label, float filter_value, const std::string &comparator) const {

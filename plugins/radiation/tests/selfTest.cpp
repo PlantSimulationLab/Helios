@@ -62,6 +62,38 @@ namespace helios {
             return model.radiative_property_build_count;
         }
 
+        //! Number of optical rows of the material arrays (see RayTracingMaterial::optical_row)
+        static size_t opticalRowCount(const RadiationModel &model) {
+            return model.material_data.num_rows;
+        }
+
+        //! Bytes held by the reflectivity and transmissivity arrays and their camera-weighted versions (not counting the optical row of each primitive)
+        static size_t opticalPropertyBytes(const RadiationModel &model) {
+            const RayTracingMaterial &m = model.material_data;
+            return (m.row_reflectivity.capacity() + m.row_transmissivity.capacity() + m.row_reflectivity_cam.capacity() + m.row_transmissivity_cam.capacity()) * sizeof(float);
+        }
+
+        //! Bytes of host memory held by the model's per-primitive containers: its geometry and material arrays, primitive indices, class fractions and camera flux smoothing topology (their capacities, not sizes)
+        static size_t hostBytes(const RadiationModel &model) {
+            size_t bytes = 0;
+            auto add = [&bytes](const auto &v) { bytes += v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type); };
+            auto add_bits = [&bytes](const std::vector<bool> &v) { bytes += v.capacity() / 8; };
+            const RayTracingGeometry &g = model.geometry_data;
+            add(g.transform_matrices); add(g.primitive_types); add(g.primitive_UUIDs); add(g.object_IDs); add(g.object_subdivisions); add(g.twosided_flags); add(g.solid_fractions);
+            add(g.primitive_areas); add(g.smoothing_vertex_indices); add(g.primitive_positions);
+            for (const PrimitiveTypeGeometry *type: {&g.patches, &g.triangles, &g.tiles, &g.bboxes}) {
+                add(type->vertices); add(type->UUIDs);
+            }
+            add(g.disk_centers); add(g.disk_radii); add(g.disk_normals); add(g.disk_UUIDs); add_bits(g.mask_data); add(g.mask_sizes); add(g.mask_IDs); add(g.uv_data); add(g.uv_IDs);
+            add(g.class_map_data); add(g.class_map_sizes); add(g.class_map_IDs); add(g.normal_map_texels); add(g.normal_map_sizes); add(g.normal_map_IDs); add(g.normal_map_slots); add(g.periodic_excluded);
+            const RayTracingMaterial &m = model.material_data;
+            add(m.optical_row); add(m.row_reflectivity); add(m.row_transmissivity); add(m.row_reflectivity_cam); add(m.row_transmissivity_cam); add(m.row_emissivity); add(m.white_reference_cam);
+            add(m.row_glass_n); add(m.row_glass_KL); add(m.row_is_glass); add(m.row_surface_model); add(m.surface_model_band_table); add(m.surface_layer_tables); add(m.palette_offset); add(m.palette_band_active);
+            add(model.primitiveID); bytes += model.spectral_class_fractions.hostBytes(); add(model.normal_map_build_key_index); add(model.periodic_excluded_UUIDs);
+            add(model.smoothing_vertex_indices); add(model.smoothing_vertex_area); add(model.smoothing_primitive_area); add(model.smoothing_vertex_normals); add(model.smoothing_facet_normal); add(model.smoothing_facet_centroid);
+            return bytes;
+        }
+
         static RadiationModel createWithSharedDevice(Context *context) {
 #if defined(HELIOS_HAVE_OPTIX8) || (defined(HELIOS_HAVE_OPTIX) && !defined(FORCE_VULKAN_BACKEND))
             // OptiX available and not forced to Vulkan - use default constructor
@@ -1001,7 +1033,8 @@ GPU_TEST_CASE("RadiationModel::runBand gives a band without wavelength bounds th
         model.updateGeometry();
         model.runBand("R");
 
-        band_reflectivity = RadiationModelTestHelper::getMaterialData(model).reflectivity.at(0);
+        const RayTracingMaterial &material = RadiationModelTestHelper::getMaterialData(model);
+        band_reflectivity = material.row_reflectivity.at(material.primitiveIndex(0, 0, 0));
         context.getPrimitiveData(patch, "radiation_flux_R", absorbed_flux);
     };
 
@@ -1057,8 +1090,9 @@ GPU_TEST_CASE("RadiationModel::runBand gives a band without wavelength bounds th
     model.updateGeometry();
     model.runBand("R");
 
-    const float band_reflectivity = RadiationModelTestHelper::getMaterialData(model).reflectivity.at(0);
-    const float band_transmissivity = RadiationModelTestHelper::getMaterialData(model).transmissivity.at(0);
+    const RayTracingMaterial &material = RadiationModelTestHelper::getMaterialData(model);
+    const float band_reflectivity = material.row_reflectivity.at(material.primitiveIndex(0, 0, 0));
+    const float band_transmissivity = material.row_transmissivity.at(material.primitiveIndex(0, 0, 0));
     float absorbed_flux = 0.f;
     context.getPrimitiveData(sheet, "radiation_flux_R", absorbed_flux);
 
@@ -14301,6 +14335,41 @@ GPU_TEST_CASE("SIF follows a leaf that is given a different biochemistry label")
     DOCTEST_CHECK(emission_after_switch == doctest::Approx(emission_high_Cab).epsilon(1e-3));
 }
 
+GPU_TEST_CASE("SIF reads leaf biochemistry set on a material, which takes precedence over primitive data") {
+    // A material's 'fluspect_spectrum' is used for every leaf on it, as for the optical properties, and a leaf's own label is then reported as unused
+    Context ctx;
+    uint leaf = ctx.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    sif_stamp_biochem(ctx, {leaf}, "low", 10.f, 2.5f); // the leaf's own label, shadowed by the material's
+    const std::vector<float> high = {60.f, 15.f, 0.009f, 0.012f, 0.f, 1.f, 0.f, 0.f, 1.5f, 0.f, 1.f};
+    ctx.setGlobalData("fluspect_biochem_material_high", high);
+    ctx.addMaterial("sif_leaf");
+    ctx.assignMaterialToPrimitive(leaf, "sif_leaf");
+    ctx.setMaterialData("sif_leaf", "fluspect_spectrum", std::string("fluspect_biochem_material_high"));
+    ctx.setPrimitiveData(leaf, "electron_transport_ratio", 1.f);
+    ctx.setPrimitiveData(leaf, "temperature", 298.15f);
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&ctx); // messages stay enabled for the warning
+    radiation.addRadiationBand("SIF_farred", 740.f, 760.f);
+    uint sun = radiation.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+    radiation.setSourceSpectrum(sun, std::vector<vec2>{make_vec2(300, 1.f), make_vec2(900, 1.f)});
+    SIFCameraProperties cam_props;
+    cam_props.camera_resolution = make_int2(4, 4);
+    std::string warnings;
+    {
+        capture_cout capture_messages;
+        capture_cerr capture;
+        radiation.addSIFCamera("cam", {"SIF_farred"}, make_vec3(0, 0, 3), make_vec3(0, 0, 0), cam_props, 1);
+        radiation.updateGeometry();
+        radiation.runBand("SIF_farred");
+        warnings = capture.get_captured_output();
+    }
+    DOCTEST_CHECK(warnings.find("'fluspect_spectrum' both as primitive data and in their material") != std::string::npos);
+    const float emission = RadiationModelTestHelper::getSIFEmission(radiation, "SIF_farred", leaf, true);
+    const float emission_high_Cab = sifTopEmissionFreshModel(60.f, 15.f);
+    DOCTEST_INFO("far-red SIF with the material's Cab 60 label " << emission << ", fresh Cab 60 " << emission_high_Cab);
+    DOCTEST_REQUIRE(emission_high_Cab > 0.f);
+    DOCTEST_CHECK(emission == doctest::Approx(emission_high_Cab).epsilon(1e-3));
+}
+
 GPU_TEST_CASE("SIF follows the sun, the source strength and the leaf orientation between dispatches") {
     // In a time loop the sun moves, its strength changes and leaves move between SIF dispatches. The per-leaf emission computed when the
     // excitation bands were last run must not be reused once the light reaching the leaf has changed.
@@ -17209,10 +17278,10 @@ namespace {
         const size_t slots = material.num_sources + 1;
         DOCTEST_REQUIRE(material.num_primitives == 1);
         DOCTEST_REQUIRE(material.num_bands == 1);
-        DOCTEST_REQUIRE(material.reflectivity.size() == slots);
-        DOCTEST_REQUIRE(material.transmissivity.size() == slots);
-        rho = material.reflectivity.at(material.num_sources);
-        tau = material.transmissivity.at(material.num_sources);
+        DOCTEST_REQUIRE(material.row_reflectivity.size() == slots);
+        DOCTEST_REQUIRE(material.row_transmissivity.size() == slots);
+        rho = material.row_reflectivity.at(material.primitiveIndex(material.num_sources, 0, 0));
+        tau = material.row_transmissivity.at(material.primitiveIndex(material.num_sources, 0, 0));
     }
 } // namespace
 
@@ -17397,11 +17466,11 @@ GPU_TEST_CASE("Spectral weighting - camera-weighted values of spectral and spect
         model.updateGeometry();
         model.runBand("R");
 
-        // One primitive, one band, one camera: [slot][primitive][band][camera] indexes by slot alone
+        // One primitive, one band, one camera
         const RayTracingMaterial &material = RadiationModelTestHelper::getMaterialData(model);
-        DOCTEST_REQUIRE(material.reflectivity_cam.size() == material.num_sources + 1);
+        DOCTEST_REQUIRE(material.row_reflectivity_cam.size() == material.num_sources + 1);
         DOCTEST_REQUIRE(material.white_reference_cam.size() == material.num_sources + 1);
-        rho_cam = material.reflectivity_cam.at(material.num_sources);
+        rho_cam = material.row_reflectivity_cam.at(material.primitiveCamIndex(material.num_sources, 0, 0, 0));
         white_reference = material.white_reference_cam.at(material.num_sources);
     };
 
@@ -26561,6 +26630,689 @@ GPU_TEST_CASE("RadiationModel - an error in the radiative properties is raised b
 // variants that store each accumulator as the bits of a float in a uint and add with an atomicCompSwap loop (shaders/common/accumulate.glsl). These
 // tests force those variants on a device that supports float atomics, where the same seeded scene must give the same results as the native shaders.
 // The two runs trace the same rays, so they differ only in the order in which the atomics add up, which changes the sums by float rounding.
+namespace {
+    //! Resolved properties and fluxes of the patches of a material-property test scene
+    struct MaterialPropertyRun {
+        std::vector<float> reflectivity, transmissivity, flux;
+    };
+
+    //! Run a one-band scene of four separate horizontal patches lit from above. `setup` gives the patches their optical properties.
+    MaterialPropertyRun runMaterialPropertyScene(const std::function<void(Context &, const std::vector<uint> &)> &setup, bool emission = false) {
+        Context context;
+        context.setGlobalData("mp_rho", std::vector<vec2>{{400.f, 0.1f}, {550.f, 0.2f}, {700.f, 0.4f}});
+        context.setGlobalData("mp_tau", std::vector<vec2>{{400.f, 0.05f}, {550.f, 0.1f}, {700.f, 0.15f}});
+        context.setGlobalData("mp_rho_other", std::vector<vec2>{{400.f, 0.3f}, {700.f, 0.3f}});
+        std::vector<uint> patches;
+        for (int i = 0; i < 4; i++) {
+            patches.push_back(context.addPatch(make_vec3(3.f * float(i), 0, 0), make_vec2(1, 1)));
+        }
+        context.setPrimitiveData(patches, "temperature", 300.f);
+        setup(context, patches);
+
+        RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+        model.disableMessages();
+        model.optionalOutputPrimitiveData("reflectivity");
+        model.optionalOutputPrimitiveData("transmissivity");
+        const uint sun = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+        model.addRadiationBand("VIS", 400.f, 700.f);
+        if (!emission) {
+            model.disableEmission("VIS");
+        }
+        model.setScatteringDepth("VIS", 1);
+        model.setDirectRayCount("VIS", 100);
+        model.setDiffuseRayCount("VIS", 100);
+        model.setSourceFlux(sun, "VIS", 1000.f);
+        model.setDiffuseRadiationFlux("VIS", 0.f);
+        model.updateGeometry();
+        model.runBand("VIS");
+
+        MaterialPropertyRun run;
+        for (uint patch: patches) {
+            float value = 0.f;
+            context.getPrimitiveData(patch, "reflectivity_0_VIS", value);
+            run.reflectivity.push_back(value);
+            context.getPrimitiveData(patch, "transmissivity_0_VIS", value);
+            run.transmissivity.push_back(value);
+            context.getPrimitiveData(patch, "radiation_flux_VIS", value);
+            run.flux.push_back(value);
+        }
+        return run;
+    }
+
+    std::string materialPropertySceneError(const std::function<void(Context &, const std::vector<uint> &)> &setup) {
+        try {
+            runMaterialPropertyScene(setup);
+        } catch (const std::runtime_error &error) {
+            return error.what();
+        }
+        return "";
+    }
+} // namespace
+
+namespace {
+    //! Fluxes, camera pixels and optical row count of a scene of two groups of patches lit from above and seen by a camera
+    struct OpticalRowRun {
+        std::vector<float> flux, pixels;
+        size_t rows = 0;
+        size_t property_bytes = 0;
+    };
+
+    //! `on_materials` sets the spectra (and the second group's surface layer) on two named materials; otherwise on each primitive. Patch 0 also has its own reflectivity in the band.
+    OpticalRowRun runOpticalRowScene(bool on_materials) {
+        Context context;
+        context.seedRandomGenerator(7); // the two runs trace the same rays
+        context.setGlobalData("or_rho", std::vector<vec2>{{400.f, 0.1f}, {550.f, 0.2f}, {700.f, 0.4f}});
+        context.setGlobalData("or_tau", std::vector<vec2>{{400.f, 0.05f}, {550.f, 0.1f}, {700.f, 0.15f}});
+        context.setGlobalData("or_rho_other", std::vector<vec2>{{400.f, 0.3f}, {700.f, 0.25f}});
+        std::vector<uint> group_1, group_2;
+        for (int i = 0; i < 12; i++) {
+            for (int j = 0; j < 12; j++) {
+                const vec3 position = make_vec3(0.6f * float(i), 0.6f * float(j), 0.1f * float((i + j) % 3));
+                const uint UUID = context.addPatch(position, make_vec2(0.5f, 0.5f), make_SphericalCoord(0.2f * float(i % 4), 0.3f * float(j % 5)));
+                ((i + j) % 2 == 0 ? group_1 : group_2).push_back(UUID);
+            }
+        }
+        const uint ground = context.addPatch(make_vec3(3.3f, 3.3f, -0.5f), make_vec2(10.f, 10.f));
+        if (on_materials) {
+            context.addMaterial("leaf_1");
+            context.addMaterial("leaf_2");
+            context.assignMaterialToPrimitive(group_1, "leaf_1");
+            context.assignMaterialToPrimitive(group_2, "leaf_2");
+            context.setMaterialData("leaf_1", "reflectivity_spectrum", std::string("or_rho"));
+            context.setMaterialData("leaf_1", "transmissivity_spectrum", std::string("or_tau"));
+            context.setMaterialData("leaf_2", "reflectivity_spectrum", std::string("or_rho_other"));
+            context.setMaterialData("leaf_2", "specular_roughness", 0.3f);
+        } else {
+            context.setPrimitiveData(group_1, "reflectivity_spectrum", std::string("or_rho"));
+            context.setPrimitiveData(group_1, "transmissivity_spectrum", std::string("or_tau"));
+            context.setPrimitiveData(group_2, "reflectivity_spectrum", std::string("or_rho_other"));
+            context.setPrimitiveData(group_2, "specular_roughness", 0.3f);
+        }
+        context.setPrimitiveData(group_1.front(), "reflectivity_VIS", 0.45f);
+
+        RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+        model.disableMessages();
+        const uint sun = model.addCollimatedRadiationSource(make_vec3(0.3f, -0.2f, 1));
+        model.addRadiationBand("VIS", 400.f, 700.f);
+        model.disableEmission("VIS");
+        model.setScatteringDepth("VIS", 2);
+        model.setDirectRayCount("VIS", 50);
+        model.setDiffuseRayCount("VIS", 50);
+        model.setSourceFlux(sun, "VIS", 1000.f);
+        model.setDiffuseRadiationFlux("VIS", 100.f);
+        CameraProperties camera_properties;
+        camera_properties.camera_resolution = make_int2(24, 24);
+        camera_properties.HFOV = 60.f;
+        camera_properties.lens_diameter = 0.f;
+        camera_properties.exposure = "manual";
+        camera_properties.white_balance = "off";
+        model.addRadiationCamera("row_cam", {"VIS"}, make_vec3(3.3f, -6.f, 6.f), make_vec3(3.3f, 3.3f, 0.f), camera_properties, 2);
+        model.updateGeometry();
+        model.runBand("VIS");
+
+        OpticalRowRun run;
+        std::vector<uint> all = group_1;
+        all.insert(all.end(), group_2.begin(), group_2.end());
+        all.push_back(ground);
+        for (uint UUID: all) {
+            float value = 0.f;
+            context.getPrimitiveData(UUID, "radiation_flux_VIS", value);
+            run.flux.push_back(value);
+        }
+        run.pixels = model.getCameraPixelData("row_cam", "VIS");
+        run.rows = RadiationModelTestHelper::opticalRowCount(model);
+        run.property_bytes = RadiationModelTestHelper::opticalPropertyBytes(model);
+        return run;
+    }
+} // namespace
+
+namespace {
+    //! Fluxes of a periodic scene of ground, leaves and a translucent cover above them, lit by an oblique sun. The cover's glass is set on a named material or on each of its primitives.
+    std::vector<float> runPeriodicCoverScene(bool glass_on_material) {
+        Context context;
+        context.seedRandomGenerator(11);
+        std::vector<uint> ground, leaves, cover;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                const float x = float(i) - 1.5f, y = float(j) - 1.5f;
+                ground.push_back(context.addPatch(make_vec3(x, y, 0), make_vec2(1, 1)));
+                leaves.push_back(context.addPatch(make_vec3(x, y, 0.5f), make_vec2(0.4f, 0.4f), make_SphericalCoord(0.3f, 0.5f * float(i + j))));
+                cover.push_back(context.addPatch(make_vec3(x, y, 1.f), make_vec2(1, 1)));
+            }
+        }
+        context.setPrimitiveData(leaves, "reflectivity_VIS", 0.1f);
+        context.setPrimitiveData(leaves, "transmissivity_VIS", 0.05f);
+        if (glass_on_material) {
+            context.addMaterial("cover_glass");
+            context.assignMaterialToPrimitive(cover, "cover_glass");
+            context.setMaterialData("cover_glass", "glass_n_VIS", 1.5f);
+        } else {
+            context.setPrimitiveData(cover, "glass_n_VIS", 1.5f);
+        }
+
+        RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+        model.disableMessages();
+        const uint sun = model.addCollimatedRadiationSource(make_vec3(0.4f, 0.3f, 1));
+        model.addRadiationBand("VIS");
+        model.disableEmission("VIS");
+        model.setScatteringDepth("VIS", 2);
+        model.setDirectRayCount("VIS", 50);
+        model.setDiffuseRayCount("VIS", 50);
+        model.setSourceFlux(sun, "VIS", 1000.f);
+        model.setDiffuseRadiationFlux("VIS", 100.f);
+        model.enforcePeriodicBoundary("xy");
+        model.updateGeometry();
+        model.runBand("VIS");
+
+        std::vector<float> flux;
+        for (const std::vector<uint> *group: {&ground, &leaves, &cover}) {
+            for (uint UUID: *group) {
+                float value = 0.f;
+                context.getPrimitiveData(UUID, "radiation_flux_VIS", value);
+                flux.push_back(value);
+            }
+        }
+        return flux;
+    }
+} // namespace
+
+GPU_TEST_CASE("RadiationModel traces translucent covers set on a material in a periodic scene") {
+    // The periodic-boundary faces are hit like primitives, beyond the last primitive position. With rows shared between primitives (the ground's automatic material here)
+    // the cover test must not look up an optical row for them.
+    const std::vector<float> on_primitives = runPeriodicCoverScene(false);
+    const std::vector<float> on_material = runPeriodicCoverScene(true);
+    DOCTEST_REQUIRE(on_primitives.size() == on_material.size());
+    double ground_total = 0;
+    for (size_t i = 0; i < on_primitives.size(); i++) {
+        DOCTEST_INFO("primitive " << i);
+        DOCTEST_CHECK(std::isfinite(on_material[i]));
+        DOCTEST_CHECK(on_material[i] == doctest::Approx(on_primitives[i]).epsilon(1e-5).scale(1e-3));
+        if (i < 16) {
+            ground_total += on_material[i];
+        }
+    }
+    DOCTEST_CHECK(ground_total > 0);
+}
+
+GPU_TEST_CASE("RadiationModel keeps the geometry consistent when camera flux smoothing is toggled after a build") {
+    // Toggling smoothing re-uploads the geometry with the transformation matrices read from the Context. Once the Context has changed since the build, that would move primitives in the acceleration
+    // structure while their areas stay as built, so the upload is left to a rebuild: automatic for a geometry built from the whole Context, required of the user for one built from a list.
+    Context context;
+    const uint lit = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    const uint other = context.addPatch(make_vec3(3, 0, 0), make_vec2(1, 1));
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    model.disableMessages();
+    const uint sun = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+    model.addRadiationBand("SW");
+    model.disableEmission("SW");
+    model.setScatteringDepth("SW", 0);
+    model.setDirectRayCount("SW", 4);
+    model.setSourceFlux(sun, "SW", 1000.f);
+    auto fluxOf = [&](uint UUID) {
+        float value = 0.f;
+        context.getPrimitiveData(UUID, "radiation_flux_SW", value);
+        return value;
+    };
+
+    // Unchanged Context: the toggle uploads the topology at once, and the fluxes are those of the build
+    model.updateGeometry({lit});
+    model.runBand("SW");
+    DOCTEST_CHECK(fluxOf(lit) == doctest::Approx(1000.f).epsilon(1e-4));
+    model.enableCameraFluxSmoothing();
+    DOCTEST_CHECK_NOTHROW(model.runBand("SW"));
+    DOCTEST_CHECK(fluxOf(lit) == doctest::Approx(1000.f).epsilon(1e-4));
+
+    // A geometry built from a list of primitives is not rebuilt, so a toggle after the Context changed must be followed by updateGeometry()
+    context.translatePrimitive(other, make_vec3(0, 1, 0));
+    model.disableCameraFluxSmoothing();
+    {
+        capture_cerr capture;
+        DOCTEST_CHECK_THROWS_WITH_AS(model.runBand("SW"), doctest::Contains("updateGeometry()"), std::runtime_error);
+    }
+    model.updateGeometry({lit});
+    DOCTEST_CHECK_NOTHROW(model.runBand("SW"));
+    DOCTEST_CHECK(fluxOf(lit) == doctest::Approx(1000.f).epsilon(1e-4));
+
+    // A geometry built from the whole Context is rebuilt by runBand(), topology included: the moved patch is traced where it now is, tilted to half the flux
+    model.updateGeometry();
+    context.rotatePrimitive(other, float(M_PI) / 3.f, "x");
+    model.enableCameraFluxSmoothing();
+    DOCTEST_CHECK_NOTHROW(model.runBand("SW"));
+    DOCTEST_CHECK(fluxOf(other) == doctest::Approx(500.f).epsilon(1e-3));
+    DOCTEST_CHECK(fluxOf(lit) == doctest::Approx(1000.f).epsilon(1e-4));
+}
+
+GPU_TEST_CASE("RadiationModel gives primitives with the same optical properties one optical row") {
+    // 10,000 patches with the same properties need one row of reflectivity and transmissivity, whether the properties are left at their defaults, set once on a
+    // material, or set as the same primitive data on every patch
+    auto rowCount = [](int mode) {
+        Context context;
+        context.setGlobalData("one_row_rho", std::vector<vec2>{{400.f, 0.2f}, {700.f, 0.3f}});
+        std::vector<uint> UUIDs;
+        for (int i = 0; i < 100; i++) {
+            for (int j = 0; j < 100; j++) {
+                UUIDs.push_back(context.addPatch(make_vec3(0.2f * float(i), 0.2f * float(j), 0.f), make_vec2(0.1f, 0.1f)));
+            }
+        }
+        if (mode == 1) {
+            context.addMaterial("leaf");
+            context.assignMaterialToPrimitive(UUIDs, "leaf");
+            context.setMaterialData("leaf", "reflectivity_spectrum", std::string("one_row_rho"));
+        } else if (mode == 2) {
+            context.setPrimitiveData(UUIDs, "reflectivity_spectrum", std::string("one_row_rho"));
+        }
+        RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+        model.disableMessages();
+        const uint sun = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+        model.addRadiationBand("VIS", 400.f, 700.f);
+        model.disableEmission("VIS");
+        model.setScatteringDepth("VIS", 1);
+        model.setDirectRayCount("VIS", 1);
+        model.setSourceFlux(sun, "VIS", 1000.f);
+        model.updateGeometry();
+        model.runBand("VIS");
+        float reflectivity_check = 0.f;
+        const RayTracingMaterial &material = RadiationModelTestHelper::getMaterialData(model);
+        reflectivity_check = material.row_reflectivity.at(material.primitiveIndex(material.num_sources, UUIDs.size() - 1, 0));
+        DOCTEST_CHECK(reflectivity_check == doctest::Approx(mode == 0 ? 0.f : 0.25f).epsilon(0.05)); // the band mean of the spectrum, wherever it is set
+        return RadiationModelTestHelper::opticalRowCount(model);
+    };
+    DOCTEST_CHECK(rowCount(0) == 1);
+    DOCTEST_CHECK(rowCount(1) == 1);
+    DOCTEST_CHECK(rowCount(2) == 1);
+}
+
+GPU_TEST_CASE("RadiationModel holds a bounded amount of host memory per primitive") {
+    // 100,000 patches sharing one material, traced in one band: what the model keeps on the host after the run is a few small arrays per primitive (its type, UUID, area,
+    // flags and optical row) and no copy of the geometry the backend holds, of per-primitive optical properties or of results
+    Context context;
+    context.setGlobalData("hb_rho", std::vector<vec2>{{400.f, 0.2f}, {700.f, 0.3f}});
+    std::vector<uint> UUIDs;
+    UUIDs.reserve(100000);
+    for (int i = 0; i < 400; i++) {
+        for (int j = 0; j < 250; j++) {
+            UUIDs.push_back(context.addPatch(make_vec3(0.2f * float(i), 0.2f * float(j), 0.f), make_vec2(0.1f, 0.1f)));
+        }
+    }
+    context.addMaterial("hb_leaf");
+    context.assignMaterialToPrimitive(UUIDs, "hb_leaf");
+    context.setMaterialData("hb_leaf", "reflectivity_spectrum", std::string("hb_rho"));
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    model.disableMessages();
+    const uint sun = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+    model.addRadiationBand("VIS", 400.f, 700.f);
+    model.disableEmission("VIS");
+    model.setScatteringDepth("VIS", 1);
+    model.setDirectRayCount("VIS", 1);
+    model.setDiffuseRayCount("VIS", 10);
+    model.setSourceFlux(sun, "VIS", 1000.f);
+    model.setDiffuseRadiationFlux("VIS", 100.f);
+    model.updateGeometry();
+    model.runBand("VIS");
+    const double bytes_per_primitive = double(RadiationModelTestHelper::hostBytes(model)) / double(UUIDs.size());
+    DOCTEST_CAPTURE(bytes_per_primitive);
+#if !defined(HELIOS_HAVE_OPTIX8) && defined(HELIOS_HAVE_OPTIX) && !defined(FORCE_VULKAN_BACKEND)
+    const double ceiling = 160.0; // OptiX 6 also needs the vertices and UUIDs of each primitive type, its object IDs and solid fractions (about 52 + 70 bytes)
+#else
+    const double ceiling = 64.0; // about 52 bytes
+#endif
+    DOCTEST_CHECK(bytes_per_primitive < ceiling);
+    DOCTEST_CHECK(RadiationModelTestHelper::opticalRowCount(model) == 1);
+}
+
+GPU_TEST_CASE("RadiationModel warns that spectrum interpolation has no effect where a material sets the spectrum") {
+    Context context;
+    context.setGlobalData("si_young", std::vector<vec2>{{400.f, 0.1f}, {700.f, 0.1f}});
+    context.setGlobalData("si_old", std::vector<vec2>{{400.f, 0.3f}, {700.f, 0.3f}});
+    const uint patch = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    context.setPrimitiveData(patch, "age", 9.f);
+    context.addMaterial("leaf");
+    context.assignMaterialToPrimitive(patch, "leaf");
+    context.setMaterialData("leaf", "reflectivity_spectrum", std::string("si_young"));
+
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context); // messages stay enabled, since disableMessages() also silences warnings
+    model.optionalOutputPrimitiveData("reflectivity");
+    model.interpolateSpectrumFromPrimitiveData({patch}, {"si_young", "si_old"}, {0.f, 10.f}, "age", "reflectivity_spectrum");
+    const uint sun = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+    model.addRadiationBand("VIS", 400.f, 700.f);
+    model.disableEmission("VIS");
+    model.setScatteringDepth("VIS", 1);
+    model.setSourceFlux(sun, "VIS", 1000.f);
+    model.updateGeometry();
+    std::string output;
+    {
+        capture_cout capture_messages;
+        capture_cerr capture;
+        model.runBand("VIS");
+        output = capture.get_captured_output();
+    }
+    DOCTEST_CHECK(output.find("the material value is used") != std::string::npos);
+    DOCTEST_CHECK(output.find("Spectrum interpolation") != std::string::npos);
+    float reflectivity = 0.f;
+    context.getPrimitiveData(patch, "reflectivity_0_VIS", reflectivity);
+    DOCTEST_CHECK(reflectivity == doctest::Approx(0.1f).epsilon(1e-4)); // the material's spectrum, not the interpolated one
+}
+
+GPU_TEST_CASE("RadiationModel shares optical rows between the primitives of a material") {
+    const OpticalRowRun on_primitives = runOpticalRowScene(false);
+    const OpticalRowRun on_materials = runOpticalRowScene(true);
+
+    // Rows are keyed by the resolved properties, wherever they are set: one per material's set of properties, one for the ground's automatic material, and one for the
+    // primitive with its own band value, whether the properties are set as primitive data or on the materials
+    DOCTEST_CHECK(on_materials.rows == 4);
+    DOCTEST_CHECK(on_primitives.rows == on_materials.rows);
+    DOCTEST_CHECK(on_materials.rows * 20 < on_materials.flux.size());
+    DOCTEST_CHECK(on_primitives.property_bytes == on_materials.property_bytes);
+
+    // The same properties trace the same rays, so the results agree to float rounding
+    DOCTEST_REQUIRE(on_primitives.flux.size() == on_materials.flux.size());
+    double flux_total = 0;
+    for (size_t i = 0; i < on_primitives.flux.size(); i++) {
+        DOCTEST_INFO("primitive " << i);
+        DOCTEST_CHECK(on_materials.flux[i] == doctest::Approx(on_primitives.flux[i]).epsilon(1e-5).scale(1e-3));
+        flux_total += on_primitives.flux[i];
+    }
+    DOCTEST_CHECK(flux_total > 0);
+    DOCTEST_REQUIRE(on_primitives.pixels.size() == on_materials.pixels.size());
+    double pixel_total = 0;
+    for (size_t i = 0; i < on_primitives.pixels.size(); i++) {
+        DOCTEST_INFO("pixel " << i);
+        DOCTEST_CHECK(on_materials.pixels[i] == doctest::Approx(on_primitives.pixels[i]).epsilon(1e-5).scale(1e-3));
+        pixel_total += on_primitives.pixels[i];
+    }
+    DOCTEST_CHECK(pixel_total > 0);
+}
+
+GPU_TEST_CASE("RadiationModel reads spectra and band properties from named materials") {
+    const MaterialPropertyRun on_primitives = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+        context.setPrimitiveData(patches, "reflectivity_spectrum", std::string("mp_rho"));
+        context.setPrimitiveData(patches, "transmissivity_spectrum", std::string("mp_tau"));
+    });
+    const MaterialPropertyRun on_material = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+        context.addMaterial("mp_leaf");
+        context.setMaterialData("mp_leaf", "reflectivity_spectrum", std::string("mp_rho"));
+        context.setMaterialData("mp_leaf", "transmissivity_spectrum", std::string("mp_tau"));
+        context.assignMaterialToPrimitive(patches, "mp_leaf");
+    });
+    // The same spectra give the same values, wherever they are set
+    DOCTEST_CHECK(on_material.reflectivity == on_primitives.reflectivity);
+    DOCTEST_CHECK(on_material.transmissivity == on_primitives.transmissivity);
+    DOCTEST_CHECK(on_primitives.reflectivity.front() > 0.1f);
+    for (size_t i = 0; i < on_primitives.flux.size(); i++) {
+        DOCTEST_CHECK(on_material.flux.at(i) == doctest::Approx(on_primitives.flux.at(i)).epsilon(1e-5));
+    }
+
+    SUBCASE("a material value takes precedence over primitive data with the same label") {
+        const MaterialPropertyRun run = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+            context.addMaterial("mp_leaf");
+            context.setMaterialData("mp_leaf", "reflectivity_spectrum", std::string("mp_rho"));
+            context.assignMaterialToPrimitive(patches, "mp_leaf");
+            context.setPrimitiveData(patches, "reflectivity_spectrum", std::string("mp_rho_other"));
+            context.setPrimitiveData(patches, "transmissivity_spectrum", std::string("mp_tau"));
+        });
+        DOCTEST_CHECK(run.reflectivity == on_primitives.reflectivity);
+    }
+
+    SUBCASE("a band value beats a spectrum, wherever each is set") {
+        const MaterialPropertyRun primitive_constant = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+            context.addMaterial("mp_leaf");
+            context.setMaterialData("mp_leaf", "reflectivity_spectrum", std::string("mp_rho"));
+            context.assignMaterialToPrimitive(patches, "mp_leaf");
+            context.setPrimitiveData(patches, "reflectivity_VIS", 0.3f);
+        });
+        DOCTEST_CHECK(primitive_constant.reflectivity.front() == 0.3f);
+        const MaterialPropertyRun material_constant = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+            context.addMaterial("mp_leaf");
+            context.setMaterialData("mp_leaf", "reflectivity_VIS", 0.25f);
+            context.assignMaterialToPrimitive(patches, "mp_leaf");
+            context.setPrimitiveData(patches, "reflectivity_VIS", 0.3f);
+            context.setPrimitiveData(patches, "reflectivity_spectrum", std::string("mp_rho"));
+        });
+        DOCTEST_CHECK(material_constant.reflectivity.front() == 0.25f);
+    }
+
+    SUBCASE("only the primitives using the material take its values") {
+        const MaterialPropertyRun run = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+            context.addMaterial("mp_leaf");
+            context.setMaterialData("mp_leaf", "reflectivity_VIS", 0.25f);
+            context.assignMaterialToPrimitive(patches.front(), "mp_leaf");
+        });
+        DOCTEST_CHECK(run.reflectivity.at(0) == 0.25f);
+        DOCTEST_CHECK(run.reflectivity.at(1) == 0.f);
+    }
+
+    SUBCASE("emissivity in an emission band") {
+        auto emissivity_run = [](bool on_material) {
+            return runMaterialPropertyScene(
+                    [on_material](Context &context, const std::vector<uint> &patches) {
+                        if (on_material) {
+                            context.addMaterial("mp_leaf");
+                            context.setMaterialData("mp_leaf", "emissivity_VIS", 0.8f);
+                            context.setMaterialData("mp_leaf", "reflectivity_VIS", 0.2f);
+                            context.assignMaterialToPrimitive(patches, "mp_leaf");
+                        } else {
+                            context.setPrimitiveData(patches, "emissivity_VIS", 0.8f);
+                            context.setPrimitiveData(patches, "reflectivity_VIS", 0.2f);
+                        }
+                    },
+                    true);
+        };
+        const MaterialPropertyRun primitive_run = emissivity_run(false);
+        const MaterialPropertyRun material_run = emissivity_run(true);
+        for (size_t i = 0; i < primitive_run.flux.size(); i++) {
+            DOCTEST_CHECK(material_run.flux.at(i) == doctest::Approx(primitive_run.flux.at(i)).epsilon(1e-5));
+        }
+    }
+}
+
+namespace {
+    //! Fluxes, camera pixels and resolved optical properties of the mixed material scene (see runMixedMaterialScene())
+    struct MixedMaterialRun {
+        std::vector<float> flux, pixels;
+        std::vector<float> reflectivity, transmissivity, reflectivity_cam, transmissivity_cam, glass_n, glass_KL, emissivity; //!< Per primitive position, slot, band (and camera)
+        size_t rows = 0;
+    };
+
+    //! A ground, tilted leaves, two primitives with a spectral texture and a glass cover, traced in two source bands and an emission band and seen by two cameras.
+    //! The ground's, leaves' and cover's optical properties are set either as primitive data or on one named material per group.
+    MixedMaterialRun runMixedMaterialScene(bool on_material) {
+        using namespace spectral_texture_test;
+        Context context;
+        context.seedRandomGenerator(5);
+        context.setGlobalData("mx_rho", std::vector<vec2>{{400.f, 0.08f}, {549.f, 0.08f}, {551.f, 0.15f}, {699.f, 0.1f}, {701.f, 0.45f}, {1000.f, 0.45f}});
+        context.setGlobalData("mx_tau", std::vector<vec2>{{400.f, 0.03f}, {699.f, 0.05f}, {701.f, 0.4f}, {1000.f, 0.4f}});
+        context.setGlobalData("mx_soil", std::vector<vec2>{{400.f, 0.1f}, {1000.f, 0.3f}});
+        context.setGlobalData("mx_sun", std::vector<vec2>{{350.f, 1.f}, {1050.f, 1.f}});
+        context.addSpectralPalette("mx_palette", {{"mx_rho", "mx_tau", ""}, {"mx_soil", "", ""}});
+        const std::string class_map = writeClassMap("helios_radiation_mixed_material_classes.png", 3, 1, {1, 2, 1});
+
+        std::vector<uint> ground, leaves, cover, textured;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                const float x = float(i) - 1.5f, y = float(j) - 1.5f;
+                ground.push_back(context.addPatch(make_vec3(x, y, 0), make_vec2(1, 1)));
+                leaves.push_back(context.addPatch(make_vec3(x, y, 0.5f), make_vec2(0.4f, 0.4f), make_SphericalCoord(0.4f, 0.7f * float(i + 2 * j))));
+                cover.push_back(context.addPatch(make_vec3(x, y, 1.5f), make_vec2(1, 1)));
+            }
+        }
+        textured.push_back(context.addPatch(make_vec3(-0.5f, 0.5f, 0.25f), make_vec2(0.5f, 0.5f)));
+        textured.push_back(context.addPatch(make_vec3(0.5f, -0.5f, 0.25f), make_vec2(0.5f, 0.5f)));
+        for (uint UUID: textured) {
+            context.setPrimitiveSpectralTexture(UUID, class_map, "mx_palette");
+        }
+        context.setPrimitiveData(ground, "temperature", 305.f);
+        context.setPrimitiveData(leaves, "temperature", 298.f);
+        context.setPrimitiveData(cover, "temperature", 290.f);
+        context.setPrimitiveData(textured, "temperature", 300.f);
+
+        // label, value (a spectrum label, or a float)
+        const std::vector<std::pair<std::string, std::string>> ground_spectra = {{"reflectivity_spectrum", "mx_soil"}};
+        const std::vector<std::pair<std::string, std::string>> leaf_spectra = {{"reflectivity_spectrum", "mx_rho"}, {"transmissivity_spectrum", "mx_tau"}};
+        const std::vector<std::pair<std::string, float>> leaf_values = {{"reflectivity_NIR", 0.42f}, {"emissivity_LW", 0.95f}};
+        const std::vector<std::pair<std::string, float>> cover_values = {{"glass_n_VIS", 1.5f}, {"glass_n_NIR", 1.45f}, {"glass_KL_VIS", 0.05f}, {"emissivity_LW", 0.9f}};
+        const std::vector<std::pair<const std::vector<uint> *, std::string>> groups = {{&ground, "mx_ground"}, {&leaves, "mx_leaf"}, {&cover, "mx_cover"}};
+        for (const auto &group: groups) {
+            if (on_material) {
+                context.addMaterial(group.second);
+                context.assignMaterialToPrimitive(*group.first, group.second);
+            }
+            auto setString = [&](const std::string &label, const std::string &value) {
+                on_material ? context.setMaterialData(group.second, label.c_str(), value) : context.setPrimitiveData(*group.first, label.c_str(), value);
+            };
+            auto setFloat = [&](const std::string &label, float value) {
+                on_material ? context.setMaterialData(group.second, label.c_str(), value) : context.setPrimitiveData(*group.first, label.c_str(), value);
+            };
+            if (group.first == &ground) {
+                for (const auto &entry: ground_spectra) {
+                    setString(entry.first, entry.second);
+                }
+            } else if (group.first == &leaves) {
+                for (const auto &entry: leaf_spectra) {
+                    setString(entry.first, entry.second);
+                }
+                for (const auto &entry: leaf_values) {
+                    setFloat(entry.first, entry.second);
+                }
+            } else {
+                for (const auto &entry: cover_values) {
+                    setFloat(entry.first, entry.second);
+                }
+            }
+        }
+
+        RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+        model.disableMessages();
+        const uint sun = model.addCollimatedRadiationSource(make_vec3(0.3f, 0.2f, 1));
+        model.setSourceSpectrum(sun, "mx_sun");
+        model.setDiffuseSpectrum("mx_sun");
+        for (const auto &band: std::vector<std::pair<std::string, vec2>>{{"VIS", make_vec2(400, 700)}, {"NIR", make_vec2(700, 1000)}}) {
+            model.addRadiationBand(band.first, band.second.x, band.second.y);
+            model.disableEmission(band.first);
+            model.setDirectRayCount(band.first, 30);
+            model.setDiffuseRayCount(band.first, 200);
+            model.setScatteringDepth(band.first, 2);
+            model.setDiffuseRadiationFlux(band.first, 100.f);
+        }
+        model.setSourceFlux(sun, "VIS", 500.f);
+        model.setSourceFlux(sun, "NIR", 400.f);
+        model.addRadiationBand("LW");
+        model.setDiffuseRayCount("LW", 200);
+        model.setScatteringDepth("LW", 2);
+        model.setDiffuseRadiationFlux("LW", 320.f);
+        model.setSourceFlux(sun, "LW", 0.f);
+
+        CameraProperties properties;
+        properties.exposure = "manual";
+        properties.camera_resolution = make_int2(16, 16);
+        properties.HFOV = 50.f;
+        properties.lens_diameter = 0.f;
+        model.addRadiationCamera("mx_top", {"VIS", "NIR"}, make_vec3(0, -0.001f, 5), make_vec3(0, 0, 0), properties, 4);
+        model.addRadiationCamera("mx_oblique", {"NIR", "VIS"}, make_vec3(4, -4, 3), make_vec3(0, 0, 0.5f), properties, 4);
+        model.updateGeometry();
+        model.runBand(std::vector<std::string>{"VIS", "NIR", "LW"});
+
+        MixedMaterialRun run;
+        std::vector<uint> all = ground;
+        for (const std::vector<uint> *group: {&leaves, &cover, &textured}) {
+            all.insert(all.end(), group->begin(), group->end());
+        }
+        for (const std::string band: {"VIS", "NIR", "LW"}) {
+            for (uint UUID: all) {
+                float value = 0.f;
+                context.getPrimitiveData(UUID, ("radiation_flux_" + band).c_str(), value);
+                run.flux.push_back(value);
+            }
+        }
+        for (const std::string camera: {"mx_top", "mx_oblique"}) {
+            for (const std::string band: {"VIS", "NIR"}) {
+                const std::vector<float> pixels = model.getCameraPixelData(camera, band);
+                run.pixels.insert(run.pixels.end(), pixels.begin(), pixels.end());
+            }
+        }
+        const RayTracingMaterial &m = RadiationModelTestHelper::getMaterialData(model);
+        run.rows = m.num_rows;
+        for (size_t position = 0; position < m.optical_row.size(); position++) {
+            for (size_t band = 0; band < m.num_bands; band++) {
+                for (size_t slot = 0; slot <= m.num_sources; slot++) {
+                    run.reflectivity.push_back(m.row_reflectivity.at(m.primitiveIndex(slot, position, band)));
+                    run.transmissivity.push_back(m.row_transmissivity.at(m.primitiveIndex(slot, position, band)));
+                    for (size_t camera = 0; camera < m.num_cameras; camera++) {
+                        run.reflectivity_cam.push_back(m.row_reflectivity_cam.at(m.primitiveCamIndex(slot, position, band, camera)));
+                        run.transmissivity_cam.push_back(m.row_transmissivity_cam.at(m.primitiveCamIndex(slot, position, band, camera)));
+                    }
+                }
+                const size_t row_band = m.row(position) * m.num_bands + band;
+                run.glass_n.push_back(m.row_glass_n.empty() ? 0.f : m.row_glass_n.at(row_band));
+                run.glass_KL.push_back(m.row_glass_KL.empty() ? 0.f : m.row_glass_KL.at(row_band));
+                run.emissivity.push_back(m.row_emissivity.at(row_band));
+            }
+        }
+        std::filesystem::remove(class_map);
+        return run;
+    }
+} // namespace
+
+GPU_TEST_CASE("RadiationModel gives the same results for optical properties set on materials as for the same primitive data") {
+    // Spectra, band values, glass, emissivity, a spectral texture's palette rows and two cameras together: the resolved values of every primitive are identical, and so are the
+    // fluxes and images up to the order in which the GPU accumulates them
+    const MixedMaterialRun on_primitives = runMixedMaterialScene(false);
+    const MixedMaterialRun on_materials = runMixedMaterialScene(true);
+    DOCTEST_CHECK(on_materials.rows == on_primitives.rows);
+    DOCTEST_CHECK(on_materials.reflectivity == on_primitives.reflectivity);
+    DOCTEST_CHECK(on_materials.transmissivity == on_primitives.transmissivity);
+    DOCTEST_CHECK(on_materials.reflectivity_cam == on_primitives.reflectivity_cam);
+    DOCTEST_CHECK(on_materials.transmissivity_cam == on_primitives.transmissivity_cam);
+    DOCTEST_CHECK(on_materials.glass_n == on_primitives.glass_n);
+    DOCTEST_CHECK(on_materials.glass_KL == on_primitives.glass_KL);
+    DOCTEST_CHECK(on_materials.emissivity == on_primitives.emissivity);
+    DOCTEST_CHECK(std::count(on_primitives.glass_n.begin(), on_primitives.glass_n.end(), 1.5f) == 16); // the cover's glass, in VIS
+    DOCTEST_CHECK(std::count(on_primitives.emissivity.begin(), on_primitives.emissivity.end(), 0.95f) == 16); // the leaves' emissivity, set in LW only
+
+    DOCTEST_REQUIRE(on_materials.flux.size() == on_primitives.flux.size());
+    for (size_t i = 0; i < on_primitives.flux.size(); i++) {
+        DOCTEST_INFO("flux " << i);
+        DOCTEST_CHECK(on_materials.flux[i] == doctest::Approx(on_primitives.flux[i]).epsilon(1e-5).scale(1e-2));
+    }
+    DOCTEST_REQUIRE(on_materials.pixels.size() == on_primitives.pixels.size());
+    float largest = 0.f;
+    float largest_difference = 0.f;
+    for (size_t i = 0; i < on_primitives.pixels.size(); i++) {
+        largest = std::max(largest, on_primitives.pixels[i]);
+        largest_difference = std::max(largest_difference, std::fabs(on_materials.pixels[i] - on_primitives.pixels[i]));
+    }
+    DOCTEST_CAPTURE(largest);
+    DOCTEST_CAPTURE(largest_difference);
+    DOCTEST_CHECK(largest > 0.f);
+    DOCTEST_CHECK(largest_difference <= 1e-4f * largest);
+}
+
+GPU_TEST_CASE("RadiationModel refuses optical data on automatic materials and accepts copies of named ones") {
+    // An automatic material is shared by every primitive with the same color, so its data would reach unrelated primitives
+    DOCTEST_CHECK(materialPropertySceneError([](Context &context, const std::vector<uint> &patches) {
+                      context.setMaterialData(context.getPrimitiveMaterialLabel(patches.front()), "reflectivity_spectrum", std::string("mp_rho"));
+                  }).find("automatically generated material") != std::string::npos);
+
+    // ...and so is the copy made of it when one of its primitives changes color
+    DOCTEST_CHECK(materialPropertySceneError([](Context &context, const std::vector<uint> &patches) {
+                      context.setMaterialData(context.getPrimitiveMaterialLabel(patches.front()), "reflectivity_VIS", 0.2f);
+                      context.setPrimitiveColor(patches.front(), RGB::red);
+                      DOCTEST_CHECK(context.getPrimitiveMaterialLabel(patches.front()).rfind("__auto_copy_", 0) == 0);
+                  }).find("automatically generated material") != std::string::npos);
+
+    // A primitive of a named material that is given another color keeps the material's optical properties in its copy of the material
+    const MaterialPropertyRun run = runMaterialPropertyScene([](Context &context, const std::vector<uint> &patches) {
+        context.addMaterial("mp_leaf");
+        context.setMaterialData("mp_leaf", "reflectivity_spectrum", std::string("mp_rho"));
+        context.setMaterialData("mp_leaf", "transmissivity_spectrum", std::string("mp_tau"));
+        context.assignMaterialToPrimitive(patches, "mp_leaf");
+        context.setPrimitiveColor(patches.front(), RGB::red);
+        DOCTEST_CHECK(context.getPrimitiveMaterialLabel(patches.front()).rfind("__copy_", 0) == 0);
+    });
+    DOCTEST_CHECK(run.reflectivity.at(0) == run.reflectivity.at(1));
+    DOCTEST_CHECK(run.transmissivity.at(0) == run.transmissivity.at(1));
+    DOCTEST_CHECK(run.flux.at(0) == doctest::Approx(run.flux.at(1)).epsilon(1e-5));
+}
+
 #if defined(HELIOS_HAVE_VULKAN) && !(defined(HELIOS_HAVE_OPTIX8) || (defined(HELIOS_HAVE_OPTIX) && !defined(FORCE_VULKAN_BACKEND)))
 namespace cas_float_atomics_test {
 

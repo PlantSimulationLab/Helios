@@ -235,15 +235,6 @@ TEST_CASE("OBJ File I/O - Error Handling and Edge Cases") {
         DOCTEST_CHECK_THROWS(UUIDs = ctx.loadOBJ("lib/models/test_triangle_simple.txt", true));
     }
 
-    SUBCASE("Write to invalid path") {
-        Context ctx;
-        uint tri = ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0.5, 1, 0));
-
-        // Try to write to invalid path
-        std::vector<uint> test_uuids = {tri};
-        DOCTEST_CHECK_THROWS(ctx.writeOBJ("/invalid/path/test.obj", test_uuids, true, true));
-    }
-
     SUBCASE("Write with invalid UUIDs") {
         Context ctx;
         std::vector<uint> invalid_uuids = {999, 1000}; // Non-existent UUIDs
@@ -1364,6 +1355,59 @@ TEST_CASE("OBJ WriteOBJ - unwritable primitive data is rejected before any file 
         std::remove(mtl_file.c_str());
         std::remove(dat_file.c_str());
     }
+}
+
+TEST_CASE("OBJ WriteOBJ - output directory handling") {
+    const std::filesystem::path test_root = std::filesystem::temp_directory_path() / "helios_test_writeOBJ_directories";
+    std::filesystem::remove_all(test_root);
+    std::filesystem::create_directories(test_root);
+
+    Context ctx;
+    const uint triangle = ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0.5, 1, 0));
+
+    SUBCASE("missing nested output directories are created") {
+        const std::filesystem::path obj_file = test_root / "level1" / "level2" / "nested.obj";
+        DOCTEST_CHECK_NOTHROW(ctx.writeOBJ(obj_file.string(), {triangle}, false, true));
+        DOCTEST_CHECK(std::filesystem::exists(obj_file));
+        DOCTEST_CHECK(std::filesystem::exists(test_root / "level1" / "level2" / "nested.mtl"));
+    }
+
+    // A regular file where a directory is needed: the directory cannot be created, on any platform.
+    const std::filesystem::path blocking_file = test_root / "blocking_file";
+    {
+        std::ofstream blocking_stream(blocking_file);
+        blocking_stream << "not a directory";
+    }
+
+    SUBCASE("an output directory that cannot be created raises a Helios error") {
+        const std::filesystem::path obj_file = blocking_file / "subdirectory" / "blocked.obj";
+        std::string message;
+        try {
+            ctx.writeOBJ(obj_file.string(), {triangle}, false, true);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        DOCTEST_INFO("error message: " << message);
+        DOCTEST_CHECK(message.find("ERROR (Context::writeOBJ)") != std::string::npos);
+        DOCTEST_CHECK(message.find((blocking_file / "subdirectory").string()) != std::string::npos);
+    }
+
+    SUBCASE("an output file that cannot be opened raises a Helios error") {
+        // The output directory exists, but the output file name is taken by a directory, so the open itself fails.
+        const std::filesystem::path obj_file = test_root / "occupied.obj";
+        std::filesystem::create_directory(obj_file);
+        std::string message;
+        try {
+            ctx.writeOBJ(obj_file.string(), {triangle}, false, true);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        DOCTEST_INFO("error message: " << message);
+        DOCTEST_CHECK(message.find("ERROR (Context::writeOBJ)") != std::string::npos);
+        DOCTEST_CHECK(message.find(obj_file.string()) != std::string::npos);
+    }
+
+    std::filesystem::remove_all(test_root);
 }
 
 TEST_CASE("OBJ WriteOBJ - complete output when fewer threads run than requested") {

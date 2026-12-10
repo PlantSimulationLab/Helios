@@ -69,10 +69,10 @@ namespace helios {
         nodes.reserve(allocated_nodes.size() * 2); // Estimate size
         flattenTree(root, nodes);
 
-        // Cleanup
+        // Cleanup: the construction arrays are released, not only cleared, so that the builder does not hold their memory (about 36 bytes per primitive) between builds
         cleanup();
-        primitive_refs.clear();
-        type_offsets.clear();
+        std::vector<PrimitiveRef>().swap(primitive_refs);
+        std::vector<uint32_t>().swap(type_offsets);
 
         return nodes;
     }
@@ -444,7 +444,7 @@ namespace helios {
         for (BuildNode *node: allocated_nodes) {
             delete node;
         }
-        allocated_nodes.clear();
+        std::vector<BuildNode *>().swap(allocated_nodes);
     }
 
     // ========== CWBVH Conversion Implementation ==========
@@ -482,7 +482,8 @@ namespace helios {
         for (BVH8Node *node: allocated_bvh8_nodes) {
             delete node;
         }
-        allocated_bvh8_nodes.clear();
+        std::vector<BVH8Node *>().swap(allocated_bvh8_nodes);
+        cleanup(); // the binary tree reconstructed in step 1
 
         return cwbvh_nodes;
     }

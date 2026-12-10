@@ -13,6 +13,7 @@ set(HELIOS_SOURCES
         src/Context_object.cpp
         src/Context_fileIO.cpp
         src/Context_data.cpp
+        src/DataStore.cpp
         src/annotation_io.cpp
         src/exif_writer.cpp
         src/global.cpp
