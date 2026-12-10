@@ -5244,6 +5244,13 @@ void RadiationModel::updatePragueParametersForGeneralDiffuse(const std::vector<s
             continue;
         }
 
+        // SKIP emission bands: the Prague model describes sunlight scattered by the atmosphere, whereas the diffuse flux of an emission band is the longwave
+        // the atmosphere emits, which is not brightest around the sun. Clear any parameters left from an earlier run so the sky stays isotropic.
+        if (band.emissionFlag) {
+            band.diffusePragueParams = helios::make_vec4(0, 0, 0, 0);
+            continue;
+        }
+
         // Integrate Prague parameters over band spectrum
         std::vector<helios::vec2> band_spectrum = band.diffuse_spectrum;
         if (band_spectrum.empty()) {
@@ -5257,6 +5264,13 @@ void RadiationModel::updatePragueParametersForGeneralDiffuse(const std::vector<s
 
         if (band_spectrum.empty()) {
             // No spectral info - skip Prague for this band
+            continue;
+        }
+
+        // SKIP a band that does not overlap the Prague wavelengths: averaging over no data gives zero circumsolar strength and zero horizon brightness, a
+        // sky that darkens toward the horizon as cos(zenith), which the model does not describe. Such a band keeps an isotropic sky.
+        if (band_spectrum.back().x <= wavelengths.front() || band_spectrum.front().x >= wavelengths.back()) {
+            band.diffusePragueParams = helios::make_vec4(0, 0, 0, 0);
             continue;
         }
 

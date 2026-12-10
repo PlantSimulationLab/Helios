@@ -853,7 +853,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
 \f[ \frac{1}{\pi}\int\limits_0^{2\pi}\int\limits_0^{\pi/2}\,f_d\,\mathrm{cos}\,\theta\,\mathrm{sin}\,\theta\,d\theta d\phi = 1. \f]
 
- The figure below shows the diffuse distribution for different values of \f$K\f$ for a solar zenith of 45 degrees. Note that a value of \f$K=0\f$ yields an anisotropic distribution, and as \f$K\f$ gets large the distribution becomes increasingly anisotropic.
+ The figure below shows the diffuse distribution for different values of \f$K\f$ for a solar zenith of 45 degrees. Note that a value of \f$K=0\f$ yields an isotropic distribution, and as \f$K\f$ gets large the distribution becomes increasingly anisotropic.
 
  \image html diffuse_distribution.png
 
@@ -864,6 +864,8 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
  float K = 0.1; //diffuse radiation distribution extinction coefficient
  radiation.setDiffuseRadiationExtinctionCoeff("PAR", K, sun_dir);
  ~~~~~~
+
+ When the solar position plug-in has computed the Prague sky model (\ref SolarPosition::updatePragueSkyModel(), which sets the "prague_sky_valid" global data), a band whose extinction coefficient \f$K\f$ is 0 takes the Prague model's angular distribution instead, with its circumsolar and horizon brightening averaged over the band's spectrum. A value of \f$K>0\f$ takes priority over the Prague model. The Prague distribution is not applied to bands with emission enabled, whose diffuse flux is longwave emitted by the atmosphere, nor to bands with no overlap with the wavelengths of the Prague model (360-1480 nm); the diffuse radiation in these bands remains isotropic.
 
  \subsection RadScatter Scattering Iterations
  

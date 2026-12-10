@@ -3947,6 +3947,53 @@ GPU_TEST_CASE("RadiationModel Prague Sky Angular Distribution") {
     DOCTEST_CHECK(flux > 0.70f); // Sanity: flux is reasonable
 }
 
+GPU_TEST_CASE("RadiationModel Prague sky is not applied to emission bands or bands outside its wavelengths") {
+    // A one-sided vertical patch under an isotropic sky receives half of the diffuse flux. The Prague parameters below (one wavelength, at 550 nm) give
+    // no band outside 550 nm any data to average; before these bands were skipped, the average was zero circumsolar strength and zero horizon
+    // brightness, a sky darkening toward the horizon as cos(zenith) under which the vertical patch received 1/pi (about 0.32) instead of 0.5.
+    Context context;
+
+    // Far apart so that neither patch sees the other.
+    uint horizontal_UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    uint vertical_UUID = context.addPatch(make_vec3(1000, 0, 0), make_vec2(1, 1), make_SphericalCoord(0.5f * float(M_PI), 0.f));
+    std::vector<uint> UUIDs = {horizontal_UUID, vertical_UUID};
+    context.setPrimitiveData(UUIDs, "twosided_flag", uint(0));
+    // The emission band's patches emit nothing, so they absorb only the sky.
+    context.setPrimitiveData(UUIDs, "temperature", 0.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+
+    radiation.addRadiationBand("LW", 2500, 10000);
+    radiation.enableEmission("LW");
+    radiation.addRadiationBand("SWIR", 2000, 2500);
+    radiation.disableEmission("SWIR");
+    for (const char *band: {"LW", "SWIR"}) {
+        radiation.setDiffuseRayCount(band, 100000);
+        radiation.setDiffuseRadiationFlux(band, 1.f);
+        radiation.setScatteringDepth(band, 0);
+    }
+
+    radiation.updateGeometry();
+
+    context.setGlobalData("prague_sky_valid", 1);
+    context.setGlobalData("prague_sky_sun_direction", make_vec3(0, 0.707f, 0.707f));
+    context.setGlobalData("prague_sky_visibility_km", 50.0f);
+    context.setGlobalData("prague_sky_ground_albedo", 0.2f);
+    std::vector<float> prague_params = {550.0f, 0.1f, 8.0f, 10.0f, 2.0f, 0.0f};
+    context.setGlobalData("prague_sky_spectral_params", prague_params);
+
+    radiation.runBand(std::vector<std::string>{"LW", "SWIR"});
+
+    for (const char *band: {"LW", "SWIR"}) {
+        float horizontal, vertical;
+        context.getPrimitiveData(horizontal_UUID, (std::string("radiation_flux_") + band).c_str(), horizontal);
+        context.getPrimitiveData(vertical_UUID, (std::string("radiation_flux_") + band).c_str(), vertical);
+        DOCTEST_CHECK(horizontal == doctest::Approx(1.f).epsilon(0.02));
+        DOCTEST_CHECK(vertical == doctest::Approx(0.5f).epsilon(0.03));
+    }
+}
+
 GPU_TEST_CASE("RadiationModel diffuse sky radiation arrives only from above the horizon") {
     // Isolated black patches under an isotropic sky with nothing below them. Rays that leave a patch heading
     // below the horizon see no sky by default, so a two-sided horizontal patch absorbs the flux on its top face

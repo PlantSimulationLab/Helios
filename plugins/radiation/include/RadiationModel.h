@@ -2775,6 +2775,7 @@ protected:
      * \param[in] band_labels Labels for all bands to be launched
      * \note Reads Prague spectral parameters from Context global data (set by SolarPosition plugin)
      * \note Skips bands where power-law extinction is already set (priority 1)
+     * \note Skips bands with emission enabled, and bands whose spectrum does not overlap the Prague wavelengths, clearing their parameters (isotropic distribution used)
      * \note If Prague data unavailable, parameters remain at zero (isotropic distribution used)
      */
     void updatePragueParametersForGeneralDiffuse(const std::vector<std::string> &band_labels);
