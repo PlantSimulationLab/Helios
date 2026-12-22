@@ -4383,6 +4383,31 @@ void computeJointLocalPosChild(const USDLink &parent, const USDLink &child, USDJ
     joint.local_pos_child = rotateByQuaternion(child.qw, -child.qx, -child.qy, -child.qz, anchor_world - child.position);
 }
 
+// Link built from one segment of a petiole or peduncle, with the end points of the segment
+struct OrganSegmentLink {
+    int link_index;
+    vec3 start;
+    vec3 end;
+};
+
+// Find the link that an organ growing at the point attachment hangs from: the leaflets of a compound leaf and the flowers and fruit of a truss grow at points along the petiole or peduncle, not all at its tip.
+// Returns fallback_link if the petiole or peduncle has no links, which is the case when all its segments are too short.
+int findNearestSegmentLink(const std::vector<OrganSegmentLink> &segment_links, const vec3 &attachment, int fallback_link) {
+    int nearest_link = fallback_link;
+    float nearest_distance = std::numeric_limits<float>::max();
+    for (const OrganSegmentLink &segment: segment_links) {
+        const vec3 axis = segment.end - segment.start;
+        const float along = clamp((attachment - segment.start) * axis / (axis * axis), 0.f, 1.f);
+        const float distance = (attachment - (segment.start + along * axis)).magnitude();
+        // An organ where two segments meet hangs from the outer one
+        if (distance <= nearest_distance) {
+            nearest_distance = distance;
+            nearest_link = segment.link_index;
+        }
+    }
+    return nearest_link;
+}
+
 struct ArticulationData {
     std::vector<USDLink> links;
     std::vector<USDJoint> joints;
@@ -4830,6 +4855,8 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                 const auto &pet_radii = phytomer->petiole_radii[petiole_idx];
                 int prev_petiole_link = -1;
 
+                std::vector<OrganSegmentLink> petiole_segment_links;
+
                 for (int seg = 0; seg < static_cast<int>(pet_verts.size()) - 1; seg++) {
                     vec3 start = pet_verts[seg];
                     vec3 end = pet_verts[seg + 1];
@@ -4907,6 +4934,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                     data.joints.push_back(joint);
 
                     prev_petiole_link = this_link_idx;
+                    petiole_segment_links.push_back({this_link_idx, start, end});
                 }
 
                 // ---- Leaves on this petiole ---- //
@@ -4958,7 +4986,8 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         link.position = buildMeshFromContextObject(context_ptr, leaf_objID, data, link);
                         link.inertia_diagonal = computeMeshInertia(leaf_mass, link.mesh_vertices);
 
-                        int parent_idx = (prev_petiole_link >= 0) ? prev_petiole_link : internode_attach_link;
+                        const vec3 leaf_base = phytomer->leaf_bases[petiole_idx][leaf_idx];
+                        int parent_idx = findNearestSegmentLink(petiole_segment_links, leaf_base, internode_attach_link);
                         // Skip if no valid parent link exists (e.g., all internode segments were filtered)
                         if (parent_idx < 0) {
                             continue;
@@ -4972,7 +5001,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         joint.name = "J_" + data.links[parent_idx].name + "_to_" + link.name;
                         joint.parent_link_index = parent_idx;
                         joint.child_link_index = this_link_idx;
-                        joint.local_pos_parent = vec3(0, 0, data.links[parent_idx].half_length);
+                        joint.local_pos_parent = worldToLocal(leaf_base, data.links[parent_idx].position, data.links[parent_idx].qw, data.links[parent_idx].qx, data.links[parent_idx].qy, data.links[parent_idx].qz);
                         computeJointLocalPosChild(data.links[parent_idx], data.links[this_link_idx], joint);
                         joint.stiffness = params.organ_spring_stiffness;
                         joint.damping = params.organ_spring_damping;
@@ -4997,6 +5026,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                     }
 
                     int prev_peduncle_link = -1;
+                    std::vector<OrganSegmentLink> peduncle_segment_links;
                     if (petiole_idx < phytomer->peduncle_vertices.size() && bud_idx < phytomer->peduncle_vertices[petiole_idx].size()) {
 
                         const auto &ped_verts = phytomer->peduncle_vertices[petiole_idx][bud_idx];
@@ -5084,10 +5114,9 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                             data.joints.push_back(joint);
 
                             prev_peduncle_link = this_link_idx;
+                            peduncle_segment_links.push_back({this_link_idx, start, end});
                         }
                     }
-
-                    int organ_attach = (prev_peduncle_link >= 0) ? prev_peduncle_link : internode_attach_link;
 
                     for (uint inf_idx = 0; inf_idx < fbud.inflorescence_bases.size(); inf_idx++) {
 
@@ -5107,6 +5136,8 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                             continue;
                         }
 
+                        const vec3 organ_base = fbud.inflorescence_bases[inf_idx];
+                        const int organ_attach = findNearestSegmentLink(peduncle_segment_links, organ_base, internode_attach_link);
                         // Skip if no valid parent link exists (e.g., all internode segments were filtered)
                         if (organ_attach < 0) {
                             continue;
@@ -5150,7 +5181,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         joint.name = "J_" + data.links[organ_attach].name + "_to_" + link.name;
                         joint.parent_link_index = organ_attach;
                         joint.child_link_index = this_link_idx;
-                        joint.local_pos_parent = vec3(0, 0, data.links[organ_attach].half_length);
+                        joint.local_pos_parent = worldToLocal(organ_base, data.links[organ_attach].position, data.links[organ_attach].qw, data.links[organ_attach].qx, data.links[organ_attach].qy, data.links[organ_attach].qz);
                         computeJointLocalPosChild(data.links[organ_attach], data.links[this_link_idx], joint);
                         joint.stiffness = params.organ_spring_stiffness;
                         joint.damping = params.organ_spring_damping;

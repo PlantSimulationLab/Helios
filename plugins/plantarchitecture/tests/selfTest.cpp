@@ -11811,6 +11811,113 @@ DOCTEST_TEST_CASE("getPlantArticulation links, joints, and source objects") {
     DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID + 1)));
 }
 
+DOCTEST_TEST_CASE("getPlantArticulation pivots each leaflet of a compound leaf at its own base") {
+    // Lateral leaflets grow at points along the petiole, so each must hang from the petiole segment it grows on,
+    // and turn about its own base rather than about the tip of the petiole.
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+    auto rotate = [](float qw, float qx, float qy, float qz, const vec3 &v) {
+        const vec3 q = make_vec3(qx, qy, qz);
+        const vec3 t = 2.f * cross(q, v);
+        return v + qw * t + cross(q, t);
+    };
+
+    const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<vec3> leaf_bases = plantarchitecture.getPlantLeafBases(plantID);
+    DOCTEST_REQUIRE(leaf_objIDs.size() == leaf_bases.size());
+    std::map<uint, vec3> base_of_leaf;
+    for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+        base_of_leaf[leaf_objIDs[i]] = leaf_bases[i];
+    }
+
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID);
+    uint leaflets_checked = 0;
+    uint lateral_leaflets = 0;
+    float largest_pivot_error = 0.f;
+    for (const auto &joint: articulation.joints) {
+        const PlantArticulationLink &child = articulation.links.at(joint.child_index);
+        if (child.type != ARTICULATION_LINK_LEAF) {
+            continue;
+        }
+        DOCTEST_REQUIRE(base_of_leaf.count(child.source_objID) == 1);
+        const vec3 base = base_of_leaf.at(child.source_objID);
+        const PlantArticulationLink &parent = articulation.links.at(joint.parent_index);
+        const vec3 pivot = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, joint.anchor_in_parent);
+        largest_pivot_error = std::max(largest_pivot_error, (pivot - base).magnitude());
+        leaflets_checked++;
+
+        // A lateral leaflet grows short of the petiole tip, and hangs from the petiole segment it grows on. (A leaf on a petiole too
+        // short to have segment links hangs from the internode instead.)
+        if (parent.type == ARTICULATION_LINK_PETIOLE) {
+            const vec3 petiole_tip = context.getTubeObjectNodes(parent.source_objID).back();
+            if ((base - petiole_tip).magnitude() > 0.005f) {
+                lateral_leaflets++;
+                const vec3 segment_start = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, -parent.half_length));
+                const vec3 segment_end = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, parent.half_length));
+                const vec3 axis = segment_end - segment_start;
+                const float along = clamp((base - segment_start) * axis / (axis * axis), 0.f, 1.f);
+                DOCTEST_CHECK((base - (segment_start + along * axis)).magnitude() < parent.radius + 0.002f);
+            }
+        }
+    }
+    DOCTEST_REQUIRE(leaflets_checked > 0);
+    DOCTEST_CHECK(lateral_leaflets > 0);
+    DOCTEST_CHECK(largest_pivot_error < 1e-4f);
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation pivots each flower and fruit of a truss where it is attached") {
+    // Flowers and fruit grow at points along the peduncle, so each must hang from the peduncle segment it grows on,
+    // and turn about its own point of attachment rather than about the tip of the peduncle.
+    auto rotate = [](float qw, float qx, float qy, float qz, const vec3 &v) {
+        const vec3 q = make_vec3(qx, qy, qz);
+        const vec3 t = 2.f * cross(q, v);
+        return v + qw * t + cross(q, t);
+    };
+
+    // At this age the plant carries both flowers and fruit
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 120);
+
+    std::map<uint, uint> organs_short_of_tip; // keyed by link type
+    float largest_pivot_error = 0.f;
+    float largest_distance_from_parent = 0.f;
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID);
+    for (const auto &joint: articulation.joints) {
+        const PlantArticulationLink &child = articulation.links.at(joint.child_index);
+        if (child.joint.type != PLANT_JOINT_PEDICEL) {
+            continue;
+        }
+        const vec3 attachment = plantarchitecture.getPlantJointFrame(plantID, child.joint).pivot;
+        const PlantArticulationLink &parent = articulation.links.at(joint.parent_index);
+        const vec3 pivot = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, joint.anchor_in_parent);
+        largest_pivot_error = std::max(largest_pivot_error, (pivot - attachment).magnitude());
+
+        if (parent.type == ARTICULATION_LINK_PEDUNCLE) {
+            const vec3 half_axis = rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, parent.half_length));
+            const float along = clamp((attachment - parent.position) * half_axis / (half_axis * half_axis), -1.f, 1.f);
+            largest_distance_from_parent = std::max(largest_distance_from_parent, (attachment - (parent.position + along * half_axis)).magnitude() - parent.radius);
+
+            const vec3 peduncle_tip = context.getTubeObjectNodes(parent.source_objID).back();
+            if ((attachment - peduncle_tip).magnitude() > 0.005f) {
+                organs_short_of_tip[child.type]++;
+            }
+        }
+    }
+    DOCTEST_CHECK(organs_short_of_tip[ARTICULATION_LINK_FLOWER] > 0);
+    DOCTEST_CHECK(organs_short_of_tip[ARTICULATION_LINK_FRUIT] > 0);
+    DOCTEST_CHECK(largest_pivot_error < 1e-4f);
+    DOCTEST_CHECK(largest_distance_from_parent < 0.002f);
+}
+
 DOCTEST_TEST_CASE("USD export joint frames agree with the rest pose") {
     // PhysX enforces both ends of a joint, so if they are at different points in the rest pose, or the fixed joint at the
     // base is rotated relative to the base segment, it moves links when the simulation starts.

@@ -1,5 +1,13 @@
 # Changelog
 
+# [1.3.102] YYYY-XX-XX
+
+## Plant Architecture
+- Fixed the joints of leaflets, flowers and fruit in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: they pivoted about the tip of the petiole or peduncle instead of where the organ is attached, up to 13 cm away in a tomato plant. Each organ now hangs from the petiole or peduncle segment nearest its base.
+
+## Physics Engine
+- Fixed plants with compound leaves being thrown apart when collisions within the plant are enabled (`PhysicsEngineParameters::articulation_collisions`): `PlantPhysics` now leaves out contacts between an organ and the stem segments that reach its attachment point, and between leaves attached at the same point.
+
 # [1.3.101] 2026-12-10
 
 🚨+ NEW PLUG-INs + 🚨

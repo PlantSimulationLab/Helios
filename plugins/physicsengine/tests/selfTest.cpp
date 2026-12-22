@@ -1873,9 +1873,55 @@ DOCTEST_TEST_CASE("PlantPhysics - per-triangle leaf shapes push leaves out of st
         overlaps_before = engine->getLinkOverlapCount(tolerance);
     }
     DOCTEST_REQUIRE(overlaps_before >= 1);
+
+    // The leaves must come to rest clear of the stems, not just pass through a moment with fewer overlaps, so every step after the first 200 counts
     engine->step(200);
-    INFO("overlaps " << overlaps_before << " -> " << engine->getLinkOverlapCount(tolerance));
-    DOCTEST_CHECK(engine->getLinkOverlapCount(tolerance) < overlaps_before);
+    uint most_overlaps_after = 0;
+    float highest_speed_after = 0.f;
+    for (int i = 0; i < 100; i++) {
+        engine->step(1);
+        most_overlaps_after = std::max(most_overlaps_after, engine->getLinkOverlapCount(tolerance));
+        highest_speed_after = std::max(highest_speed_after, engine->getMaxLinkSpeed());
+    }
+    INFO("overlaps " << overlaps_before << " -> at most " << most_overlaps_after << ", at up to " << highest_speed_after << " m/s");
+    DOCTEST_CHECK(most_overlaps_after * 3 <= overlaps_before);
+    DOCTEST_CHECK(highest_speed_after < 0.1f);
+}
+
+DOCTEST_TEST_CASE("PlantPhysics - compound leaves collide without being pushed off where they are attached") {
+    // Opposite leaflets are attached at the same point of the petiole, often where two of its segments meet. Turning about that point cannot
+    // clear an overlap there, so if those pairs collided the leaflets would be driven ever faster until the simulation diverged.
+    Context context;
+    context.seedRandomGenerator(8);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 120);
+
+    PlantPhysicsParameters plant_params;
+    plant_params.rigid_internodes = true;
+    PhysicsEngineParameters params;
+    params.gravity = false;
+    params.articulation_collisions = true;
+    PhysicsEngine engine(&context);
+    engine.disableMessages();
+    addPlantToPhysicsEngine(engine, context, plantarchitecture, plantID, USDExportParameters(), plant_params);
+    engine.initialize(params);
+    const float tolerance = 0.0005f;
+    const uint overlaps_before = engine.getLinkOverlapCount(tolerance);
+    DOCTEST_REQUIRE(overlaps_before >= 10);
+
+    DOCTEST_REQUIRE_NOTHROW(engine.step(100));
+    uint most_overlaps_after = 0;
+    float highest_speed_after = 0.f;
+    for (int i = 0; i < 100; i++) {
+        DOCTEST_REQUIRE_NOTHROW(engine.step(1));
+        most_overlaps_after = std::max(most_overlaps_after, engine.getLinkOverlapCount(tolerance));
+        highest_speed_after = std::max(highest_speed_after, engine.getMaxLinkSpeed());
+    }
+    INFO("overlaps " << overlaps_before << " -> at most " << most_overlaps_after << ", at up to " << highest_speed_after << " m/s");
+    DOCTEST_CHECK(most_overlaps_after * 3 <= overlaps_before);
+    DOCTEST_CHECK(highest_speed_after < 10.f);
 }
 
 DOCTEST_TEST_CASE("PlantPhysics - rigid internodes hold the stems still") {

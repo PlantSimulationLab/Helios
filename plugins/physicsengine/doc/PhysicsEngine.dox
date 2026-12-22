@@ -243,7 +243,8 @@ NearestPlantOrgan::find() with a PhysicsEngine searches the organs where they ar
 By default links collide only with kinematic boxes. With PhysicsEngineParameters::articulation_collisions enabled, they
 also collide with each other, within and across articulations. PhysicsArticulation::contact_exclusions lists the pairs
 that never collide. For plants, \ref addPlantToPhysicsEngine() excludes segments that meet at or near the same node,
-which overlap by construction; leaves and fruit are excluded only from the link they hang from.
+which overlap by construction; leaves and fruit are excluded only from the link they hang from and from what meets them
+where they are attached: a neighboring segment that reaches the attachment point, and the opposite leaflet of a compound leaf.
 Stepping the simulation then pushes apart organs that were built overlapping, such as a leaf blade grown through the
 stem above it. PhysicsEngine::getLinkOverlapCount() and PhysicsEngine::getMaxLinkOverlapDepth() report the
 overlaps that remain, measured between the collision shapes rather than the Context geometry.

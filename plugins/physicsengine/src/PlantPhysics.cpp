@@ -165,10 +165,26 @@ namespace {
     // Stem, petiole, and peduncle segments meeting at or near the same node overlap there by construction: a branch
     // starts inside the stem it grows from, and short segments overlap their neighbors. Those pairs are excluded when
     // they are within a few links of each other. Leaves, fruit, and flowers are excluded only from the link they hang
-    // from, so they are kept out of the stems and of each other. Each pair with the parent is listed explicitly
-    // because MuJoCo does not filter contacts with a parent that is fixed to the world.
-    std::vector<std::pair<uint, uint>> findContactExclusions(const std::vector<PlantArticulationLink> &links) {
+    // from and whatever else meets them at their point of attachment, so they are kept out of the stems and of each other.
+    // Something at the point an organ turns about cannot be cleared by turning it, so a contact there would push without
+    // end: this is a neighbor of the segment the organ hangs from that also reaches the attachment point, or the leaflet
+    // opposite on a compound leaf. Each pair with the parent is listed explicitly because MuJoCo does not filter contacts
+    // with a parent that is fixed to the world.
+    std::vector<std::pair<uint, uint>> findContactExclusions(const PlantArticulation &plant, float leaf_thickness) {
         constexpr int axial_exclusion_links = 4;
+        const std::vector<PlantArticulationLink> &links = plant.links;
+
+        // Links start to push each other apart at this distance, before they touch
+        const float margin = PhysicsEngineParameters().articulation_collision_margin;
+
+        // Where each link is attached to its parent
+        std::vector<vec3> attachment(links.size());
+        for (const PlantArticulationJoint &joint: plant.joints) {
+            const PlantArticulationLink &parent = links.at(joint.parent_index);
+            mjtNum R_parent[9];
+            quaternionToMatrix(parent.qw, parent.qx, parent.qy, parent.qz, R_parent);
+            attachment.at(joint.child_index) = parent.position + rotateToWorldFrame(R_parent, joint.anchor_in_parent);
+        }
 
         std::vector<std::vector<size_t>> children(links.size());
         for (size_t i = 0; i < links.size(); i++) {
@@ -206,6 +222,24 @@ namespace {
                         visited.push_back(neighbor);
                         if (neighbor > start && distance[neighbor] > 1) {
                             exclusions.emplace_back(static_cast<uint>(start), static_cast<uint>(neighbor));
+                        }
+                    }
+                }
+            }
+            // Organs that hang from this link, against the links within reach and the leaves that hang from those
+            for (size_t organ: children[start]) {
+                if (isAxial(organ)) {
+                    continue;
+                }
+                const bool is_leaf = links[organ].type == ARTICULATION_LINK_LEAF;
+                const float organ_half_thickness = is_leaf ? 0.5f * leaf_thickness : 0.f;
+                for (size_t link: visited) {
+                    if (link != start && distanceToLink(links[link], attachment[organ]) <= links[link].radius + organ_half_thickness + margin) {
+                        exclusions.emplace_back(static_cast<uint>(link), static_cast<uint>(organ));
+                    }
+                    for (size_t other: children[link]) {
+                        if (is_leaf && other > organ && links[other].type == ARTICULATION_LINK_LEAF && (attachment[other] - attachment[organ]).magnitude() <= leaf_thickness + margin) {
+                            exclusions.emplace_back(static_cast<uint>(organ), static_cast<uint>(other));
                         }
                     }
                 }
@@ -428,7 +462,7 @@ uint addPlantToPhysicsEngine(PhysicsEngine &engine, const Context &context, cons
             addOrganShapes(physics_link, link, context, params);
         }
     }
-    articulation.contact_exclusions = findContactExclusions(links);
+    articulation.contact_exclusions = findContactExclusions(plant, params.leaf_collision_thickness);
 
     for (uint link_index: params.detachable_links) {
         if (link_index >= links.size() || links[link_index].parent_index < 0) {
