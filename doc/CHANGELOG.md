@@ -4,9 +4,19 @@
 
 ## Plant Architecture
 - Fixed the joints of leaflets, flowers and fruit in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: they pivoted about the tip of the petiole or peduncle instead of where the organ is attached, up to 13 cm away in a tomato plant. Each organ now hangs from the petiole or peduncle segment nearest its base.
+- Leaves can bend in a physics simulation: `USDExportParameters::leaf_segments` divides leaf blades into rigid segments joined by hinges, with stiffness from `USDExportParameters::leaf_bending_stiffness`, in both `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`. Off by default.
+- Added `USDExportParameters::segmented_leaf_objIDs`, which limits the division to chosen leaves, and `PlantArchitecture::getPlantLeafObjectIDsNearFruit()`, which finds the leaves close to fruit.
+- Added `USDExportParameters::petiole_elastic_modulus`, a Young's modulus for petioles separate from that of wood.
+- Added `USDExportParameters::gravity_preload`, which makes the joints carry the plant's weight in the pose it was grown in, so that it does not sag when gravity is applied.
+- Added `USDExportParameters::damping_ratio`, which damps each joint for the weight it carries, so that leaves on soft petioles do not sway for seconds after they are let go.
+- **Behavior change:** Fixed the mass of leaves in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: every leaf at a node was given an equal share of the area its leaves would have when full grown, so young leaves and small leaflets were far too heavy. Each leaf now has the mass of its own current area.
+- Fixed leaves and fruit missing from `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()` when they grow on a compressed crown, as in strawberry, where about half of the leaves were left out.
+- Fixed masses in the file written by `PlantArchitecture::writePlantStructureUSD()` being rounded to the nearest milligram.
 
 ## Physics Engine
 - Fixed plants with compound leaves being thrown apart when collisions within the plant are enabled (`PhysicsEngineParameters::articulation_collisions`): `PlantPhysics` now leaves out contacts between an organ and the stem segments that reach its attachment point, and between leaves attached at the same point.
+- Added a hinge joint (`PHYSICS_JOINT_HINGE`, `PhysicsLink::hinge_axis`), and `PhysicsLink::spring_preload`, which holds a link in its rest pose against its weight.
+- Added `PhysicsEngine::bindPolymeshVerticesToLinks()`, which makes a Context mesh bend with the links its vertices follow. `addPlantToPhysicsEngine()` uses it for leaves divided into segments.
 
 # [1.3.101] 2026-12-10
 

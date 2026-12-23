@@ -3147,7 +3147,7 @@ plantarchitecture.writePlantStructureUSD(plantID, "bean.usda");
 The plant is converted to an articulation as follows:
 
 - <b>Woody and tube segments.</b> Each segment of the internode, petiole, and peduncle tubes becomes a rigid link with a capsule collision shape and the corresponding piece of the tube mesh as its visual geometry. Its mass is computed from the capsule volume and \ref USDExportParameters::wood_density. Segments shorter than \ref USDExportParameters::min_segment_length are skipped.
-- <b>Organs.</b> Each leaf, flower, and fruit becomes a rigid link carrying its full visual mesh, with a convex-hull collision mesh. Leaf mass is the leaf area times \ref USDExportParameters::leaf_mass_per_area; flowers and fruit are given the fixed masses \ref USDExportParameters::flower_mass and \ref USDExportParameters::fruit_mass. Petioles and peduncles are only exported if they carry at least one leaf, flower, or fruit.
+- <b>Organs.</b> Each leaf, flower, and fruit becomes a rigid link carrying its full visual mesh, with a convex-hull collision mesh. Leaf mass is the current area of that leaf's blade times \ref USDExportParameters::leaf_mass_per_area, and at least a milligram per link; flowers and fruit are given the fixed masses \ref USDExportParameters::flower_mass and \ref USDExportParameters::fruit_mass. Petioles and peduncles are only exported if they carry at least one leaf, flower, or fruit.
 - <b>Joints.</b> Adjacent links are connected by D6 joints that lock translation, limit bending to +/-60 degrees about the two axes perpendicular to the parent segment, and carry a rotational spring on each axis. The rest pose of each joint is the plant's pose at export, so the exported plant starts in the shape it had in Helios. Joints between tube segments have the beam bending stiffness \f$K = E I / L\f$, where \f$E\f$ is \ref USDExportParameters::elastic_modulus, \f$I = \pi r^4/4\f$ uses the mean radius of the two segments, and \f$L\f$ is the segment length. Their damping is \f$K\f$ times \ref USDExportParameters::damping_time_constant. Joints attaching leaves, flowers, and fruit instead use the fixed \ref USDExportParameters::organ_spring_stiffness and \ref USDExportParameters::organ_spring_damping.
 - <b>Anchoring.</b> The base of the plant is attached to the world by a fixed joint, so the plant stays rooted in place. Self-collision within the plant is disabled.
 - <b>Scene.</b> A <span style="font-family: Courier, monospace; color: blue;">PhysicsScene</span> prim is written with gravity of 9.81 m/s<sup>2</sup> in the -z direction, GPU dynamics, and the TGS solver. Collision shapes use a physics material with the friction and restitution given in \ref USDExportParameters.
@@ -3185,6 +3185,33 @@ plantarchitecture.writePlantStructureUSD(plantID, "bean.usda", params);
 | flower_mass | 0.002 | kg | Mass of each flower. |
 | solver_position_iterations | 32 | - | PhysX articulation solver position iteration count. |
 | min_segment_length | 0.001 | m | Tube segments shorter than this are skipped. |
+| leaf_segments | 1 | - | Number of rigid segments each leaf blade is divided into along its midrib, joined by hinges. |
+| leaf_bending_stiffness | 0 | N m | Bending stiffness of the blade per unit width. Zero keeps the blade rigid. Needed when leaf_segments is more than 1. |
+| segmented_leaf_objIDs | not set | - | Object IDs of the leaves to divide. Every leaf is divided when it is not set, and none when it is an empty list. |
+| petiole_elastic_modulus | 0 | Pa | Young's modulus of petioles and leaflet stalks. Zero uses elastic_modulus. |
+| gravity_preload | false | - | Preload every joint to carry the weight beyond it, so that the plant keeps its shape under gravity. |
+| damping_ratio | 0 | - | Least damping of each joint, as a fraction of the critical damping of everything beyond it. |
+
+<b>Leaves that bend.</b> By default each leaf is one rigid piece on a stiff joint. When leaves are pushed aside, such as by a robot reaching for fruit behind them, their blades can be made to bend by dividing them into segments with hinges between them:
+
+~~~~~~
+USDExportParameters params;
+params.leaf_segments = 3;
+params.leaf_bending_stiffness = 2e-4;     // N*m; bending stiffness of the blade per unit width, measured as described below
+params.petiole_elastic_modulus = 1e8;     // Pa; green petioles are much softer than wood
+params.gravity_preload = true;            // the plant keeps the shape it was grown in
+params.damping_ratio = 0.5;               // leaves settle soon after they are let go
+params.segmented_leaf_objIDs = plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 0.05); // only the leaves within 5 cm of a fruit
+~~~~~~
+
+The values above are placeholders to show the units, not measurements for any species.
+
+- <b>Stiffness.</b> The blade's bending stiffness per unit width is \f$D = E h^3/12\f$ for a uniform blade of thickness \f$h\f$. To measure it, clamp a leaf level at the base of its blade and record how far its tip droops, \f$d\f$, over its length \f$L\f$. If the droop is small compared with the length, \f$D = m g L^4 / (8 d)\f$, where \f$m\f$ is the leaf mass per area and \f$g\f$ is 9.81 m/s<sup>2</sup>. Each hinge has the stiffness \f$D w / l\f$ of the strip of blade it stands for, of width \f$w\f$ and length \f$l\f$. The joint at the base of the leaf combines the bending of the first part of the blade, of the leaflet's stalk, and \ref USDExportParameters::organ_spring_stiffness.
+- <b>Number of segments.</b> The droop of a uniform blade under its own weight does not depend on the number of segments. Three are usually enough for a leaf that is pushed by something.
+- <b>Weight.</b> A leaf already has the shape it takes under its own weight, so its joints are preloaded to carry that weight and gravity does not bend it a second time. \ref USDExportParameters::gravity_preload does the same for the rest of the plant, and is worth setting whenever petioles are soft. When something is cut off, what is left springs up as a real plant does.
+- <b>Damping.</b> The joints of these leaves are damped by \ref USDExportParameters::damping_time_constant. Soft petioles that carry much weight can still sway for several seconds after they are let go. \ref USDExportParameters::damping_ratio damps each joint for the weight it carries, which settles them sooner.
+- <b>Speed.</b> Each segment adds a joint, so divide only the leaves that matter with \ref USDExportParameters::segmented_leaf_objIDs. PlantArchitecture::getPlantLeafObjectIDsNearFruit() finds those close to fruit. Every other leaf stays in one piece but gets the same stiffness at its base.
+- <b>Limits.</b> The blade bends along its length but does not fold about its midrib. Only leaves built by the default leaf prototype can be divided; leaves read from an OBJ file or built by a custom prototype function stay in one piece, and a warning gives their number.
 
 To use the plant in IsaacSim, open the <span style="font-family: Courier, monospace; color: blue;">.usda</span> file directly, or add it to an existing stage as a reference. When it is added to an existing stage, \ref USDExportParameters::physics_steps_per_second should match the step rate of that stage's simulation.
 

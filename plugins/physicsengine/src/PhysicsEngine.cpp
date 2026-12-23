@@ -24,6 +24,14 @@ using namespace helios;
 
 namespace {
 
+    // Largest turn of a ball joint's spring between its relaxed pose and the rest pose, in radians. Past half a turn the spring would pull the other way round.
+    constexpr float max_ball_preload_angle = 3.f;
+
+    // Whether a link has a sprung joint of its own, rather than being welded to its parent, held by a detachable joint, or a root
+    bool hasElasticJoint(const PhysicsLink &link) {
+        return link.parent_index >= 0 && (link.joint_type == PHYSICS_JOINT_BALL || link.joint_type == PHYSICS_JOINT_HINGE);
+    }
+
     std::string linkBodyName(const std::string &articulation_name, const std::string &link_name) {
         return articulation_name + "_" + link_name;
     }
@@ -166,6 +174,22 @@ uint PhysicsEngine::addArticulation(const PhysicsArticulation &articulation) {
         if (link.rupture_moment > 0.f && (link.parent_index < 0 || link.joint_type != PHYSICS_JOINT_BALL)) {
             helios_runtime_error("ERROR (PhysicsEngine::addArticulation): Link " + link.name + " has a rupture moment, but only a ball joint can break.");
         }
+        const float hinge_axis_length = link.hinge_axis.magnitude();
+        if (link.parent_index >= 0 && link.joint_type == PHYSICS_JOINT_HINGE && !(hinge_axis_length > 0.f && std::isfinite(hinge_axis_length))) {
+            helios_runtime_error("ERROR (PhysicsEngine::addArticulation): Link " + link.name + " hangs from a hinge, so its hinge_axis must be a finite, non-zero vector.");
+        }
+        const float preload = link.spring_preload.magnitude();
+        if (!std::isfinite(preload)) {
+            helios_runtime_error("ERROR (PhysicsEngine::addArticulation): The spring preload of link " + link.name + " must be finite.");
+        }
+        if (preload > 0.f && !(link.stiffness > 0.f && hasElasticJoint(link))) {
+            helios_runtime_error("ERROR (PhysicsEngine::addArticulation): Link " + link.name + " has a spring preload, but no ball joint or hinge with a stiffness to carry it.");
+        }
+        // The relaxed pose of a ball joint's spring is an orientation, so it cannot be turned away from the rest pose by half a turn or more
+        if (preload > max_ball_preload_angle * link.stiffness && link.joint_type == PHYSICS_JOINT_BALL) {
+            helios_runtime_error("ERROR (PhysicsEngine::addArticulation): The spring preload of link " + link.name + " (" + std::to_string(preload) + " N*m) would turn its ball joint of stiffness " + std::to_string(link.stiffness) +
+                                 " N*m/rad by more than " + std::to_string(max_ball_preload_angle) + " radians. The joint is too soft to hold the link in its rest pose; increase its stiffness or reduce the preload.");
+        }
     }
     requireNotInitialized("addArticulation");
     if (articulation.name.empty()) {
@@ -266,6 +290,21 @@ void PhysicsEngine::bindTubeNodesToLinks(uint objID, uint articulationID, const 
         requireLink(articulationID, link_index, "bindTubeNodesToLinks");
     }
     tube_link_requests.push_back({objID, articulationID, node_link_indices});
+}
+
+void PhysicsEngine::bindPolymeshVerticesToLinks(uint objID, uint articulationID, const std::vector<uint> &vertex_link_indices) {
+    requireNotInitialized("bindPolymeshVerticesToLinks");
+    if (!context->doesObjectExist(objID) || context->getObjectType(objID) != OBJECT_TYPE_POLYMESH || context->getPolymeshObjectFaceCount(objID) == 0) {
+        helios_runtime_error("ERROR (PhysicsEngine::bindPolymeshVerticesToLinks): Object " + std::to_string(objID) + " is not a polymesh object with shared vertices in the Context.");
+    }
+    if (vertex_link_indices.size() != context->getPolymeshObjectVertexCount(objID)) {
+        helios_runtime_error("ERROR (PhysicsEngine::bindPolymeshVerticesToLinks): Polymesh object " + std::to_string(objID) + " has " + std::to_string(context->getPolymeshObjectVertexCount(objID)) + " vertices, but " +
+                             std::to_string(vertex_link_indices.size()) + " link indices were given.");
+    }
+    for (uint link_index: vertex_link_indices) {
+        requireLink(articulationID, link_index, "bindPolymeshVerticesToLinks");
+    }
+    polymesh_link_requests.push_back({objID, articulationID, vertex_link_indices});
 }
 
 std::string PhysicsEngine::buildMJCF(const PhysicsEngineParameters &params) const {
@@ -398,7 +437,7 @@ void PhysicsEngine::computeLinkHosts(bool merge_welded_links) {
         // child still does not collide with it, as links built overlapping what they grow from (a petiole and its internode) should not.
         std::vector<char> has_jointed_child(links.size(), 0);
         for (const PhysicsLink &link: links) {
-            if (link.parent_index >= 0 && link.joint_type == PHYSICS_JOINT_BALL) {
+            if (hasElasticJoint(link)) {
                 has_jointed_child[link.parent_index] = 1;
             }
         }
@@ -409,7 +448,7 @@ void PhysicsEngine::computeLinkHosts(bool merge_welded_links) {
             }
             const PhysicsLink &link = links[i];
             int host;
-            if (!merge_welded_links || has_jointed_child[i] || link.joint_type == PHYSICS_JOINT_BALL || (link.parent_index >= 0 && link.joint_type == PHYSICS_JOINT_DETACHABLE)) {
+            if (!merge_welded_links || has_jointed_child[i] || hasElasticJoint(link) || (link.parent_index >= 0 && link.joint_type == PHYSICS_JOINT_DETACHABLE)) {
                 host = static_cast<int>(i);
             } else if (link.parent_index < 0) {
                 host = -1; // a root is welded to the world
@@ -609,7 +648,7 @@ void PhysicsEngine::writeLinkBody(std::ostringstream &xml, std::ostringstream &a
     }
 
     // A body without a joint is welded to its parent
-    if (link.parent_index >= 0 && link.joint_type == PHYSICS_JOINT_BALL) {
+    if (hasElasticJoint(link)) {
         // The joint sits at the parent-side anchor, which need not be the link's own origin
         const PhysicsLink &parent = links.at(link.parent_index);
         mjtNum R_parent[9];
@@ -617,14 +656,19 @@ void PhysicsEngine::writeLinkBody(std::ostringstream &xml, std::ostringstream &a
         vec3 anchor_world = parent.position + rotateToWorldFrame(R_parent, link.anchor_in_parent);
         vec3 anchor_local = rotateToBodyFrame(R_link, anchor_world - link.position);
 
-        xml << indent << "  <joint type=\"ball\"";
+        const bool is_hinge = link.joint_type == PHYSICS_JOINT_HINGE;
+        xml << indent << "  <joint type=\"" << (is_hinge ? "hinge" : "ball") << "\"";
         writeVec(xml, "pos", anchor_local.x, anchor_local.y, anchor_local.z);
+        if (is_hinge) {
+            writeVec(xml, "axis", link.hinge_axis.x, link.hinge_axis.y, link.hinge_axis.z);
+        }
         xml << " stiffness=\"" << link.stiffness << "\" damping=\"" << link.damping << "\"";
         if (link.armature > 0.f) {
             xml << " armature=\"" << link.armature << "\"";
         }
         if (link.max_rotation > 0.f) {
-            xml << " range=\"0 " << link.max_rotation << "\"";
+            // A ball joint's range is its largest rotation, a hinge's its lowest and highest angle
+            xml << " range=\"" << (is_hinge ? -link.max_rotation : 0.f) << " " << link.max_rotation << "\"";
         }
         xml << "/>\n";
     }
@@ -707,6 +751,10 @@ void PhysicsEngine::initialize(const PhysicsEngineParameters &params) {
     }
     if (params.articulation_collisions && params.keep_initial_link_overlaps) {
         excludeInitialLinkOverlaps();
+    }
+    // The preloads carry the weight of the links, so without gravity the rest pose is the one with the springs relaxed
+    if (params.gravity) {
+        applySpringPreloads();
     }
 
     // Soft contact: thin capsules of articulation links stop colliding rigidly with the geoms of loaded models, which move to a contype bit of
@@ -927,6 +975,24 @@ void PhysicsEngine::bindContextGeometry() {
             tube.node_local_position.push_back(rotateToBodyFrame(R, nodes[n] - pose.position));
         }
         tube_bindings.push_back(std::move(tube));
+    }
+
+    for (const PolymeshLinkRequest &request: polymesh_link_requests) {
+        const ArticulationRecord &record = articulations[request.articulationID];
+        const std::vector<vec3> vertices = context->getPolymeshObjectVertices(request.objID);
+        PolymeshBinding mesh;
+        mesh.objID = request.objID;
+        for (size_t v = 0; v < vertices.size(); v++) {
+            const size_t rest_pose_index = record.link_rest_pose_indices[request.vertex_link_indices[v]];
+            const BodyRestPose &pose = rest_poses[rest_pose_index];
+            mjtNum R[9];
+            for (int k = 0; k < 9; k++) {
+                R[k] = pose.rotation[k];
+            }
+            mesh.vertex_rest_pose_index.push_back(rest_pose_index);
+            mesh.vertex_local_position.push_back(rotateToBodyFrame(R, vertices[v] - pose.position));
+        }
+        polymesh_bindings.push_back(std::move(mesh));
     }
 
     for (const BoxRecord &box: boxes) {
@@ -1397,6 +1463,18 @@ void PhysicsEngine::updateContextGeometry(uint instance) {
         context->setObjectTransformationMatrix(binding.objID, transform);
     }
 
+    // Points that each follow a body, given in the frame of that body
+    auto currentPositions = [&](const std::vector<size_t> &rest_pose_indices, const std::vector<vec3> &local_positions) {
+        std::vector<vec3> positions(local_positions.size());
+        for (size_t n = 0; n < positions.size(); n++) {
+            const int body_ID = rest_poses[rest_pose_indices[n]].body_ID;
+            const mjtNum *R = data->xmat + 9 * body_ID;
+            const mjtNum *p = data->xpos + 3 * body_ID;
+            const vec3 &local = local_positions[n];
+            positions[n] = make_vec3(float(R[0] * local.x + R[1] * local.y + R[2] * local.z + p[0]), float(R[3] * local.x + R[4] * local.y + R[5] * local.z + p[1]), float(R[6] * local.x + R[7] * local.y + R[8] * local.z + p[2]));
+        }
+        return positions;
+    };
     for (const TubeBinding &tube: tube_bindings) {
         bool tube_moved = false;
         for (size_t rest_pose_index: tube.node_rest_pose_index) {
@@ -1405,15 +1483,15 @@ void PhysicsEngine::updateContextGeometry(uint instance) {
         if (!tube_moved) {
             continue;
         }
-        std::vector<vec3> nodes(tube.node_local_position.size());
-        for (size_t n = 0; n < nodes.size(); n++) {
-            const BodyRestPose &pose = rest_poses[tube.node_rest_pose_index[n]];
-            const mjtNum *R = data->xmat + 9 * pose.body_ID;
-            const mjtNum *p = data->xpos + 3 * pose.body_ID;
-            const vec3 &local = tube.node_local_position[n];
-            nodes[n] = make_vec3(float(R[0] * local.x + R[1] * local.y + R[2] * local.z + p[0]), float(R[3] * local.x + R[4] * local.y + R[5] * local.z + p[1]), float(R[6] * local.x + R[7] * local.y + R[8] * local.z + p[2]));
-        }
+        const std::vector<vec3> nodes = currentPositions(tube.node_rest_pose_index, tube.node_local_position);
         context->setTubeNodes(tube.objID, nodes);
+    }
+
+    for (const PolymeshBinding &mesh: polymesh_bindings) {
+        const bool mesh_moved = std::any_of(mesh.vertex_rest_pose_index.begin(), mesh.vertex_rest_pose_index.end(), [&](size_t rest_pose_index) { return moved[rest_pose_index] != 0; });
+        if (mesh_moved) {
+            context->setPolymeshObjectVertices(mesh.objID, currentPositions(mesh.vertex_rest_pose_index, mesh.vertex_local_position));
+        }
     }
 }
 
@@ -1690,6 +1768,33 @@ void PhysicsEngine::excludeInitialLinkOverlaps() {
     model = mj_compile(spec, nullptr);
     if (model == nullptr) {
         helios_runtime_error("ERROR (PhysicsEngine::initialize): MuJoCo could not compile the model after excluding links that overlap as built: " + std::string(mjs_getError(spec)));
+    }
+}
+
+void PhysicsEngine::applySpringPreloads() {
+    // MuJoCo measures a joint spring from the pose in qpos_spring, so a spring exerts a moment in the rest pose when that pose is turned from it by the moment over the stiffness. It is set in the compiled
+    // model because MJCF has no way to give it for a ball joint.
+    for (const ArticulationRecord &record: articulations) {
+        for (const PhysicsLink &link: record.description.links) {
+            if (!(link.spring_preload.magnitude() > 0.f)) {
+                continue;
+            }
+            const std::string body_name = linkBodyName(record.description.name, link.name);
+            const int body_ID = mj_name2id(model, mjOBJ_BODY, body_name.c_str());
+            const int joint_ID = body_ID < 0 ? -1 : model->body_jntadr[body_ID];
+            if (joint_ID < 0) {
+                helios_runtime_error("ERROR (PhysicsEngine::initialize): The joint of preloaded link " + link.name + " is missing from the compiled model.");
+            }
+            mjtNum *relaxed = model->qpos_spring + model->jnt_qposadr[joint_ID];
+            if (model->jnt_type[joint_ID] == mjJNT_HINGE) {
+                const mjtNum *axis = model->jnt_axis + 3 * joint_ID; // unit length, in the frame of the link's body
+                relaxed[0] += (link.spring_preload.x * axis[0] + link.spring_preload.y * axis[1] + link.spring_preload.z * axis[2]) / link.stiffness;
+            } else {
+                mjtNum turn_axis[3] = {link.spring_preload.x, link.spring_preload.y, link.spring_preload.z};
+                const mjtNum moment = mju_normalize3(turn_axis);
+                mju_axisAngle2Quat(relaxed, turn_axis, moment / link.stiffness);
+            }
+        }
     }
 }
 

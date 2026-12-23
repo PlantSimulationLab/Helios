@@ -4252,6 +4252,11 @@ struct USDLink {
     std::vector<vec2> mesh_uvs;        // Per-vertex UV coordinates
     std::vector<int> mesh_face_vertex_counts;
     std::vector<int> mesh_face_vertex_indices;
+
+    // Which segment of a divided leaf the link is, and the vertices of the leaf object that move with it
+    uint leaf_segment = 0;
+    uint leaf_segment_count = 1;
+    std::vector<uint> segment_vertices;
 };
 
 struct USDJoint {
@@ -4268,6 +4273,8 @@ struct USDJoint {
     // Encodes relative rotation so that zero joint angle reproduces the rest pose.
     // localRot0 is always identity; localRot1 = inverse(child_quat) * parent_quat.
     float local_rot1_w = 1, local_rot1_x = 0, local_rot1_y = 0, local_rot1_z = 0;
+    bool is_hinge = false;   // Turns only about the y-axis of the child link, which lies across the leaf blade
+    vec3 spring_preload;     // N*m in the child link frame, exerted by the spring on the child in the rest pose
 };
 
 float computeCapsuleVolume(float radius, float half_length) {
@@ -4413,6 +4420,7 @@ struct ArticulationData {
     std::vector<USDJoint> joints;
     std::vector<USDMaterial> materials;
     std::map<std::string, int> material_cache; // key -> material index
+    uint undivided_leaf_count = 0; // leaves that were to be divided into segments but could not be
 };
 
 } // anonymous namespace (temporarily close to define GrowthFrameSnapshot)
@@ -4650,7 +4658,345 @@ std::string sanitizePrimName(const std::string &name) {
     return result;
 }
 
-ArticulationData buildArticulationData(const PlantInstance &plant, const USDExportParameters &params, Context *context_ptr) {
+// Least mass in kg of a link of a leaf. Leaves that have just emerged weigh next to nothing, which physics engines handle poorly; this is the weight of a few square millimeters of leaf, too little to matter to the plant.
+constexpr float minimum_leaf_link_mass = 1e-6f;
+
+// Moments of inertia of a leaf link, kept to at least that of the least mass 0.1 mm away. MuJoCo refuses moving bodies with next to none.
+vec3 boundLeafInertia(const vec3 &inertia) {
+    constexpr float minimum = minimum_leaf_link_mass * 1e-4f * 1e-4f;
+    return make_vec3(std::max(inertia.x, minimum), std::max(inertia.y, minimum), std::max(inertia.z, minimum));
+}
+
+// ---- Leaves that bend ---- //
+
+// Piece of a leaf blade between two cuts across it, in world coordinates
+struct LeafBladeSegment {
+    std::vector<vec3> vertices; // corners of each triangle in turn
+    std::vector<vec2> uvs;
+    float area = 0; // one-sided, without the transparent parts of the texture
+    vec3 centroid;
+    float length = 0; // along the blade, between the centers of its two cuts
+};
+
+// Leaf blade cut across into segments of equal length along its midrib
+struct DividedLeafBlade {
+    std::vector<LeafBladeSegment> segments;
+    std::vector<vec3> cut_centers; // from the base of the blade to its tip: one more than there are segments
+    std::vector<vec3> cut_directions; // unit vectors across the blade at the same places
+    std::vector<uint> vertex_segments; // the segment that each vertex of the leaf object moves with
+};
+
+// Divide the blade of a leaf built by GenericLeafPrototype(). The texture coordinate u of its vertices runs evenly from the base of the midrib to its tip however the blade is curved or drooped, so a cut follows a line of constant u.
+// Returns false if the leaf cannot be divided, because it has no shared vertices or a segment would have no surface.
+bool divideLeafBlade(const Context *context_ptr, uint objID, uint segment_count, DividedLeafBlade &blade) {
+
+    if (context_ptr->getObjectType(objID) != OBJECT_TYPE_POLYMESH || context_ptr->getPolymeshObjectFaceCount(objID) == 0) {
+        return false;
+    }
+    const std::vector<vec2> vertex_uv = context_ptr->getPolymeshObjectVertexUV(objID);
+    if (vertex_uv.size() != context_ptr->getPolymeshObjectVertexCount(objID)) {
+        return false;
+    }
+
+    struct Corner {
+        vec3 position;
+        vec2 uv;
+        float station; // distance along the blade in segments, from 0 at its base to segment_count at its tip
+    };
+    struct Facet {
+        std::array<Corner, 3> corners;
+        float solid_fraction;
+    };
+    std::vector<Facet> facets;
+    float u_base = std::numeric_limits<float>::max();
+    float u_tip = std::numeric_limits<float>::lowest();
+    for (uint UUID: context_ptr->getObjectPrimitiveUUIDs(objID)) {
+        if (context_ptr->doesPrimitiveDataExist(UUID, "object_label")) {
+            std::string label;
+            context_ptr->getPrimitiveData(UUID, "object_label", label);
+            if (label == "petiolule") {
+                continue;
+            }
+        }
+        const std::vector<vec3> positions = context_ptr->getPrimitiveVertices(UUID);
+        const std::vector<vec2> uvs = context_ptr->getPrimitiveTextureUV(UUID);
+        if (positions.size() != 3 || uvs.size() != 3) {
+            return false;
+        }
+        const float area = 0.5f * cross(positions[1] - positions[0], positions[2] - positions[0]).magnitude();
+        if (!(area > 0.f)) {
+            continue;
+        }
+        Facet facet;
+        facet.solid_fraction = context_ptr->getPrimitiveArea(UUID) / area;
+        for (int c = 0; c < 3; c++) {
+            facet.corners[c] = {positions[c], uvs[c], 0.f};
+            u_base = std::min(u_base, uvs[c].x);
+            u_tip = std::max(u_tip, uvs[c].x);
+        }
+        facets.push_back(facet);
+    }
+    if (facets.empty() || !(u_tip > u_base)) {
+        return false;
+    }
+
+    // Rounding must not leave a sliver between a cut and a row of vertices that lies on it
+    constexpr float tolerance = 1e-3f;
+    auto stationOf = [&](float u) {
+        const float station = clamp((u - u_base) / (u_tip - u_base), 0.f, 1.f) * float(segment_count);
+        const float nearest_cut = std::round(station);
+        return std::fabs(station - nearest_cut) < tolerance ? nearest_cut : station;
+    };
+
+    blade.segments.assign(segment_count, LeafBladeSegment());
+    // Sums over the pieces of each cut: its length, its length times its center, and the vector along it toward increasing v
+    std::vector<float> cut_length(segment_count + 1, 0.f);
+    std::vector<vec3> cut_moment(segment_count + 1, nullorigin);
+    std::vector<vec3> cut_vector(segment_count + 1, nullorigin);
+
+    for (Facet &facet: facets) {
+        float lowest = float(segment_count);
+        float highest = 0.f;
+        for (Corner &corner: facet.corners) {
+            corner.station = stationOf(corner.uv.x);
+            lowest = std::min(lowest, corner.station);
+            highest = std::max(highest, corner.station);
+        }
+        for (uint k = 0; k < segment_count; k++) {
+            const float near_cut = float(k);
+            const float far_cut = float(k + 1);
+            if (!(lowest < far_cut && highest > near_cut)) {
+                continue;
+            }
+            // Part of the facet between the two cuts
+            std::vector<Corner> polygon(facet.corners.begin(), facet.corners.end());
+            for (int side = 0; side < 2; side++) {
+                const float cut = side == 0 ? near_cut : far_cut;
+                auto isInside = [&](const Corner &corner) { return side == 0 ? corner.station >= cut : corner.station <= cut; };
+                std::vector<Corner> clipped;
+                for (size_t c = 0; c < polygon.size(); c++) {
+                    const Corner &start = polygon[c];
+                    const Corner &end = polygon[(c + 1) % polygon.size()];
+                    if (isInside(start)) {
+                        clipped.push_back(start);
+                    }
+                    if (isInside(start) != isInside(end) && start.station != cut && end.station != cut) {
+                        const float t = (cut - start.station) / (end.station - start.station);
+                        clipped.push_back({start.position + t * (end.position - start.position), start.uv + t * (end.uv - start.uv), cut});
+                    }
+                }
+                polygon = std::move(clipped);
+            }
+
+            LeafBladeSegment &segment = blade.segments[k];
+            for (size_t c = 1; c + 1 < polygon.size(); c++) {
+                const Corner *triangle[3] = {&polygon[0], &polygon[c], &polygon[c + 1]};
+                const float area = 0.5f * cross(triangle[1]->position - triangle[0]->position, triangle[2]->position - triangle[0]->position).magnitude();
+                if (!(area > 0.f)) {
+                    continue;
+                }
+                vec3 center = nullorigin;
+                for (const Corner *corner: triangle) {
+                    segment.vertices.push_back(corner->position);
+                    segment.uvs.push_back(corner->uv);
+                    center = center + corner->position / 3.f;
+                }
+                segment.area += area * facet.solid_fraction;
+                segment.centroid = segment.centroid + area * facet.solid_fraction * center;
+            }
+            // Edges on the far cut, and for the first segment on the base of the blade, so that each cut is measured once
+            for (size_t c = 0; c < polygon.size(); c++) {
+                const Corner &start = polygon[c];
+                const Corner &end = polygon[(c + 1) % polygon.size()];
+                for (const uint cut: {k, k + 1}) {
+                    if ((cut == k && k > 0) || start.station != float(cut) || end.station != float(cut)) {
+                        continue;
+                    }
+                    const vec3 along = end.uv.y >= start.uv.y ? end.position - start.position : start.position - end.position;
+                    const float length = along.magnitude();
+                    cut_length[cut] += length;
+                    cut_moment[cut] = cut_moment[cut] + 0.5f * length * (start.position + end.position);
+                    cut_vector[cut] = cut_vector[cut] + along;
+                }
+            }
+        }
+    }
+
+    blade.cut_centers.resize(segment_count + 1);
+    blade.cut_directions.resize(segment_count + 1);
+    for (uint cut = 0; cut <= segment_count; cut++) {
+        if (!(cut_length[cut] > 0.f) || !(cut_vector[cut].magnitude() > 0.f)) {
+            return false;
+        }
+        blade.cut_centers[cut] = cut_moment[cut] / cut_length[cut];
+        blade.cut_directions[cut] = cut_vector[cut] / cut_vector[cut].magnitude();
+    }
+    for (uint k = 0; k < segment_count; k++) {
+        LeafBladeSegment &segment = blade.segments[k];
+        segment.length = (blade.cut_centers[k + 1] - blade.cut_centers[k]).magnitude();
+        if (!(segment.area > 0.f) || !(segment.length > 0.f)) {
+            return false;
+        }
+        segment.centroid = segment.centroid / segment.area;
+    }
+
+    // The stalk of a leaflet has u = 0 throughout, so it moves with the first segment
+    blade.vertex_segments.reserve(vertex_uv.size());
+    for (const vec2 &uv: vertex_uv) {
+        blade.vertex_segments.push_back(std::min(segment_count - 1, uint(stationOf(uv.x))));
+    }
+    return true;
+}
+
+// Give a link the frame of a segment of a leaf blade: x along the blade, y across it, and z out of its upper side, with its origin at the center of mass. The axes are then the principal axes of a flat segment, and its hinge turns about y.
+void placeLeafSegment(const DividedLeafBlade &blade, uint k, float mass_per_area, USDLink &link) {
+    const LeafBladeSegment &segment = blade.segments.at(k);
+    vec3 y_axis = blade.cut_directions.at(k);
+    vec3 x_axis = blade.cut_centers.at(k + 1) - blade.cut_centers.at(k);
+    vec3 z_axis = cross(x_axis, y_axis);
+    z_axis.normalize();
+    x_axis = cross(y_axis, z_axis);
+    x_axis.normalize();
+
+    // Quaternion of the rotation whose columns are the three axes, from its largest component
+    const float trace = x_axis.x + y_axis.y + z_axis.z;
+    if (trace > 0.f) {
+        const float s = 2.f * std::sqrt(trace + 1.f);
+        link.qw = 0.25f * s;
+        link.qx = (y_axis.z - z_axis.y) / s;
+        link.qy = (z_axis.x - x_axis.z) / s;
+        link.qz = (x_axis.y - y_axis.x) / s;
+    } else if (x_axis.x > y_axis.y && x_axis.x > z_axis.z) {
+        const float s = 2.f * std::sqrt(1.f + x_axis.x - y_axis.y - z_axis.z);
+        link.qw = (y_axis.z - z_axis.y) / s;
+        link.qx = 0.25f * s;
+        link.qy = (y_axis.x + x_axis.y) / s;
+        link.qz = (z_axis.x + x_axis.z) / s;
+    } else if (y_axis.y > z_axis.z) {
+        const float s = 2.f * std::sqrt(1.f + y_axis.y - x_axis.x - z_axis.z);
+        link.qw = (z_axis.x - x_axis.z) / s;
+        link.qx = (y_axis.x + x_axis.y) / s;
+        link.qy = 0.25f * s;
+        link.qz = (z_axis.y + y_axis.z) / s;
+    } else {
+        const float s = 2.f * std::sqrt(1.f + z_axis.z - x_axis.x - y_axis.y);
+        link.qw = (x_axis.y - y_axis.x) / s;
+        link.qx = (z_axis.x + x_axis.z) / s;
+        link.qy = (z_axis.y + y_axis.z) / s;
+        link.qz = 0.25f * s;
+    }
+    link.position = segment.centroid;
+    link.mass = std::max(mass_per_area * segment.area, minimum_leaf_link_mass);
+
+    link.mesh_vertices.clear();
+    link.mesh_uvs = segment.uvs;
+    link.mesh_face_vertex_counts.assign(segment.vertices.size() / 3, 3);
+    link.mesh_face_vertex_indices.resize(segment.vertices.size());
+    std::iota(link.mesh_face_vertex_indices.begin(), link.mesh_face_vertex_indices.end(), 0);
+    for (const vec3 &vertex: segment.vertices) {
+        link.mesh_vertices.push_back(worldToLocal(vertex, link.position, link.qw, link.qx, link.qy, link.qz));
+    }
+
+    // Second moments of the segment's surface: over a triangle, the mean of x^2 is (a^2 + b^2 + c^2 + (a + b + c)^2) / 12
+    vec3 mean_square = nullorigin;
+    float total_area = 0;
+    for (size_t i = 0; i + 2 < link.mesh_vertices.size(); i += 3) {
+        const vec3 &a = link.mesh_vertices[i];
+        const vec3 &b = link.mesh_vertices[i + 1];
+        const vec3 &c = link.mesh_vertices[i + 2];
+        const float area = 0.5f * cross(b - a, c - a).magnitude();
+        const vec3 sum = a + b + c;
+        total_area += area;
+        mean_square = mean_square + area / 12.f * make_vec3(a.x * a.x + b.x * b.x + c.x * c.x + sum.x * sum.x, a.y * a.y + b.y * b.y + c.y * c.y + sum.y * sum.y, a.z * a.z + b.z * b.z + c.z * c.z + sum.z * sum.z);
+    }
+    mean_square = mean_square / total_area;
+    link.inertia_diagonal = boundLeafInertia(link.mass * make_vec3(mean_square.y + mean_square.z, mean_square.x + mean_square.z, mean_square.x + mean_square.y));
+}
+
+// Share of a segment's length whose bending is given to the joint at the base of a blade of N segments. The hinges between segments each stand for one segment length of blade, half on either side; this makes the droop of a uniform blade
+// under its own weight exactly that of a cantilever, w*L^4/(8*D), for any N.
+float baseJointLengthShare(uint segment_count) {
+    return float(2 * segment_count - 1) / float(4 * segment_count);
+}
+
+// Make the springs of the joints carry the weight beyond them in the rest pose
+void preloadJoints(ArticulationData &data, const USDExportParameters &params) {
+    // Mass beyond each joint, its own link included, and mass times position. Every parent precedes its children.
+    std::vector<float> mass(data.links.size());
+    std::vector<vec3> mass_moment(data.links.size());
+    for (size_t i = data.links.size(); i-- > 0;) {
+        mass[i] += data.links[i].mass;
+        mass_moment[i] = mass_moment[i] + data.links[i].mass * data.links[i].position;
+        const int parent = data.links[i].parent_link_index;
+        if (parent >= 0) {
+            mass[parent] += mass[i];
+            mass_moment[parent] = mass_moment[parent] + mass_moment[i];
+        }
+    }
+    for (USDJoint &joint: data.joints) {
+        if (joint.is_fixed) {
+            continue;
+        }
+        const USDLink &child = data.links.at(joint.child_link_index);
+        if (!params.gravity_preload && !(params.leaf_bending_stiffness > 0.f && child.organ_type == ARTICULATION_LINK_LEAF)) {
+            continue;
+        }
+        const vec3 anchor = child.position + rotateByQuaternion(child.qw, child.qx, child.qy, child.qz, joint.local_pos_child);
+        const vec3 center_of_mass = mass_moment[joint.child_link_index] / mass[joint.child_link_index];
+        const vec3 weight_moment = cross(center_of_mass - anchor, make_vec3(0, 0, -9.81f * mass[joint.child_link_index]));
+        joint.spring_preload = rotateByQuaternion(child.qw, -child.qx, -child.qy, -child.qz, -1.f * weight_moment);
+        // A hinge's spring only acts about its axis; its bearing carries the rest
+        if (joint.is_hinge) {
+            joint.spring_preload = make_vec3(0, joint.spring_preload.y, 0);
+        }
+        // Turned by half a turn or more, a spring would pull the other way round
+        const float relaxed_angle = joint.spring_preload.magnitude() / joint.stiffness;
+        if (relaxed_angle > 3.f) {
+            helios_runtime_error("ERROR (PlantArchitecture USD export): Link " + child.name + " is too heavy for its joint: the spring would have to be wound by " + std::to_string(relaxed_angle) +
+                                 " radians to hold it in the pose it was grown in. Increase USDExportParameters::" + (child.organ_type == ARTICULATION_LINK_LEAF ? "leaf_bending_stiffness or petiole_elastic_modulus." : "elastic_modulus or petiole_elastic_modulus."));
+        }
+    }
+}
+
+// Raise the damping of each joint to a fraction of the critical damping of what it carries, 2*sqrt(stiffness*inertia)
+void applyDampingRatio(ArticulationData &data, float damping_ratio) {
+    // Sums over the links beyond each joint, its own included, of mass, mass * position, and mass * distance^2 from the origin plus the link's own inertia. Double precision, because the inertia about a joint is a small difference of these.
+    struct Sums {
+        double mass = 0, x = 0, y = 0, z = 0, second = 0;
+    };
+    std::vector<Sums> sums(data.links.size());
+    for (size_t i = data.links.size(); i-- > 0;) {
+        const USDLink &link = data.links[i];
+        const double m = link.mass, x = link.position.x, y = link.position.y, z = link.position.z;
+        Sums &sum = sums[i];
+        sum.mass += m;
+        sum.x += m * x;
+        sum.y += m * y;
+        sum.z += m * z;
+        sum.second += m * (x * x + y * y + z * z) + std::max({link.inertia_diagonal.x, link.inertia_diagonal.y, link.inertia_diagonal.z});
+        if (link.parent_link_index >= 0) {
+            Sums &parent = sums[link.parent_link_index];
+            parent.mass += sum.mass;
+            parent.x += sum.x;
+            parent.y += sum.y;
+            parent.z += sum.z;
+            parent.second += sum.second;
+        }
+    }
+    for (USDJoint &joint: data.joints) {
+        if (joint.is_fixed) {
+            continue;
+        }
+        const USDLink &child = data.links.at(joint.child_link_index);
+        const vec3 anchor = child.position + rotateByQuaternion(child.qw, child.qx, child.qy, child.qz, joint.local_pos_child);
+        const Sums &sum = sums[joint.child_link_index];
+        const double ax = anchor.x, ay = anchor.y, az = anchor.z;
+        const double inertia = std::max(0.0, sum.second - 2 * (ax * sum.x + ay * sum.y + az * sum.z) + sum.mass * (ax * ax + ay * ay + az * az));
+        joint.damping = std::max(joint.damping, damping_ratio * 2.f * float(std::sqrt(joint.stiffness * inertia)));
+    }
+}
+
+ArticulationData buildArticulationData(const PlantInstance &plant, const USDExportParameters &params, Context *context_ptr, const PlantArchitecture &plantarchitecture) {
 
     if (params.damping_time_constant < 0.f) {
         helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::damping_time_constant must be non-negative, but " + std::to_string(params.damping_time_constant) + " was given.");
@@ -4660,6 +5006,31 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
     }
     if (params.physics_steps_per_second <= 0.f) {
         helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::physics_steps_per_second must be positive, but " + std::to_string(params.physics_steps_per_second) + " was given.");
+    }
+
+    if (!(params.damping_ratio >= 0.f) || !std::isfinite(params.damping_ratio)) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::damping_ratio must be non-negative and finite, but " + std::to_string(params.damping_ratio) + " was given.");
+    }
+    if (params.leaf_segments == 0) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::leaf_segments must be at least 1.");
+    }
+    if (!(params.leaf_bending_stiffness >= 0.f) || !std::isfinite(params.leaf_bending_stiffness)) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::leaf_bending_stiffness must be non-negative and finite, but " + std::to_string(params.leaf_bending_stiffness) + " was given.");
+    }
+    if (params.leaf_segments > 1 && params.leaf_bending_stiffness == 0.f) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): Dividing leaves into " + std::to_string(params.leaf_segments) + " segments needs USDExportParameters::leaf_bending_stiffness, the bending stiffness of the blade per unit width in N*m, to set the stiffness of the hinges between them.");
+    }
+    if (params.leaf_bending_stiffness > 0.f && !(params.organ_spring_stiffness > 0.f)) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::organ_spring_stiffness must be positive, but " + std::to_string(params.organ_spring_stiffness) + " was given.");
+    }
+    if (!(params.petiole_elastic_modulus >= 0.f) || !std::isfinite(params.petiole_elastic_modulus)) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): USDExportParameters::petiole_elastic_modulus must be non-negative and finite, but " + std::to_string(params.petiole_elastic_modulus) + " was given.");
+    }
+    const float petiole_modulus = params.petiole_elastic_modulus > 0.f ? params.petiole_elastic_modulus : params.elastic_modulus;
+    // Leaves asked to be divided that have not been met yet
+    std::set<uint> leaves_to_divide;
+    if (params.segmented_leaf_objIDs.has_value()) {
+        leaves_to_divide.insert(params.segmented_leaf_objIDs->begin(), params.segmented_leaf_objIDs->end());
     }
 
     ArticulationData data;
@@ -4741,12 +5112,11 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                 vec3 axis = end - start;
                 float length = axis.magnitude();
 
-                if (length < params.min_segment_length) {
-                    continue;
-                }
-
+                // Segments too short for a link are left out, and what grows on them hangs from the link below. The first one has none below it, so it is kept however short it is: without it, the lowest leaves of a plant with a
+                // compressed crown would have nothing to hang from.
                 float seg_radius = segment_radii[seg];
-                if (!(seg_radius > 0) || seg_radius > length) {
+                const bool is_too_short = length < params.min_segment_length || seg_radius > length;
+                if (!(seg_radius > 0.f) || !(length > 0.f) || (is_too_short && !data.links.empty())) {
                     continue;
                 }
 
@@ -4926,7 +5296,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                     joint.local_pos_parent = vec3(0, 0, data.links[parent_idx].half_length);
                     computeJointLocalPosChild(data.links[parent_idx], data.links[this_link_idx], joint);
                     float avg_radius = (data.links[parent_idx].radius + seg_radius) / 2.f;
-                    joint.stiffness = computeJointStiffness(params.elastic_modulus, avg_radius, length);
+                    joint.stiffness = computeJointStiffness(petiole_modulus, avg_radius, length);
                     joint.damping = computeJointDamping(joint.stiffness, params.damping_time_constant);
                     joint.armature = computeJointArmature(joint.stiffness, params.armature_stability_ratio, params.physics_steps_per_second);
                     joint.is_fixed = false;
@@ -4950,19 +5320,15 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                             continue;
                         }
 
-                        float leaf_area = phytomer->getLeafArea();
-                        uint total_leaves = 0;
-                        for (uint pi = 0; pi < phytomer->leaf_bases.size(); pi++) {
-                            total_leaves += phytomer->leaf_bases[pi].size();
-                        }
-                        if (total_leaves > 0) {
-                            leaf_area /= static_cast<float>(total_leaves);
-                        }
-
-                        float leaf_mass = params.leaf_mass_per_area * leaf_area;
-                        if (leaf_mass < 1e-6f) {
+                        if (!context_ptr->doesObjectExist(leaf_objID)) {
                             continue;
                         }
+
+                        const float leaf_area = plantarchitecture.getLeafBladeArea(leaf_objID);
+                        if (!(leaf_area > 0.f)) {
+                            continue;
+                        }
+                        const float leaf_mass = std::max(params.leaf_mass_per_area * leaf_area, minimum_leaf_link_mass);
 
                         USDLink link;
                         link.name = "S" + std::to_string(shoot->ID) + "_P" + std::to_string(phytomer_idx) + "_Pet" + std::to_string(petiole_idx) + "_Leaf" + std::to_string(leaf_idx);
@@ -4984,7 +5350,7 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         link.mass = leaf_mass;
 
                         link.position = buildMeshFromContextObject(context_ptr, leaf_objID, data, link);
-                        link.inertia_diagonal = computeMeshInertia(leaf_mass, link.mesh_vertices);
+                        link.inertia_diagonal = boundLeafInertia(computeMeshInertia(leaf_mass, link.mesh_vertices));
 
                         const vec3 leaf_base = phytomer->leaf_bases[petiole_idx][leaf_idx];
                         int parent_idx = findNearestSegmentLink(petiole_segment_links, leaf_base, internode_attach_link);
@@ -4992,23 +5358,108 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                         if (parent_idx < 0) {
                             continue;
                         }
-                        link.parent_link_index = parent_idx;
 
-                        int this_link_idx = static_cast<int>(data.links.size());
-                        data.links.push_back(link);
+                        // Divide the blade, if it is to bend and can be divided
+                        const LeafPrototype &leaf_prototype = phytomer->phytomer_parameters.leaf.prototype;
+                        const bool is_generic_blade = leaf_prototype.prototype_function == GenericLeafPrototype && leaf_prototype.OBJ_model_file.empty();
+                        const bool divide = params.leaf_segments > 1 && (!params.segmented_leaf_objIDs.has_value() || leaves_to_divide.erase(leaf_objID) > 0);
+                        DividedLeafBlade blade;
+                        uint segment_count = 0;
+                        if (params.leaf_bending_stiffness > 0.f && is_generic_blade) {
+                            segment_count = divide ? params.leaf_segments : 1;
+                            if (!divideLeafBlade(context_ptr, leaf_objID, segment_count, blade)) {
+                                segment_count = 0;
+                            } else if (segment_count > 1 && std::any_of(blade.segments.begin(), blade.segments.end(), [&](const LeafBladeSegment &segment) { return segment.length < params.min_segment_length; })) {
+                                // Too small to be worth dividing. A blade is still measured in one piece for the stiffness of its joint.
+                                blade = DividedLeafBlade();
+                                segment_count = divideLeafBlade(context_ptr, leaf_objID, 1, blade) ? 1 : 0;
+                            }
+                        }
+                        if (divide && segment_count == 0) {
+                            data.undivided_leaf_count++;
+                        }
 
-                        USDJoint joint;
-                        joint.name = "J_" + data.links[parent_idx].name + "_to_" + link.name;
-                        joint.parent_link_index = parent_idx;
-                        joint.child_link_index = this_link_idx;
-                        joint.local_pos_parent = worldToLocal(leaf_base, data.links[parent_idx].position, data.links[parent_idx].qw, data.links[parent_idx].qx, data.links[parent_idx].qy, data.links[parent_idx].qz);
-                        computeJointLocalPosChild(data.links[parent_idx], data.links[this_link_idx], joint);
-                        joint.stiffness = params.organ_spring_stiffness;
-                        joint.damping = params.organ_spring_damping;
-                        joint.armature = computeJointArmature(joint.stiffness, params.armature_stability_ratio, params.physics_steps_per_second);
-                        joint.is_fixed = false;
-                        computeJointLocalRot1(data.links[parent_idx], data.links[this_link_idx], joint);
-                        data.joints.push_back(joint);
+                        float attachment_stiffness = params.organ_spring_stiffness;
+                        float attachment_damping = params.organ_spring_damping;
+                        if (params.leaf_bending_stiffness > 0.f) {
+                            // The attachment, the stalk and the first part of the blade bend one after another, so their compliances add
+                            float blade_length, blade_width, stalk_length;
+                            if (segment_count > 0) {
+                                blade_length = blade.segments.front().length;
+                                blade_width = blade.segments.front().area / blade_length;
+                                stalk_length = (blade.cut_centers.front() - leaf_base).magnitude();
+                            } else {
+                                // A blade of unknown layout reaches from its base to its farthest vertex
+                                blade_length = 0.f;
+                                for (const vec3 &vertex: link.mesh_vertices) {
+                                    blade_length = std::max(blade_length, (vertex + link.position - leaf_base).magnitude());
+                                }
+                                if (!(blade_length > 0.f)) {
+                                    helios_runtime_error("ERROR (PlantArchitecture USD export): Leaf object " + std::to_string(leaf_objID) + " has no length, so the stiffness of its joint cannot be found.");
+                                }
+                                blade_width = leaf_area / blade_length;
+                                stalk_length = 0.f;
+                            }
+                            float compliance = baseJointLengthShare(std::max(segment_count, 1u)) * blade_length / (params.leaf_bending_stiffness * blade_width);
+                            if (stalk_length > 0.f && data.links[parent_idx].organ_type == ARTICULATION_LINK_PETIOLE) {
+                                compliance += 1.f / computeJointStiffness(petiole_modulus, data.links[parent_idx].radius, stalk_length);
+                            }
+                            compliance += 1.f / params.organ_spring_stiffness;
+                            attachment_stiffness = 1.f / compliance;
+                            attachment_damping = computeJointDamping(attachment_stiffness, params.damping_time_constant);
+                        }
+
+                        const std::string leaf_name = link.name;
+                        const USDLink whole_leaf = link;
+                        for (uint segment = 0; segment < std::max(segment_count, 1u); segment++) {
+                            const bool is_divided = segment_count > 1;
+                            if (is_divided) {
+                                link = whole_leaf;
+                                // The first segment keeps the name of the leaf
+                                if (segment > 0) {
+                                    link.name = leaf_name + "_Seg" + std::to_string(segment);
+                                }
+                                link.leaf_segment = segment;
+                                link.leaf_segment_count = segment_count;
+                                placeLeafSegment(blade, segment, params.leaf_mass_per_area, link);
+                                for (uint v = 0; v < blade.vertex_segments.size(); v++) {
+                                    if (blade.vertex_segments[v] == segment) {
+                                        link.segment_vertices.push_back(v);
+                                    }
+                                }
+                                if (segment > 0) {
+                                    parent_idx = static_cast<int>(data.links.size()) - 1;
+                                }
+                            }
+                            link.parent_link_index = parent_idx;
+
+                            int this_link_idx = static_cast<int>(data.links.size());
+                            data.links.push_back(link);
+
+                            USDJoint joint;
+                            joint.name = "J_" + data.links[parent_idx].name + "_to_" + link.name;
+                            joint.parent_link_index = parent_idx;
+                            joint.child_link_index = this_link_idx;
+                            const vec3 pivot = segment == 0 ? leaf_base : blade.cut_centers[segment];
+                            joint.local_pos_parent = worldToLocal(pivot, data.links[parent_idx].position, data.links[parent_idx].qw, data.links[parent_idx].qx, data.links[parent_idx].qy, data.links[parent_idx].qz);
+                            computeJointLocalPosChild(data.links[parent_idx], data.links[this_link_idx], joint);
+                            if (segment == 0) {
+                                joint.stiffness = attachment_stiffness;
+                                joint.damping = attachment_damping;
+                            } else {
+                                // Each hinge stands for the bending of the blade from the middle of one segment to the middle of the next
+                                const LeafBladeSegment &inner = blade.segments[segment - 1];
+                                const LeafBladeSegment &outer = blade.segments[segment];
+                                const float hinge_width = (inner.area + outer.area) / (inner.length + outer.length);
+                                joint.is_hinge = true;
+                                joint.stiffness = params.leaf_bending_stiffness * hinge_width / (0.5f * (inner.length + outer.length));
+                                joint.damping = computeJointDamping(joint.stiffness, params.damping_time_constant);
+                            }
+                            joint.armature = computeJointArmature(joint.stiffness, params.armature_stability_ratio, params.physics_steps_per_second);
+                            joint.is_fixed = false;
+                            computeJointLocalRot1(data.links[parent_idx], data.links[this_link_idx], joint);
+                            data.joints.push_back(joint);
+                        }
                     }
                 }
             }
@@ -5193,6 +5644,14 @@ ArticulationData buildArticulationData(const PlantInstance &plant, const USDExpo
                 }
             }
         }
+    }
+
+    if (params.leaf_segments > 1 && !leaves_to_divide.empty()) {
+        helios_runtime_error("ERROR (PlantArchitecture USD export): Object " + std::to_string(*leaves_to_divide.begin()) + " in USDExportParameters::segmented_leaf_objIDs is not a leaf of the plant.");
+    }
+    preloadJoints(data, params);
+    if (params.damping_ratio > 0.f) {
+        applyDampingRatio(data, params.damping_ratio);
     }
 
     return data;
@@ -5579,7 +6038,10 @@ void writeLinkPrim(std::ofstream &out, const USDLink &link, const std::vector<US
 
     // Enforce a minimum mass so PhysX doesn't get a zero-mass rigid body
     float written_mass = std::max(link.mass, 1e-6f);
+    // Small leaves weigh a few milligrams, which 6 fixed decimals would round
+    out << std::defaultfloat << std::setprecision(9);
     out << inner << "float physics:mass = " << written_mass << "\n";
+    out << std::fixed << std::setprecision(6);
 
     // Only author diagonalInertia + principalAxes when all components are large enough
     // to survive 6-decimal formatting. When omitted, PhysX auto-computes from the collision shape.
@@ -5738,14 +6200,53 @@ void writeSprungJoint(std::ofstream &out, const USDJoint &joint, const std::vect
 
     out << "\n";
 
-    // Spring-damper drives restoring the rest pose. USD angular drives are per degree.
+    // Spring-damper drives restoring the rest pose. USD angular drives are per degree. A preloaded spring is relaxed at the angle where it no longer carries the weight beyond the joint. The joint frame is that of the parent link.
     const float rad_per_deg = PI_F / 180.f;
-    for (const char *axis: {"rotX", "rotY", "rotZ"}) {
+    const USDLink &parent = links[joint.parent_link_index];
+    const USDLink &child = links[joint.child_link_index];
+    const vec3 preload_world = rotateByQuaternion(child.qw, child.qx, child.qy, child.qz, joint.spring_preload);
+    const vec3 preload = rotateByQuaternion(parent.qw, -parent.qx, -parent.qy, -parent.qz, preload_world);
+    for (const auto &[axis, axis_preload]: {std::pair<const char *, float>{"rotX", preload.x}, {"rotY", preload.y}, {"rotZ", preload.z}}) {
         out << inner << "uniform token drive:" << axis << ":physics:type = \"force\"\n";
         out << inner << "float drive:" << axis << ":physics:stiffness = " << joint.stiffness * rad_per_deg << "\n";
         out << inner << "float drive:" << axis << ":physics:damping = " << joint.damping * rad_per_deg << "\n";
-        out << inner << "float drive:" << axis << ":physics:targetPosition = 0\n";
+        out << inner << "float drive:" << axis << ":physics:targetPosition = " << (axis_preload == 0.f ? 0.f : axis_preload / (joint.stiffness * rad_per_deg)) << "\n";
     }
+    out << std::fixed << std::setprecision(6);
+
+    out << indent << "}\n";
+}
+
+// Hinge between two segments of a leaf blade, about the y-axis of the outer one
+void writeHingeJoint(std::ofstream &out, const USDJoint &joint, const std::vector<USDLink> &links, const std::string &plant_prim, const std::string &indent) {
+    const USDLink &parent = links[joint.parent_link_index];
+    const USDLink &child = links[joint.child_link_index];
+    out << indent << "def PhysicsRevoluteJoint \"" << joint.name << "\" (\n";
+    out << indent << "    prepend apiSchemas = [\"PhysxJointAPI\", \"PhysicsDriveAPI:angular\"]\n";
+    out << indent << ")\n";
+    out << indent << "{\n";
+
+    std::string inner = indent + "    ";
+    out << std::fixed << std::setprecision(6);
+    out << inner << "rel physics:body0 = </" << plant_prim << "/Links/" << parent.name << ">\n";
+    out << inner << "rel physics:body1 = </" << plant_prim << "/Links/" << child.name << ">\n";
+    out << inner << "point3f physics:localPos0 = (" << joint.local_pos_parent.x << ", " << joint.local_pos_parent.y << ", " << joint.local_pos_parent.z << ")\n";
+    out << inner << "point3f physics:localPos1 = (" << joint.local_pos_child.x << ", " << joint.local_pos_child.y << ", " << joint.local_pos_child.z << ")\n";
+    // The joint frame is that of the outer segment, seen from the inner one through the inverse of local_rot1
+    out << inner << "quatf physics:localRot0 = (" << joint.local_rot1_w << ", " << -joint.local_rot1_x << ", " << -joint.local_rot1_y << ", " << -joint.local_rot1_z << ")\n";
+    out << inner << "quatf physics:localRot1 = (1, 0, 0, 0)\n";
+    out << inner << "uniform token physics:axis = \"Y\"\n";
+    out << inner << "bool physics:collisionEnabled = false\n";
+    out << inner << "float physics:lowerLimit = -60\n";
+    out << inner << "float physics:upperLimit = 60\n";
+
+    const float rad_per_deg = PI_F / 180.f;
+    out << std::defaultfloat << std::setprecision(9);
+    out << inner << "float physxJoint:armature = " << joint.armature << "\n";
+    out << inner << "uniform token drive:angular:physics:type = \"force\"\n";
+    out << inner << "float drive:angular:physics:stiffness = " << joint.stiffness * rad_per_deg << "\n";
+    out << inner << "float drive:angular:physics:damping = " << joint.damping * rad_per_deg << "\n";
+    out << inner << "float drive:angular:physics:targetPosition = " << joint.spring_preload.y / (joint.stiffness * rad_per_deg) << "\n";
     out << std::fixed << std::setprecision(6);
 
     out << indent << "}\n";
@@ -5772,10 +6273,13 @@ void PlantArchitecture::writePlantStructureUSD(uint plantID, const std::string &
         helios_runtime_error("ERROR (PlantArchitecture::writePlantStructureUSD): The output file given was a directory. This argument should be the path to a file.");
     }
 
-    ArticulationData artic = buildArticulationData(plant, params, context_ptr);
+    ArticulationData artic = buildArticulationData(plant, params, context_ptr, *this);
 
     if (artic.links.empty()) {
         helios_runtime_error("ERROR (PlantArchitecture::writePlantStructureUSD): No valid segments found in plant. All segments may be shorter than min_segment_length.");
+    }
+    if (printmessages && artic.undivided_leaf_count > 0) {
+        std::cerr << "WARNING (PlantArchitecture::writePlantStructureUSD): " << artic.undivided_leaf_count << " leaves were kept in one piece, because only leaves built by the default leaf prototype can be divided into segments." << std::endl;
     }
     checkUSDTextureFilesExist(artic.materials, "writePlantStructureUSD");
 
@@ -5815,6 +6319,8 @@ void PlantArchitecture::writePlantStructureUSD(uint plantID, const std::string &
     for (const auto &joint : artic.joints) {
         if (joint.is_fixed) {
             writeFixedJoint(out, joint, artic.links, plant_prim, "        ");
+        } else if (joint.is_hinge) {
+            writeHingeJoint(out, joint, artic.links, plant_prim, "        ");
         } else {
             writeSprungJoint(out, joint, artic.links, plant_prim, "        ");
         }
@@ -5843,10 +6349,14 @@ PlantArticulation PlantArchitecture::getPlantArticulation(uint plantID, const US
         helios_runtime_error("ERROR (PlantArchitecture::getPlantArticulation): Plant " + std::to_string(plantID) + " has no shoots.");
     }
 
-    ArticulationData artic = buildArticulationData(plant, params, context_ptr);
+    ArticulationData artic = buildArticulationData(plant, params, context_ptr, *this);
 
     if (artic.links.empty()) {
         helios_runtime_error("ERROR (PlantArchitecture::getPlantArticulation): No valid segments found in plant " + std::to_string(plantID) + ". All segments may be shorter than min_segment_length.");
+    }
+
+    if (printmessages && artic.undivided_leaf_count > 0) {
+        std::cerr << "WARNING (PlantArchitecture::getPlantArticulation): " << artic.undivided_leaf_count << " leaves were kept in one piece, because only leaves built by the default leaf prototype can be divided into segments." << std::endl;
     }
 
     PlantArticulation articulation;
@@ -5871,6 +6381,12 @@ PlantArticulation PlantArchitecture::getPlantArticulation(uint plantID, const US
         link.inertia_diagonal = usd_link.inertia_diagonal;
         link.source_objID = usd_link.source_objID;
         link.joint = usd_link.joint;
+        link.leaf_segment = usd_link.leaf_segment;
+        link.leaf_segment_count = usd_link.leaf_segment_count;
+        link.segment_vertices = usd_link.segment_vertices;
+        if (usd_link.leaf_segment_count > 1) {
+            link.segment_triangles = usd_link.mesh_vertices;
+        }
         articulation.links.push_back(link);
     }
 
@@ -5886,6 +6402,11 @@ PlantArticulation PlantArchitecture::getPlantArticulation(uint plantID, const US
         joint.stiffness = usd_joint.stiffness;
         joint.damping = usd_joint.damping;
         joint.armature = usd_joint.armature;
+        joint.is_hinge = usd_joint.is_hinge;
+        if (usd_joint.is_hinge) {
+            joint.hinge_axis = make_vec3(0, 1, 0);
+        }
+        joint.spring_preload = usd_joint.spring_preload;
         articulation.joints.push_back(joint);
     }
 
@@ -5913,7 +6434,7 @@ void PlantArchitecture::registerGrowthFrame(uint plantID, float min_segment_leng
 
     auto frame = std::make_shared<GrowthFrameSnapshot>();
     frame->time = plant.current_age;
-    frame->artic_data = buildArticulationData(plant, params, context_ptr);
+    frame->artic_data = buildArticulationData(plant, params, context_ptr, *this);
 
     growth_animation_storage.plant_frames[plantID].push_back(std::move(frame));
 

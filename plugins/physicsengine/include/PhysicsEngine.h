@@ -122,7 +122,9 @@ enum PhysicsJointType {
     //! Elastic ball joint that resists rotation away from the rest pose
     PHYSICS_JOINT_BALL,
     //! Held rigidly to the parent until released by PhysicsEngine::detachLink(), after which the link and its descendants move freely. Each one adds six degrees of freedom and a constraint to the model.
-    PHYSICS_JOINT_DETACHABLE
+    PHYSICS_JOINT_DETACHABLE,
+    //! Elastic hinge that turns about PhysicsLink::hinge_axis only, and resists rotation away from the rest pose. It bends one way, as between two strips of a leaf blade.
+    PHYSICS_JOINT_HINGE
 };
 
 //! One rigid link of an articulation
@@ -143,15 +145,24 @@ struct PhysicsLink {
     helios::vec3 inertia_diagonal;
     //! Connection to the parent link. Ignored for roots.
     PhysicsJointType joint_type = PHYSICS_JOINT_WELDED;
-    //! Point in the parent link frame where the link meets its parent. This is where a ball joint pivots, and where PhysicsEngine::splitTubesAtLink() parts a tube.
+    //! Point in the parent link frame where the link meets its parent. This is where a ball joint or hinge pivots, and where PhysicsEngine::splitTubesAtLink() parts a tube.
     helios::vec3 anchor_in_parent;
+    //! Axis of a hinge in the link frame. Need not be a unit vector. Not used by other joints.
+    helios::vec3 hinge_axis;
     //! Rotational spring stiffness in N*m/rad
     float stiffness = 0;
+    //! Moment in N*m, in the link frame, that the spring of a ball joint or hinge exerts on the link in the rest pose. Zero, the default, makes the rest pose the one in which the spring is relaxed.
+    /**
+     * A link described in the pose it takes under its own weight, such as a leaf that already droops, sags a second time when the simulation applies gravity to it. Giving its joint the moment that balances
+     * that weight keeps it where it is. A hinge uses only the component along its axis. For a ball joint the moment must turn the spring by less than 3 radians (moment divided by stiffness).
+     * Preloads are left out when PhysicsEngineParameters::gravity is off, as there is then no weight to carry and they would lift the links out of the rest pose.
+     */
+    helios::vec3 spring_preload;
     //! Rotational damping in N*m*s/rad
     float damping = 0;
     //! Artificial joint inertia in kg*m^2 that is needed for stiff joints with integrators that apply joint springs explicitly. Zero adds none.
     float armature = 0;
-    //! Maximum joint rotation in radians. Zero leaves the joint unlimited.
+    //! Maximum joint rotation in radians, either way for a hinge. Zero leaves the joint unlimited.
     float max_rotation = 0;
     //! Elastic moment in N*m (stiffness times the joint's bend from its rest pose) past which a ball joint breaks, as wood breaks past its modulus of rupture. Zero, the default, never breaks.
     /**
@@ -270,6 +281,15 @@ public:
      * \param[in] node_link_indices Index of the link that each tube node follows.
      */
     void bindTubeNodesToLinks(uint objID, uint articulationID, const std::vector<uint> &node_link_indices);
+
+    //! Make each vertex of a Context polymesh object follow a link, so that the mesh bends with the articulation. Must be called before initialize().
+    /**
+     * Facets that meet at a vertex stay joined however the links move. The object must have shared vertices (see helios::Context::getPolymeshObjectVertices()). Vertex normals are not recomputed as the mesh bends.
+     * \param[in] objID ID of the Context polymesh object.
+     * \param[in] articulationID ID of the articulation returned by addArticulation().
+     * \param[in] vertex_link_indices Index of the link that each vertex follows, parallel to helios::Context::getPolymeshObjectVertices().
+     */
+    void bindPolymeshVerticesToLinks(uint objID, uint articulationID, const std::vector<uint> &vertex_link_indices);
 
     //! Build and compile the MuJoCo model from what was added, and create the first simulation instance
     /**
@@ -717,6 +737,12 @@ private:
         std::vector<uint> node_link_indices;
     };
 
+    struct PolymeshLinkRequest {
+        uint objID;
+        uint articulationID;
+        std::vector<uint> vertex_link_indices;
+    };
+
     struct PrimitiveBinding {
         uint UUID;
         size_t rest_pose_index;
@@ -736,10 +762,17 @@ private:
         std::vector<helios::vec3> node_local_position;
     };
 
+    struct PolymeshBinding {
+        uint objID;
+        std::vector<size_t> vertex_rest_pose_index;
+        std::vector<helios::vec3> vertex_local_position;
+    };
+
     [[nodiscard]] std::string buildMJCF(const PhysicsEngineParameters &params) const;
     void attachModelFiles(const PhysicsEngineParameters &params);
     void addServosAndSensors();
     void excludeInitialLinkOverlaps();
+    void applySpringPreloads();
     void computeLinkHosts(bool merge_welded_links);
     void writeLinkBody(std::ostringstream &xml, std::ostringstream &assets, const ArticulationRecord &record, size_t link_index, const std::vector<std::vector<size_t>> &children, const std::vector<std::vector<size_t>> &members, int depth) const;
     void writeLinkShapes(std::ostringstream &xml, std::ostringstream &assets, const ArticulationRecord &record, size_t link_index, int host, const std::string &indent) const;
@@ -765,6 +798,7 @@ private:
     std::vector<BoxRecord> boxes;
     std::vector<ObjectLinkRequest> object_link_requests;
     std::vector<TubeLinkRequest> tube_link_requests;
+    std::vector<PolymeshLinkRequest> polymesh_link_requests;
     std::vector<ModelFileRecord> model_files;
     std::vector<ServoRequest> servo_requests;
     std::vector<SensorRequest> sensor_requests;
@@ -777,6 +811,7 @@ private:
     std::vector<PrimitiveBinding> primitive_bindings;
     std::vector<ObjectBinding> object_bindings;
     std::vector<TubeBinding> tube_bindings;
+    std::vector<PolymeshBinding> polymesh_bindings;
     std::vector<char> body_is_external; // indexed by MuJoCo body ID: true for kinematic boxes and bodies of loaded models
     std::vector<int> geom_link_articulation; // indexed by MuJoCo geom ID: the articulation of the link the geom belongs to, otherwise -1
     std::vector<int> geom_link_index; // indexed by MuJoCo geom ID: the index of the link the geom belongs to, otherwise -1

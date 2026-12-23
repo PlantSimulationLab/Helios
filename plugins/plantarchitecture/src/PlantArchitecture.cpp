@@ -12377,6 +12377,64 @@ std::vector<uint> PlantArchitecture::getPlantFruitObjectIDs(uint plantID) const 
     return objIDs;
 }
 
+std::vector<uint> PlantArchitecture::getPlantLeafObjectIDsNearFruit(uint plantID, float distance) const {
+    if (plant_instances.find(plantID) == plant_instances.end()) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantLeafObjectIDsNearFruit): Plant with ID of " + std::to_string(plantID) + " does not exist.");
+    }
+    if (!(distance >= 0.f)) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantLeafObjectIDsNearFruit): The distance must not be negative, but " + std::to_string(distance) + " was given.");
+    }
+
+    // Vertices of an object, and a sphere around them to pass over the pairs that are far apart
+    struct Surface {
+        std::vector<vec3> vertices;
+        vec3 center = nullorigin;
+        float radius = 0.f;
+    };
+    auto surfaceOf = [this](uint objID) {
+        Surface surface;
+        for (const uint UUID: context_ptr->getObjectPrimitiveUUIDs(objID)) {
+            for (const vec3 &vertex: context_ptr->getPrimitiveVertices(UUID)) {
+                surface.vertices.push_back(vertex);
+                surface.center = surface.center + vertex;
+            }
+        }
+        if (!surface.vertices.empty()) {
+            surface.center = surface.center / float(surface.vertices.size());
+        }
+        for (const vec3 &vertex: surface.vertices) {
+            surface.radius = std::max(surface.radius, (vertex - surface.center).magnitude());
+        }
+        return surface;
+    };
+
+    std::vector<Surface> fruits;
+    for (const uint objID: getPlantFruitObjectIDs(plantID)) {
+        if (context_ptr->doesObjectExist(objID)) {
+            fruits.push_back(surfaceOf(objID));
+        }
+    }
+
+    std::vector<uint> near_objIDs;
+    if (fruits.empty()) {
+        return near_objIDs;
+    }
+    for (const uint objID: getPlantLeafObjectIDs(plantID)) {
+        const Surface leaf = surfaceOf(objID);
+        const bool is_near = std::any_of(fruits.begin(), fruits.end(), [&](const Surface &fruit) {
+            if ((leaf.center - fruit.center).magnitude() > leaf.radius + fruit.radius + distance) {
+                return false;
+            }
+            return std::any_of(leaf.vertices.begin(), leaf.vertices.end(), [&](const vec3 &leaf_vertex) {
+                return std::any_of(fruit.vertices.begin(), fruit.vertices.end(), [&](const vec3 &fruit_vertex) { return (leaf_vertex - fruit_vertex).magnitude() <= distance; });
+            });
+        });
+        if (is_near) {
+            near_objIDs.push_back(objID);
+        }
+    }
+    return near_objIDs;
+}
 
 void PlantArchitecture::updateShootFruitCounts(uint plantID) const {
     if (plant_instances.find(plantID) == plant_instances.end()) {

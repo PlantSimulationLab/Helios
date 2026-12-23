@@ -59,7 +59,7 @@ struct PlantPhysicsParameters {
 
 //! Add a plant to a physics simulation, and make its Context geometry follow the simulated links. Must be called before PhysicsEngine::initialize().
 /**
- * Every internode, petiole, and peduncle segment becomes a capsule link and every leaf, fruit, and flower a mass link, each connected to its parent by an elastic ball joint.
+ * Every internode, petiole, and peduncle segment becomes a capsule link and every leaf, fruit, and flower a mass link, each connected to its parent by an elastic ball joint. A leaf divided into segments (USDExportParameters::leaf_segments) becomes one link per segment, joined by hinges, and its mesh bends with them.
  * Link indices in the physics engine are the same as those of PlantArchitecture::getPlantArticulation().
  * \param[in] engine Physics simulation to add the plant to.
  * \param[in] context Context holding the plant geometry.

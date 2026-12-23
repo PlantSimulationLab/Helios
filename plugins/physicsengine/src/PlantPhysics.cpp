@@ -75,11 +75,23 @@ namespace {
         mjtNum R_link[9];
         quaternionToMatrix(link.qw, link.qx, link.qy, link.qz, R_link);
 
-        std::vector<vec3> vertices;
-        for (uint UUID: context.getObjectPrimitiveUUIDs(link.source_objID)) {
-            for (const vec3 &vertex: context.getPrimitiveVertices(UUID)) {
-                vertices.push_back(rotateToBodyFrame(R_link, vertex - link.position));
+        // Corners of each facet. A segment of a divided leaf has only its own part of the blade.
+        std::vector<std::vector<vec3>> facets;
+        if (link.leaf_segment_count > 1) {
+            for (size_t i = 0; i + 2 < link.segment_triangles.size(); i += 3) {
+                facets.push_back({link.segment_triangles[i], link.segment_triangles[i + 1], link.segment_triangles[i + 2]});
             }
+        } else {
+            for (uint UUID: context.getObjectPrimitiveUUIDs(link.source_objID)) {
+                facets.emplace_back();
+                for (const vec3 &vertex: context.getPrimitiveVertices(UUID)) {
+                    facets.back().push_back(rotateToBodyFrame(R_link, vertex - link.position));
+                }
+            }
+        }
+        std::vector<vec3> vertices;
+        for (const std::vector<vec3> &corners: facets) {
+            vertices.insert(vertices.end(), corners.begin(), corners.end());
         }
 
         if (link.type == ARTICULATION_LINK_FRUIT) {
@@ -97,11 +109,7 @@ namespace {
         } else if (params.leaf_collision_shape == "triangles") {
             // A thin prism for every triangle of the blade, so that the collision shape follows a folded or curved blade
             const float half_thickness = 0.5f * params.leaf_collision_thickness;
-            for (uint UUID: context.getObjectPrimitiveUUIDs(link.source_objID)) {
-                std::vector<vec3> corners;
-                for (const vec3 &vertex: context.getPrimitiveVertices(UUID)) {
-                    corners.push_back(rotateToBodyFrame(R_link, vertex - link.position));
-                }
+            for (const std::vector<vec3> &corners: facets) {
                 for (size_t k = 1; k + 1 < corners.size(); k++) {
                     vec3 normal = cross(corners[k] - corners[0], corners[k + 1] - corners[0]);
                     if (normal.magnitude() < 1e-12f) {
@@ -200,6 +208,14 @@ namespace {
         for (size_t start = 0; start < links.size(); start++) {
             if (links[start].parent_index >= 0) {
                 exclusions.emplace_back(static_cast<uint>(links[start].parent_index), static_cast<uint>(start));
+            }
+            // The segments of one leaf blade meet along their edges, and bend against each other through their hinges rather than by contact
+            if (links[start].leaf_segment > 0) {
+                int inner = links[links[start].parent_index].parent_index;
+                for (uint segment = links[start].leaf_segment - 1; segment > 0; segment--) {
+                    exclusions.emplace_back(static_cast<uint>(inner), static_cast<uint>(start));
+                    inner = links[inner].parent_index;
+                }
             }
             if (!isAxial(start)) {
                 continue;
@@ -441,7 +457,9 @@ uint addPlantToPhysicsEngine(PhysicsEngine &engine, const Context &context, cons
             const PlantArticulationJoint &joint = plant.joints.at(joint_of_child[i]);
             // Damping and armature are proportional to the stiffness (see computeJointDamping() and computeJointArmature()), so they scale with it
             const float scale = stiffness_scale[i];
-            physics_link.joint_type = PHYSICS_JOINT_BALL;
+            physics_link.joint_type = joint.is_hinge ? PHYSICS_JOINT_HINGE : PHYSICS_JOINT_BALL;
+            physics_link.hinge_axis = joint.hinge_axis;
+            physics_link.spring_preload = joint.spring_preload;
             physics_link.stiffness = scale * joint.stiffness;
             physics_link.damping = scale * joint.damping;
             physics_link.armature = params.apply_joint_armature ? scale * joint.armature : 0.f;
@@ -469,6 +487,8 @@ uint addPlantToPhysicsEngine(PhysicsEngine &engine, const Context &context, cons
             helios_runtime_error("ERROR (addPlantToPhysicsEngine): Detachable link " + std::to_string(link_index) + " of plant " + std::to_string(plantID) + " does not exist or has no parent to detach from.");
         }
         articulation.links[link_index].joint_type = PHYSICS_JOINT_DETACHABLE;
+        // It is held rigidly, with no spring to carry its weight
+        articulation.links[link_index].spring_preload = make_vec3(0, 0, 0);
     }
 
     uint articulationID = engine.addArticulation(articulation);
@@ -507,6 +527,15 @@ uint addPlantToPhysicsEngine(PhysicsEngine &engine, const Context &context, cons
                 node_link_indices.push_back(link_index);
             }
             engine.bindTubeNodesToLinks(objID, articulationID, node_link_indices);
+        } else if (bound_links != links_by_object.end() && links[bound_links->second.front()].leaf_segment_count > 1) {
+            // A divided leaf bends with its segments
+            std::vector<uint> vertex_link_indices(context.getPolymeshObjectVertexCount(objID));
+            for (uint segment_link: bound_links->second) {
+                for (uint vertex: links[segment_link].segment_vertices) {
+                    vertex_link_indices.at(vertex) = segment_link;
+                }
+            }
+            engine.bindPolymeshVerticesToLinks(objID, articulationID, vertex_link_indices);
         } else {
             uint link_index = bound_links != links_by_object.end() ? bound_links->second.front() : findNearestLink(links, context.getObjectCenter(objID));
             engine.bindObjectToLink(objID, articulationID, link_index);

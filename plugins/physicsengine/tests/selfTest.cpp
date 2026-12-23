@@ -62,6 +62,41 @@ namespace {
         return pendulum;
     }
 
+    // A strip of thin plates in a row along x, clamped at the origin to a fixed root and joined by hinges about y, as a leaf blade is divided. bending_stiffness is that of the strip per unit width (N*m).
+    // Each hinge stands for the bending of the strip around it: one plate length between plates, and at the clamp the share that makes the droop of a uniform strip under its own weight come out exactly.
+    PhysicsArticulation makeHingedStrip(uint plate_count, float length, float width, float mass, float bending_stiffness, bool preloaded, PhysicsJointType base_joint = PHYSICS_JOINT_HINGE) {
+        PhysicsArticulation strip;
+        strip.name = "strip";
+        PhysicsLink root;
+        root.name = "root";
+        root.mass = 1.f;
+        root.inertia_diagonal = make_vec3(1e-3f, 1e-3f, 1e-3f);
+        strip.links.push_back(root);
+        const float plate_length = length / float(plate_count);
+        const float plate_mass = mass / float(plate_count);
+        for (uint i = 0; i < plate_count; i++) {
+            PhysicsLink plate;
+            plate.name = "plate" + std::to_string(i);
+            plate.parent_index = static_cast<int>(i);
+            plate.position = make_vec3((float(i) + 0.5f) * plate_length, 0, 0);
+            plate.anchor_in_parent = i == 0 ? make_vec3(0, 0, 0) : make_vec3(0.5f * plate_length, 0, 0);
+            plate.mass = plate_mass;
+            plate.inertia_diagonal = plate_mass / 12.f * make_vec3(width * width, plate_length * plate_length, plate_length * plate_length + width * width);
+            plate.joint_type = i == 0 ? base_joint : PHYSICS_JOINT_HINGE;
+            plate.hinge_axis = make_vec3(0, 1, 0);
+            const float base_share = float(2 * plate_count - 1) / float(4 * plate_count);
+            plate.stiffness = bending_stiffness * width / (plate_length * (i == 0 ? base_share : 1.f));
+            plate.damping = 0.02f * plate.stiffness;
+            if (preloaded) {
+                // Weight of this plate and those beyond it, halfway along them. It turns the strip down, about +y, so the spring turns it up.
+                const float beyond = length - float(i) * plate_length;
+                plate.spring_preload = make_vec3(0, -mass * beyond / length * 9.81f * 0.5f * beyond, 0);
+            }
+            strip.links.push_back(plate);
+        }
+        return strip;
+    }
+
     std::vector<vec3> getAllVertices(const Context &context, const std::vector<uint> &objIDs) {
         std::vector<vec3> vertices;
         for (uint UUID: context.getObjectPrimitiveUUIDs(objIDs)) {
@@ -408,6 +443,178 @@ DOCTEST_TEST_CASE("PhysicsEngine - shapes and joints of every type compile") {
     DOCTEST_CHECK(model->njnt == 1);
     DOCTEST_CHECK(model->nmesh == 1);
     DOCTEST_CHECK_NOTHROW(engine.step(10));
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - a strip of hinged plates droops under its own weight as beam theory says") {
+    // Size and weight of a leaflet, stiff enough that the droop is small and the linear theory holds: w L^4 / (8 D) for a uniform strip clamped at one end
+    const float length = 0.06f;
+    const float width = 0.03f;
+    const float mass_per_area = 0.05f;
+    const float expected_droop = 0.02f * length;
+    const float bending_stiffness = mass_per_area * 9.81f * powf(length, 4) / (8.f * expected_droop);
+
+    for (uint plate_count: {1u, 2u, 3u, 6u}) {
+        DOCTEST_CAPTURE(plate_count);
+        Context context;
+        PhysicsEngine engine(&context);
+        const uint strip = engine.addArticulation(makeHingedStrip(plate_count, length, width, mass_per_area * length * width, bending_stiffness, false));
+        engine.initialize();
+        engine.step(1000);
+        const vec3 tip = engine.getLinkPointPosition(strip, plate_count, make_vec3(length, 0, 0));
+        DOCTEST_CHECK(-tip.z == doctest::Approx(expected_droop).epsilon(0.02));
+        // Hinges about y leave the strip in its own vertical plane
+        DOCTEST_CHECK(std::abs(tip.y) < 1e-6f);
+    }
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - a spring preload holds a soft strip in its rest pose against gravity, and it springs back when pushed") {
+    const float length = 0.06f;
+    const float width = 0.03f;
+    const float mass_per_area = 0.05f;
+    const uint plate_count = 3;
+    const vec3 rest_tip = make_vec3(length, 0, 0);
+    // Soft enough that the strip hangs far down without the preload
+    const float bending_stiffness = mass_per_area * 9.81f * powf(length, 4) / (8.f * 0.3f * length);
+
+    for (PhysicsJointType base_joint: {PHYSICS_JOINT_HINGE, PHYSICS_JOINT_BALL}) {
+        DOCTEST_CAPTURE(base_joint);
+        float sag[2];
+        for (bool preloaded: {false, true}) {
+            Context context;
+            PhysicsEngine engine(&context);
+            const uint strip = engine.addArticulation(makeHingedStrip(plate_count, length, width, mass_per_area * length * width, bending_stiffness, preloaded, base_joint));
+            engine.initialize();
+            engine.step(1000);
+            sag[preloaded] = (engine.getLinkPointPosition(strip, plate_count, rest_tip) - rest_tip).magnitude();
+
+            if (preloaded) {
+                // Bend every joint by hand, and let go
+                mjData *data = engine.getMuJoCoData();
+                const mjModel *model = engine.getMuJoCoModel();
+                for (int joint = 0; joint < model->njnt; joint++) {
+                    mjtNum *q = data->qpos + model->jnt_qposadr[joint];
+                    if (model->jnt_type[joint] == mjJNT_HINGE) {
+                        q[0] = 0.5;
+                    } else {
+                        const mjtNum axis[3] = {0, 1, 0};
+                        mju_axisAngle2Quat(q, axis, 0.5);
+                    }
+                }
+                mj_forward(model, data);
+                DOCTEST_CHECK((engine.getLinkPointPosition(strip, plate_count, rest_tip) - rest_tip).magnitude() > 0.3f * length);
+                // One second is many times the damping time constant
+                engine.step(static_cast<uint>(std::lround(1.0 / model->opt.timestep)));
+                DOCTEST_CHECK((engine.getLinkPointPosition(strip, plate_count, rest_tip) - rest_tip).magnitude() < 0.01f * length);
+            }
+        }
+        DOCTEST_CHECK(sag[0] > 0.15f * length);
+        DOCTEST_CHECK(sag[1] < 1e-3f * length);
+    }
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - a spring preload does not lift links when gravity is off") {
+    Context context;
+    PhysicsEngine engine(&context);
+    const uint strip = engine.addArticulation(makeHingedStrip(3, 0.06f, 0.03f, 1e-4f, 1e-5f, true, PHYSICS_JOINT_BALL));
+    PhysicsEngineParameters params;
+    params.gravity = false;
+    engine.initialize(params);
+    engine.step(500);
+    DOCTEST_CHECK((engine.getLinkPointPosition(strip, 3, make_vec3(0.06f, 0, 0)) - make_vec3(0.06f, 0, 0)).magnitude() < 1e-6f);
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - a hinge turns about its own axis only, up to its limit") {
+    Context context;
+    PhysicsEngine engine(&context);
+    PhysicsArticulation strip = makeHingedStrip(2, 0.06f, 0.03f, 1e-4f, 1e-6f, false);
+    // A pivot whose axis is vertical does not give way to gravity, and one that is horizontal swings until its limit stops it
+    strip.links[1].hinge_axis = make_vec3(0, 0, 2.f);
+    strip.links[2].max_rotation = 0.4f;
+    const uint stripID = engine.addArticulation(strip);
+    engine.initialize();
+    engine.step(2000);
+    DOCTEST_CHECK((engine.getLinkPosition(stripID, 1) - strip.links[1].position).magnitude() < 1e-5f);
+    const vec3 direction = engine.getLinkPointPosition(stripID, 2, make_vec3(0.06f, 0, 0)) - engine.getLinkPointPosition(stripID, 2, make_vec3(0.03f, 0, 0));
+    DOCTEST_CHECK(std::atan2(-direction.z, direction.x) == doctest::Approx(0.4f).epsilon(0.05));
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - a polymesh bound by its vertices bends with the links and stays in one piece") {
+    Context context;
+    // A flat strip of 6 x 2 cells along x, with shared vertices
+    const float length = 0.06f;
+    const float width = 0.03f;
+    const uint Nx = 6;
+    const uint Ny = 2;
+    std::vector<vec3> vertices;
+    for (uint j = 0; j <= Ny; j++) {
+        for (uint i = 0; i <= Nx; i++) {
+            vertices.push_back(make_vec3(length * float(i) / float(Nx), width * (float(j) / float(Ny) - 0.5f), 0));
+        }
+    }
+    std::vector<int3> faces;
+    std::vector<uint> face_UUIDs;
+    for (uint j = 0; j < Ny; j++) {
+        for (uint i = 0; i < Nx; i++) {
+            const int a = int(j * (Nx + 1) + i);
+            for (const int3 &face: {make_int3(a, a + 1, a + int(Nx) + 2), make_int3(a, a + int(Nx) + 2, a + int(Nx) + 1)}) {
+                faces.push_back(face);
+                face_UUIDs.push_back(context.addTriangle(vertices[face.x], vertices[face.y], vertices[face.z], RGB::green));
+            }
+        }
+    }
+    const uint objID = context.addPolymeshObject(face_UUIDs);
+    context.setPolymeshObjectTopology(objID, vertices, faces, face_UUIDs, {}, {}, NORMAL_SOURCE_NONE);
+
+    const uint plate_count = 3;
+    PhysicsEngine engine(&context);
+    const uint strip = engine.addArticulation(makeHingedStrip(plate_count, length, width, 1e-4f, 2e-6f, false));
+    std::vector<uint> link_of_vertex;
+    for (const vec3 &vertex: vertices) {
+        link_of_vertex.push_back(1 + std::min(plate_count - 1, uint(vertex.x / length * float(plate_count) + 1e-3f)));
+    }
+    DOCTEST_CHECK_THROWS(engine.bindPolymeshVerticesToLinks(objID, strip, std::vector<uint>(3, 1)));
+    DOCTEST_CHECK_THROWS(engine.bindPolymeshVerticesToLinks(objID, strip, std::vector<uint>(vertices.size(), 9)));
+    engine.bindPolymeshVerticesToLinks(objID, strip, link_of_vertex);
+    engine.initialize();
+    engine.step(500);
+    engine.updateContextGeometry();
+
+    const std::vector<vec3> bent = context.getPolymeshObjectVertices(objID);
+    DOCTEST_CHECK(bent.back().z < -0.01f);
+    float largest_error = 0.f;
+    for (size_t v = 0; v < bent.size(); v++) {
+        largest_error = std::max(largest_error, (bent[v] - engine.getLinkPointPosition(strip, link_of_vertex[v], vertices[v])).magnitude());
+    }
+    DOCTEST_CHECK(largest_error < 1e-5f);
+    // Every facet still has its corners at the shared vertices, and the strip bends without stretching
+    float area = 0.f;
+    for (size_t f = 0; f < faces.size(); f++) {
+        const std::vector<vec3> corners = context.getPrimitiveVertices(face_UUIDs[f]);
+        DOCTEST_CHECK((corners[0] - bent[faces[f].x]).magnitude() < 1e-6f);
+        DOCTEST_CHECK((corners[1] - bent[faces[f].y]).magnitude() < 1e-6f);
+        DOCTEST_CHECK((corners[2] - bent[faces[f].z]).magnitude() < 1e-6f);
+        area += context.getPrimitiveArea(face_UUIDs[f]);
+    }
+    DOCTEST_CHECK(area == doctest::Approx(length * width).epsilon(1e-3));
+}
+
+DOCTEST_TEST_CASE("PhysicsEngine - unusable hinges and preloads are reported") {
+    Context context;
+    PhysicsEngine engine(&context);
+    PhysicsArticulation strip = makeHingedStrip(2, 0.06f, 0.03f, 1e-4f, 1e-4f, false);
+    strip.links[1].hinge_axis = make_vec3(0, 0, 0);
+    DOCTEST_CHECK_THROWS(static_cast<void>(engine.addArticulation(strip)));
+    // A preload needs a spring to carry it
+    strip = makeHingedStrip(2, 0.06f, 0.03f, 1e-4f, 1e-4f, true);
+    strip.links[2].stiffness = 0.f;
+    DOCTEST_CHECK_THROWS(static_cast<void>(engine.addArticulation(strip)));
+    strip = makeHingedStrip(2, 0.06f, 0.03f, 1e-4f, 1e-4f, true);
+    strip.links[2].joint_type = PHYSICS_JOINT_WELDED;
+    DOCTEST_CHECK_THROWS(static_cast<void>(engine.addArticulation(strip)));
+    // A ball joint cannot be wound up by more than half a turn
+    strip = makeHingedStrip(2, 0.06f, 0.03f, 1e-4f, 1e-4f, true, PHYSICS_JOINT_BALL);
+    strip.links[1].spring_preload = make_vec3(0, 4.f * strip.links[1].stiffness, 0);
+    DOCTEST_CHECK_THROWS(static_cast<void>(engine.addArticulation(strip)));
 }
 
 DOCTEST_TEST_CASE("PhysicsEngine - misuse is reported") {
@@ -1922,6 +2129,179 @@ DOCTEST_TEST_CASE("PlantPhysics - compound leaves collide without being pushed o
     INFO("overlaps " << overlaps_before << " -> at most " << most_overlaps_after << ", at up to " << highest_speed_after << " m/s");
     DOCTEST_CHECK(most_overlaps_after * 3 <= overlaps_before);
     DOCTEST_CHECK(highest_speed_after < 10.f);
+}
+
+DOCTEST_TEST_CASE("PlantPhysics - divided leaves keep their grown shape under gravity, bend when pushed, and recover") {
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+    USDExportParameters plant_physics;
+    plant_physics.leaf_segments = 3;
+    plant_physics.leaf_bending_stiffness = 2e-4f;
+    plant_physics.petiole_elastic_modulus = 1e8f;
+    // Soft petioles would otherwise sway for several seconds
+    plant_physics.damping_ratio = 0.5f;
+    PlantPhysicsParameters params;
+    params.rigid_internodes = true;
+
+    const std::vector<uint> leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    // The largest leaflet, and its vertex farthest from its base
+    const std::vector<float> areas = plantarchitecture.getPlantLeafAreas(plantID);
+    const size_t largest = std::max_element(areas.begin(), areas.end()) - areas.begin();
+    const uint leaf_objID = leaves.at(largest);
+    const vec3 leaf_base = plantarchitecture.getPlantLeafBases(plantID).at(largest);
+
+    // Without the preload that carries the weight of the petioles, the plant sags
+    float sag[2];
+    for (bool preload: {false, true}) {
+        plant_physics.gravity_preload = preload;
+        const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID, plant_physics);
+        const std::vector<vec3> rest = context.getPolymeshObjectVertices(leaf_objID);
+        size_t tip = 0;
+        for (size_t v = 0; v < rest.size(); v++) {
+            if ((rest[v] - leaf_base).magnitude() > (rest[tip] - leaf_base).magnitude()) {
+                tip = v;
+            }
+        }
+        std::vector<uint> segments;
+        for (uint i = 0; i < articulation.links.size(); i++) {
+            if (articulation.links[i].source_objID == leaf_objID) {
+                segments.push_back(i);
+            }
+        }
+        DOCTEST_REQUIRE(segments.size() == 3);
+
+        PhysicsEngine engine(&context);
+        const uint plant = addPlantToPhysicsEngine(engine, context, plantarchitecture, plantID, plant_physics, params);
+        engine.initialize();
+        const mjModel *model = engine.getMuJoCoModel();
+        const uint steps_per_second = static_cast<uint>(std::lround(1.0 / model->opt.timestep));
+        engine.step(2 * steps_per_second);
+        engine.updateContextGeometry();
+        sag[preload] = (context.getPolymeshObjectVertices(leaf_objID)[tip] - rest[tip]).magnitude();
+
+        if (preload) {
+            // Push on the outer segment with a small fraction of a newton, then let go
+            const float length = (rest[tip] - leaf_base).magnitude();
+            mjData *data = engine.getMuJoCoData();
+            const int body = engine.getLinkBodyID(plant, segments.back());
+            DOCTEST_CHECK(model->jnt_type[model->body_jntadr[body]] == mjJNT_HINGE);
+            const mjtNum *R = data->xmat + 9 * body;
+            for (int k = 0; k < 3; k++) {
+                data->xfrc_applied[6 * body + k] = -0.005 * R[3 * k + 2];
+            }
+            engine.step(steps_per_second);
+            engine.updateContextGeometry();
+            const float pushed = (context.getPolymeshObjectVertices(leaf_objID)[tip] - rest[tip]).magnitude();
+            // The blade bends within itself, and not only at its base
+            const double blade_bend = std::abs(data->qpos[model->jnt_qposadr[model->body_jntadr[body]]]) + std::abs(data->qpos[model->jnt_qposadr[model->body_jntadr[engine.getLinkBodyID(plant, segments[1])]]]);
+            DOCTEST_CHECK(pushed > 0.1f * length);
+            DOCTEST_CHECK(blade_bend > 0.05);
+
+            for (int k = 0; k < 3; k++) {
+                data->xfrc_applied[6 * body + k] = 0;
+            }
+            engine.step(2 * steps_per_second);
+            engine.updateContextGeometry();
+            DOCTEST_CHECK((context.getPolymeshObjectVertices(leaf_objID)[tip] - rest[tip]).magnitude() < 0.02f * length);
+        }
+        // Put the leaf back for the next pass
+        context.setPolymeshObjectVertices(leaf_objID, rest);
+    }
+    DOCTEST_CHECK(sag[1] < 5e-4f);
+    DOCTEST_CHECK(sag[0] > 5.f * sag[1]);
+}
+
+DOCTEST_TEST_CASE("PlantPhysics - plants with leaves that have only just emerged compile and settle") {
+    // The youngest leaves are a fraction of a millimeter long and weigh next to nothing
+    for (const std::string plant_model: {"tomato", "bean", "strawberry"}) {
+        for (float age: {6.f, 21.f}) {
+            for (bool divided: {false, true}) {
+                DOCTEST_CAPTURE(plant_model);
+                DOCTEST_CAPTURE(age);
+                DOCTEST_CAPTURE(divided);
+                Context context;
+                context.seedRandomGenerator(3);
+                PlantArchitecture plantarchitecture(&context);
+                plantarchitecture.disableMessages();
+                plantarchitecture.loadPlantModelFromLibrary(plant_model);
+                const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), age);
+                USDExportParameters plant_physics;
+                if (divided) {
+                    plant_physics.leaf_segments = 3;
+                    plant_physics.leaf_bending_stiffness = 2e-4f;
+                    plant_physics.petiole_elastic_modulus = 1e8f;
+                    plant_physics.gravity_preload = true;
+                }
+                PhysicsEngine engine(&context);
+                engine.disableMessages();
+                addPlantToPhysicsEngine(engine, context, plantarchitecture, plantID, plant_physics);
+                DOCTEST_REQUIRE_NOTHROW(engine.initialize());
+                DOCTEST_REQUIRE_NOTHROW(engine.step(300));
+                DOCTEST_CHECK(engine.getMaxLinkSpeed() < 0.5f);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantPhysics - divided leaves collide with the plant without diverging") {
+    for (const std::string plant_model: {"cherrytomato", "strawberry"}) {
+        DOCTEST_CAPTURE(plant_model);
+        Context context;
+        context.seedRandomGenerator(8);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary(plant_model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), plant_model == "strawberry" ? 60 : 120);
+
+        USDExportParameters plant_physics;
+        plant_physics.leaf_segments = 3;
+        plant_physics.leaf_bending_stiffness = 5e-4f;
+        plant_physics.petiole_elastic_modulus = 1e8f;
+        plant_physics.gravity_preload = true;
+        PlantPhysicsParameters params;
+        params.rigid_internodes = true;
+        PhysicsEngine engine(&context);
+        const uint plant = addPlantToPhysicsEngine(engine, context, plantarchitecture, plantID, plant_physics, params);
+        PhysicsEngineParameters engine_params;
+        engine_params.articulation_collisions = true;
+        engine.initialize(engine_params);
+
+        // Segments of one leaf never touch each other
+        const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID, plant_physics);
+        std::map<int, uint> leaf_of_body;
+        for (uint i = 0; i < articulation.links.size(); i++) {
+            if (articulation.links[i].type == ARTICULATION_LINK_LEAF) {
+                leaf_of_body[engine.getLinkBodyID(plant, i)] = articulation.links[i].source_objID;
+            }
+        }
+        const mjModel *model = engine.getMuJoCoModel();
+        const mjData *data = engine.getMuJoCoData();
+        uint contacts_within_a_leaf = 0;
+        DOCTEST_REQUIRE_NOTHROW(engine.step(300));
+        double fastest = 0;
+        for (int step = 0; step < 200; step++) {
+            DOCTEST_REQUIRE_NOTHROW(engine.step(1));
+            for (int c = 0; c < data->ncon; c++) {
+                const auto leaf_0 = leaf_of_body.find(model->geom_bodyid[data->contact[c].geom[0]]);
+                const auto leaf_1 = leaf_of_body.find(model->geom_bodyid[data->contact[c].geom[1]]);
+                if (leaf_0 != leaf_of_body.end() && leaf_1 != leaf_of_body.end() && leaf_0->second == leaf_1->second) {
+                    contacts_within_a_leaf++;
+                }
+            }
+            for (const auto &[body, objID]: leaf_of_body) {
+                mjtNum velocity[6];
+                mj_objectVelocity(model, data, mjOBJ_BODY, body, velocity, 0);
+                fastest = std::max(fastest, mju_norm3(velocity + 3));
+            }
+        }
+        DOCTEST_CHECK(contacts_within_a_leaf == 0);
+        DOCTEST_CHECK(fastest < 10.0);
+    }
 }
 
 DOCTEST_TEST_CASE("PlantPhysics - rigid internodes hold the stems still") {

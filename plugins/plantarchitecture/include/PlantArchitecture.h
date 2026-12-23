@@ -19,6 +19,7 @@
 #ifndef PLANT_ARCHITECTURE
 #define PLANT_ARCHITECTURE
 
+#include <optional>
 #include <functional>
 #include <utility>
 #include "Context.h"
@@ -4101,6 +4102,30 @@ struct USDExportParameters {
     uint solver_position_iterations = 32;
     //! Minimum segment length (m). Segments shorter than this are skipped.
     float min_segment_length = 0.001f;
+    //! Number of rigid segments each leaf blade is divided into along its midrib. Neighboring segments are joined by a hinge across the blade, so the blade bends. 1, the default, keeps each leaf in one rigid piece.
+    /**
+     * More than one segment needs \ref leaf_bending_stiffness. Three is usually enough: the droop of a blade under its own weight does not depend on the number of segments. Only leaves built by the default leaf
+     * prototype can be divided; leaves read from an OBJ file or built by a custom prototype function stay in one piece, as do leaves whose segments would be shorter than \ref min_segment_length.
+     */
+    uint leaf_segments = 1;
+    //! Bending stiffness (N*m) of the leaf blade per unit of its width, D = E*h^3/12 for a uniform blade of thickness h and Young's modulus E. Zero, the default, leaves the blade rigid.
+    /**
+     * When it is positive, the joints of every leaf follow from the bending of its blade and stalk instead of from \ref organ_spring_stiffness alone, and are damped by \ref damping_time_constant instead of
+     * \ref organ_spring_damping. Their springs are preloaded to carry the leaf's weight, because the leaf already has the shape it takes under its own weight. It can be measured by clamping a blade level at its base: if its tip
+     * droops by d over a length L, D = leaf_mass_per_area * 9.81 * L^4 / (8*d), for a droop small compared with L.
+     */
+    float leaf_bending_stiffness = 0.f;
+    //! Object IDs of the leaves to divide into \ref leaf_segments, such as those from PlantArchitecture::getPlantLeafObjectIDsNearFruit(). Each must be a leaf of the plant. When it is not set, the default, every leaf is divided; when it is set to an empty list, none is.
+    std::optional<std::vector<uint>> segmented_leaf_objIDs;
+    //! Young's modulus (Pa) of petioles and of the stalks of leaflets. Zero, the default, uses \ref elastic_modulus. Leaflet stalks bend only when \ref leaf_bending_stiffness is set.
+    float petiole_elastic_modulus = 0.f;
+    //! Preload the spring of every joint to carry the weight beyond it, so that the plant keeps its shape when gravity is applied instead of sagging from it. Leaf joints are always preloaded when \ref leaf_bending_stiffness is set.
+    bool gravity_preload = false;
+    //! Least damping of each joint, as a fraction of the critical damping of everything beyond the joint swinging on its spring. Zero, the default, leaves the damping given by \ref damping_time_constant or \ref organ_spring_damping.
+    /**
+     * Damping proportional to stiffness is weak where a soft joint carries much weight, so a leaf on a soft petiole can sway for several seconds after it is let go. A ratio of 0.5 lets it settle within a swing or two; 1 brings it back with hardly any overshoot.
+     */
+    float damping_ratio = 0.f;
 };
 
 //! Kind of joint in the skeleton of a plant (see PlantArchitecture::getPlantJoints())
@@ -4257,6 +4282,14 @@ struct PlantArticulationLink {
     uint source_objID = 0;
     //! Innermost joint of the plant skeleton that carries this link: the internode, petiole or peduncle a segment is part of, the one a leaf hangs from, or a flower or fruit's own pedicel joint
     PlantJointID joint;
+    //! Which segment of a divided leaf the link is, counted from the base of the blade (see \ref USDExportParameters::leaf_segments). Zero for any other link.
+    uint leaf_segment = 0;
+    //! Number of segments the leaf is divided into. 1 for a leaf in one piece and for any other link.
+    uint leaf_segment_count = 1;
+    //! Corners of the triangles that make up a segment of a divided leaf, three per triangle, in the link frame. Empty for any other link, whose surface is that of its whole source object.
+    std::vector<helios::vec3> segment_triangles;
+    //! Vertices of the source object that move with a segment of a divided leaf, as indices into helios::Context::getPolymeshObjectVertices(). Empty for any other link.
+    std::vector<uint> segment_vertices;
 };
 
 //! Elastic joint connecting a plant articulation link to its parent
@@ -4275,6 +4308,12 @@ struct PlantArticulationJoint {
     float damping = 0;
     //! Artificial joint inertia in kg*m^2 that caps the joint's own natural frequency
     float armature = 0;
+    //! Whether the joint only turns about \ref hinge_axis, as between two segments of a leaf. Other joints turn about every axis.
+    bool is_hinge = false;
+    //! Unit axis of a hinge in the child link frame. It lies across the blade; turning about it by a positive angle moves the tip of the leaf toward its underside.
+    helios::vec3 hinge_axis;
+    //! Moment in N*m, in the child link frame, that the joint's spring exerts on the child link in the rest pose to carry the weight beyond the joint. Zero unless the joint is preloaded (see \ref USDExportParameters::gravity_preload).
+    helios::vec3 spring_preload;
 };
 
 //! Physics-ready articulated rigid-body description of a plant
@@ -6765,6 +6804,15 @@ public:
      * \return Vector of object IDs for all fruits in the plant.
      */
     [[nodiscard]] std::vector<uint> getPlantFruitObjectIDs(uint plantID) const;
+
+    //! Get object IDs of the leaves of a plant that come within a distance of any of its fruit
+    /**
+     * These are the leaves that can hide a fruit or be in the way of picking it, and so those worth dividing into segments in a physics simulation (see \ref USDExportParameters::segmented_leaf_objIDs).
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] distance Largest distance in meters between a vertex of the leaf and a vertex of the fruit.
+     * \return Object IDs of the leaves, in the order of getPlantLeafObjectIDs(). Empty if the plant has no fruit.
+     */
+    [[nodiscard]] std::vector<uint> getPlantLeafObjectIDsNearFruit(uint plantID, float distance) const;
 
     //! Assign a fruit count value for each shoot on a plant
     /**

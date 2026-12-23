@@ -238,6 +238,26 @@ rest pose, standing in for a map of the plant that perception would build before
 petioles, and peduncles. NearestPlantOrganResult gives the link, the offset to the nearest point on its axis, and the distance to its surface.
 NearestPlantOrgan::find() with a PhysicsEngine searches the organs where they are now in a simulation instance instead, following wood that bends, at a higher cost. It moves each organ with its link through PhysicsEngine::getLinkPointPosition(), which gives where any point fixed to a link has moved to.
 
+\section PhysicsEngineLeaves Leaves that bend
+
+Leaves are rigid by default. Setting USDExportParameters::leaf_segments and USDExportParameters::leaf_bending_stiffness divides their blades into segments joined by hinges (#PHYSICS_JOINT_HINGE), so that a leaf
+bends when it is pushed and springs back when it is let go. How to choose the values is described in \ref PlantArchUSDPhysics "the plant architecture documentation"; the USD file written from the same parameters describes the same leaves.
+Each segment has its own collision shape, and segments of one leaf do not collide with each other. PhysicsEngine::updateContextGeometry() bends the leaf's mesh with its segments: each vertex follows one
+segment, so a leaf with fewer rows of vertices than segments looks less bent than it is.
+
+\code{.cpp}
+    USDExportParameters plant_physics;
+    plant_physics.leaf_segments = 3;
+    plant_physics.leaf_bending_stiffness = 2e-4;   // N*m
+    plant_physics.petiole_elastic_modulus = 1e8;   // Pa
+    plant_physics.gravity_preload = true;          // the plant keeps the shape it was grown in
+    plant_physics.damping_ratio = 0.5;             // leaves settle soon after they are let go
+    plant_physics.segmented_leaf_objIDs = plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 0.05);
+    addPlantToPhysicsEngine(engine, context, plantarchitecture, plantID, plant_physics);
+\endcode
+
+Articulations built by hand can use the same parts: PhysicsLink::hinge_axis, PhysicsLink::spring_preload, which holds a link in its rest pose against its weight, and PhysicsEngine::bindPolymeshVerticesToLinks().
+
 \section PhysicsEngineCollisions Collisions between links
 
 By default links collide only with kinematic boxes. With PhysicsEngineParameters::articulation_collisions enabled, they
@@ -245,6 +265,7 @@ also collide with each other, within and across articulations. PhysicsArticulati
 that never collide. For plants, \ref addPlantToPhysicsEngine() excludes segments that meet at or near the same node,
 which overlap by construction; leaves and fruit are excluded only from the link they hang from and from what meets them
 where they are attached: a neighboring segment that reaches the attachment point, and the opposite leaflet of a compound leaf.
+The segments of a divided leaf never collide with each other.
 Stepping the simulation then pushes apart organs that were built overlapping, such as a leaf blade grown through the
 stem above it. PhysicsEngine::getLinkOverlapCount() and PhysicsEngine::getMaxLinkOverlapDepth() report the
 overlaps that remain, measured between the collision shapes rather than the Context geometry.

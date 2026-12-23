@@ -11811,6 +11811,231 @@ DOCTEST_TEST_CASE("getPlantArticulation links, joints, and source objects") {
     DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID + 1)));
 }
 
+DOCTEST_TEST_CASE("getPlantArticulation gives each leaf the mass of its own blade") {
+    // Leaves on one plant range from just emerged to full size, and the leaflets of a compound leaf differ in size
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+    USDExportParameters params;
+    params.leaf_mass_per_area = 0.08f;
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID, params);
+
+    const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<float> leaf_areas = plantarchitecture.getPlantLeafAreas(plantID);
+    DOCTEST_REQUIRE(leaf_objIDs.size() == leaf_areas.size());
+    std::map<uint, float> area_of_leaf;
+    float smallest_area = std::numeric_limits<float>::max();
+    float largest_area = 0.f;
+    for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+        area_of_leaf[leaf_objIDs[i]] = leaf_areas[i];
+        smallest_area = std::min(smallest_area, leaf_areas[i]);
+        largest_area = std::max(largest_area, leaf_areas[i]);
+    }
+    DOCTEST_REQUIRE(largest_area > 4.f * smallest_area);
+
+    float largest_error = 0.f;
+    uint leaves_checked = 0;
+    for (const PlantArticulationLink &link: articulation.links) {
+        if (link.type == ARTICULATION_LINK_LEAF) {
+            // A milligram is the least that a leaf link weighs
+            const float expected_mass = std::max(1e-6f, params.leaf_mass_per_area * area_of_leaf.at(link.source_objID));
+            largest_error = std::max(largest_error, std::abs(link.mass - expected_mass) / expected_mass);
+            leaves_checked++;
+        }
+    }
+    DOCTEST_CHECK(largest_error < 1e-3f);
+    // However small, every leaf is there
+    DOCTEST_CHECK(leaves_checked == leaf_objIDs.size());
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation divides leaf blades into hinged segments") {
+    // Tomato leaflets are curved, drooped and stalked, and strawberry has another lattice that three does not divide evenly
+    for (const std::string plant_model: {"tomato", "strawberry", "bean"}) {
+        DOCTEST_CAPTURE(plant_model);
+        Context context;
+        context.seedRandomGenerator(7);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary(plant_model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+        auto rotate = [](const PlantArticulationLink &link, const vec3 &v) {
+            const vec3 q = make_vec3(link.qx, link.qy, link.qz);
+            const vec3 t = 2.f * cross(q, v);
+            return v + link.qw * t + cross(q, t);
+        };
+        const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+        const std::vector<float> leaf_areas = plantarchitecture.getPlantLeafAreas(plantID);
+        std::map<uint, float> area_of_leaf;
+        for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+            area_of_leaf[leaf_objIDs[i]] = leaf_areas[i];
+        }
+
+        const PlantArticulation whole = plantarchitecture.getPlantArticulation(plantID);
+        for (uint segment_count: {2u, 3u, 5u}) {
+            DOCTEST_CAPTURE(segment_count);
+            USDExportParameters params;
+            params.leaf_segments = segment_count;
+            params.leaf_bending_stiffness = 1e-3f;
+            params.petiole_elastic_modulus = 1e8f;
+            const PlantArticulation divided = plantarchitecture.getPlantArticulation(plantID, params);
+
+            std::map<uint, std::vector<size_t>> links_of_leaf;
+            std::set<std::string> names;
+            size_t other_links = 0;
+            for (size_t i = 0; i < divided.links.size(); i++) {
+                names.insert(divided.links[i].name);
+                if (divided.links[i].type == ARTICULATION_LINK_LEAF) {
+                    links_of_leaf[divided.links[i].source_objID].push_back(i);
+                } else {
+                    other_links++;
+                    DOCTEST_CHECK(divided.links[i].leaf_segment_count == 1);
+                }
+            }
+            DOCTEST_CHECK(names.size() == divided.links.size());
+            DOCTEST_CHECK(links_of_leaf.size() == leaf_objIDs.size());
+            DOCTEST_CHECK(other_links + leaf_objIDs.size() == whole.links.size());
+            std::vector<const PlantArticulationJoint *> joint_of_link(divided.links.size(), nullptr);
+            for (const PlantArticulationJoint &joint: divided.joints) {
+                joint_of_link.at(joint.child_index) = &joint;
+            }
+
+            uint divided_leaves = 0;
+            float mass_error = 0.f, surface_error = 0.f, pivot_error = 0.f;
+            bool vertices_assigned_once = true, joints_as_expected = true, bends_down = true;
+            for (const auto &[objID, segments]: links_of_leaf) {
+                if (segments.size() == 1) {
+                    continue; // too small to divide
+                }
+                divided_leaves++;
+                DOCTEST_REQUIRE(segments.size() == segment_count);
+                float mass = 0.f;
+                float surface = 0.f;
+                std::vector<int> times_assigned(context.getPolymeshObjectVertexCount(objID), 0);
+                for (uint k = 0; k < segment_count; k++) {
+                    const PlantArticulationLink &link = divided.links[segments[k]];
+                    const PlantArticulationJoint &joint = *joint_of_link[segments[k]];
+                    mass += link.mass;
+                    for (size_t v = 0; v + 2 < link.segment_triangles.size(); v += 3) {
+                        surface += 0.5f * cross(link.segment_triangles[v + 1] - link.segment_triangles[v], link.segment_triangles[v + 2] - link.segment_triangles[v]).magnitude();
+                    }
+                    for (uint vertex: link.segment_vertices) {
+                        times_assigned.at(vertex)++;
+                    }
+                    joints_as_expected = joints_as_expected && link.leaf_segment == k && link.leaf_segment_count == segment_count && joint.is_hinge == (k > 0) && joint.stiffness > 0.f;
+                    joints_as_expected = joints_as_expected && joint.damping == doctest::Approx(params.damping_time_constant * joint.stiffness);
+                    if (k > 0) {
+                        const PlantArticulationLink &inner = divided.links[segments[k - 1]];
+                        joints_as_expected = joints_as_expected && link.parent_index == static_cast<int>(segments[k - 1]);
+                        // The two sides of the hinge meet, on the way from one segment to the next
+                        const vec3 pivot = inner.position + rotate(inner, joint.anchor_in_parent);
+                        pivot_error = std::max(pivot_error, (pivot - (link.position + rotate(link, joint.anchor_in_child))).magnitude());
+                        bends_down = bends_down && (link.position - pivot) * rotate(link, make_vec3(1, 0, 0)) > 0.f && (pivot - inner.position) * rotate(inner, make_vec3(1, 0, 0)) > 0.f;
+                        // Turning about the hinge by a positive angle moves the outer segment toward the underside of the blade
+                        const vec3 upper_side = rotate(link, make_vec3(0, 0, 1));
+                        bends_down = bends_down && cross(rotate(link, joint.hinge_axis), link.position - pivot) * upper_side < 0.f;
+                    }
+                }
+                const float expected_mass = params.leaf_mass_per_area * area_of_leaf.at(objID);
+                if (expected_mass > 1e-5f * float(segment_count)) { // segments at the least mass of a link add up to more
+                    mass_error = std::max(mass_error, std::abs(mass / expected_mass - 1.f));
+                }
+                float object_surface = 0.f;
+                for (uint UUID: context.filterPrimitivesByData(context.getObjectPrimitiveUUIDs(objID), "object_label", "leaf")) {
+                    const std::vector<vec3> corners = context.getPrimitiveVertices(UUID);
+                    object_surface += 0.5f * cross(corners[1] - corners[0], corners[2] - corners[0]).magnitude();
+                }
+                surface_error = std::max(surface_error, std::abs(surface / object_surface - 1.f));
+                vertices_assigned_once = vertices_assigned_once && std::all_of(times_assigned.begin(), times_assigned.end(), [](int count) { return count == 1; });
+            }
+            DOCTEST_CHECK(divided_leaves > leaf_objIDs.size() / 2);
+            DOCTEST_CHECK(mass_error < 1e-3f);
+            DOCTEST_CHECK(surface_error < 1e-3f);
+            DOCTEST_CHECK(pivot_error < 1e-6f);
+            DOCTEST_CHECK(vertices_assigned_once);
+            DOCTEST_CHECK(joints_as_expected);
+            DOCTEST_CHECK(bends_down);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation keeps the leaves and fruit of a plant whose lowest internodes are too short for links") {
+    // The crown of a strawberry is a stack of internodes shorter than they are thick, from which its leaves and trusses grow
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("strawberry");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 90);
+
+    std::set<uint> linked_objects;
+    uint root_count = 0;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID).links) {
+        linked_objects.insert(link.source_objID);
+        root_count += link.parent_index < 0;
+    }
+    DOCTEST_CHECK(root_count == 1);
+    const std::vector<uint> fruit = plantarchitecture.getPlantFruitObjectIDs(plantID);
+    DOCTEST_REQUIRE(!fruit.empty());
+    const std::vector<uint> leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_CHECK(std::count_if(leaves.begin(), leaves.end(), [&](uint objID) { return linked_objects.count(objID) == 0; }) == 0);
+    DOCTEST_CHECK(std::count_if(fruit.begin(), fruit.end(), [&](uint objID) { return linked_objects.count(objID) == 0; }) == 0);
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation divides only the leaves asked for, such as those near fruit") {
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("strawberry");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 90);
+
+    const std::vector<uint> all_leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<uint> near_leaves = plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 0.05f);
+    DOCTEST_REQUIRE(!near_leaves.empty());
+    DOCTEST_CHECK(near_leaves.size() < all_leaves.size());
+    DOCTEST_CHECK(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 100.f).size() == all_leaves.size());
+
+    USDExportParameters params;
+    params.leaf_segments = 3;
+    params.leaf_bending_stiffness = 1e-3f;
+    params.petiole_elastic_modulus = 1e8f;
+    params.segmented_leaf_objIDs = near_leaves;
+    std::set<uint> divided;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID, params).links) {
+        if (link.leaf_segment_count > 1) {
+            divided.insert(link.source_objID);
+        }
+    }
+    DOCTEST_CHECK(!divided.empty());
+    const std::set<uint> near_set(near_leaves.begin(), near_leaves.end());
+    DOCTEST_CHECK(std::includes(near_set.begin(), near_set.end(), divided.begin(), divided.end()));
+
+    // An object that is not a leaf of the plant
+    params.segmented_leaf_objIDs = plantarchitecture.getPlantFruitObjectIDs(plantID);
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    // An empty list divides none, as when no leaf is near a fruit
+    params.segmented_leaf_objIDs = std::vector<uint>();
+    const std::vector<PlantArticulationLink> undivided = plantarchitecture.getPlantArticulation(plantID, params).links;
+    DOCTEST_CHECK(std::all_of(undivided.begin(), undivided.end(), [](const PlantArticulationLink &link) { return link.leaf_segment_count == 1; }));
+    params.segmented_leaf_objIDs.reset();
+    // Segments need a blade stiffness, which has no default
+    params.leaf_bending_stiffness = 0.f;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    params.leaf_segments = 0;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    // A blade far too weak to carry itself
+    params.leaf_segments = 3;
+    params.leaf_bending_stiffness = 1e-9f;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, -1.f)));
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID + 1, 0.1f)));
+}
+
 DOCTEST_TEST_CASE("getPlantArticulation pivots each leaflet of a compound leaf at its own base") {
     // Lateral leaflets grow at points along the petiole, so each must hang from the petiole segment it grows on,
     // and turn about its own base rather than about the tip of the petiole.
@@ -16140,6 +16365,52 @@ DOCTEST_TEST_CASE("USD export writes the normal maps of materials") {
     }
     std::filesystem::remove_all(output_dir);
     std::filesystem::remove(bump);
+}
+
+DOCTEST_TEST_CASE("USD export writes the mass of small leaves without rounding it") {
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+    const USDExportParameters params;
+
+    const std::string filename = "test_usd_leaf_mass.usda";
+    plantarchitecture.writePlantStructureUSD(plantID, filename, params);
+    std::ifstream file(filename);
+    DOCTEST_REQUIRE(file.is_open());
+
+    // Mass of each rigid body, by the name of its prim. The first mass after a prim's name is its own.
+    std::map<std::string, float> written_mass;
+    const std::string prim_label = "def Xform \"";
+    const std::string mass_label = "float physics:mass = ";
+    std::string line, prim;
+    while (std::getline(file, line)) {
+        const size_t prim_position = line.find(prim_label);
+        const size_t mass_position = line.find(mass_label);
+        if (prim_position != std::string::npos) {
+            const size_t start = prim_position + prim_label.size();
+            prim = line.substr(start, line.find('"', start) - start);
+        } else if (mass_position != std::string::npos) {
+            written_mass.emplace(prim, std::stof(line.substr(mass_position + mass_label.size())));
+        }
+    }
+    file.close();
+    std::remove(filename.c_str());
+
+    float smallest_mass = std::numeric_limits<float>::max();
+    float largest_error = 0.f;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID, params).links) {
+        if (link.type == ARTICULATION_LINK_LEAF) {
+            DOCTEST_CAPTURE(link.name);
+            DOCTEST_REQUIRE(written_mass.count(link.name) == 1);
+            smallest_mass = std::min(smallest_mass, link.mass);
+            largest_error = std::max(largest_error, std::abs(written_mass.at(link.name) / link.mass - 1.f));
+        }
+    }
+    DOCTEST_REQUIRE(smallest_mass < 1e-4f);
+    DOCTEST_CHECK(largest_error < 1e-5f);
 }
 
 DOCTEST_TEST_CASE("USD export physics properties") {
