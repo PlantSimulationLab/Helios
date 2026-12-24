@@ -16135,6 +16135,49 @@ GPU_TEST_CASE("RadiationModel camera pixel depth through a periodic boundary") {
     DOCTEST_CHECK(pixel_depths.at(40) < expected + 1e-3f);
 }
 
+// The period is the width of the geometry the rays can meet. A primitive left out of updateGeometry(), or invisible, beside the ground would otherwise widen it from 10 m to 13.5 m.
+GPU_TEST_CASE("RadiationModel periodic domain leaves out primitives that are not traced") {
+    for (int excluded = 0; excluded < 2; excluded++) {
+        DOCTEST_CAPTURE(excluded);
+        Context context;
+        const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(10, 10));
+        const uint outside = context.addPatch(make_vec3(8, 0, 0.5f), make_vec2(1, 1));
+        const uint inside = context.addPatch(make_vec3(3, 3, 0.2f), make_vec2(0.1f, 0.1f));
+
+        RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+        radiation.disableMessages();
+        radiation.addRadiationBand("LW");
+        radiation.setDiffuseRayCount("LW", 100);
+        radiation.setScatteringDepth("LW", 1);
+        if (excluded == 0) {
+            radiation.enforcePeriodicBoundary("x");
+        } else {
+            radiation.enforcePeriodicBoundary("x", {inside});
+        }
+        // The centre ray reaches z = 0 at x = 7. With a period of 10 m it wraps at x = 5 and hits the ground at x = -3; with the domain widened to x = 8.5 it would pass through the gap beside the ground.
+        radiation.addRadiationCamera("cam", {"LW"}, make_vec3(0, 0, 1), make_vec3(7, 0, 0), glass_camera_properties(2.f), 1);
+        const float expected = std::sqrt(7.f * 7.f + 1.f);
+
+        for (bool invisible: {false, true}) {
+            DOCTEST_CAPTURE(invisible);
+            if (invisible) {
+                context.setPrimitiveData(outside, "invisibility_flag", uint(1));
+                radiation.updateGeometry();
+            } else {
+                radiation.updateGeometry(std::vector<uint>{ground, inside});
+            }
+            radiation.runBand("LW");
+            std::vector<uint> pixel_UUIDs;
+            context.getGlobalData("camera_cam_pixel_UUID", pixel_UUIDs);
+            std::vector<float> pixel_depths;
+            context.getGlobalData("camera_cam_pixel_depth", pixel_depths);
+            DOCTEST_REQUIRE(pixel_depths.size() == 81);
+            DOCTEST_CHECK(pixel_UUIDs.at(40) == ground + 1);
+            DOCTEST_CHECK(std::fabs(pixel_depths.at(40) - expected) < 1e-3f);
+        }
+    }
+}
+
 // A camera outside the domain of a periodic boundary sees the repeated domain, as if it were moved into the domain by a
 // whole number of periods.
 GPU_TEST_CASE("RadiationModel camera outside a periodic domain is wrapped into it") {

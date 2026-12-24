@@ -4493,6 +4493,17 @@ namespace helios {
          */
         void setPrimitiveParentObjectID(const std::vector<uint> &UUIDs, uint objID);
 
+        //! Make existing primitives members of an existing compound object
+        /**
+         * Unlike \ref setPrimitiveParentObjectID(), which only records the parent on the primitive, this also adds the primitives to the object's own list of members, so that \ref getObjectPrimitiveUUIDs()
+         * returns them and operations on the object (deleting, moving, writing to file) include them. A primitive that belongs to another object is removed from it first; that object is deleted if it has no
+         * members left. A primitive that is already a member of the object is left as it is.
+         * \param[in] UUIDs Existing primitives to add to the object.
+         * \param[in] objID Object ID of the compound object. It cannot be a Tile or Adaptive Tile, whose members are the patches of a grid.
+         * \note The new members of a Polygon Mesh object are not part of its face set, if it has one.
+         */
+        void addPrimitivesToObject(const std::vector<uint> &UUIDs, uint objID);
+
         //! Method to return the ID of the parent object the primitive belongs to (default is object 0)
         /**
          * \param[in] UUID Universal unique identifier of primitive.

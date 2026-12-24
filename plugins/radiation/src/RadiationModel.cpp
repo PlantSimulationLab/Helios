@@ -9267,9 +9267,20 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
     // Create bbox geometry for periodic boundary conditions
     // Each bbox face is a rectangular boundary at domain edge
 
-    // Get domain bounding box
+    // The domain is the bounding box of the primitives the rays can meet: those the geometry is built from, without the invisible ones. Anything else in the Context, such as a marker beside the ground,
+    // must not widen the period. If all of them are invisible there is nothing to meet, and the box is that of all of them.
+    std::vector<uint> domain_UUIDs;
+    domain_UUIDs.reserve(Nprimitives);
+    for (size_t p = 0; p < Nprimitives; p++) {
+        if (geometry_data.twosided_flags[p] != 3) {
+            domain_UUIDs.push_back(geometry_data.primitive_UUIDs[p]);
+        }
+    }
+    if (domain_UUIDs.empty()) {
+        domain_UUIDs = geometry_data.primitive_UUIDs;
+    }
     vec2 xbounds, ybounds, zbounds;
-    context->getDomainBoundingBox(xbounds, ybounds, zbounds);
+    context->getDomainBoundingBox(domain_UUIDs, xbounds, ybounds, zbounds);
 
     // Primitives excluded from the periodic boundary exist only in the central copy of the domain. The period in a periodic direction is the width of the geometry that repeats, and the
     // excluded geometry must lie within it: a ray is wrapped as it leaves the faces, so it could never reach geometry beyond them. The faces still span the height of all the geometry, so that a
@@ -9277,19 +9288,22 @@ void RadiationModel::buildGeometryData(const std::vector<uint> &UUIDs) {
     const bool periodic = periodic_flag.x == 1 || periodic_flag.y == 1;
     periodic_excluded_UUIDs.erase(std::remove_if(periodic_excluded_UUIDs.begin(), periodic_excluded_UUIDs.end(), [this](uint UUID) { return !context->doesPrimitiveExist(UUID); }), periodic_excluded_UUIDs.end());
     vec2 repeated_zbounds = zbounds;
+    std::vector<uint> excluded_domain_UUIDs; // those of the excluded primitives that are in the domain
     if (periodic && !periodic_excluded_UUIDs.empty()) {
-        std::vector<uint> all_UUIDs = context->getAllUUIDs();
-        std::sort(all_UUIDs.begin(), all_UUIDs.end());
+        std::sort(domain_UUIDs.begin(), domain_UUIDs.end());
+        std::set_intersection(domain_UUIDs.begin(), domain_UUIDs.end(), periodic_excluded_UUIDs.begin(), periodic_excluded_UUIDs.end(), std::back_inserter(excluded_domain_UUIDs));
+    }
+    if (!excluded_domain_UUIDs.empty()) {
         std::vector<uint> repeated_UUIDs;
-        std::set_difference(all_UUIDs.begin(), all_UUIDs.end(), periodic_excluded_UUIDs.begin(), periodic_excluded_UUIDs.end(), std::back_inserter(repeated_UUIDs));
+        std::set_difference(domain_UUIDs.begin(), domain_UUIDs.end(), excluded_domain_UUIDs.begin(), excluded_domain_UUIDs.end(), std::back_inserter(repeated_UUIDs));
         if (repeated_UUIDs.empty()) {
-            helios_runtime_error("ERROR (RadiationModel::updateGeometry): Every primitive in the Context is excluded from the periodic boundary condition, so nothing repeats. Exclude only some of the "
+            helios_runtime_error("ERROR (RadiationModel::updateGeometry): Every primitive of the geometry is excluded from the periodic boundary condition, so nothing repeats. Exclude only some of the "
                                  "primitives, or use no periodic boundary.");
         }
         vec2 repeated_xbounds, repeated_ybounds;
         context->getDomainBoundingBox(repeated_UUIDs, repeated_xbounds, repeated_ybounds, repeated_zbounds);
         vec2 excluded_xbounds, excluded_ybounds, excluded_zbounds;
-        context->getDomainBoundingBox(periodic_excluded_UUIDs, excluded_xbounds, excluded_ybounds, excluded_zbounds);
+        context->getDomainBoundingBox(excluded_domain_UUIDs, excluded_xbounds, excluded_ybounds, excluded_zbounds);
         const float tolerance = 1e-6f * std::max({1.f, std::fabs(xbounds.x), std::fabs(xbounds.y), std::fabs(ybounds.x), std::fabs(ybounds.y)});
         const auto check_contained = [&](const char *direction, const vec2 &excluded, const vec2 &repeated) {
             if (excluded.x < repeated.x - tolerance || excluded.y > repeated.y + tolerance) {

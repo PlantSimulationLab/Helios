@@ -3164,6 +3164,49 @@ void Context::setPrimitiveParentObjectID(const std::vector<uint> &UUIDs, uint ob
     }
 }
 
+void Context::addPrimitivesToObject(const std::vector<uint> &UUIDs, uint objID) {
+    // Everything is checked before anything is changed, so that an error leaves the Context as it was
+    if (!doesObjectExist(objID)) {
+        helios_runtime_error("ERROR (Context::addPrimitivesToObject): Object ID " + std::to_string(objID) + " does not exist in the Context.");
+    }
+    const ObjectType type = getObjectType(objID);
+    if (type == OBJECT_TYPE_TILE || type == OBJECT_TYPE_ADAPTIVE_TILE) {
+        helios_runtime_error("ERROR (Context::addPrimitivesToObject): Object " + std::to_string(objID) + " is a tile, whose members are the patches of a grid. Primitives cannot be added to it.");
+    }
+    for (uint UUID: UUIDs) {
+        if (!doesPrimitiveExist(UUID)) {
+            helios_runtime_error("ERROR (Context::addPrimitivesToObject): Primitive with UUID of " + std::to_string(UUID) + " does not exist in the Context.");
+        }
+    }
+
+    CompoundObject *object = objects.at(objID);
+    std::vector<uint> members = object->getPrimitiveUUIDs();
+    const std::unordered_set<uint> member_set(members.begin(), members.end());
+
+    std::vector<uint> added;
+    added.reserve(UUIDs.size());
+    for (uint UUID: UUIDs) {
+        if (member_set.find(UUID) == member_set.end()) {
+            added.push_back(UUID);
+        }
+    }
+    std::sort(added.begin(), added.end());
+    added.erase(std::unique(added.begin(), added.end()), added.end());
+    if (added.empty()) {
+        return;
+    }
+
+    // writeXML() relies on the members being listed in ascending order, so a list that is stays so
+    const size_t previous_count = members.size();
+    const bool ascending = std::is_sorted(members.begin(), members.end());
+    members.insert(members.end(), added.begin(), added.end());
+    if (ascending) {
+        std::inplace_merge(members.begin(), members.begin() + static_cast<std::ptrdiff_t>(previous_count), members.end());
+    }
+    object->setPrimitiveUUIDs(members);
+    setPrimitiveParentObjectID(added, objID);
+}
+
 uint Context::getPrimitiveParentObjectID(uint UUID) const {
 #ifdef HELIOS_DEBUG
     if (!doesPrimitiveExist(UUID)) {

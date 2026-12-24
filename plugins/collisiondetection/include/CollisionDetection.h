@@ -609,8 +609,21 @@ public:
      * \param[in] voxel_face_vertices Vector of ≥3 points defining the slicing plane
      * \param[in] warnings Warning aggregator for collecting non-fatal warnings
      * \return Vector of new triangle UUIDs created by slicing
+     * \note The triangles become members of the compound object the primitive belonged to, except a tile, whose members can only be patches: theirs belong to no object.
      */
     std::vector<uint> slicePrimitive(uint UUID, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings);
+
+    /**
+     * \brief Slice many primitives (patches or triangles) using one planar face
+     *
+     * Gives the same triangles as calling \ref slicePrimitive() for each primitive, but updates each compound object once, which is much faster for the primitives of a large mesh. If a primitive cannot be
+     * sliced, an error is raised and none of them is changed.
+     * \param[in] UUIDs Primitives to slice, without duplicates
+     * \param[in] voxel_face_vertices Vector of ≥3 points defining the slicing plane
+     * \param[in] warnings Warning aggregator for collecting non-fatal warnings
+     * \return UUIDs of the triangles created, and of the primitives the plane does not cut
+     */
+    std::vector<uint> slicePrimitives(const std::vector<uint> &UUIDs, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings);
 
     /**
      * \brief Slice primitives along a regular 3D grid
@@ -663,6 +676,15 @@ public:
      * \return Interpolated UV coordinates at slice point
      */
     helios::vec2 interpolate_texture_UV_to_slice_point(const helios::vec3 &p1, const helios::vec2 &uv1, const helios::vec3 &p2, const helios::vec2 &uv2, const helios::vec3 &ps) const;
+
+    /**
+     * \brief Make the triangles a planar face cuts a primitive into, leaving the primitive itself in place
+     * \param[in] UUID Primitive UUID to cut
+     * \param[in] voxel_face_vertices Vector of ≥3 points defining the slicing plane
+     * \param[in] warnings Warning aggregator for collecting non-fatal warnings
+     * \return UUIDs of the triangles, which belong to no object, or only UUID if the plane does not cut the primitive
+     */
+    std::vector<uint> cutPrimitive(uint UUID, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings);
 
     // -------- VOXEL RAY PATH LENGTH CALCULATIONS --------
 

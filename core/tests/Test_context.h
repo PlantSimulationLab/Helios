@@ -8089,6 +8089,34 @@ TEST_CASE("Shared vertex topology survives the ways an object can legitimately b
     }
 }
 
+TEST_CASE("Context::addPrimitivesToObject") {
+    Context ctx;
+    const uint loose_low = ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0, 1, 0));
+    const uint first = ctx.addBoxObject(make_vec3(0, 0, 0), make_vec3(1, 1, 1), make_int3(1, 1, 1));
+    const uint second = ctx.addPolymeshObject({ctx.addTriangle(make_vec3(0, 0, 2), make_vec3(1, 0, 2), make_vec3(0, 1, 2))});
+    const uint moved = ctx.getObjectPrimitiveUUIDs(second).front();
+    const size_t count = ctx.getObjectPrimitiveUUIDs(first).size();
+
+    // Members, duplicates and primitives of other objects may all be given; the list stays in ascending order
+    ctx.addPrimitivesToObject({moved, loose_low, moved, ctx.getObjectPrimitiveUUIDs(first).front()}, first);
+    const std::vector<uint> members = ctx.getObjectPrimitiveUUIDs(first);
+    DOCTEST_CHECK(members.size() == count + 2);
+    DOCTEST_CHECK(std::is_sorted(members.begin(), members.end()));
+    DOCTEST_CHECK(ctx.getPrimitiveParentObjectID(loose_low) == first);
+    DOCTEST_CHECK(ctx.getPrimitiveParentObjectID(moved) == first);
+    DOCTEST_CHECK_FALSE(ctx.doesObjectExist(second)); // left without members
+
+    const uint tile = ctx.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), make_int2(2, 2));
+    const uint loose = ctx.addPatch();
+    DOCTEST_CHECK_THROWS(ctx.addPrimitivesToObject({loose}, tile));
+    DOCTEST_CHECK_THROWS(ctx.addPrimitivesToObject({loose}, 9999));
+    DOCTEST_CHECK_THROWS(ctx.addPrimitivesToObject({loose, 9999}, first));
+    DOCTEST_CHECK(ctx.getPrimitiveParentObjectID(loose) == 0);
+
+    ctx.deleteObject(first);
+    DOCTEST_CHECK_FALSE(ctx.doesPrimitiveExist(moved));
+}
+
 TEST_CASE("Polymesh primitives replaced inside the existing object") {
     Context ctx;
     const std::vector<vec3> quad = {make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(1, 1, 0), make_vec3(0, 1, 0)};

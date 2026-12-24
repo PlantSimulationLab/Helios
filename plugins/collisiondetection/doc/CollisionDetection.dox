@@ -509,6 +509,8 @@ If you are using a PC, it is likely you will need to increase the GPU timeout in
  warnings.report(std::cerr);
  ~~~~~~
 
+ The triangles become members of the object the primitive belonged to (except a tile, whose members can only be patches). To slice many primitives along the same plane, use \ref CollisionDetection::slicePrimitives(), which updates each object only once and changes nothing if one of the primitives cannot be sliced.
+
  **Key features**:
  - Preserves texture UV coordinates during slicing
  - Handles both triangles (3 vertices) and patches (4 vertices)

@@ -7751,6 +7751,107 @@ DOCTEST_TEST_CASE("CollisionDetection VoxelIntersection Integration - sliced pri
     std::filesystem::remove(normal_map);
 }
 
+DOCTEST_TEST_CASE("CollisionDetection slicePrimitives - pieces are members of the object they were cut from") {
+    Context context;
+    CollisionDetection slicer(&context);
+    slicer.disableMessages();
+    WarningAggregator warnings;
+    const std::vector<vec3> plane = {make_vec3(0.03f, 0, 0), make_vec3(0.03f, 1, 0), make_vec3(0.03f, 1, 1)};
+
+    // A tube along x, a sphere, and a mesh loaded with its topology
+    const uint tube = context.addTubeObject(8, {make_vec3(-0.5f, 0, 0), make_vec3(0.1f, 0, 0.1f), make_vec3(0.5f, 0, 0)}, {0.05f, 0.05f, 0.03f});
+    const uint sphere = context.addSphereObject(12, make_vec3(0, 1, 0), 0.2f);
+    std::vector<uint> mesh_UUIDs;
+    std::vector<vec3> mesh_vertices;
+    std::vector<int3> mesh_faces;
+    for (int i = 0; i <= 4; i++) {
+        mesh_vertices.push_back(make_vec3(-0.5f + 0.25f * float(i), 2, 0));
+        mesh_vertices.push_back(make_vec3(-0.5f + 0.25f * float(i), 3, 0));
+    }
+    for (int i = 0; i < 4; i++) {
+        mesh_faces.push_back(make_int3(2 * i, 2 * i + 2, 2 * i + 1));
+        mesh_faces.push_back(make_int3(2 * i + 1, 2 * i + 2, 2 * i + 3));
+    }
+    for (const int3 &face: mesh_faces) {
+        mesh_UUIDs.push_back(context.addTriangle(mesh_vertices.at(face.x), mesh_vertices.at(face.y), mesh_vertices.at(face.z), RGB::green));
+    }
+    const uint mesh = context.addPolymeshObject(mesh_UUIDs);
+    context.setPolymeshObjectTopology(mesh, mesh_vertices, mesh_faces, mesh_UUIDs, {}, {}, NORMAL_SOURCE_NONE);
+    context.setPrimitiveData(mesh_UUIDs, "organ", 7);
+
+    for (uint objID: {tube, sphere, mesh}) {
+        DOCTEST_CAPTURE(objID);
+        const std::vector<uint> before = context.getObjectPrimitiveUUIDs(objID);
+        const float area = context.sumPrimitiveSurfaceArea(before);
+        const std::vector<uint> result = slicer.slicePrimitives(before, plane, warnings);
+        const std::vector<uint> after = context.getObjectPrimitiveUUIDs(objID);
+
+        DOCTEST_CHECK(after.size() > before.size());
+        DOCTEST_CHECK(std::is_sorted(after.begin(), after.end()));
+        DOCTEST_CHECK(std::set<uint>(result.begin(), result.end()) == std::set<uint>(after.begin(), after.end()));
+        DOCTEST_CHECK(context.sumPrimitiveSurfaceArea(after) == doctest::Approx(area).epsilon(0.001));
+        for (uint UUID: after) {
+            DOCTEST_CHECK(context.getPrimitiveParentObjectID(UUID) == objID);
+            bool below = false;
+            bool above = false;
+            for (const vec3 &vertex: context.getPrimitiveVertices(UUID)) {
+                below = below || vertex.x < 0.03f - 2e-5f;
+                above = above || vertex.x > 0.03f + 2e-5f;
+            }
+            DOCTEST_CHECK_FALSE((below && above));
+        }
+    }
+    for (uint UUID: context.getObjectPrimitiveUUIDs(mesh)) {
+        int organ = 0;
+        context.getPrimitiveData(UUID, "organ", organ);
+        DOCTEST_CHECK(organ == 7);
+    }
+
+    // The objects survive a round trip through a file, and deleting one deletes its pieces
+    const std::string file = "test_slice_members.xml";
+    context.writeXML(file.c_str(), true);
+    Context loaded;
+    loaded.loadXML(file.c_str(), true);
+    std::filesystem::remove(file);
+    DOCTEST_CHECK(loaded.getPrimitiveCount() == context.getPrimitiveCount());
+    DOCTEST_CHECK(loaded.getObjectCount() == 3);
+    context.deleteObject({tube, sphere, mesh});
+    DOCTEST_CHECK(context.getPrimitiveCount() == 0);
+}
+
+DOCTEST_TEST_CASE("CollisionDetection slicePrimitives - pieces of a tile belong to no object") {
+    Context context;
+    CollisionDetection slicer(&context);
+    slicer.disableMessages();
+    WarningAggregator warnings;
+    const uint tile = context.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), make_SphericalCoord(0, 0), make_int2(5, 5));
+    const std::vector<uint> patches = context.getObjectPrimitiveUUIDs(tile);
+    slicer.slicePrimitives(patches, {make_vec3(0.05f, 0, 0), make_vec3(0.05f, 1, 0), make_vec3(0.05f, 1, 1)}, warnings);
+    DOCTEST_CHECK(context.getObjectPrimitiveUUIDs(tile).size() == 20);
+    DOCTEST_CHECK(context.sumPrimitiveSurfaceArea(context.getAllUUIDs()) == doctest::Approx(1.f).epsilon(0.001));
+    uint loose = 0;
+    for (uint UUID: context.getAllUUIDs()) {
+        loose += context.getPrimitiveParentObjectID(UUID) == 0 ? 1 : 0;
+    }
+    DOCTEST_CHECK(loose >= 10);
+}
+
+DOCTEST_TEST_CASE("CollisionDetection slicePrimitives - an error changes nothing") {
+    Context context;
+    CollisionDetection slicer(&context);
+    slicer.disableMessages();
+    WarningAggregator warnings;
+    const std::string normal_map = "test_slicer_batch_normal.png";
+    writePNG(normal_map, 4, 4, std::vector<RGBAcolor>(16, make_RGBAcolor(0.5f, 0.5f, 1.f, 1.f)));
+    const uint good = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    const uint bad = context.addPatch(make_vec3(0, 2, 0), make_vec2(1, 1));
+    context.setPrimitiveNormalMap(bad, normal_map);
+    DOCTEST_CHECK_THROWS(slicer.slicePrimitives({good, bad}, {make_vec3(0.1f, 0, 0), make_vec3(0.1f, 1, 0), make_vec3(0.1f, 1, 1)}, warnings));
+    DOCTEST_CHECK(context.getPrimitiveCount() == 2);
+    DOCTEST_CHECK(context.doesPrimitiveExist(std::vector<uint>{good, bad}));
+    std::filesystem::remove(normal_map);
+}
+
 DOCTEST_TEST_CASE("CollisionDetection VoxelIntersection Integration - Patch with no slices") {
     Context context;
 

@@ -40,20 +40,24 @@ helios::vec2 CollisionDetection::interpolate_texture_UV_to_slice_point(const hel
     float absTol = pow(10, -6);
 
     float F = (Dxyzs / Dxyz);
-    if (F > 1.0) {
-        helios_runtime_error("ERROR (CollisionDetection::interpolate_texture_UV_to_slice_point): slice point is not between the two end points.");
-    } else if (approxSame(p1, ps, absTol)) {
+    if (approxSame(p1, ps, absTol)) {
         // then the slice point is the same as the first vertex
         uvs = make_vec2(uv1.x, uv1.y);
         return uvs;
     } else if (approxSame(p2, ps, absTol)) {
-        // then the slice point is the same as the second vertex
+        // then the slice point is the same as the second vertex, where rounding can put F just above 1
         uvs = make_vec2(uv2.x, uv2.y);
         return uvs;
+    } else if (F > 1.0) {
+        helios_runtime_error("ERROR (CollisionDetection::interpolate_texture_UV_to_slice_point): slice point is not between the two end points.");
     }
 
     // The slice point lies on the edge, so its UV coordinate lies the same fraction F of the way from uv1 to uv2
     uvs = uv1 + F * (uv2 - uv1);
+
+    // Rounding must not take it past either end, as from 1 to just above 1
+    uvs.x = std::min(std::max(uvs.x, std::min(uv1.x, uv2.x)), std::max(uv1.x, uv2.x));
+    uvs.y = std::min(std::max(uvs.y, std::min(uv1.y, uv2.y)), std::max(uv1.y, uv2.y));
 
     return uvs;
 }
@@ -61,6 +65,51 @@ helios::vec2 CollisionDetection::interpolate_texture_UV_to_slice_point(const hel
 // -------- PRIMITIVE SLICING FUNCTIONS --------
 
 std::vector<uint> CollisionDetection::slicePrimitive(uint UUID, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings) {
+    return slicePrimitives({UUID}, voxel_face_vertices, warnings);
+}
+
+std::vector<uint> CollisionDetection::slicePrimitives(const std::vector<uint> &UUIDs, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings) {
+
+    std::vector<uint> resulting_UUIDs;
+    resulting_UUIDs.reserve(UUIDs.size());
+    std::vector<uint> pieces; // every triangle created
+    std::vector<uint> sliced_UUIDs; // primitives replaced by their pieces
+    std::map<uint, std::vector<uint>> pieces_by_parent;
+
+    // The originals are deleted only once every primitive has been cut. An error part of the way through therefore leaves them all in place, and an object repairs its bookkeeping (such as the face table
+    // of a Polymesh) once rather than once per primitive.
+    try {
+        for (uint UUID: UUIDs) {
+            const std::vector<uint> result = cutPrimitive(UUID, voxel_face_vertices, warnings);
+            resulting_UUIDs.insert(resulting_UUIDs.end(), result.begin(), result.end());
+            if (result.size() == 1 && result.front() == UUID) {
+                continue; // the plane does not cut it
+            }
+            sliced_UUIDs.push_back(UUID);
+            pieces.insert(pieces.end(), result.begin(), result.end());
+
+            // The triangles cannot belong to a tile, whose members are the patches of a grid
+            const uint parentID = this->context->getPrimitiveParentObjectID(UUID);
+            if (parentID > 0 && this->context->getObjectType(parentID) != helios::OBJECT_TYPE_TILE && this->context->getObjectType(parentID) != helios::OBJECT_TYPE_ADAPTIVE_TILE) {
+                std::vector<uint> &siblings = pieces_by_parent[parentID];
+                siblings.insert(siblings.end(), result.begin(), result.end());
+            }
+        }
+    } catch (...) {
+        this->context->deletePrimitive(pieces);
+        throw;
+    }
+
+    // Before the originals are deleted, so that an object is never momentarily empty, which would delete it
+    for (const auto &[parentID, siblings]: pieces_by_parent) {
+        this->context->addPrimitivesToObject(siblings, parentID);
+    }
+    this->context->deletePrimitive(sliced_UUIDs);
+
+    return resulting_UUIDs;
+}
+
+std::vector<uint> CollisionDetection::cutPrimitive(uint UUID, const std::vector<helios::vec3> &voxel_face_vertices, helios::WarningAggregator &warnings) {
 
     // vector of UUIDs that will be output
     std::vector<uint> resulting_UUIDs;
@@ -1086,12 +1135,6 @@ std::vector<uint> CollisionDetection::slicePrimitive(uint UUID, const std::vecto
     // copy over primitive data to the new triangles
     for (uint i = 0; i < resulting_UUIDs.size(); i++) {
         this->context->copyPrimitiveData(UUID, resulting_UUIDs.at(i));
-        uint parentID = this->context->getPrimitiveParentObjectID(UUID);
-        if (parentID > 0 && (this->context->getObjectType(parentID) == helios::OBJECT_TYPE_TILE || this->context->getObjectType(parentID) == helios::OBJECT_TYPE_ADAPTIVE_TILE)) {
-            this->context->setPrimitiveParentObjectID(resulting_UUIDs.at(i), 0);
-        } else {
-            this->context->setPrimitiveParentObjectID(resulting_UUIDs.at(i), parentID);
-        }
         if (this->context->isPrimitiveTextureColorOverridden(UUID)) {
             this->context->overridePrimitiveTextureColor(resulting_UUIDs.at(i));
         }
@@ -1120,9 +1163,6 @@ std::vector<uint> CollisionDetection::slicePrimitive(uint UUID, const std::vecto
                                                                  ") does not match original normal (" + std::to_string(primitive_normal.x) + ", " + std::to_string(primitive_normal.y) + ", " + std::to_string(primitive_normal.z) + ")");
         }
     }
-
-    // delete the original primitive
-    this->context->deletePrimitive(UUID);
 
     return resulting_UUIDs;
 }
