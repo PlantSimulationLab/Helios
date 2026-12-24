@@ -178,17 +178,17 @@ static __device__ __forceinline__ void depositOnCoverOrigin(uint origin_position
     float3 tra = coverTauRhoAlpha(origin_position, b_global, cos_theta);
 
     if (field == 0u) {
-        atomicAdd(&radiation_in[ind_origin], strength * tra.z);
+        atomicDoubleAdd(&radiation_in[ind_origin], strength * tra.z);
         if (face_absorption_enabled && prd.face) {
-            atomicAdd(&radiation_in_top[ind_origin], strength * tra.z);
+            atomicDoubleAdd(&radiation_in_top[ind_origin], strength * tra.z);
         }
     }
 
     const size_t ind_slot = ind_origin + (size_t) field * Nprimitives * Nbands_launch;
     if (prd.face) {
-        atomicFloatAdd(&scatter_buff_top[ind_slot], strength * tra.y);
+        atomicDoubleAdd(&scatter_buff_top[ind_slot], strength * tra.y);
     } else {
-        atomicFloatAdd(&scatter_buff_bottom[ind_slot], strength * tra.y);
+        atomicDoubleAdd(&scatter_buff_bottom[ind_slot], strength * tra.y);
     }
 
     if (Ncameras > 0) {
@@ -276,9 +276,9 @@ static __device__ __inline__ float outgoingFlux(bool top, size_t ind, int table,
 static __device__ __inline__ void depositLayerReflection(size_t ind_origin, int b_global, float reflected) {
     const size_t layer_offset = (size_t) Nflux_slots * Nbands_launch;
     if (prd.face) {
-        atomicFloatAdd(&scatter_buff_top[layer_offset + ind_origin], reflected);
+        atomicDoubleAdd(&scatter_buff_top[layer_offset + ind_origin], reflected);
     } else {
-        atomicFloatAdd(&scatter_buff_bottom[layer_offset + ind_origin], reflected);
+        atomicDoubleAdd(&scatter_buff_bottom[layer_offset + ind_origin], reflected);
     }
     for (unsigned int cam = 0; cam < Ncameras; cam++) {
         const float white = white_reference_cam[((size_t) prd.source_ID * Nbands_global + b_global) * Ncameras + cam];
@@ -709,20 +709,20 @@ static __device__ __forceinline__ void gatherFromSurface(uint origin_position, u
             }
 #endif
             if (field == 0u) { // what is absorbed is that of the scene as it is
-                atomicAdd(&radiation_in[ind_origin], contribution);
+                atomicDoubleAdd(&radiation_in[ind_origin], contribution);
                 if (face_absorption_enabled && prd.face) {
-                    atomicAdd(&radiation_in_top[ind_origin], contribution);
+                    atomicDoubleAdd(&radiation_in_top[ind_origin], contribution);
                 }
             }
 
             // The gathered flux is negative where a surface radiates less than the reference field (see RadiationModel::runBand())
             if (t_rho > 0 || t_tau > 0) {
                 if (prd.face) { // reflection from top, transmission from bottom
-                    atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
-                    atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
+                    atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
+                    atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
                 } else { // reflection from bottom, transmission from top
-                    atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
-                    atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
+                    atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
+                    atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
                 }
             }
             // What reaches a primitive with a spectral texture, from which each camera computes the outgoing radiation of its classes
@@ -1509,9 +1509,9 @@ static __device__ __forceinline__ void bookDirectOnOrigin(const uint field_count
                 // before that launch reads the outgoing buffers (cameras use the lobe alone).
                 if (layer_albedo > 0.f) {
                     if (prd.face) {
-                        atomicFloatAdd(&scatter_buff_top[slot_stride + ind_slot], strength * layer_albedo);
+                        atomicDoubleAdd(&scatter_buff_top[slot_stride + ind_slot], strength * layer_albedo);
                     } else {
-                        atomicFloatAdd(&scatter_buff_bottom[slot_stride + ind_slot], strength * layer_albedo);
+                        atomicDoubleAdd(&scatter_buff_bottom[slot_stride + ind_slot], strength * layer_albedo);
                     }
                 }
 
@@ -1519,19 +1519,19 @@ static __device__ __forceinline__ void bookDirectOnOrigin(const uint field_count
 
                 // absorption: what is absorbed is that of the scene as it is
                 if (field == 0u) {
-                    atomicAdd(&radiation_in[ind_origin], absorption);
+                    atomicDoubleAdd(&radiation_in[ind_origin], absorption);
                     if (face_absorption_enabled && prd.face) {
-                        atomicAdd(&radiation_in_top[ind_origin], absorption);
+                        atomicDoubleAdd(&radiation_in_top[ind_origin], absorption);
                     }
                 }
 
                 if (t_rho > 0 || t_tau > 0) {
                     if (prd.face) { // reflection from top, transmission from bottom
-                        atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
-                        atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
+                        atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
+                        atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
                     } else { // reflection from bottom, transmission from top
-                        atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
-                        atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
+                        atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
+                        atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
                     }
                 }
                 // What reaches a primitive with a spectral texture, from which each camera computes the outgoing radiation of its classes
@@ -1689,19 +1689,19 @@ static __device__ __forceinline__ void bookSkyOnOrigin(uint origin_position, con
 
                     //  absorption: what is absorbed is that of the scene as it is
                     if (field == 0u) {
-                        atomicAdd(&radiation_in[ind_origin], body_strength * (1.f - t_rho - t_tau));
+                        atomicDoubleAdd(&radiation_in[ind_origin], body_strength * (1.f - t_rho - t_tau));
                         if (face_absorption_enabled && prd.face) {
-                            atomicAdd(&radiation_in_top[ind_origin], body_strength * (1.f - t_rho - t_tau));
+                            atomicDoubleAdd(&radiation_in_top[ind_origin], body_strength * (1.f - t_rho - t_tau));
                         }
                     }
 
                     if (t_rho > 0 || t_tau > 0) {
                         if (prd.face) { // reflection from top, transmission from bottom
-                            atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
-                            atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
+                            atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_rho); // reflection
+                            atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_tau); // transmission
                         } else { // reflection from bottom, transmission from top
-                            atomicFloatAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
-                            atomicFloatAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
+                            atomicDoubleAdd(&scatter_buff_bottom[ind_slot], body_strength * t_rho); // reflection
+                            atomicDoubleAdd(&scatter_buff_top[ind_slot], body_strength * t_tau); // transmission
                         }
                     }
                     // What reaches a primitive with a spectral texture, from which each camera computes the outgoing radiation of its classes

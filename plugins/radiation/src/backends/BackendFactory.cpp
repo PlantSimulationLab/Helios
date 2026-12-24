@@ -97,7 +97,7 @@ namespace helios {
             helios_runtime_error(
                 "ERROR (RayTracingBackend::create): No compatible GPU backend found.\n\n"
                 "The radiation plugin requires a GPU with one of the following:\n"
-                "  - NVIDIA GPU with CUDA drivers (for OptiX backend)\n"
+                "  - NVIDIA GPU of compute capability 6.0 (Pascal) or higher with CUDA drivers (for OptiX backend)\n"
                 "  - AMD, Intel, or Apple Silicon GPU with Vulkan support\n\n"
                 "Backends compiled into this build: " + compiled_backends + "\n"
                 "All failed hardware probing. Ensure GPU drivers are installed and up to date.\n\n"

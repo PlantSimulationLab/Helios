@@ -1,5 +1,10 @@
 # Changelog
 
+# [1.3.102] YYYY-XX-XX
+
+## Radiation
+- **Behavior change:** Fixed absorbed and scattered radiation being summed over rays in single precision with the OptiX backends, so that a primitive's flux could jump when the radiation reaching it changed very slightly (absorbed longwave by 0.1 to 0.4 W/m^2 for a change of 0.0001 K in the temperature of a surface filling a leaf's view), and could be off by a few percent at very high ray counts (2% at 1,000,000 rays per primitive in one test). The sums are now in double precision, which needs a GPU of compute capability 6.0 (Pascal) or higher: an older NVIDIA GPU now uses the Vulkan backend if it was built, and otherwise creating a `RadiationModel` raises an error.
+
 # [1.3.101] 2026-12-10
 
 🚨+ NEW PLUG-INs + 🚨

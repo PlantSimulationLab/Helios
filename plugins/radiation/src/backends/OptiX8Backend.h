@@ -67,7 +67,7 @@ namespace helios {
      *
      * Architecture:
      * - Single GAS with 6 AABB custom intersection programs (one per primitive type)
-     * - Single pipeline: 4 raygen + 4 closesthit + 4 miss + 6 intersection programs
+     * - Single pipeline: one raygen, closest-hit and miss program per ray type, and 6 intersection programs
      * - Launch params struct passed to optixLaunch for all data sharing
      * - PerRayData via pointer-in-two-payload-registers pattern
      */
@@ -79,10 +79,10 @@ namespace helios {
         /**
          * @brief Lightweight probe to check if OptiX 8 hardware is available
          *
-         * Checks CUDA device availability and OptiX driver initialization without
-         * allocating persistent GPU resources.
+         * Checks CUDA device availability, the device's compute capability and OptiX driver
+         * initialization without allocating persistent GPU resources.
          *
-         * @return true if a CUDA device exists and optixInit() succeeds
+         * @return true if a CUDA device of compute capability 6.0 (Pascal) or higher exists and optixInit() succeeds
          */
         static bool probe() noexcept;
 
@@ -170,7 +170,7 @@ namespace helios {
         OptixPipeline             optix_pipeline   = nullptr;
         CUstream                  cuda_stream      = nullptr;
 
-        // Program groups (4 raygen + 4 miss + 4 closest-hit + 6 intersection)
+        // Program groups
         OptixProgramGroup pg_raygen_direct       = nullptr;
         OptixProgramGroup pg_raygen_diffuse      = nullptr;
         OptixProgramGroup pg_raygen_camera       = nullptr;
@@ -193,6 +193,7 @@ namespace helios {
         OptixProgramGroup pg_miss_diffuse_dual   = nullptr;
         OptixProgramGroup pg_hit_direct_dual     = nullptr;
         OptixProgramGroup pg_hit_diffuse_dual    = nullptr;
+        OptixProgramGroup pg_raygen_narrow       = nullptr; //!< Copies a double-precision buffer to single precision; traces no rays
 
         // ---- GAS / acceleration structure ----
         OptixTraversableHandle    gas_handle       = 0;
@@ -211,6 +212,7 @@ namespace helios {
         CUdeviceptr               d_raygen_record_pixel_label = 0;
         CUdeviceptr               d_raygen_record_direct_dual  = 0; //!< with a background radiation field
         CUdeviceptr               d_raygen_record_diffuse_dual = 0;
+        CUdeviceptr               d_raygen_record_narrow       = 0;
 
         // ---- Launch params (device copy) ----
         OptiX8LaunchParams        h_params         = {};
@@ -257,6 +259,8 @@ namespace helios {
         CUdeviceptr d_vertex_radiation_out_top = 0;
         CUdeviceptr d_vertex_radiation_out_bottom = 0;
         CUdeviceptr d_vertex_normals = 0; //!< Shading normal per smoothing vertex; allocated only while smoothing is enabled and there is a source or a surface layer
+        CUdeviceptr d_narrow_staging         = 0; //!< Single-precision copy of the part of a double-precision buffer being downloaded (see downloadDoubleAsFloat())
+        size_t      narrow_staging_count     = 0; //!< Number of values d_narrow_staging holds
         CUdeviceptr d_scatter_buff_top       = 0;
         CUdeviceptr d_scatter_buff_bottom    = 0;
         CUdeviceptr d_forward_scatter        = 0; //!< Forward scattering estimate [prim][launch band] (see getForwardScatterResults())
@@ -390,8 +394,14 @@ namespace helios {
         /// Reallocate a device buffer to a new size (frees old allocation)
         void reallocDevice(CUdeviceptr &ptr, size_t bytes);
 
+        /// Copy `count` values of a device buffer of doubles to a device buffer of floats
+        void copyDoubleToFloat(CUdeviceptr source, CUdeviceptr destination, size_t count);
+
         /// Download a device float buffer to a host vector
         std::vector<float> downloadFloat(CUdeviceptr ptr, size_t count) const;
+
+        /// Download a device double buffer to a host vector, rounded to single precision
+        std::vector<float> downloadDoubleAsFloat(CUdeviceptr ptr, size_t count);
 
         /// Download a device uint buffer to a host vector
         std::vector<uint32_t> downloadUInt32(CUdeviceptr ptr, size_t count) const;

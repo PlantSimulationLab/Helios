@@ -144,8 +144,10 @@ struct OptiX8LaunchParams {
     float*    surface_layer_tables;     //!< [table * (surface_layer_table_size + 3) + i]: a(mu) at mu = i / (size - 1), then abar, n and alpha
 
     // ---- Radiation energy buffers ----
-    float*    radiation_in;           //!< [prim * Nbands_global + band]
-    float*    radiation_in_top;       //!< Absorbed radiation that arrived on the top face [prim * Nbands_launch + band]; null unless face absorption tracking is enabled
+    // The absorbed and scattered radiation are summed in double precision: every ray adds a value that is small compared with the total, and often equal to that of many
+    // other rays, so single-precision sums round every addition the same way and drift
+    double*   radiation_in;           //!< [prim * Nbands_launch + band]
+    double*   radiation_in_top;       //!< Absorbed radiation that arrived on the top face [prim * Nbands_launch + band]; null unless face absorption tracking is enabled
     float*    radiation_out_top;      //!< [prim * Nbands_global + band]
     float*    radiation_out_bottom;   //!< [prim * Nbands_global + band]
     int32_t*  smoothing_vertex_indices;  //!< Shared vertex index per facet corner, 4 per primitive; entry 4*prim negative if the primitive is not smoothed, entry 4*prim+3 negative for a triangle
@@ -153,8 +155,8 @@ struct OptiX8LaunchParams {
     float*    vertex_radiation_out_bottom; //!< [component][vertex][band], null when camera flux smoothing is disabled
     float*    vertex_normals;              //!< Unit shading normal per smoothing vertex [vertex * 3]; null unless smoothing is enabled and there is a source or some primitive has a surface layer
     uint32_t  vertex_normal_count;         //!< Number of smoothing vertices in vertex_normals (and in each component of vertex_radiation_out_*), 0 when null
-    float*    scatter_buff_top;       //!< [prim * Nbands_global + band]
-    float*    scatter_buff_bottom;    //!< [prim * Nbands_global + band]
+    double*   scatter_buff_top;       //!< [(component * Nflux_slots + flux slot) * Nbands_launch + band]
+    double*   scatter_buff_bottom;    //!< same layout as scatter_buff_top
     float*    forward_scatter;        //!< Forward scattering estimate [prim * Nbands_launch + band]; null except in scattering launches
     float*    radiation_in_camera;    //!< [prim * Nbands_launch + band]
     float*    scatter_buff_top_cam;   //!< [cam * Nprims * Nbands_launch + prim * Nbands_launch + band]
@@ -262,6 +264,11 @@ struct OptiX8LaunchParams {
     float     camera_viewplane_length;
     int2      camera_pixel_offset;
     int2      camera_resolution_full;
+
+    // ---- Single-precision copy of a double-precision buffer (__raygen__narrow) ----
+    const double* narrow_source;
+    float*    narrow_destination;
+    uint64_t  narrow_offset;         //!< Element that launch index 0 copies
 
     // ---- Launch grid ----
     uint32_t  launch_dim_x;

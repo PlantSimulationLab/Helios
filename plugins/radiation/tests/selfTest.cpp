@@ -4110,6 +4110,90 @@ static ThermalTestScene buildThermalTestScene(Context &context, const std::strin
     return result;
 }
 
+GPU_TEST_CASE("RadiationModel::runBand absorbed longwave varies smoothly with the temperature of a surface that fills a leaf's view") {
+    Context context;
+    const uint source = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    const uint leaf = context.addPatch(make_vec3(0, 0, 0.05), make_vec2(0.1, 0.1), make_SphericalCoord(0.2, 0.3));
+    context.setPrimitiveData(leaf, "temperature", 301.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.addRadiationBand("LW");
+    radiation.setDiffuseRayCount("LW", 2048);
+    radiation.setDiffuseRadiationFlux("LW", 420.f);
+    radiation.setScatteringDepth("LW", 0);
+    radiation.updateGeometry();
+
+    float temperature = 300.f;
+    float previous_flux = 0.f;
+    float largest_change = 0.f;
+    float largest_change_temperature = 0.f;
+    for (int step = 0; step < 40; step++) {
+        context.setPrimitiveData(source, "temperature", temperature);
+        context.seedRandomGenerator(1); // the same rays at every step
+        radiation.runBand("LW");
+        float flux;
+        context.getPrimitiveData(leaf, "radiation_flux_LW", flux);
+        if (step > 0 && fabsf(flux - previous_flux) > largest_change) {
+            largest_change = fabsf(flux - previous_flux);
+            largest_change_temperature = temperature;
+        }
+        previous_flux = flux;
+        for (int k = 0; k < 4; k++) {
+            temperature = std::nextafter(temperature, 1e9f);
+        }
+    }
+    DOCTEST_INFO("largest change in one step: " << largest_change << " W/m2 at " << largest_change_temperature << " K");
+    // The smooth change per step is 0.00075 W/m2
+    DOCTEST_CHECK(largest_change < 0.02f);
+}
+
+GPU_TEST_CASE("RadiationModel::runBand absorbed longwave varies smoothly with the temperature of a surface seen through a transmitting sheet") {
+    // The leaf sees only the sheet, so the radiation it absorbs is what the sheet has transmitted: a sum in the scattered-radiation buffers, over rays that all reach the
+    // same surface and so all add the same value
+    Context context;
+    const uint source = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const uint sheet = context.addPatch(make_vec3(0, 0, 0.05), make_vec2(4, 4));
+    const uint leaf = context.addPatch(make_vec3(0, 0, 0.1), make_vec2(0.1, 0.1), make_SphericalCoord(0.2, 0.3));
+    context.setPrimitiveData(sheet, "temperature", 300.f);
+    context.setPrimitiveData(sheet, "emissivity_LW", 0.1f);
+    context.setPrimitiveData(sheet, "transmissivity_LW", 0.9f);
+    context.setPrimitiveData(leaf, "temperature", 301.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.addRadiationBand("LW");
+    radiation.setDiffuseRayCount("LW", 2048);
+    radiation.setDiffuseRadiationFlux("LW", 420.f);
+    radiation.setScatteringDepth("LW", 1);
+    radiation.updateGeometry();
+
+    float temperature = 300.033f; // the sweep passes 300.0366 K, where the rounding of each ray's contribution to a single-precision sum changes
+    float previous_flux = 0.f;
+    float largest_change = 0.f;
+    float largest_change_temperature = 0.f;
+    for (int step = 0; step < 40; step++) {
+        context.setPrimitiveData(source, "temperature", temperature);
+        context.seedRandomGenerator(1); // the same rays at every step
+        radiation.runBand("LW");
+        float flux;
+        context.getPrimitiveData(leaf, "radiation_flux_LW", flux);
+        if (step > 0 && fabsf(flux - previous_flux) > largest_change) {
+            largest_change = fabsf(flux - previous_flux);
+            largest_change_temperature = temperature;
+        }
+        previous_flux = flux;
+        for (int k = 0; k < 4; k++) {
+            temperature = std::nextafter(temperature, 1e9f);
+        }
+    }
+    DOCTEST_INFO("largest change in one step: " << largest_change << " W/m2 at " << largest_change_temperature << " K");
+    // The smooth change per step is 0.0007 W/m2. The Vulkan backend still sums in single precision, and by how much it departs from that depends on the subgroup size of the
+    // device (0.003 W/m2 for 32 invocations, 0.012 for 8), so its limit is only a coarse one.
+    const bool sums_in_double_precision = radiation.getBackendName().find("OptiX") != std::string::npos;
+    DOCTEST_CHECK(largest_change < (sums_in_double_precision ? 0.005f : 0.05f));
+}
+
 GPU_TEST_CASE("RadiationModel emission reference field puts isothermal scenes with mixed surface properties in exact equilibrium") {
     // Every surface at temperature T under a sky of sigma*T^4 filling the whole sphere: each face that absorbs must absorb
     // (1 - rho - tau) * sigma*T^4, and a thermal camera must see the same radiance everywhere, whatever the number of rays. Each

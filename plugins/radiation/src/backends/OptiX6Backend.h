@@ -72,7 +72,7 @@ namespace helios {
          * Creates and immediately destroys an RTcontext. This is the lightest
          * possible check for OptiX 6.5 since there is no equivalent to optixInit().
          *
-         * @return true if rtContextCreate succeeds
+         * @return true if rtContextCreate succeeds and every GPU it uses has compute capability 6.0 (Pascal) or higher
          */
         static bool probe() noexcept;
 
@@ -457,6 +457,10 @@ namespace helios {
 
         // Helper methods for buffer management (will be moved from RadiationModel)
         void addBuffer(const char *name, RTbuffer &buffer, RTvariable &variable, RTbuffertype type, RTformat format, size_t dimension);
+        //! Create a one-dimensional device buffer of doubles, which OptiX 6 has no element format for
+        void addDoubleBuffer(const char *name, RTbuffer &buffer, RTvariable &variable, RTbuffertype type);
+        //! Raise an error unless a buffer of user-defined format holds doubles, the only such elements used here
+        void requireDoubleElements(const char *caller, RTbuffer buffer);
         void zeroBuffer1D(RTbuffer &buffer, size_t bsize);
         void zeroBuffer2D(RTbuffer &buffer, const helios::int2 &bsize);
         void initializeBuffer1Df(RTbuffer &buffer, const std::vector<float> &array);
@@ -475,7 +479,9 @@ namespace helios {
         void initializeBuffer2Dfloat3(RTbuffer &buffer, const std::vector<std::vector<helios::vec3>> &array);
         void initializeBuffer2Dfloat3(RTbuffer &buffer, const std::vector<std::vector<optix::float3>> &array);
         void initializeBuffer3Dbool(RTbuffer &buffer, const std::vector<std::vector<std::vector<bool>>> &array);
+        //! Copy a float buffer, or a double buffer rounded to single precision, to a float buffer
         void copyBuffer1D(RTbuffer &source, RTbuffer &dest);
+        //! Contents of a float buffer, or of a double buffer rounded to single precision
         std::vector<float> getOptiXbufferData(RTbuffer buffer);
         std::vector<uint> getOptiXbufferData_ui(RTbuffer buffer);
 
