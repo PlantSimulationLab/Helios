@@ -19,7 +19,9 @@
 #ifndef PLANT_ARCHITECTURE
 #define PLANT_ARCHITECTURE
 
+#include <optional>
 #include <functional>
+#include <tuple>
 #include <utility>
 #include "Context.h"
 #include "Hungarian.h"
@@ -697,8 +699,10 @@ struct VegetativeBud {
     BudState state = BUD_DORMANT;
     // label of the shoot type that will be produced if the bud breaks into a shoot
     std::string shoot_type_label;
-    // ID of the shoot that the bud will produce if it breaks into a shoot
+    //! ID of the shoot the bud has grown: uint(-1) if it has not grown one, or \ref pruned_shoot_ID if the plant no longer has it
     uint shoot_ID = -1;
+    //! Value of \ref shoot_ID on a copied or reloaded plant for a bud whose shoot had been pruned away, so that the bud is not taken for one that never grew
+    static constexpr uint pruned_shoot_ID = uint(-2);
     //! Days since the bud became active, which is since it was created or since the dormancy break that woke it
     float time_counter = 0;
     //! Days after becoming active at which the bud breaks into a shoot
@@ -862,12 +866,14 @@ public:
      */
     std::map<int, std::vector<std::vector<std::string>>> leaf_texture_series;
 
-    //! Class map of the leaf texture, from which LeafOptics gives the leaf's tissues (such as a pale midrib) their own spectra
+    //! Class map of the leaf texture, from which the leaf's tissues, such as a pale midrib, are given their own spectra
     /**
      * Keyed the same way as \ref LeafPrototype::leaf_texture_file. Value is a single-channel PNG of integer classes with the resolution and transparency of the leaf texture (see
      * helios::Context::setPrimitiveSpectralTexture()), which can be a simple file name as for the texture, and whose class definitions are in an XML file of the same name beside it (see the LeafOptics
      * documentation). Each leaf triangle that covers a class (helios::classMapAreaFractions()) records the class map's path as the primitive data "spectral_class_map", and LeafOptics::run() then gives
-     * the leaf a spectral texture whose classes are derived from the leaf's own properties. Without LeafOptics, the class map is not used and the leaf keeps whatever spectra or values it is given.
+     * the leaf a spectral texture whose classes are derived from the leaf's own properties. Without LeafOptics,
+     * RadiationModel::applySpectralClassMaps() does so for a leaf of a library plant that is on the default spectra of its species. Every library model with a leaf texture but rice sets this. If the
+     * texture of such a model is replaced by one it does not fit, it is dropped with a warning.
      *\note Not available with \ref LeafPrototype::leaf_texture_series or \ref LeafPrototype::OBJ_model_file.
      */
     std::map<int, std::string> leaf_class_map_file;
@@ -1060,7 +1066,22 @@ public:
      */
     std::map<int, float> petiolule_length = {{0, 0.05f}};
 
+    //! Identifier of the set of cached blades, which also seeds their random shapes. Drawn from the random number generator, and kept by a copy of the parameters.
     uint unique_prototype_identifier = 0;
+
+    //! Which of the definitions that share \ref unique_prototype_identifier this is, set by PlantArchitecture when a shoot type is defined
+    /**
+     * A copy of the parameters keeps the identifier, and with it the random blade shapes drawn from it. The revision tells an edited copy from the original, so that its leaves are not taken from the blades
+     * cached for the original.
+     */
+    uint unique_prototype_revision = 0;
+
+    //! Text that is the same for two prototypes only if the same blades are built from them for a given identifier and leaflet count
+    /**
+     * Must include every parameter that the blades built by \ref prototype_function, or their recorded rest shape, depend on. Reading it samples nothing. \ref leaf_texture_stage_ages is left out, since it
+     * is read as each leaf ages.
+     */
+    [[nodiscard]] std::string getBladeDefinition() const;
 
     void duplicate(const LeafPrototype &a) {
         this->leaf_texture_file = a.leaf_texture_file;
@@ -1091,6 +1112,7 @@ public:
         this->subdivisions = a.subdivisions;
         this->unique_prototypes = a.unique_prototypes;
         this->unique_prototype_identifier = a.unique_prototype_identifier;
+        this->unique_prototype_revision = a.unique_prototype_revision;
         this->build_petiolule = a.build_petiolule;
         this->petiolule_length = a.petiolule_length;
         this->petiolule_radius_fraction = a.petiolule_radius_fraction;
@@ -1129,6 +1151,7 @@ public:
             this->subdivisions = a.subdivisions;
             this->unique_prototypes = a.unique_prototypes;
             this->unique_prototype_identifier = a.unique_prototype_identifier;
+        this->unique_prototype_revision = a.unique_prototype_revision;
             this->build_petiolule = a.build_petiolule;
             this->petiolule_length = a.petiolule_length;
             this->petiolule_radius_fraction = a.petiolule_radius_fraction;
@@ -1145,6 +1168,7 @@ public:
         assert(generator != nullptr);
         helios::uniform_int_distribution<uint> unif_distribution;
         this->unique_prototype_identifier = unif_distribution(*generator);
+        this->unique_prototype_revision = 0;
     }
 
     //! Draw the shape of subsequently-built blades from a different random number generator
@@ -2741,18 +2765,16 @@ private:
      */
     void lockPetioleScale(uint petiole_index);
 
+    //! Calculate the direction for an internode, petiole or peduncle to grow in to avoid the geometry around it
     /**
-     * \brief Calculates optimal collision avoidance direction for internode growth.
+     * Looks for the widest gap in a cone about the proposed direction, using the BVH built for the present timestep.
      *
-     * This method performs collision detection analysis to find an optimal growth direction
-     * that avoids obstacles. It builds a BVH with target geometry and uses cone-based
-     * path optimization to determine the best collision-free direction.
-     *
-     * \param[in] internode_base_origin Starting position for collision detection cone
-     * \param[in] internode_axis Current growth direction before collision avoidance
-     * \param collision_detection_active
+     * \param[in] origin Point the organ grows from, which is the apex of the cone
+     * \param[in] proposed_axis Direction the organ would grow in without collision avoidance
+     * \param[out] collision_detection_active Whether there is a direction to take: false if collision avoidance is off or nothing lies within the look-ahead distance
+     * \return Unit vector toward the gap, or a zero vector if \p collision_detection_active is false
      */
-    helios::vec3 calculateCollisionAvoidanceDirection(const helios::vec3 &internode_base_origin, const helios::vec3 &internode_axis, bool &collision_detection_active) const;
+    helios::vec3 calculateCollisionAvoidanceDirection(const helios::vec3 &origin, const helios::vec3 &proposed_axis, bool &collision_detection_active) const;
 
     /**
      * \brief Applies hard obstacle avoidance to internode growth direction.
@@ -2780,29 +2802,6 @@ private:
      * \return Unit vector pointing toward the closest attraction point (if any found)
      */
     helios::vec3 calculateAttractionPointDirection(const helios::vec3 &internode_base_origin, const helios::vec3 &internode_axis, bool &attraction_active) const;
-
-    /**
-     * \brief Calculates optimal collision avoidance direction for petiole growth.
-     *
-     * This method performs collision detection analysis to find an optimal petiole direction
-     * that avoids obstacles. It uses the petiole base position as the cone apex and the
-     * proposed petiole direction as the central axis to find gaps in the environment.
-     *
-     * \param[in] petiole_base_origin Starting position for petiole collision detection cone
-     * \param[in] proposed_petiole_axis Proposed petiole direction before collision avoidance
-     * \param[out] collision_detection_active Flag indicating if collision detection was applied
-     * \return Optimal petiole direction toward largest detected gap
-     */
-    helios::vec3 calculatePetioleCollisionAvoidanceDirection(const helios::vec3 &petiole_base_origin, const helios::vec3 &proposed_petiole_axis, bool &collision_detection_active) const;
-
-    //! Calculate optimal fruit direction to avoid collisions using cone-based gap detection
-    /**
-     * \param[in] fruit_base_origin Starting position for fruit collision detection cone
-     * \param[in] proposed_fruit_axis Proposed fruit direction before collision avoidance
-     * \param[out] collision_detection_active Flag indicating if collision detection was applied
-     * \return Optimal fruit direction toward largest detected gap
-     */
-    helios::vec3 calculateFruitCollisionAvoidanceDirection(const helios::vec3 &fruit_base_origin, const helios::vec3 &proposed_fruit_axis, bool &collision_detection_active) const;
 
 
 public:
@@ -3218,6 +3217,14 @@ protected:
     helios::Context *context_ptr;
 
     PlantArchitecture *plantarchitecture_ptr;
+
+    //! Give the internode, petioles and leaves of this phytomer the sizes that those of another phytomer have
+    /**
+     * Sets both the size each organ has now and the size it is growing toward. The angles and curvatures of the organs are left as they are. Used by PlantArchitecture::duplicatePlantInstance(), which rebuilds
+     * each phytomer of a plant from its parameters: sizes that are drawn at random, or that the phytomer creation function set from the age of the plant, do not come out as they did on the original.
+     * \param[in] source Phytomer to take the sizes from, whose petioles are as many as this phytomer's. An organ that either phytomer has lost is skipped.
+     */
+    void matchOrganSizes(const Phytomer &source);
 
     //! Build a floral bud's peduncle and its flowers or fruit for the state the bud is in
     /**
@@ -4078,7 +4085,10 @@ struct USDExportParameters {
     //! Damping time constant (s) for the joints between stem, petiole and peduncle segments. Damping = time constant * K
     float damping_time_constant = 0.02f;
     //! Cap on each joint's own natural frequency, as a multiple of the physics step rate, enforced by adding joint armature. Lower is more stable.
-    float armature_stability_ratio = 8.f;
+    /**
+     * PhysX does not hold plants up at higher ratios: at 8, strawberry, cherry tomato and apple plants drooped by centimeters to a meter at its usual number of solver iterations.
+     */
+    float armature_stability_ratio = 1.f;
     //! Physics step rate (Hz) the simulation is expected to run at, used to size the joint armature
     float physics_steps_per_second = 60.f;
     //! Static friction coefficient for collision material
@@ -4098,9 +4108,49 @@ struct USDExportParameters {
     //! Mass per flower (kg)
     float flower_mass = 0.002f;
     //! PhysX articulation solver position iteration count
-    uint solver_position_iterations = 32;
+    /**
+     * PhysX runs every articulation in a scene at the highest count of any of them, and one without a count at 32. A robot in the scene therefore has to be given this count too. 8 is enough with the "PGS" solver; with "TGS" plants
+     * droop by centimeters at 8, and by about a centimeter at 32.
+     */
+    uint solver_position_iterations = 8;
+    //! PhysX solver written to the file's physics scene, "TGS" or "PGS"
+    /**
+     * With "TGS", a plant that a robot pushes can be thrown apart in a single step. In tests on strawberry and cherry tomato, "PGS" with the default \ref contact_stiffness, \ref contact_damping and \ref max_joint_velocity made this
+     * more than 10 times rarer. A stage that references the plant uses its own physics scene, whose physxScene:solverType then has to be set to match.
+     */
+    std::string physx_solver_type = "PGS";
+    //! Stiffness (N/m) of the contact of every link except fruit, which stays rigid so that a gripper does not sink into it. Zero makes every contact rigid.
+    float contact_stiffness = 200.f;
+    //! Damping (N*s/m) of the contact of every link except fruit. Used only when \ref contact_stiffness is positive.
+    float contact_damping = 2.f;
+    //! Cap on the speed of every joint (degrees/s), well above what a pushed leaf reaches, which keeps a step the solver got wrong from running away. Zero sets no cap.
+    float max_joint_velocity = 3000.f;
     //! Minimum segment length (m). Segments shorter than this are skipped.
     float min_segment_length = 0.001f;
+    //! Number of rigid segments each leaf blade is divided into along its midrib. Neighboring segments are joined by a hinge across the blade, so the blade bends. 1, the default, keeps each leaf in one rigid piece.
+    /**
+     * More than one segment needs \ref leaf_bending_stiffness. Three is usually enough: the droop of a blade under its own weight does not depend on the number of segments. Only leaves built by the default leaf
+     * prototype can be divided; leaves read from an OBJ file or built by a custom prototype function stay in one piece, as do leaves whose segments would be shorter than \ref min_segment_length.
+     */
+    uint leaf_segments = 1;
+    //! Bending stiffness (N*m) of the leaf blade per unit of its width, D = E*h^3/12 for a uniform blade of thickness h and Young's modulus E. Zero, the default, leaves the blade rigid.
+    /**
+     * When it is positive, the joints of every leaf follow from the bending of its blade and stalk instead of from \ref organ_spring_stiffness alone, and are damped by \ref damping_time_constant instead of
+     * \ref organ_spring_damping. Their springs are preloaded to carry the leaf's weight, because the leaf already has the shape it takes under its own weight. It can be measured by clamping a blade level at its base: if its tip
+     * droops by d over a length L, D = leaf_mass_per_area * 9.81 * L^4 / (8*d), for a droop small compared with L.
+     */
+    float leaf_bending_stiffness = 0.f;
+    //! Object IDs of the leaves to divide into \ref leaf_segments, such as those from PlantArchitecture::getPlantLeafObjectIDsNearFruit(). Each must be a leaf of the plant. When it is not set, the default, every leaf is divided; when it is set to an empty list, none is.
+    std::optional<std::vector<uint>> segmented_leaf_objIDs;
+    //! Young's modulus (Pa) of petioles and of the stalks of leaflets. Zero, the default, uses \ref elastic_modulus. Leaflet stalks bend only when \ref leaf_bending_stiffness is set.
+    float petiole_elastic_modulus = 0.f;
+    //! Preload the spring of every joint to carry the weight beyond it, so that the plant keeps its shape when gravity is applied instead of sagging from it. Leaf joints are always preloaded when \ref leaf_bending_stiffness is set.
+    bool gravity_preload = false;
+    //! Least damping of each joint, as a fraction of the critical damping of everything beyond the joint swinging on its spring. Zero, the default, leaves the damping given by \ref damping_time_constant or \ref organ_spring_damping.
+    /**
+     * Damping proportional to stiffness is weak where a soft joint carries much weight, so a leaf on a soft petiole can sway for several seconds after it is let go. A ratio of 0.5 lets it settle within a swing or two; 1 brings it back with hardly any overshoot.
+     */
+    float damping_ratio = 0.f;
 };
 
 //! Kind of joint in the skeleton of a plant (see PlantArchitecture::getPlantJoints())
@@ -4257,6 +4307,14 @@ struct PlantArticulationLink {
     uint source_objID = 0;
     //! Innermost joint of the plant skeleton that carries this link: the internode, petiole or peduncle a segment is part of, the one a leaf hangs from, or a flower or fruit's own pedicel joint
     PlantJointID joint;
+    //! Which segment of a divided leaf the link is, counted from the base of the blade (see \ref USDExportParameters::leaf_segments). Zero for any other link.
+    uint leaf_segment = 0;
+    //! Number of segments the leaf is divided into. 1 for a leaf in one piece and for any other link.
+    uint leaf_segment_count = 1;
+    //! Corners of the triangles that make up a segment of a divided leaf, three per triangle, in the link frame. Empty for any other link, whose surface is that of its whole source object.
+    std::vector<helios::vec3> segment_triangles;
+    //! Vertices of the source object that move with a segment of a divided leaf, as indices into helios::Context::getPolymeshObjectVertices(). Empty for any other link.
+    std::vector<uint> segment_vertices;
 };
 
 //! Elastic joint connecting a plant articulation link to its parent
@@ -4275,6 +4333,12 @@ struct PlantArticulationJoint {
     float damping = 0;
     //! Artificial joint inertia in kg*m^2 that caps the joint's own natural frequency
     float armature = 0;
+    //! Whether the joint only turns about \ref hinge_axis, as between two segments of a leaf. Other joints turn about every axis.
+    bool is_hinge = false;
+    //! Unit axis of a hinge in the child link frame. It lies across the blade; turning about it by a positive angle moves the tip of the leaf toward its underside.
+    helios::vec3 hinge_axis;
+    //! Moment in N*m, in the child link frame, that the joint's spring exerts on the child link in the rest pose to carry the weight beyond the joint. Zero unless the joint is preloaded (see \ref USDExportParameters::gravity_preload).
+    helios::vec3 spring_preload;
 };
 
 //! Physics-ready articulated rigid-body description of a plant
@@ -4386,6 +4450,16 @@ struct FruitContactCandidates {
     float settle_blocked_at_scale = -1;
 };
 
+//! Spectra an organ of a library plant is given as its defaults (see PlantArchitecture::getPlantModelDefaultOrganSpectra())
+struct DefaultOrganSpectra {
+    //! Label of the reflectivity spectrum in the spectral libraries of the radiation plug-in. Empty if the model has no such organ, or the organ carries spectra of its own.
+    std::string reflectivity_spectrum;
+    //! Label of the transmissivity spectrum. Empty for an organ that transmits nothing.
+    std::string transmissivity_spectrum;
+    //! For a leaf, the entry of the LeafOptics species library its spectra were calculated from. Empty for other organs.
+    std::string leaf_optics_species;
+};
+
 class PlantArchitecture {
 public:
     //! Main architectural model class constructor
@@ -4452,6 +4526,16 @@ public:
      * \return Names of the model's structure parameters followed by its organ parameters. Empty if the model accepts none.
      */
     [[nodiscard]] std::vector<std::string> getPlantModelBuildParameterNames(const std::string &plant_model_name) const;
+
+    //! Get the default spectra of an organ of a library plant model
+    /**
+     * The organs of plants built from the library carry these as the object data "default_reflectivity_spectrum", "default_transmissivity_spectrum" and, on leaves, "leaf_optics_species". The radiation model
+     * uses the spectra for organs that are given no optical properties. See \ref PlantOrganSpectraDoc for where each spectrum comes from.
+     * \param[in] plant_model_name Name of the plant model. See \ref getAvailablePlantModels().
+     * \param[in] organ Organ type: "internode", "petiole", "leaf", "peduncle", "flower" or "fruit".
+     * \return Labels of the spectra. The reflectivity label is empty if the model does not have the organ, or if the organ carries spectra of its own (the flowers and fruit of "cucumber").
+     */
+    [[nodiscard]] DefaultOrganSpectra getPlantModelDefaultOrganSpectra(const std::string &plant_model_name, const std::string &organ) const;
 
     //! Get the empirical leaf inclination distribution a library plant model declares
     /**
@@ -4617,6 +4701,8 @@ public:
      * \param[in] params Updated parameters structure for the shoot type.
      * \note This will overwrite any existing shoot parameter definitions in their entirety rather than merging into them. The stored parameters are the values passed in: shoot-level random parameters
      * are not resampled, so reading a shoot type and writing it straight back is a no-op.
+     * \note If the leaf or bark texture was changed (or a leaf texture series added) and the class map the library model has for it no longer fits, the class map is dropped with a warning, and the organ keeps one
+     * spectrum. A class map that is not the library model's is kept, and raises an error when a plant is built if it does not fit.
      */
     void updateCurrentShootParameters(const std::string &shoot_type_label, const ShootParameters &params);
 
@@ -4624,6 +4710,8 @@ public:
     /**
      * \param[in] params Updated parameters structure for the shoot type.
      * \note This replaces the full set of shoot types, so any shoot type not present in \a params is removed. Shoot-level random parameters are not resampled.
+     * \note If the leaf or bark texture was changed (or a leaf texture series added) and the class map the library model has for it no longer fits, the class map is dropped with a warning, and the organ keeps one
+     * spectrum. A class map that is not the library model's is kept, and raises an error when a plant is built if it does not fit.
      * \note Not available inside a phytomer callback (\ref PhytomerParameters::phytomer_creation_function or \ref PhytomerParameters::phytomer_callback_function): a call made from one does nothing, and is reported once, as an aggregated warning, at the end of the enclosing call. See \ref PlantArchCallbackEdits.
      */
     void updateCurrentShootParameters(const std::map<std::string, ShootParameters> &params);
@@ -4817,6 +4905,8 @@ public:
      * \param[in] shoot_params Parameters structure for the new shoot type.
      * \note If a shoot type with this label already exists, its definition is replaced in its entirety rather than merged into. The stored parameters are the values passed in: shoot-level random
      * parameters are not resampled, so reading a shoot type and writing it straight back is a no-op.
+     * \note If the leaf or bark texture was changed (or a leaf texture series added) and the class map the library model has for it no longer fits, the class map is dropped with a warning, and the organ keeps one
+     * spectrum. A class map that is not the library model's is kept, and raises an error when a plant is built if it does not fit.
      */
     void defineShootType(const std::string &shoot_type_label, const ShootParameters &shoot_params);
 
@@ -6766,6 +6856,15 @@ public:
      */
     [[nodiscard]] std::vector<uint> getPlantFruitObjectIDs(uint plantID) const;
 
+    //! Get object IDs of the leaves of a plant that come within a distance of any of its fruit
+    /**
+     * These are the leaves that can hide a fruit or be in the way of picking it, and so those worth dividing into segments in a physics simulation (see \ref USDExportParameters::segmented_leaf_objIDs).
+     * \param[in] plantID ID of the plant instance.
+     * \param[in] distance Largest distance in meters between a vertex of the leaf and a vertex of the fruit.
+     * \return Object IDs of the leaves, in the order of getPlantLeafObjectIDs(). Empty if the plant has no fruit.
+     */
+    [[nodiscard]] std::vector<uint> getPlantLeafObjectIDsNearFruit(uint plantID, float distance) const;
+
     //! Assign a fruit count value for each shoot on a plant
     /**
      * \param[in] plantID ID of the plant instance.
@@ -7399,14 +7498,40 @@ protected:
 
     std::map<std::string, ShootParameters> shoot_types;
 
-    //! Key of the cached leaf prototypes: the leaf prototype's unique identifier paired with the number of leaflets the cached set was built for
+    //! Leaf and bark class maps of the library model that is loaded, each with the texture it was made for
+    std::map<std::string, std::string> library_class_maps;
+
+    //! Set \ref library_class_maps from the shoot types of the library model that was just loaded
+    void recordLibraryClassMaps();
+
+    //! Drop the class maps of a shoot type that came with the library model and no longer fit, because the texture was changed, with a warning
     /**
+     * \param[in] shoot_type_label Label of the shoot type, which must exist
+     */
+    void dropReplacedLibraryClassMaps(const std::string &shoot_type_label);
+
+    //! Blade definitions of the leaf prototypes of the shoot types defined so far, each with its LeafPrototype::unique_prototype_revision, keyed by LeafPrototype::unique_prototype_identifier
+    std::map<uint, std::map<std::string, uint>> leaf_prototype_revisions;
+
+    //! Set the LeafPrototype::unique_prototype_revision of a shoot type that has just been defined
+    /**
+     * \param[in] shoot_type_label Label of the shoot type, which must exist
+     */
+    void assignLeafPrototypeRevision(const std::string &shoot_type_label);
+
+    //! Key of the cached leaf prototypes: the leaf prototype's unique identifier and revision, and the number of leaflets the cached set was built for
+    /**
+     * The revision is needed because a user who edits the parameters of a shoot type edits a copy that keeps the identifier: without it, the leaves of a plant built afterward were those of the first one.
+     *
      * A blade's shape is built from its position along the compound leaf, which is measured from the leaflet count, so a set of blades built for one leaflet count is not usable - not even as a prefix - by a
      * petiole carrying a different number of leaflets. The count therefore belongs in the key and not just the identifier, because two shoot types can legitimately share an identifier while carrying
      * different numbers of leaflets (a one-leaflet cotyledon type whose leaf prototype was copied from a compound type), and a single shoot type whose leaves_per_petiole is a random parameter draws a
      * different count on different phytomers.
      */
-    using LeafPrototypeCacheKey = std::pair<uint, uint>;
+    using LeafPrototypeCacheKey = std::tuple<uint, uint, uint>;
+
+    //! Key of the leaf prototypes cached for a leaf prototype and leaflet count
+    [[nodiscard]] static LeafPrototypeCacheKey leafPrototypeCacheKey(const LeafPrototype &prototype, uint leaves_per_petiole);
 
     // Value first index is the unique leaf prototype, second index is the leaflet along a compound leaf (if applicable)
     std::map<LeafPrototypeCacheKey, std::vector<std::vector<uint>>> unique_leaf_prototype_objIDs;
@@ -7463,22 +7588,22 @@ protected:
     /**
      * Fails with an explicit error rather than indexing the cache out of range when the requested blade was never cached, which means the caller is asking for a leaflet count or a prototype index the set
      * was not built for.
-     * \param[in] prototype_identifier Unique identifier of the leaf prototype the blade was built from.
+     * \param[in] prototype_params Leaf prototype the blade was built from.
      * \param[in] leaves_per_petiole Number of leaflets the petiole carries, which selects the set of blades built for that count.
      * \param[in] prototype_index Index of the wanted prototype among the species' unique prototypes.
      * \param[in] leaf_index Position of the leaflet along the compound leaf.
      * \param[in] calling_function Name of the calling function, quoted in the error message.
      * \return Object ID of the cached prototype leaf, which the caller copies to make the leaf.
      */
-    [[nodiscard]] uint getCachedLeafPrototypeObjID(uint prototype_identifier, uint leaves_per_petiole, uint prototype_index, uint leaf_index, const std::string &calling_function) const;
+    [[nodiscard]] uint getCachedLeafPrototypeObjID(const LeafPrototype &prototype_params, uint leaves_per_petiole, uint prototype_index, uint leaf_index, const std::string &calling_function) const;
 
     // Key is the prototype function pointer and the organ build parameter distributions of the plant it was built for, so plants built with different parameters get their own prototypes, and each
     // prototype of a set is built from its own sample of the distributions; value index is the unique flower prototype
     std::map<std::pair<FlowerPrototypeFunction, std::map<std::string, BuildParameterDistribution>>, std::vector<uint>> unique_open_flower_prototype_objIDs;
     // Key is the prototype function pointer and the plant's organ build parameter distributions; value index is the unique flower prototype
     std::map<std::pair<FlowerPrototypeFunction, std::map<std::string, BuildParameterDistribution>>, std::vector<uint>> unique_closed_flower_prototype_objIDs;
-    // Key is the prototype function pointer and the plant's organ build parameter distributions; value index is the unique fruit prototype
-    std::map<std::pair<FruitPrototypeFunction, std::map<std::string, BuildParameterDistribution>>, std::vector<uint>> unique_fruit_prototype_objIDs;
+    // Key is the prototype function pointer, the plant's organ build parameter distributions and the class map of the fruit's texture; value index is the unique fruit prototype
+    std::map<std::tuple<FruitPrototypeFunction, std::map<std::string, BuildParameterDistribution>, std::string>, std::vector<uint>> unique_fruit_prototype_objIDs;
 
     //! A material named for organs by nameOrganMaterials(), with the appearance of the automatic material it was named from
     struct OrganMaterial {
@@ -7528,6 +7653,13 @@ protected:
     float ground_clipping_height = -99999;
 
     void validateShootTypes(ShootParameters &shoot_parameters, const std::map<std::string, ShootParameters> &shoot_types_ref) const;
+
+    //! Give the organs of a library plant that do not have them yet the labels of their default spectra, as object data (see getPlantModelDefaultOrganSpectra())
+    /**
+     * Does nothing for a plant that was not built from a library model.
+     * \param[in] plantID ID of the plant instance
+     */
+    void assignDefaultOrganSpectra(uint plantID);
 
     //! Register a plant model with its initialization and build functions
     /**
@@ -7902,8 +8034,6 @@ protected:
 
     //! BVH caching for within-timestep efficiency
     mutable bool bvh_cached_for_current_growth = false;
-    mutable std::vector<uint> cached_target_geometry;
-    mutable std::vector<uint> cached_filtered_geometry;
 
     //! Solid obstacle avoidance parameters
     bool solid_obstacle_avoidance_enabled = false;

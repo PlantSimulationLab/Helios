@@ -5594,6 +5594,262 @@ DOCTEST_TEST_CASE("LiDAR exportPointCloud header") {
     std::filesystem::remove_all(out_dir);
 }
 
+DOCTEST_TEST_CASE("LiDAR exportPointCloud keeps the precision of every column") {
+    // Every column was written with six significant digits. The timestamps of a scan of more than a million pulses, or of any scan timed by GPS, were rounded until many pulses shared one, and coordinates a
+    // kilometer from the origin lost everything below a centimeter.
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() / "helios_test_lidar_export_precision";
+    std::filesystem::create_directories(directory);
+    const std::string filename = (directory / "cloud.xyz").string();
+
+    const std::vector<std::string> column_format = {"x", "y", "z", "timestamp", "target_index", "pulse_label"};
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ScanMetadata scan(vec3(1200.f, 2300.f, 50.f), 4, 0.25f * float(M_PI), 0.75f * float(M_PI), 4, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, column_format);
+    cloud.addScan(scan);
+    const uint hit_count = 50;
+    for (uint i = 0; i < hit_count; i++) {
+        std::map<std::string, double> data;
+        data["timestamp"] = 325123.456789 + 1e-6 * double(i);
+        data["target_index"] = 0;
+        data["pulse_label"] = 16777217. + double(i);
+        cloud.addHitPoint(0, vec3(1234.567f + 0.001f * float(i), 2345.678f, 51.234f), make_SphericalCoord(0.f, 0.f), data);
+    }
+    cloud.exportPointCloud(filename.c_str(), 0u);
+
+    LiDARcloud reloaded;
+    reloaded.disableMessages();
+    reloaded.addScan(scan);
+    reloaded.loadASCIIFile(0, filename);
+    std::filesystem::remove_all(directory);
+    DOCTEST_REQUIRE(reloaded.getHitCount() == hit_count);
+    size_t mismatches = 0;
+    for (uint i = 0; i < hit_count; i++) {
+        const vec3 written = cloud.getHitXYZ(i), read = reloaded.getHitXYZ(i);
+        if (written.x != read.x || written.y != read.y || written.z != read.z || cloud.getHitData(i, "timestamp") != reloaded.getHitData(i, "timestamp") || cloud.getHitData(i, "pulse_label") != reloaded.getHitData(i, "pulse_label")) {
+            mismatches++;
+        }
+    }
+    DOCTEST_CHECK(mismatches == 0);
+}
+
+DOCTEST_TEST_CASE("LiDAR exportPointCloud writes ray directions in the units their columns are defined in") {
+    // The columns "zenith" and "azimuth" are defined in degrees, which is how they are read, but were written in radians, and "zenith_rad" and "azimuth_rad" were written as missing values
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() / "helios_test_lidar_export_angles";
+    std::filesystem::create_directories(directory);
+    const std::string filename = (directory / "cloud.xyz").string();
+
+    const std::vector<std::string> column_format = {"x", "y", "z", "zenith", "azimuth", "zenith_rad", "azimuth_rad"};
+    LiDARcloud cloud;
+    cloud.disableMessages();
+    ScanMetadata scan(vec3(0, 0, 0), 4, 0.f, float(M_PI), 4, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, column_format);
+    cloud.addScan(scan);
+    const float zenith = 1.1f, azimuth = 2.3f;
+    const SphericalCoord direction(1.f, 0.5f * float(M_PI) - zenith, azimuth);
+    cloud.addHitPoint(0, 5.f * sphere2cart(direction), direction);
+    cloud.exportPointCloud(filename.c_str(), 0u, false);
+
+    std::vector<double> columns;
+    {
+        std::ifstream file(filename);
+        double value;
+        while (file >> value) {
+            columns.push_back(value);
+        }
+    }
+    std::filesystem::remove_all(directory);
+    DOCTEST_REQUIRE(columns.size() == column_format.size());
+    DOCTEST_CHECK(columns.at(3) == doctest::Approx(rad2deg(zenith)).epsilon(1e-5));
+    DOCTEST_CHECK(columns.at(4) == doctest::Approx(rad2deg(azimuth)).epsilon(1e-5));
+    DOCTEST_CHECK(columns.at(5) == doctest::Approx(zenith).epsilon(1e-5));
+    DOCTEST_CHECK(columns.at(6) == doctest::Approx(azimuth).epsilon(1e-5));
+}
+
+DOCTEST_TEST_CASE("LiDAR alpha mask leaf reconstruction has the leaf area that was measured") {
+    // The reconstruction counted a leaf built from the scan by its solid area times the solid fraction of the mask, so it took them for smaller than they were and filled in too many, and where there were too
+    // many it deleted too few. The reconstructed plant had 1.2 to 2.8 times the leaf area of the inversion it is meant to reproduce.
+    const std::string mask_file = "plugins/visualizer/textures/ElmLeaf.png";
+    Context context_scene;
+    context_scene.seedRandomGenerator(99);
+    const float leaf_width = 0.08f;
+    const vec3 center = make_vec3(0, 0, 1.5f), size = make_vec3(3, 3, 2);
+    for (int i = 0; i < 900; i++) {
+        const vec3 offset = make_vec3((context_scene.randu() - 0.5f) * size.x, (context_scene.randu() - 0.5f) * size.y, (context_scene.randu() - 0.5f) * size.z);
+        context_scene.addPatch(center + offset, make_vec2(leaf_width, leaf_width), make_SphericalCoord(acosf(1.f - context_scene.randu()), 2.f * float(M_PI) * context_scene.randu()));
+    }
+
+    auto scanScene = [&](LiDARcloud &cloud, uint scan_count, const int3 &grid_divisions, float grid_rotation) {
+        cloud.disableMessages();
+        for (uint s = 0; s < scan_count; s++) {
+            const float azimuth = 2.f * float(M_PI) * float(s) / float(scan_count) + 0.3f;
+            ScanMetadata scan(make_vec3(4.f * cosf(azimuth), 4.f * sinf(azimuth), 1.5f), 300, 0.9f, float(M_PI) - 0.9f, 1300, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, {});
+            cloud.addScan(scan);
+        }
+        cloud.addGrid(center, size, grid_divisions, grid_rotation);
+        cloud.syntheticScan(&context_scene, false, true);
+        cloud.triangulateHitPoints(0.05f, 5);
+        cloud.calculateLeafArea(&context_scene);
+    };
+    auto measuredArea = [](const LiDARcloud &cloud) {
+        float area = 0.f;
+        for (uint cell = 0; cell < cloud.getGridCellCount(); cell++) {
+            area += cloud.getCellLeafArea(cell);
+        }
+        return area;
+    };
+    auto reconstructedArea = [](const LiDARcloud &cloud) {
+        Context context;
+        float area = 0.f;
+        for (uint UUID: cloud.addLeafReconstructionToContext(&context)) {
+            area += context.getPrimitiveArea(UUID);
+        }
+        return area;
+    };
+
+    SUBCASE("one scan, from which too few leaves are reconstructed") {
+        LiDARcloud cloud;
+        scanScene(cloud, 1, make_int3(2, 1, 1), 0.f);
+        cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, mask_file.c_str());
+        DOCTEST_CHECK(reconstructedArea(cloud) == doctest::Approx(measuredArea(cloud)).epsilon(0.02).scale(0));
+        // A second reconstruction replaces the first
+        cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, mask_file.c_str());
+        DOCTEST_CHECK(reconstructedArea(cloud) == doctest::Approx(measuredArea(cloud)).epsilon(0.02).scale(0));
+    }
+
+    SUBCASE("four scans, which see the same leaves and reconstruct too many") {
+        LiDARcloud cloud;
+        scanScene(cloud, 4, make_int3(2, 1, 1), 0.f);
+        cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, mask_file.c_str());
+        DOCTEST_CHECK(reconstructedArea(cloud) == doctest::Approx(measuredArea(cloud)).epsilon(0.02).scale(0));
+        // Each cell has its own leaves, and has the leaf area measured in it
+        Context context;
+        std::vector<float> cell_area(cloud.getGridCellCount(), 0.f);
+        for (uint UUID: cloud.addLeafReconstructionToContext(&context)) {
+            uint cell;
+            context.getPrimitiveData(UUID, "gridCell", cell);
+            cell_area.at(cell) += context.getPrimitiveArea(UUID);
+        }
+        for (uint cell = 0; cell < cloud.getGridCellCount(); cell++) {
+            DOCTEST_CHECK(cell_area.at(cell) == doctest::Approx(cloud.getCellLeafArea(cell)).epsilon(0.02).scale(0));
+        }
+    }
+
+    SUBCASE("leaves of a given length") {
+        const float leaf_length = 0.12f;
+        LiDARcloud cloud;
+        scanScene(cloud, 1, make_int3(1, 1, 1), 0.f);
+        cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, leaf_length, mask_file.c_str());
+        Context context;
+        const std::vector<uint> UUIDs = cloud.addLeafReconstructionToContext(&context);
+        DOCTEST_REQUIRE(!UUIDs.empty());
+        float largest_error = 0.f;
+        for (uint UUID: UUIDs) {
+            const vec2 leaf_size = context.getPatchSize(UUID);
+            largest_error = std::max({largest_error, std::fabs(leaf_size.y - leaf_length), std::fabs(leaf_size.x - leaf_length / 1.5f)});
+        }
+        DOCTEST_CHECK(largest_error < 1e-4f);
+        DOCTEST_CHECK(reconstructedArea(cloud) == doctest::Approx(measuredArea(cloud)).epsilon(0.02).scale(0));
+        DOCTEST_CHECK_THROWS(cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, 0.f, mask_file.c_str()));
+    }
+
+    SUBCASE("filled-in leaves stay with their cell of a rotated grid") {
+        // The leaves filled in were turned about the grid's anchor although they were already in place, which on a grid rotated by 180 degrees put them in the cell on the opposite side
+        float fraction_in_cell[2];
+        for (int rotated = 0; rotated < 2; rotated++) {
+            LiDARcloud cloud;
+            const float rotation = rotated ? 180.f : 0.f;
+            scanScene(cloud, 1, make_int3(3, 3, 1), rotation);
+            cloud.leafReconstructionAlphaMask(0.0005f, 0.02f, 1.5f, mask_file.c_str());
+            Context context;
+            size_t filled_in = 0, in_cell = 0;
+            for (uint UUID: cloud.addLeafReconstructionToContext(&context)) {
+                uint cell, direct;
+                context.getPrimitiveData(UUID, "gridCell", cell);
+                context.getPrimitiveData(UUID, "directFlag", direct);
+                if (direct == 1) {
+                    continue;
+                }
+                filled_in++;
+                const vec3 cell_center = cloud.getCellCenter(cell), cell_size = cloud.getCellSize(cell), position = context.getPatchCenter(UUID);
+                if (std::fabs(position.x - cell_center.x) < 0.5f * cell_size.x && std::fabs(position.y - cell_center.y) < 0.5f * cell_size.y) {
+                    in_cell++;
+                }
+            }
+            DOCTEST_REQUIRE(filled_in > 50);
+            fraction_in_cell[rotated] = float(in_cell) / float(filled_in);
+        }
+        DOCTEST_CHECK(fraction_in_cell[0] > 0.4f);
+        DOCTEST_CHECK(fraction_in_cell[1] > 0.4f);
+    }
+
+    SUBCASE("triangle groups kept are those within the area thresholds") {
+        const float minimum_area = 0.002f, maximum_area = 0.006f;
+        LiDARcloud cloud;
+        scanScene(cloud, 1, make_int3(1, 1, 1), 0.f);
+        cloud.leafReconstructionAlphaMask(minimum_area, maximum_area, 1.5f, mask_file.c_str());
+        Context context;
+        // The triangles of a group are added one after another. Their label is a random number for coloring, so two neighboring groups share one now and then and are taken for a single group here.
+        std::vector<float> group_area;
+        int previous_label = -1;
+        for (uint UUID: cloud.addReconstructedTriangleGroupsToContext(&context)) {
+            int label;
+            context.getPrimitiveData(UUID, "leafGroup", label);
+            if (label != previous_label) {
+                group_area.push_back(0.f);
+            }
+            previous_label = label;
+            group_area.back() += context.getPrimitiveArea(UUID);
+        }
+        DOCTEST_REQUIRE(group_area.size() > 50);
+        size_t outside_thresholds = 0;
+        for (float area: group_area) {
+            if (area < 0.999f * minimum_area || area > 1.001f * maximum_area) {
+                outside_thresholds++;
+            }
+        }
+        DOCTEST_CHECK(float(outside_thresholds) < 0.1f * float(group_area.size()));
+    }
+}
+
+DOCTEST_TEST_CASE("LiDAR leaf area of a voxel with a scanner inside it") {
+    // The path of a beam through the voxel it starts in was measured across the whole voxel, including the part behind the scanner, which the beam never crossed. That doubled the mean path and halved the leaf
+    // area of every voxel holding a scanner.
+    Context context;
+    context.seedRandomGenerator(5);
+    const float leaf_width = 0.04f;
+    const vec3 center = make_vec3(0, 0, 1.5f), size = make_vec3(2, 2, 2);
+    const vec3 origin_inside = make_vec3(0.2f, -0.1f, 1.4f), origin_outside = make_vec3(2.4f, -0.1f, 1.4f);
+    float leaf_area = 0.f;
+    for (int i = 0; i < 3000; i++) {
+        const vec3 position = center + make_vec3((context.randu() - 0.5f) * size.x, (context.randu() - 0.5f) * size.y, (context.randu() - 0.5f) * size.z);
+        if ((position - origin_inside).magnitude() < 0.1f) {
+            continue; // room for the scanner
+        }
+        // Tilted from the horizontal so that the leaves face every direction equally, for which the G-function is 0.5
+        const uint UUID = context.addPatch(position, make_vec2(leaf_width, leaf_width), make_SphericalCoord(acosf(context.randu()), 2.f * float(M_PI) * context.randu()));
+        leaf_area += context.getPrimitiveArea(UUID);
+    }
+
+    // A grid that follows the terrain is inverted by a path of its own through the code
+    for (bool terrain_following: {false, true}) {
+        DOCTEST_CAPTURE(terrain_following);
+        for (const vec3 &origin: {origin_outside, origin_inside}) {
+            DOCTEST_CAPTURE(origin.x);
+            LiDARcloud cloud;
+            cloud.disableMessages();
+            ScanMetadata scan(origin, 350, 0.02f, float(M_PI) - 0.02f, 700, 0.f, 2.f * float(M_PI), 0.f, 0.f, 0.f, 0.f, {});
+            cloud.addScan(scan);
+            if (terrain_following) {
+                cloud.addGrid(center, size, make_int3(1, 1, 1), 0.f, {0.001f});
+            } else {
+                cloud.addGrid(center, size, make_int3(1, 1, 1), 0.f);
+            }
+            cloud.syntheticScan(&context, false, true);
+            cloud.calculateLeafArea(&context, 0.5f, 1, leaf_width);
+            DOCTEST_CHECK(cloud.getCellLeafArea(0) == doctest::Approx(leaf_area).epsilon(0.15).scale(0));
+        }
+    }
+}
+
 DOCTEST_TEST_CASE("LiDAR Columnar Hit Data - Bulk Getter Matches Per-Hit") {
     // The columnar bulk getter getHitDataColumn() must return, for every hit, exactly what the per-hit
     // getHitData()/doesHitDataExist() path returns, including the absent-value placement for hits that

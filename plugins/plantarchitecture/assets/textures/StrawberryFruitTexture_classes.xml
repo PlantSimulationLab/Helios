@@ -1,0 +1,17 @@
+<helios>
+  <!-- Class definitions of StrawberryFruitTexture_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
+       reflectance_scale multiplies the surface's reflectivity (and transmissivity) spectrum: the ratio of the class's luminance to the source's mean luminance, raised to the power 0.50.
+       Every class is multiplied by 1.35, the surface being darker than the spectrum it is fitted relative to.
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to StrawberryFruitTexture.jpg. -->
+  <surface_class_map reflectivity_spectrum="strawberry_reflectivity_0000" transmissivity_spectrum="" provenance="StrawberryFruitTexture.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to StrawberryFruitTexture.jpg, relative to strawberry_reflectivity_0000)">
+    <class id="1" reflectance_scale="0.7131" texels="388085" source_srgb="125 33 25"/>
+    <class id="2" reflectance_scale="0.925" texels="349988" source_srgb="158 46 33"/>
+    <class id="3" reflectance_scale="1.001" texels="538819" source_srgb="181 32 22"/>
+    <class id="4" reflectance_scale="1.156" texels="396950" source_srgb="201 48 34"/>
+    <class id="5" reflectance_scale="1.563" texels="93535" source_srgb="207 122 93"/>
+    <class id="6" reflectance_scale="1.563" texels="47590" source_srgb="221 164 150"/>
+    <class id="7" reflectance_scale="1.563" texels="49922" source_srgb="232 199 196"/>
+    <class id="8" reflectance_scale="1.563" texels="208711" source_srgb="241 225 227"/>
+  </surface_class_map>
+</helios>

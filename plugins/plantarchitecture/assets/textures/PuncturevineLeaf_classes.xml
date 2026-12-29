@@ -1,0 +1,9 @@
+<helios>
+  <!-- Class definitions of PuncturevineLeaf_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to PuncturevineLeaf_albedo.png relative to the LeafOptics library leaf 'default'. -->
+  <leaf_class_map species="default" provenance="PuncturevineLeaf.png via utilities/leaf_class_maps (fitted to PuncturevineLeaf_albedo.png, relative to LeafOptics 'default')">
+    <class id="1" chlorophyll_scale="0.9942" visible_reflectance_scale="0.9708" texels="356611" source_srgb="80 102 70"/>
+    <class id="2" chlorophyll_scale="0.3314" visible_reflectance_scale="1.398" texels="5323" source_srgb="148 158 128"/>
+  </leaf_class_map>
+</helios>

@@ -1816,8 +1816,8 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
 #pragma omp parallel
 #endif
     {
-        // Characteristic length of each compound object, shared by all of its primitives. The area of an object is a sum over all of its primitives, so it is computed once per object (per thread) rather than once per primitive.
-        std::unordered_map<uint, float> object_length_cache;
+        // Surface (the leaf) that each primitive is part of, whose size is its characteristic length. The area of a surface is a sum over all of its primitives, so it is computed once per surface (per thread) rather than once per primitive.
+        helios::ContinuousSurfaceLookup continuous_surfaces(context);
 
 #ifdef USE_OPENMP
 #pragma omp for schedule(static) reduction(|| : calculated_blconductance_used, primitive_length_used)                                                                                                                                                    \
@@ -1940,13 +1940,7 @@ void EnergyBalanceModel::gatherSurfaceEnergyBalanceInputs(const std::vector<uint
                                 primitive_length_used = true;
                             }
                         } else if (objID > 0) {
-                            auto cached = object_length_cache.find(objID);
-                            if (cached != object_length_cache.end()) {
-                                L = cached->second;
-                            } else {
-                                L = sqrt(context->getObjectArea(objID));
-                                object_length_cache.emplace(objID, L);
-                            }
+                            L = sqrt(continuous_surfaces.getArea(p));
                         } else {
                             L = sqrt(context->getPrimitiveArea(p));
                             primitive_length_used = true;

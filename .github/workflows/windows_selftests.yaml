@@ -32,6 +32,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+
+      # setup-vulkan-sdk calls unzip, which Git for Windows 2.56.1.windows.2 on this image no longer includes.
+      - name: Install unzip
+        shell: powershell
+        run: choco install unzip -y --no-progress
+
       - name: Install Vulkan SDK
         uses: humbletim/setup-vulkan-sdk@v1.2.1
         with:

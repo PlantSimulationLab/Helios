@@ -410,7 +410,7 @@
 
   \subsection PointCloudPerf Point Cloud Performance Optimization
 
-  For large point clouds (tens of millions of points), the visualizer includes automatic culling optimization to maintain interactive performance. This feature is enabled by default when the number of points exceeds a configurable threshold.
+  For large point clouds (tens of millions of points), the visualizer includes automatic culling optimization to maintain interactive performance. This feature is enabled by default when the number of points exceeds a configurable threshold. It applies to views drawn by \ref Visualizer::plotUpdate(). In \ref Visualizer::plotInteractive(), where the camera moves freely, all points are drawn.
 
   \subsubsection PointCulling Point Culling Methods
 

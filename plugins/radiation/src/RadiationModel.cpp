@@ -70,6 +70,8 @@ RadiationModel::RadiationModel(helios::Context *context_a) {
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/leaf_surface_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/bark_surface_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/fruit_surface_spectral_library.xml").string());
+    spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/plant_organ_default_spectral_library.xml").string());
+    spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/plant_leaf_class_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/solar_spectrum_ASTMG173.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/color_board/Calibrite_ColorChecker_Classic_colorboard.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/color_board/DGK_DKK_colorboard.xml").string());
@@ -119,6 +121,8 @@ RadiationModel::RadiationModel(helios::Context *context_a, bool skip_backend_ini
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/leaf_surface_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/bark_surface_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/fruit_surface_spectral_library.xml").string());
+    spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/plant_organ_default_spectral_library.xml").string());
+    spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/plant_leaf_class_spectral_library.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/solar_spectrum_ASTMG173.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/color_board/Calibrite_ColorChecker_Classic_colorboard.xml").string());
     spectral_library_files.push_back(helios::resolvePluginAsset("radiation", "spectral_data/color_board/DGK_DKK_colorboard.xml").string());
@@ -2144,8 +2148,14 @@ void RadiationModel::setSourcePosition(uint source_ID, const vec3 &position) {
 
     vec3 old_position = radiation_sources.at(source_ID).source_position;
 
-    if (radiation_sources.at(source_ID).source_type == RADIATION_SOURCE_TYPE_COLLIMATED) {
-        radiation_sources.at(source_ID).source_position = position / position.magnitude();
+    if (radiation_sources.at(source_ID).source_type == RADIATION_SOURCE_TYPE_COLLIMATED || radiation_sources.at(source_ID).source_type == RADIATION_SOURCE_TYPE_SUN_SPHERE) {
+        // The position of the sun is only a direction. A sun sphere is then placed at the distance of the sun along it, which its flux was scaled for.
+        const float magnitude = position.magnitude();
+        if (!(magnitude > 0.f) || !std::isfinite(magnitude)) {
+            helios_runtime_error("ERROR (RadiationModel::setSourcePosition): The direction (" + std::to_string(position.x) + ", " + std::to_string(position.y) + ", " + std::to_string(position.z) + ") given for radiation source " +
+                                 std::to_string(source_ID) + " does not point anywhere. A collimated or sun sphere source needs a finite, non-zero vector pointing toward the source.");
+        }
+        radiation_sources.at(source_ID).source_position = position / magnitude * radiation_sources.at(source_ID).source_position_scaling_factor;
     } else {
         radiation_sources.at(source_ID).source_position = position * radiation_sources.at(source_ID).source_position_scaling_factor;
     }
@@ -2296,6 +2306,14 @@ void RadiationModel::enableCameraFluxSmoothing(float crease_angle_degrees) {
     if (isgeometryinitialized) {
         uploadCameraFluxSmoothingTopology();
     }
+}
+
+void RadiationModel::enableDefaultSurfaceSpectra() {
+    default_surface_spectra_enabled = true;
+}
+
+void RadiationModel::disableDefaultSurfaceSpectra() {
+    default_surface_spectra_enabled = false;
 }
 
 void RadiationModel::disableCameraFluxSmoothing() {
@@ -3003,6 +3021,9 @@ namespace {
     //! as must one whose change updateRadiativeProperties() checks the geometry for (the two-sided and invisibility flags, see checkTwosidedFlagsCurrent()).
     const std::vector<std::string> band_independent_property_labels = {"reflectivity_spectrum", "transmissivity_spectrum", "specular_roughness", "specular_n", "specular_exponent", "specular_scale", "twosided_flag", "invisibility_flag"};
 
+    //! Labels of the object data naming the spectra an object's primitives take if they have no optical properties of their own
+    const std::vector<std::string> default_spectrum_labels = {"default_reflectivity_spectrum", "default_transmissivity_spectrum"};
+
     //! Weight of each weighting contributor in a band's diffuse slot: its share of the band's flux, or all of it on the spectrally flat weighting (the last entry) in a band without any flux
     std::vector<float> diffuseSlotWeights(const std::vector<float> &contributor_fluxes) {
         std::vector<float> weights(contributor_fluxes.size() + 1, 0.f);
@@ -3077,6 +3098,7 @@ std::string RadiationModel::radiativePropertyModelState() const {
     appendFloat(rho_default);
     appendFloat(tau_default);
     appendFloat(eps_default);
+    appendCount(default_surface_spectra_enabled ? 1 : 0);
     appendCount(cameraflux_smoothing_enabled ? 1 : 0);
     appendCount(smoothing_vertex_count);
     appendCount(material_data.surface_layer_table_size);
@@ -3153,6 +3175,11 @@ bool RadiationModel::radiativePropertiesAreCurrent() const {
             return false;
         }
     }
+    for (const auto &[label, revision]: radiative_property_object_data_revisions) {
+        if (context->getObjectDataRevision(label.c_str()) != revision) {
+            return false;
+        }
+    }
     for (const auto &[label, version]: radiative_property_global_data_versions) {
         if (context->getGlobalDataVersion(label.c_str()) != version) {
             return false;
@@ -3169,6 +3196,10 @@ void RadiationModel::recordRadiativePropertyInputs() {
     for (const std::string &label: radiativePropertyDataLabels()) {
         radiative_property_data_revisions[label] = context->getPrimitiveDataRevision(label.c_str());
     }
+    radiative_property_object_data_revisions.clear();
+    for (const std::string &label: default_spectrum_labels) {
+        radiative_property_object_data_revisions[label] = context->getObjectDataRevision(label.c_str());
+    }
     // The labels were collected as the properties were built
     for (auto &[label, version]: radiative_property_global_data_versions) {
         version = context->getGlobalDataVersion(label.c_str());
@@ -3182,6 +3213,7 @@ void RadiationModel::updateRadiativeProperties() {
     // 2. If primitive data of form reflectivity_spectrum/transmissivity_spectrum is given that references global data containing spectral reflectivity/transmissivity:
     //    2a. If radiation source spectrum was not given, assume source spectral intensity is constant over band and calculate using primitive spectrum
     //    2b. If radiation source spectrum was given, calculate using both source and primitive spectrum.
+    // 3. If a primitive has none of these in any band without emission, and its parent object has the object data default_reflectivity_spectrum/default_transmissivity_spectrum, the spectra these name are used as in 2.
 
     radiative_property_build_count++;
 
@@ -3604,6 +3636,90 @@ void RadiationModel::updateRadiativeProperties() {
         }
     }
 
+    // The default spectra named by the object data of a primitive's parent object, for a primitive that nothing else gives a reflectivity or transmissivity in any band without emission
+    struct DefaultSpectra {
+        std::string reflectivity, transmissivity;
+        bool operator<(const DefaultSpectra &other) const {
+            return std::tie(reflectivity, transmissivity) < std::tie(other.reflectivity, other.transmissivity);
+        }
+    };
+    std::vector<DefaultSpectra> default_spectra; // the distinct pairs in use
+    std::vector<uint32_t> primitive_default_spectra(Nprimitives, UINT32_MAX); // index of each primitive's pair, or UINT32_MAX if it does not use one
+    if (default_surface_spectra_enabled) {
+        const std::vector<std::string> object_data_labels = context->listAllObjectDataLabels();
+        const bool defaults_anywhere =
+                std::any_of(default_spectrum_labels.begin(), default_spectrum_labels.end(), [&](const std::string &label) { return std::find(object_data_labels.begin(), object_data_labels.end(), label) != object_data_labels.end(); });
+        if (defaults_anywhere) {
+            std::vector<const BandPropertyReaders *> shortwave_readers; // of the bands without emission
+            for (size_t b = 0; b < band_labels.size(); b++) {
+                if (!radiation_bands.at(band_labels.at(b)).emissionFlag || sif_emission_bands.count(band_labels.at(b)) > 0) {
+                    shortwave_readers.push_back(band_readers.at(b).get());
+                }
+            }
+            auto hasOwnOptics = [&](size_t u) {
+                const uint UUID = geometry_data.primitive_UUIDs[u];
+                const uint materialID = primitive_material_IDs[u];
+                std::string label;
+                float value;
+                if (rho_spectrum_reader.get(UUID, materialID, label) != MaterialFirstSource::NONE || tau_spectrum_reader.get(UUID, materialID, label) != MaterialFirstSource::NONE || context->primitiveHasSpectralTexture(UUID)) {
+                    return true;
+                }
+                // Values for a band with emission say nothing of the bands the defaults are used in
+                return std::any_of(shortwave_readers.begin(), shortwave_readers.end(), [&](const BandPropertyReaders *readers) {
+                    return readers->reflectivity.get(UUID, materialID, value) != MaterialFirstSource::NONE || readers->transmissivity.get(UUID, materialID, value) != MaterialFirstSource::NONE ||
+                           readers->glass_n.get(UUID, materialID, value) != MaterialFirstSource::NONE;
+                });
+            };
+            std::unordered_map<uint, uint32_t> object_default_spectra; // for each object seen, the index of its pair, or UINT32_MAX
+            std::map<DefaultSpectra, uint32_t> default_spectra_index;
+            for (size_t u = 0; u < Nprimitives; u++) {
+                const uint UUID = geometry_data.primitive_UUIDs[u];
+                const uint objID = context->getPrimitiveParentObjectID(UUID);
+                if (objID == 0 || context->getPrimitiveType(UUID) == helios::PRIMITIVE_TYPE_VOXEL) {
+                    continue;
+                }
+                auto object_it = object_default_spectra.find(objID);
+                if (object_it == object_default_spectra.end()) {
+                    DefaultSpectra spectra;
+                    for (std::string *spectrum: {&spectra.reflectivity, &spectra.transmissivity}) {
+                        const std::string &label = default_spectrum_labels.at(spectrum == &spectra.reflectivity ? 0 : 1);
+                        if (!context->doesObjectDataExist(objID, label.c_str())) {
+                            continue;
+                        }
+                        if (context->getObjectDataType(label.c_str()) != helios::HELIOS_TYPE_STRING) {
+                            helios_runtime_error("ERROR (RadiationModel::updateRadiativeProperties): Object data '" + label + "' of object " + std::to_string(objID) + " must be a string, the label of a spectrum.");
+                        }
+                        context->getObjectData(objID, label.c_str(), *spectrum);
+                    }
+                    uint32_t index = UINT32_MAX;
+                    if (!spectra.reflectivity.empty() || !spectra.transmissivity.empty()) {
+                        const auto inserted = default_spectra_index.emplace(spectra, uint32_t(default_spectra.size()));
+                        if (inserted.second) {
+                            default_spectra.push_back(spectra);
+                        }
+                        index = inserted.first->second;
+                    }
+                    object_it = object_default_spectra.emplace(objID, index).first;
+                }
+                if (object_it->second != UINT32_MAX && !hasOwnOptics(u)) {
+                    primitive_default_spectra[u] = object_it->second;
+                }
+            }
+            for (uint32_t index: std::set<uint32_t>(primitive_default_spectra.begin(), primitive_default_spectra.end())) {
+                if (index == UINT32_MAX) {
+                    continue;
+                }
+                const DefaultSpectra &spectra = default_spectra.at(index);
+                if (!spectra.reflectivity.empty() && surface_spectra_rho.find(spectra.reflectivity) == surface_spectra_rho.end()) {
+                    surface_spectra_rho.emplace(spectra.reflectivity, loadSpectralData(spectra.reflectivity));
+                }
+                if (!spectra.transmissivity.empty() && surface_spectra_tau.find(spectra.transmissivity) == surface_spectra_tau.end()) {
+                    surface_spectra_tau.emplace(spectra.transmissivity, loadSpectralData(spectra.transmissivity));
+                }
+            }
+        }
+    }
+
     // The palettes of primitives with a spectral texture, laid end to end (see RayTracingMaterial::palette_offset). Their spectra are
     // integrated with those of the primitives, so a class has exactly the values a primitive with the same spectra has.
     std::map<std::string, uint32_t> palette_first_entry;
@@ -3867,6 +3983,7 @@ void RadiationModel::updateRadiativeProperties() {
     struct RowKey {
         uint32_t kind = 0; //!< 0: properties below; 1: voxel; 2: own row
         uint32_t surface_model = 0;
+        uint32_t default_spectra = UINT32_MAX;
         std::vector<char> spectrum_present;
         std::vector<std::string> spectra;
         std::vector<char> value_present;
@@ -3884,6 +4001,7 @@ void RadiationModel::updateRadiativeProperties() {
         }
         key.kind = 0;
         key.surface_model = primitive_surface_model[u];
+        key.default_spectra = primitive_default_spectra[u];
         const uint materialID = primitive_material_IDs[u];
         key.spectrum_present.resize(spectrum_readers.size());
         key.spectra.resize(spectrum_readers.size());
@@ -3909,7 +4027,7 @@ void RadiationModel::updateRadiativeProperties() {
         if (a.kind != 0) {
             return a.kind == 1; // voxels share; primitives with own rows never compare equal
         }
-        if (a.surface_model != b.surface_model || a.spectrum_present != b.spectrum_present || a.spectra != b.spectra || a.value_present != b.value_present) {
+        if (a.surface_model != b.surface_model || a.default_spectra != b.default_spectra || a.spectrum_present != b.spectrum_present || a.spectra != b.spectra || a.value_present != b.value_present) {
             return false;
         }
         return a.values.empty() || std::memcmp(a.values.data(), b.values.data(), a.values.size() * sizeof(float)) == 0;
@@ -3919,6 +4037,7 @@ void RadiationModel::updateRadiativeProperties() {
         auto mix = [&hash](uint64_t value) { hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2); };
         mix(key.kind);
         mix(key.surface_model);
+        mix(key.default_spectra);
         for (size_t i = 0; i < key.spectra.size(); i++) {
             mix(key.spectrum_present[i]);
             mix(std::hash<std::string>{}(key.spectra[i]));
@@ -4128,11 +4247,19 @@ void RadiationModel::updateRadiativeProperties() {
                                      label + "', or remove the spectral texture with Context::clearPrimitiveSpectralTexture().");
             };
 
+            // A primitive on its object's default spectra. They are not used in a band with emission, where the emissivity (1 unless set) already says that the surface reflects and transmits nothing, nor
+            // in a band they do not cover, such as a longwave one: the primitive then keeps the default reflectivity and transmissivity, as it has without default spectra.
+            const DefaultSpectra *defaults = primitive_default_spectra[u] != UINT32_MAX ? &default_spectra.at(primitive_default_spectra[u]) : nullptr;
+            auto defaultsApply = [&](const std::string &band, const std::string &band_error) { return band_error.empty() && !(radiation_bands.at(band).emissionFlag && sif_emission_bands.count(band) == 0); };
+
             // Reflectivity
 
             // check for material or primitive data of form "reflectivity_spectrum" that can be used to calculate reflectivity
             std::string spectrum_label;
             rho_spectrum_reader.get(UUID, materialID, spectrum_label);
+            if (defaults != nullptr) {
+                spectrum_label = defaults->reflectivity;
+            }
 
             uint b = 0;
             for (const auto &band: band_labels) {
@@ -4154,7 +4281,8 @@ void RadiationModel::updateRadiativeProperties() {
                 }
 
                 // A value set for the band (whatever its value, including 0), or no spectrum, applies to every slot; otherwise the spectrum's weighted values are used
-                const bool use_constant_rho = has_band_rho || spectrum_label.empty() || !context->doesGlobalDataExist(spectrum_label.c_str()) || rho_unique.find(spectrum_label) == rho_unique.end();
+                const bool use_constant_rho = has_band_rho || spectrum_label.empty() || !context->doesGlobalDataExist(spectrum_label.c_str()) || rho_unique.find(spectrum_label) == rho_unique.end() ||
+                                              (defaults != nullptr && !defaultsApply(band, rho_band_error.at(spectrum_label).at(b)));
                 if (!use_constant_rho && !has_spectral_texture) {
                     // Recorded rather than raised here: runBand() raises it only if this band is run
                     const std::string &error = !rho_band_error.at(spectrum_label).at(b).empty() ? rho_band_error.at(spectrum_label).at(b) : band_weighting_error.at(b);
@@ -4195,7 +4323,7 @@ void RadiationModel::updateRadiativeProperties() {
                         rho_val = 1.f;
                         warnings.addWarning("reflectivity_exceeded_clamped", "Reflectivity cannot be greater than 1. Clamping to 1 for band " + band + ".");
                     }
-                    if (rho_val != 0) {
+                    if (rho_val != 0 && defaults == nullptr) { // the user set no property that a scattering depth of 0 would ignore
                         scattering_iterations_needed.at(band) = true;
                     }
                     if (slot < Nsources && output_reflectivity) {
@@ -4210,6 +4338,9 @@ void RadiationModel::updateRadiativeProperties() {
             // check for material or primitive data of form "transmissivity_spectrum" that can be used to calculate transmissivity
             spectrum_label.resize(0);
             tau_spectrum_reader.get(UUID, materialID, spectrum_label);
+            if (defaults != nullptr) {
+                spectrum_label = defaults->transmissivity;
+            }
 
             b = 0;
             for (const auto &band: band_labels) {
@@ -4229,7 +4360,8 @@ void RadiationModel::updateRadiativeProperties() {
                     recordPaletteBandErrors(u, b, band, false);
                 }
 
-                const bool use_constant_tau = has_band_tau || spectrum_label.empty() || !context->doesGlobalDataExist(spectrum_label.c_str()) || tau_unique.find(spectrum_label) == tau_unique.end();
+                const bool use_constant_tau = has_band_tau || spectrum_label.empty() || !context->doesGlobalDataExist(spectrum_label.c_str()) || tau_unique.find(spectrum_label) == tau_unique.end() ||
+                                              (defaults != nullptr && !defaultsApply(band, tau_band_error.at(spectrum_label).at(b)));
                 if (!use_constant_tau && !has_spectral_texture) {
                     // Recorded rather than raised here: runBand() raises it only if this band is run
                     const std::string &error = !tau_band_error.at(spectrum_label).at(b).empty() ? tau_band_error.at(spectrum_label).at(b) : band_weighting_error.at(b);
@@ -4269,7 +4401,7 @@ void RadiationModel::updateRadiativeProperties() {
                         tau_val = 1.f;
                         warnings.addWarning("transmissivity_exceeded_clamped", "Transmissivity cannot be greater than 1. Clamping to 1 for band " + band + ".");
                     }
-                    if (tau_val != 0) {
+                    if (tau_val != 0 && defaults == nullptr) {
                         scattering_iterations_needed.at(band) = true;
                     }
                     if (slot < Nsources && output_transmissivity) {
@@ -5244,6 +5376,13 @@ void RadiationModel::updatePragueParametersForGeneralDiffuse(const std::vector<s
             continue;
         }
 
+        // SKIP emission bands: the Prague model describes sunlight scattered by the atmosphere, whereas the diffuse flux of an emission band is the longwave
+        // the atmosphere emits, which is not brightest around the sun. Clear any parameters left from an earlier run so the sky stays isotropic.
+        if (band.emissionFlag) {
+            band.diffusePragueParams = helios::make_vec4(0, 0, 0, 0);
+            continue;
+        }
+
         // Integrate Prague parameters over band spectrum
         std::vector<helios::vec2> band_spectrum = band.diffuse_spectrum;
         if (band_spectrum.empty()) {
@@ -5257,6 +5396,13 @@ void RadiationModel::updatePragueParametersForGeneralDiffuse(const std::vector<s
 
         if (band_spectrum.empty()) {
             // No spectral info - skip Prague for this band
+            continue;
+        }
+
+        // SKIP a band that does not overlap the Prague wavelengths: averaging over no data gives zero circumsolar strength and zero horizon brightness, a
+        // sky that darkens toward the horizon as cos(zenith), which the model does not describe. Such a band keeps an isotropic sky.
+        if (band_spectrum.back().x <= wavelengths.front() || band_spectrum.front().x >= wavelengths.back()) {
+            band.diffusePragueParams = helios::make_vec4(0, 0, 0, 0);
             continue;
         }
 
@@ -5465,6 +5611,75 @@ float RadiationModel::computeAngularNormalization(float circ_str, float circ_wid
     return 1.0f / std::max(integral, 1e-10f);
 }
 
+void RadiationModel::applyDefaultLeafClassSpectra(const std::string &class_map_file, size_t class_count, const std::vector<uint> &UUIDs) {
+
+    // The leaves that are still those of their species: on its default spectra, and given no optical properties of their own. The rest are the user's, or for LeafOptics.
+    const char *caller = "RadiationModel::applySpectralClassMaps";
+    std::vector<std::unique_ptr<MaterialFirstDataReader<std::string>>> spectrum_readers;
+    for (const char *label: {"reflectivity_spectrum", "transmissivity_spectrum"}) {
+        spectrum_readers.push_back(std::make_unique<MaterialFirstDataReader<std::string>>(context, label, caller));
+    }
+    std::vector<std::unique_ptr<MaterialFirstDataReader<float>>> value_readers;
+    for (const auto &[label, band]: radiation_bands) {
+        if (!band.emissionFlag || sif_emission_bands.count(label) > 0) {
+            for (const std::string prefix: {"reflectivity_", "transmissivity_", "glass_n_"}) {
+                value_readers.push_back(std::make_unique<MaterialFirstDataReader<float>>(context, prefix + label, caller));
+            }
+        }
+    }
+    const std::string map_name = std::filesystem::path(class_map_file).stem().string();
+    std::map<std::string, std::vector<uint>> UUIDs_by_species;
+    std::string text;
+    float value;
+    for (uint UUID: UUIDs) {
+        const uint objID = context->getPrimitiveParentObjectID(UUID);
+        if (!default_surface_spectra_enabled || objID == 0 || !context->doesObjectDataExist(objID, "leaf_optics_species") || !context->doesObjectDataExist(objID, "default_reflectivity_spectrum")) {
+            continue;
+        }
+        std::string species;
+        context->getObjectData(objID, "leaf_optics_species", species);
+        context->getObjectData(objID, "default_reflectivity_spectrum", text);
+        if (text != "default_leaf_reflectivity_" + species) {
+            continue;
+        }
+        if (context->primitiveHasSpectralTexture(UUID) && context->getPrimitiveSpectralPalette(UUID) != "default_leaf_" + species + "_" + map_name) {
+            continue;
+        }
+        if (std::any_of(spectrum_readers.begin(), spectrum_readers.end(), [&](const auto &reader) { return reader->get(UUID, text) != MaterialFirstSource::NONE; }) ||
+            std::any_of(value_readers.begin(), value_readers.end(), [&](const auto &reader) { return reader->get(UUID, value) != MaterialFirstSource::NONE; })) {
+            continue;
+        }
+        UUIDs_by_species[species].push_back(UUID);
+    }
+
+    size_t given = 0;
+    for (const auto &[species, species_UUIDs]: UUIDs_by_species) {
+        const std::string name = species + "_" + map_name;
+        const std::string first_label = "default_leaf_reflectivity_" + name + "_class1";
+        const bool available = context->doesGlobalDataExist(first_label.c_str()) ||
+                               std::any_of(spectral_library_files.begin(), spectral_library_files.end(), [&](const std::string &file) { return Context::scanXMLForTag(file, "globaldata_vec2", first_label); });
+        if (!available) {
+            continue; // a class map or species of the user's own, whose classes only LeafOptics can calculate
+        }
+        std::vector<SpectralTextureClass> palette;
+        for (size_t k = 1; k <= class_count; k++) {
+            const std::string suffix = name + "_class" + std::to_string(k);
+            palette.push_back({"default_leaf_reflectivity_" + suffix, "default_leaf_transmissivity_" + suffix, "class " + std::to_string(k) + " of " + map_name + " on a " + species + " leaf"});
+        }
+        const std::string palette_label = "default_leaf_" + name;
+        context->addSpectralPalette(palette_label, palette);
+        context->setPrimitiveSpectralTexture(species_UUIDs, class_map_file, palette_label);
+        given += species_UUIDs.size();
+    }
+    if (message_flag) {
+        std::cout << "RadiationModel::applySpectralClassMaps: " << given << " primitives given the spectral texture " << class_map_file << " (" << class_count << " classes)";
+        if (given < UUIDs.size()) {
+            std::cout << "; " << UUIDs.size() - given << " others that carry it have optical properties of their own, or are for LeafOptics, and are left as they are";
+        }
+        std::cout << "." << std::endl;
+    }
+}
+
 void RadiationModel::applySpectralClassMaps() {
     applySpectralClassMaps(context->getAllUUIDs());
 }
@@ -5504,11 +5719,9 @@ void RadiationModel::applySpectralClassMaps(const std::vector<uint> &UUIDs) {
         }
         const pugi::xml_node map_node = document.child("helios").child("surface_class_map");
         if (!map_node) {
-            if (document.child("helios").child("leaf_class_map")) {
-                // A leaf's classes are derived from the leaf's properties by LeafOptics, so the leaves of a plant given whole are left to it
-                if (message_flag) {
-                    std::cout << "RadiationModel::applySpectralClassMaps: " << map_UUIDs.size() << " primitives carry the leaf class map " << class_map_file << ", which is for LeafOptics::run(); they are left as they are." << std::endl;
-                }
+            if (const pugi::xml_node leaf_node = document.child("helios").child("leaf_class_map")) {
+                const auto class_nodes = leaf_node.children("class");
+                applyDefaultLeafClassSpectra(class_map_file, size_t(std::distance(class_nodes.begin(), class_nodes.end())), map_UUIDs);
                 continue;
             }
             helios_runtime_error("ERROR (RadiationModel::applySpectralClassMaps): The class definitions '" + definitions_file + "' have no <surface_class_map> element inside <helios>.");
@@ -7805,21 +8018,20 @@ float RadiationModel::calculateGtheta(helios::Context *context, vec3 view_direct
     vec3 dir = view_direction;
     dir.normalize();
 
-    float Gtheta = 0;
-    float total_area = 0;
-    for (std::size_t u = 0; u < primitiveID.size(); u++) {
-
-        uint UUID = geometry_data.primitive_UUIDs.at(primitiveID.at(u));
-
-        vec3 normal = context->getPrimitiveNormal(UUID);
-        float area = context->getPrimitiveArea(UUID);
-
-        Gtheta += fabsf(normal * dir) * area;
-
+    // Every primitive counts, including each one of a compound object
+    double projected_area = 0.;
+    double total_area = 0.;
+    for (uint UUID: geometry_data.primitive_UUIDs) {
+        const float area = context->getPrimitiveArea(UUID);
+        projected_area += std::fabs(context->getPrimitiveNormal(UUID) * dir) * area;
         total_area += area;
     }
 
-    return Gtheta / total_area;
+    if (total_area <= 0.) {
+        helios_runtime_error("ERROR (RadiationModel::calculateGtheta): There is no surface area to calculate the projected area fraction of. Call updateGeometry() first, for geometry with an area greater than zero.");
+    }
+
+    return float(projected_area / total_area);
 }
 
 void RadiationModel::exportColorCorrectionMatrixXML(const std::string &file_path, const std::string &camera_label, const std::vector<std::vector<float>> &matrix, const std::string &source_image_path, const std::string &colorboard_type,

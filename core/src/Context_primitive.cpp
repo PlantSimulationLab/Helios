@@ -808,6 +808,10 @@ helios::vec3 Context::getTriangleVertex(uint UUID, uint number) const {
 
 void Context::setTriangleVertices(uint UUID, const helios::vec3 &vertex0, const helios::vec3 &vertex1, const helios::vec3 &vertex2) {
     getTypedPrimitivePointer<Triangle>(primitives, UUID, PRIMITIVE_TYPE_TRIANGLE, "setTriangleVertices", "a triangle")->setVertices(vertex0, vertex1, vertex2);
+    const uint parent_ObjID = primitives.at(UUID)->getParentObjectID();
+    if (parent_ObjID != 0 && doesObjectExist(parent_ObjID) && getObjectType(parent_ObjID) == OBJECT_TYPE_POLYMESH) {
+        getPolymeshObjectPointer_private(parent_ObjID)->invalidateConnectedPieces();
+    }
 }
 
 Voxel *Context::getVoxelPointer_private(uint UUID) const {

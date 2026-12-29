@@ -1818,12 +1818,18 @@ void Context::copyObjectData(uint source_objID, uint destination_objID) {
     CompoundObject *source = objects.at(source_objID);
     CompoundObject *destination = objects.at(destination_objID);
 
-    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) { decrementObjectDataLabelCounter(DataLabelRegistry::name(label)); });
+    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) {
+        decrementObjectDataLabelCounter(DataLabelRegistry::name(label));
+        markObjectDataModified(DataLabelRegistry::name(label));
+    });
 
     // Copying the store shares its arrays and long strings with the source
     destination->object_data = source->object_data;
 
-    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) { incrementObjectDataLabelCounter(DataLabelRegistry::name(label)); });
+    destination->object_data.forEach([&](DataLabelID label, HeliosDataType) {
+        incrementObjectDataLabelCounter(DataLabelRegistry::name(label));
+        markObjectDataModified(DataLabelRegistry::name(label));
+    });
 }
 
 void Context::duplicateObjectData(uint objID, const char *old_label, const char *new_label) {
@@ -1893,6 +1899,7 @@ void Context::clearObjectData(uint objID, const char *label) {
 
     if (objects.at(objID)->doesObjectDataExist(label)) {
         decrementObjectDataLabelCounter(label);
+        markObjectDataModified(label_str);
     }
     objects.at(objID)->clearObjectData(label);
 }
@@ -1925,6 +1932,7 @@ void Context::clearObjectData(const std::vector<uint> &objIDs, const char *label
 
         if (objects.at(objID)->doesObjectDataExist(label)) {
             decrementObjectDataLabelCounter(label);
+            markObjectDataModified(label_str);
         }
         objects.at(objID)->clearObjectData(label);
     }
@@ -1956,6 +1964,7 @@ void Context::clearObjectData(const char *label) {
             }
         }
         decrementObjectDataLabelCounter(label);
+        markObjectDataModified(label_str);
         object->clearObjectData(label);
     }
     object_data_label_counts.erase(label_str);

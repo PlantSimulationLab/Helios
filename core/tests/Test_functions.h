@@ -2736,6 +2736,56 @@ DOCTEST_TEST_CASE("classMapAreaFractions follows the texel convention of the rad
     DOCTEST_CHECK(classMapAreaFractions(classes, resolution, {make_vec2(0.5f, 0.1f), make_vec2(0.9f, 0.1f), make_vec2(0.9f, 0.5f)}).empty());
 }
 
+DOCTEST_TEST_CASE("coversClassMap tells whether classMapAreaFractions finds a class, without measuring every texel") {
+    const std::vector<uint16_t> classes = {1, 2, 0, 2, 0, 0, 0, 0, 0};
+    const int2 resolution = make_int2(3, 3);
+    DOCTEST_CHECK(coversClassMap(classes, resolution, {make_vec2(0, 0), make_vec2(1, 0), make_vec2(1, 1), make_vec2(0, 1)}));
+    // Inside a transparent texel, and touching a class only along its edge
+    DOCTEST_CHECK_FALSE(coversClassMap(classes, resolution, {make_vec2(0.6f, 0.1f), make_vec2(0.9f, 0.1f), make_vec2(0.9f, 0.4f)}));
+    DOCTEST_CHECK_FALSE(coversClassMap(classes, resolution, {make_vec2(0.5f, 0.1f), make_vec2(0.9f, 0.1f), make_vec2(0.9f, 0.5f)}));
+
+    SUBCASE("agrees with classMapAreaFractions for triangles anywhere on a map that is mostly transparent") {
+        const int2 size = make_int2(12, 9);
+        std::minstd_rand0 generator(7);
+        helios::uniform_real_distribution<float> uniform(0.f, 1.f);
+        std::vector<uint16_t> sparse_classes(size_t(size.x) * size.y);
+        for (uint16_t &texel_class: sparse_classes) {
+            texel_class = uniform(generator) < 0.15f ? 3 : 0;
+        }
+        int covering = 0;
+        int mismatches = 0;
+        const int triangle_count = 2000;
+        for (int i = 0; i < triangle_count; i++) {
+            const vec2 corner = make_vec2(uniform(generator), uniform(generator));
+            std::vector<vec2> uv = {corner};
+            for (int j = 0; j < 2; j++) {
+                uv.push_back(corner + make_vec2(0.3f * uniform(generator) - 0.15f, 0.3f * uniform(generator) - 0.15f));
+            }
+            const bool covers = coversClassMap(sparse_classes, size, uv);
+            covering += covers;
+            mismatches += covers == classMapAreaFractions(sparse_classes, size, uv).empty();
+        }
+        DOCTEST_CHECK(mismatches == 0);
+        DOCTEST_CHECK(covering > triangle_count / 10); // both answers occur
+        DOCTEST_CHECK(covering < 9 * triangle_count / 10);
+    }
+
+    SUBCASE("its cost does not depend on the number of texels covered") {
+        const int size = 512;
+        const std::vector<uint16_t> solid_classes(size_t(size) * size, 1);
+        const std::vector<vec2> whole = {make_vec2(0, 0), make_vec2(1, 0), make_vec2(1, 1), make_vec2(0, 1)};
+        const int call_count = 200;
+        int covering = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < call_count; i++) {
+            covering += coversClassMap(solid_classes, make_int2(size, size), whole);
+        }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        DOCTEST_CHECK(covering == call_count);
+        DOCTEST_CHECK_MESSAGE(seconds < 1., call_count << " calls took " << seconds << " s");
+    }
+}
+
 namespace {
     //! Write a uniform RGB normal-map image of the given size with every texel set to (r, g, b) in 0-255
     std::string writeUniformNormalMapImage(const std::string &name, uint width, uint height, int r, int g, int b) {

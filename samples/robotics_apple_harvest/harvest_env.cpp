@@ -89,6 +89,11 @@ int harvest_env_export_tree(int tree_seed, const char *directory) {
         // PhysX needs this much armature to hold a tree up (doc/isaac_comparison_report.md); MuJoCo does not use it
         plant_physics.armature_stability_ratio = 1.f;
         plant_physics.physics_steps_per_second = 500.f;
+        // The PhysX settings that the results of this sample were made with
+        plant_physics.physx_solver_type = "TGS";
+        plant_physics.solver_position_iterations = 32;
+        plant_physics.contact_stiffness = 0.f;
+        plant_physics.max_joint_velocity = 0.f;
         const std::filesystem::path base = std::filesystem::path(directory) / ("tree_" + std::to_string(tree_seed));
         plantarchitecture.writePlantStructureUSD(plantID, base.string() + ".usda", plant_physics);
 

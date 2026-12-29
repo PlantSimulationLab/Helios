@@ -1,0 +1,16 @@
+<helios>
+  <!-- Class definitions of WesternRedbudBark_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
+       reflectance_scale multiplies the surface's reflectivity (and transmissivity) spectrum: the ratio of the class's luminance to the source's mean luminance, raised to the power 0.70.
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to WesternRedbudBark_albedo.png. -->
+  <surface_class_map reflectivity_spectrum="bark_reflectivity_0000" transmissivity_spectrum="" provenance="WesternRedbudBark.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to WesternRedbudBark_albedo.png, relative to bark_reflectivity_0000)">
+    <class id="1" reflectance_scale="0.5972" texels="40186" source_srgb="133 133 119"/>
+    <class id="2" reflectance_scale="0.7755" texels="108179" source_srgb="158 158 140"/>
+    <class id="3" reflectance_scale="0.8876" texels="178737" source_srgb="173 172 154"/>
+    <class id="4" reflectance_scale="0.9728" texels="234648" source_srgb="184 182 166"/>
+    <class id="5" reflectance_scale="1.053" texels="165786" source_srgb="198 190 171"/>
+    <class id="6" reflectance_scale="1.059" texels="172287" source_srgb="193 192 182"/>
+    <class id="7" reflectance_scale="1.136" texels="207094" source_srgb="206 200 186"/>
+    <class id="8" reflectance_scale="1.25" texels="59483" source_srgb="219 212 198"/>
+  </surface_class_map>
+</helios>

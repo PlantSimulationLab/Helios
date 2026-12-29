@@ -1,8 +1,8 @@
 <helios>
   <!-- Class definitions of AppleBark_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
        reflectance_scale multiplies the surface's reflectivity (and transmissivity) spectrum: the ratio of the class's luminance to the source's mean luminance.
-       No class reflects more than 0.6 at any wavelength from 400 to 700 nm (--max-reflectance).
-       Fitted by utilities/leaf_class_maps/fit_classes --surface to AppleBark_albedo.png. -->
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to AppleBark_albedo.png. -->
   <surface_class_map reflectivity_spectrum="bark_reflectivity_0000" transmissivity_spectrum="" provenance="AppleBark.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to AppleBark_albedo.png, relative to bark_reflectivity_0000)">
     <class id="1" reflectance_scale="0.2116" texels="67048" source_srgb="73 69 58"/>
     <class id="2" reflectance_scale="0.5424" texels="79492" source_srgb="114 109 93"/>

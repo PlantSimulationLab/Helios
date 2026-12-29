@@ -57,6 +57,14 @@ __device__ __forceinline__ void atomicFloatAdd(float *address, float val) {
     atomicAdd(address, val);
 }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
+#error "The OptiX device code needs the double-precision atomic addition of compute capability 6.0 (Pascal) or higher; see OPTIX_DEVICE_ARCH_FLAGS in plugins/radiation/CMakeLists.txt"
+#endif
+//! Atomic addition to a double-precision accumulator
+__device__ __forceinline__ void atomicDoubleAdd(double *address, double val) {
+    atomicAdd(address, val);
+}
+
 __device__ __forceinline__ void d_transformPoint(const float (&T)[16], float3 &v) {
     float3 V;
     V.x = T[0]*v.x + T[1]*v.y + T[2]*v.z  + T[3];
@@ -917,15 +925,15 @@ static __forceinline__ __device__ void depositOnCoverOrigin(const PerRayData *pr
     const float3 tra = coverTauRhoAlpha(origin_position, b_global, cos_theta);
 
     if (field == 0u) {
-        atomicFloatAdd(&params.radiation_in[ind_origin], strength * tra.z);
+        atomicDoubleAdd(&params.radiation_in[ind_origin], strength * tra.z);
         if (params.radiation_in_top && prd->face) {
-            atomicFloatAdd(&params.radiation_in_top[ind_origin], strength * tra.z);
+            atomicDoubleAdd(&params.radiation_in_top[ind_origin], strength * tra.z);
         }
     }
 
     const uint32_t ind_slot = ind_origin + field * params.Nprimitives * params.Nbands_launch;
-    float *scatter_face = prd->face ? params.scatter_buff_top : params.scatter_buff_bottom;
-    atomicFloatAdd(&scatter_face[ind_slot], strength * tra.y);
+    double *scatter_face = prd->face ? params.scatter_buff_top : params.scatter_buff_bottom;
+    atomicDoubleAdd(&scatter_face[ind_slot], strength * tra.y);
 
     if (params.Ncameras > 0 && params.scatter_buff_top_cam) {
         const uint32_t Ncameras   = params.Ncameras;
@@ -1402,7 +1410,7 @@ static __forceinline__ __device__ float primitiveNormalCos(uint32_t pos, const f
 //! Adds what the surface layer of a primitive reflects, of a ray's arrival on face prd->face, to that face's second outgoing component, and to every camera's (weighted by its white reference, since the layer reflects all wavelengths alike). ind_origin is the [flux slot][band] index of the primitive in the field booked.
 static __forceinline__ __device__ void depositLayerReflection(const PerRayData *prd, uint32_t ind_origin, uint32_t b_global, float reflected) {
     const uint32_t layer_offset = params.Nflux_slots * params.Nbands_launch;
-    atomicFloatAdd(&(prd->face ? params.scatter_buff_top : params.scatter_buff_bottom)[layer_offset + ind_origin], reflected);
+    atomicDoubleAdd(&(prd->face ? params.scatter_buff_top : params.scatter_buff_bottom)[layer_offset + ind_origin], reflected);
     if (params.Ncameras > 0 && params.scatter_buff_top_cam && params.white_reference_cam) {
         const uint32_t Ncameras = params.Ncameras;
         float *camera_buff = prd->face ? params.scatter_buff_top_cam : params.scatter_buff_bottom_cam;
@@ -1475,25 +1483,25 @@ static __forceinline__ __device__ void bookDirectOnOrigin(const PerRayData *prd,
                 // the launch delivering the lobe scatters, or absorbs it in place if that launch never comes; the host clears it
                 // before that launch reads the outgoing buffers (cameras use the lobe alone).
                 if (layer_albedo > 0.f) {
-                    atomicFloatAdd(&(prd->face ? params.scatter_buff_top : params.scatter_buff_bottom)[slot_stride + ind_slot], (float)(strength * layer_albedo));
+                    atomicDoubleAdd(&(prd->face ? params.scatter_buff_top : params.scatter_buff_bottom)[slot_stride + ind_slot], (float)(strength * layer_albedo));
                 }
 
                 const float absorption = (float)(body_strength * (1.0 - t_rho - t_tau));
 
                 if (field == 0u) { // what is absorbed is that of the scene as it is
-                    atomicFloatAdd(&params.radiation_in[ind_origin], absorption);
+                    atomicDoubleAdd(&params.radiation_in[ind_origin], absorption);
                     if (params.radiation_in_top && prd->face) {
-                        atomicFloatAdd(&params.radiation_in_top[ind_origin], absorption);
+                        atomicDoubleAdd(&params.radiation_in_top[ind_origin], absorption);
                     }
                 }
 
                 if (t_rho > 0.f || t_tau > 0.f) {
                     if (prd->face) {
-                        atomicFloatAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_rho));
-                        atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_tau));
+                        atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_rho));
+                        atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_tau));
                     } else {
-                        atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_rho));
-                        atomicFloatAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_tau));
+                        atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_rho));
+                        atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_tau));
                     }
                 }
 
@@ -1617,19 +1625,19 @@ static __forceinline__ __device__ void bookSkyOnOrigin(const PerRayData *prd, co
                 recordIncidentDirection(origin_position, prd->face, (uint32_t) b, body_strength, ray_dir, field);
 
                 if (field == 0u) { // what is absorbed is that of the scene as it is
-                    atomicFloatAdd(&params.radiation_in[ind_origin], body_strength * (1.f - t_rho - t_tau));
+                    atomicDoubleAdd(&params.radiation_in[ind_origin], body_strength * (1.f - t_rho - t_tau));
                     if (params.radiation_in_top && prd->face) {
-                        atomicFloatAdd(&params.radiation_in_top[ind_origin], body_strength * (1.f - t_rho - t_tau));
+                        atomicDoubleAdd(&params.radiation_in_top[ind_origin], body_strength * (1.f - t_rho - t_tau));
                     }
                 }
 
                 if (t_rho > 0.f || t_tau > 0.f) {
                     if (prd->face) { // top-face origin
-                        atomicFloatAdd(&params.scatter_buff_top[ind_slot],    body_strength * t_rho);
-                        atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], body_strength * t_tau);
+                        atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    body_strength * t_rho);
+                        atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], body_strength * t_tau);
                     } else {         // bottom-face origin
-                        atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], body_strength * t_rho);
-                        atomicFloatAdd(&params.scatter_buff_top[ind_slot],    body_strength * t_tau);
+                        atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], body_strength * t_rho);
+                        atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    body_strength * t_tau);
                     }
                 }
 
@@ -2202,19 +2210,19 @@ static __forceinline__ __device__ void gatherFromSurface(const PerRayData *prd, 
             recordIncidentDirection(origin_position, prd->face, (uint32_t) b, (float) body_strength, optixGetWorldRayDirection(), field);
 
             if (field == 0u) { // what is absorbed is that of the scene as it is
-                atomicFloatAdd(&params.radiation_in[ind_origin], (float)(body_strength * (1.0 - t_rho - t_tau)));
+                atomicDoubleAdd(&params.radiation_in[ind_origin], (float)(body_strength * (1.0 - t_rho - t_tau)));
                 if (params.radiation_in_top && prd->face) {
-                    atomicFloatAdd(&params.radiation_in_top[ind_origin], (float)(body_strength * (1.0 - t_rho - t_tau)));
+                    atomicDoubleAdd(&params.radiation_in_top[ind_origin], (float)(body_strength * (1.0 - t_rho - t_tau)));
                 }
             }
 
             if (t_rho > 0.f || t_tau > 0.f) {
                 if (prd->face) { // top-face origin
-                    atomicFloatAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_rho));
-                    atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_tau));
+                    atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_rho));
+                    atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_tau));
                 } else {         // bottom-face origin
-                    atomicFloatAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_rho));
-                    atomicFloatAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_tau));
+                    atomicDoubleAdd(&params.scatter_buff_bottom[ind_slot], (float)(body_strength * t_rho));
+                    atomicDoubleAdd(&params.scatter_buff_top[ind_slot],    (float)(body_strength * t_tau));
                 }
             }
 
@@ -3318,6 +3326,16 @@ extern "C" __global__ void __raygen__camera() {
             break;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Raygen: single-precision copy of a double-precision buffer (traces no rays)
+// 1D launch: x=element
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void __raygen__narrow() {
+    const uint64_t element = params.narrow_offset + optixGetLaunchIndex().x;
+    params.narrow_destination[element] = (float) params.narrow_source[element];
 }
 
 // ---------------------------------------------------------------------------

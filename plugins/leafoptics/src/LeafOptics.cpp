@@ -352,9 +352,11 @@ LeafOptics::LeafOptics(helios::Context *a_context) {
 }
 
 void LeafOptics::initializeSpeciesLibrary() {
-    // PROSPECT-D parameters fitted to LOPEX93 spectral library samples
-    // All species use PROSPECT-D mode (drymass > 0, protein = 0, carbonconstituents = 0)
-    // Fitted using fit_prospect_visrobust.py with --no-calib flag
+    // PROSPECT-D parameters fitted to measured spectra. All species use PROSPECT-D mode (drymass > 0, protein = 0, carbonconstituents = 0).
+    // The spectra calculated from them are the default leaf spectra of the PlantArchitecture library, in the radiation plug-in's plant_organ_default_spectral_library.xml: after changing an entry
+    // rebuild that file with utilities/make_default_organ_spectra.py.
+    //
+    // LOPEX93 samples (but corn): fitted to reflectance using fit_prospect_visrobust.py with --no-calib flag
 
     LeafOpticsProperties props;
 
@@ -396,15 +398,15 @@ void LeafOptics::initializeSpeciesLibrary() {
     props.carbonconstituents = 0.0f;
     species_library["alfalfa"] = props;
 
-    // Corn (Zea mays L.) - LOPEX93 sample 0041
-    // RMSE: 0.015966
-    props.numberlayers = 1.59203f;
-    props.chlorophyllcontent = 22.8664f;
-    props.carotenoidcontent = 3.9745f;
-    props.anthocyancontent = 0.0f;
-    props.brownpigments = 0.72677f;
-    props.watermass = 0.0149645f;
-    props.drymass = 0.00441283f;
+    // Corn (Zea mays L.) - the 20 fresh green leaves of LOPEX93, fitted to reflectance and transmittance by utilities/fit_prospect_RT.py, with the contents held near those measured on the leaves
+    // RMSE: 0.0098 (reflectance), 0.0108 (transmittance)
+    props.numberlayers = 1.4f;
+    props.chlorophyllcontent = 55.42f;
+    props.carotenoidcontent = 9.7f;
+    props.anthocyancontent = 0.737f;
+    props.brownpigments = 0.35f;
+    props.watermass = 0.01459f;
+    props.drymass = 0.00417f;
     props.protein = 0.0f;
     props.carbonconstituents = 0.0f;
     species_library["corn"] = props;
@@ -487,31 +489,138 @@ void LeafOptics::initializeSpeciesLibrary() {
     props.carbonconstituents = 0.0f;
     species_library["tomato"] = props;
 
-    // Common bean (Phaseolus vulgaris L.) - GEMINI field experiments, day 35
-    // RMSE: 0.009479
-    props.numberlayers = 1.44041f;
-    props.chlorophyllcontent = 42.3619f;
-    props.carotenoidcontent = 15.6263f;
-    props.anthocyancontent = 0.844536f;
+    // The species below were fitted to reflectance and transmittance together by utilities/fit_prospect_RT.py, whose table gives these values. The
+    // measured spectra are in spectral_data/measured_leaf_spectra.xml.
+
+    // Common bean (Phaseolus vulgaris L.) - UC Davis (GEMINI field experiments, 2022), 150 leaves
+    // RMSE: 0.0082 (reflectance), 0.0129 (transmittance)
+    props.numberlayers = 1.832f;
+    props.chlorophyllcontent = 40.93f;
+    props.carotenoidcontent = 9.82f;
+    props.anthocyancontent = 2.183f;
     props.brownpigments = 0.0f;
-    props.watermass = 0.0150048f;
-    props.drymass = 0.00196285f;
+    props.watermass = 0.02057f;
+    props.drymass = 0.00594f;
     props.protein = 0.0f;
     props.carbonconstituents = 0.0f;
     species_library["common_bean"] = props;
 
-    // Cowpea (Vigna unguiculata L.) - GEMINI field experiments, day 48
-    // RMSE: 0.010680
-    props.numberlayers = 1.22669f;
-    props.chlorophyllcontent = 61.5204f;
-    props.carotenoidcontent = 25.6171f;
-    props.anthocyancontent = 2.51899f;
+    // Cowpea (Vigna unguiculata L.) - UC Davis (GEMINI field experiments, 2026), 74 leaves
+    // RMSE: 0.0093 (reflectance), 0.0096 (transmittance)
+    props.numberlayers = 2.018f;
+    props.chlorophyllcontent = 67.95f;
+    props.carotenoidcontent = 21.34f;
+    props.anthocyancontent = 2.092f;
     props.brownpigments = 0.0f;
-    props.watermass = 0.0221158f;
-    props.drymass = 0.00108066f;
+    props.watermass = 0.02549f;
+    props.drymass = 0.00916f;
     props.protein = 0.0f;
     props.carbonconstituents = 0.0f;
     species_library["cowpea"] = props;
+
+    // Sorghum (Sorghum bicolor L.) - UC Davis (GEMINI field experiments, 2026), 98 leaves
+    // RMSE: 0.0127 (reflectance), 0.0098 (transmittance)
+    props.numberlayers = 1.484f;
+    props.chlorophyllcontent = 76.92f;
+    props.carotenoidcontent = 18.37f;
+    props.anthocyancontent = 0.0f;
+    props.brownpigments = 0.085f;
+    props.watermass = 0.01227f;
+    props.drymass = 0.00955f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["sorghum"] = props;
+
+    // Almond (Prunus dulcis) - UC Davis (Vacaville CA, 2023), 4 leaves; water and dry mass held near the means of 741 leaves (Chakraborty 2025, PhD thesis, UC Davis)
+    // RMSE: 0.0113 (reflectance), 0.0216 (transmittance)
+    props.numberlayers = 1.642f;
+    props.chlorophyllcontent = 32.33f;
+    props.carotenoidcontent = 7.76f;
+    props.anthocyancontent = 2.165f;
+    props.brownpigments = 0.0f;
+    props.watermass = 0.01432f;
+    props.drymass = 0.00809f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["almond"] = props;
+
+    // Pistachio (Pistacia vera L.) - UC Davis (2024), 4 leaves
+    // RMSE: 0.0122 (reflectance), 0.0148 (transmittance)
+    props.numberlayers = 1.619f;
+    props.chlorophyllcontent = 60.46f;
+    props.carotenoidcontent = 14.51f;
+    props.anthocyancontent = 1.533f;
+    props.brownpigments = 0.0f;
+    props.watermass = 0.02822f;
+    props.drymass = 0.00798f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["pistachio"] = props;
+
+    // Beet (Beta vulgaris L.) - the 5 leaves of LOPEX93
+    // RMSE: 0.0062 (reflectance), 0.0061 (transmittance)
+    props.numberlayers = 1.625f;
+    props.chlorophyllcontent = 44.21f;
+    props.carotenoidcontent = 11.29f;
+    props.anthocyancontent = 0.541f;
+    props.brownpigments = 0.0f;
+    props.watermass = 0.03669f;
+    props.drymass = 0.00651f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["sugar_beet"] = props;
+
+    // Bell pepper (Capsicum annuum L.) - 119 plants (Herrmann et al. 2014, doi:10.21232/C2RP4W)
+    // RMSE: 0.0096 (reflectance), 0.0084 (transmittance)
+    props.numberlayers = 1.722f;
+    props.chlorophyllcontent = 75.18f;
+    props.carotenoidcontent = 18.13f;
+    props.anthocyancontent = 1.9f;
+    props.brownpigments = 0.182f;
+    props.watermass = 0.01267f;
+    props.drymass = 0.0043f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["bell_pepper"] = props;
+
+    // Western redbud (Cercis occidentalis) - UC Davis Arboretum
+    // RMSE: 0.0111 (reflectance), 0.0137 (transmittance)
+    props.numberlayers = 1.643f;
+    props.chlorophyllcontent = 67.51f;
+    props.carotenoidcontent = 16.2f;
+    props.anthocyancontent = 3.682f;
+    props.brownpigments = 0.0f;
+    props.watermass = 0.01274f;
+    props.drymass = 0.00808f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["western_redbud"] = props;
+
+    // Field bindweed (Convolvulus arvensis L.) - UC Davis, 2022
+    // RMSE: 0.0128 (reflectance), 0.0107 (transmittance)
+    props.numberlayers = 2.105f;
+    props.chlorophyllcontent = 64.43f;
+    props.carotenoidcontent = 15.46f;
+    props.anthocyancontent = 2.11f;
+    props.brownpigments = 0.12f;
+    props.watermass = 0.01974f;
+    props.drymass = 0.0086f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["bindweed"] = props;
+
+    // Apple (Malus domestica) - 420 scans of one tree, reflectance only (Braun et al. 2026, doi:10.5281/zenodo.24761801)
+    // RMSE: 0.0153 (reflectance)
+    props.numberlayers = 2.432f;
+    props.chlorophyllcontent = 48.45f;
+    props.carotenoidcontent = 11.63f;
+    props.anthocyancontent = 2.456f;
+    props.brownpigments = 0.0f;
+    props.watermass = 0.01568f;
+    props.drymass = 0.00442f;
+    props.protein = 0.0f;
+    props.carbonconstituents = 0.0f;
+    species_library["apple"] = props;
 }
 
 void LeafOptics::run(const std::vector<uint> &UUIDs, const LeafOpticsProperties &leafproperties, const std::string &label) {
@@ -1484,6 +1593,35 @@ void LeafOptics::run(const std::vector<uint> &UUIDs, const LeafOpticsProperties_
     }
 }
 
+void LeafOptics::runFromLeafSpecies(const std::vector<uint> &UUIDs) {
+    // Every primitive is checked before any is changed
+    for (uint UUID: UUIDs) {
+        const uint objID = context->getPrimitiveParentObjectID(UUID);
+        if (objID == 0 || !context->doesObjectDataExist(objID, "leaf_optics_species")) {
+            helios_runtime_error(
+                    "ERROR (LeafOptics::runFromLeafSpecies): Primitive " + std::to_string(UUID) +
+                    " does not belong to an object with the object data \"leaf_optics_species\". Pass only the leaves of plants built from the PlantArchitecture library, set the object data to a species of the LeafOptics library, or use LeafOptics::run().");
+        }
+    }
+    std::map<std::string, std::vector<uint>> UUIDs_by_species;
+    for (const auto &[objID, object_UUIDs]: groupPrimitivesByObject(UUIDs)) {
+        if (context->getObjectDataType("leaf_optics_species") != HELIOS_TYPE_STRING) {
+            helios_runtime_error("ERROR (LeafOptics::runFromLeafSpecies): The object data \"leaf_optics_species\" must be a string, the name of a species of the LeafOptics library.");
+        }
+        std::string species;
+        context->getObjectData(objID, "leaf_optics_species", species);
+        std::vector<uint> &species_UUIDs = UUIDs_by_species[species];
+        species_UUIDs.insert(species_UUIDs.end(), object_UUIDs.begin(), object_UUIDs.end());
+    }
+    std::map<std::string, LeafOpticsProperties> properties;
+    for (const auto &[species, species_UUIDs]: UUIDs_by_species) {
+        getPropertiesFromLibrary(species, properties[species]);
+    }
+    for (const auto &[species, species_UUIDs]: UUIDs_by_species) {
+        run(species_UUIDs, properties.at(species), species);
+    }
+}
+
 void LeafOptics::updateNitrogenBasedSpectra() {
     if (!nitrogen_mode_active) {
         helios_runtime_error("ERROR (LeafOptics::updateNitrogenBasedSpectra): Nitrogen mode is not active. "
@@ -1493,18 +1631,65 @@ void LeafOptics::updateNitrogenBasedSpectra() {
     helios::WarningAggregator warnings;
     warnings.setEnabled(message_flag);
 
-    for (auto &pair: object_assignments) {
-        uint objID = pair.first;
-        ObjectAssignment &assignment = pair.second;
+    // Read the nitrogen of every leaf before changing any of them
+    std::map<uint, std::vector<uint>> object_groups;
+    std::map<uint, float> object_nitrogen;
+    std::vector<float> nitrogen_values;
+    std::set<uint> objects_without_nitrogen;
+    for (auto assignment_iterator = object_assignments.begin(); assignment_iterator != object_assignments.end();) {
+        const uint objID = assignment_iterator->first;
+        ObjectAssignment &assignment = assignment_iterator->second;
 
-        // Read current nitrogen value
-        if (!context->doesObjectDataExist(objID, "leaf_nitrogen_gN_m2")) {
-            warnings.addWarning("missing_nitrogen_data", "Object " + std::to_string(objID) + " no longer has 'leaf_nitrogen_gN_m2' data, skipping.");
+        // Leaves and parts of leaves that have been deleted are no longer tracked
+        std::vector<uint> existing_UUIDs;
+        for (uint UUID: assignment.primitive_UUIDs) {
+            if (context->doesPrimitiveExist(UUID)) {
+                existing_UUIDs.push_back(UUID);
+            } else {
+                primitive_to_object.erase(UUID);
+            }
+        }
+        assignment.primitive_UUIDs = existing_UUIDs;
+        if (existing_UUIDs.empty() || !context->doesObjectExist(objID)) {
+            for (uint UUID: existing_UUIDs) {
+                primitive_to_object.erase(UUID);
+            }
+            assignment_iterator = object_assignments.erase(assignment_iterator);
             continue;
         }
 
-        float current_N;
-        context->getObjectData(objID, "leaf_nitrogen_gN_m2", current_N);
+        if (context->doesObjectDataExist(objID, "leaf_nitrogen_gN_m2")) {
+            float current_N;
+            context->getObjectData(objID, "leaf_nitrogen_gN_m2", current_N);
+            object_nitrogen[objID] = current_N;
+            nitrogen_values.push_back(current_N);
+        } else {
+            warnings.addWarning("missing_nitrogen_data", "Object " + std::to_string(objID) + " no longer has 'leaf_nitrogen_gN_m2' data, so it keeps the spectra of the nitrogen it last had.");
+            object_nitrogen[objID] = assignment.N_at_assignment;
+            objects_without_nitrogen.insert(objID);
+        }
+        object_groups[objID] = existing_UUIDs;
+        ++assignment_iterator;
+    }
+
+    if (nitrogenOutsideBinRange(nitrogen_values)) {
+        // The existing bins cannot represent these leaves, so they are rebuilt as in run(). Every leaf is reassigned, including those without nitrogen data, since the labels of the bins are used again.
+        createAdaptiveBins(nitrogen_values);
+        assignObjectsToNearestBins(object_groups, object_nitrogen);
+
+        if (message_flag) {
+            std::cout << "LeafOptics: Leaf nitrogen moved outside the established bin range. Rebuilt " << nitrogen_bins.size() << " spectrum bins and reassigned " << object_assignments.size() << " leaf objects." << std::endl;
+        }
+
+        warnings.report(std::cerr);
+        return;
+    }
+
+    for (auto &[objID, assignment]: object_assignments) {
+        if (objects_without_nitrogen.find(objID) != objects_without_nitrogen.end()) {
+            continue;
+        }
+        const float current_N = object_nitrogen.at(objID);
 
         // Check for reassignment
         if (shouldReassign(current_N, assignment.bin_index)) {

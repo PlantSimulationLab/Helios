@@ -1,0 +1,19 @@
+<helios>
+  <!-- Class definitions of GroundCherryLeaf_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to GroundCherryLeaf_albedo.png relative to the LeafOptics library leaf 'default'. -->
+  <leaf_class_map species="default" provenance="GroundCherryLeaf.png via utilities/leaf_class_maps (fitted to GroundCherryLeaf_albedo.png, relative to LeafOptics 'default')">
+    <class id="1" chlorophyll_scale="0.9457" visible_reflectance_scale="0.4339" texels="8485" source_srgb="63 107 26"/>
+    <class id="2" chlorophyll_scale="0.9457" visible_reflectance_scale="0.63" texels="21217" source_srgb="77 125 35"/>
+    <class id="3" chlorophyll_scale="0.9457" visible_reflectance_scale="0.7638" texels="46704" source_srgb="85 136 43"/>
+    <class id="4" chlorophyll_scale="0.9942" visible_reflectance_scale="0.8992" texels="92405" source_srgb="91 143 49"/>
+    <class id="5" chlorophyll_scale="0.9942" visible_reflectance_scale="0.9952" texels="114242" source_srgb="96 148 54"/>
+    <class id="6" chlorophyll_scale="0.9942" visible_reflectance_scale="1.104" texels="80140" source_srgb="102 154 60"/>
+    <class id="7" chlorophyll_scale="0.2012" visible_reflectance_scale="0.5791" texels="2614" source_srgb="134 153 97"/>
+    <class id="8" chlorophyll_scale="0.9942" visible_reflectance_scale="1.256" texels="36796" source_srgb="109 162 67"/>
+    <class id="9" chlorophyll_scale="1.045" visible_reflectance_scale="1.556" texels="13542" source_srgb="120 172 79"/>
+    <class id="10" chlorophyll_scale="0.2582" visible_reflectance_scale="0.8448" texels="3679" source_srgb="144 185 104"/>
+    <class id="11" chlorophyll_scale="0.2337" visible_reflectance_scale="1.128" texels="801" source_srgb="170 213 126"/>
+    <class id="12" chlorophyll_scale="0.1567" visible_reflectance_scale="1.432" texels="160" source_srgb="208 243 172"/>
+  </leaf_class_map>
+</helios>

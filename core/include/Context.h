@@ -1595,6 +1595,17 @@ namespace helios {
          */
         [[nodiscard]] std::vector<std::vector<size_t>> getConnectedComponents() const;
 
+        //! Get the member primitives of each connected piece of the mesh
+        /**
+         * Two primitives belong to the same piece if they share an edge, or are linked by a chain of primitives that do. Edges are matched by where their ends lie, so this works with or without a face table,
+         * and surfaces that only touch at a point, such as leaflets attached to the end of the same petiole, are separate pieces. This is what tells the leaves of a plant loaded as a single mesh apart.
+         *
+         * The pieces are worked out once and kept until the mesh changes.
+         * \return Vector of pieces, each a vector of primitive UUIDs in the order of the object's member primitives. Pieces are ordered by their first member.
+         * \note Can be called from several threads at once, as long as none of them changes the mesh.
+         */
+        [[nodiscard]] std::vector<std::vector<uint>> getConnectedPrimitives() const;
+
         //! Get the total surface area of the mesh faces
         /**
          * \return Sum of the areas of all faces, in global coordinates.
@@ -1623,6 +1634,15 @@ namespace helios {
          * \param[in] UUIDs Universally unique identifiers of the primitives that were removed.
          */
         void onChildPrimitivesDeleted(const std::vector<uint> &UUIDs) override;
+
+        //! Discard the connected pieces kept by \ref getConnectedPrimitives()
+        void invalidateConnectedPieces() const;
+
+        //! Piece that each member primitive belongs to (parallel to `UUIDs`), kept by \ref getConnectedPrimitives(). Empty if the mesh is a single piece.
+        mutable std::vector<uint32_t> connected_piece;
+
+        //! Whether `connected_piece` describes the mesh as it is
+        mutable bool connected_pieces_valid = false;
 
         //! Remove a set of faces from the mesh, drop any vertex left unreferenced, and reindex the remainder
         /**
@@ -3028,6 +3048,19 @@ namespace helios {
             primitive_data_revisions[label].markModified();
         }
 
+        //! For each object data label, a counter advanced whenever data with that label is set, changed or removed on any object (see getObjectDataRevision())
+        std::unordered_map<std::string, RevisionCounter> object_data_revisions;
+
+        //! Record that object data with a label was set, changed or removed on some object, for getObjectDataRevision()
+        /**
+         * Every Context method that changes object data must call this for each label it changes, as markPrimitiveDataModified() must be for primitive data. The setters call it through
+         * registerOrValidateObjectDataType().
+         * \param[in] label Label of the object data that changed
+         */
+        void markObjectDataModified(const std::string &label) {
+            object_data_revisions[label].markModified();
+        }
+
         //! Map containing a pointer to each compound object
         std::unordered_map<uint, CompoundObject *> objects;
 
@@ -3477,6 +3510,16 @@ namespace helios {
          * \sa getGeometryRevision()
          */
         [[nodiscard]] uint64_t getPrimitiveDataRevision(const char *label) const;
+
+        //! Get a counter that advances whenever object data with a given label is set, changed or removed on any compound object
+        /**
+         * The equivalent of getPrimitiveDataRevision() for object data: if two calls with the same label return the same value, no object had data with that label set through the Context (even to the
+         * value it already had), copied onto it, renamed, or removed in between. Creating an object by copying one that has the data, or deleting an object, is not guaranteed to advance the counter.
+         * \param[in] label Label of the object data
+         * \return Current revision of the object data with that label, which is 0 if no object has ever had data with that label
+         * \sa getPrimitiveDataRevision()
+         */
+        [[nodiscard]] uint64_t getObjectDataRevision(const char *label) const;
 
         //! Get a counter that advances whenever the spectral texture or spectral palette of a primitive changes
         /**
@@ -7397,6 +7440,17 @@ namespace helios {
          */
         [[nodiscard]] std::vector<std::vector<size_t>> getPolymeshObjectConnectedComponents(uint ObjID) const;
 
+        //! Get the primitives of each connected piece of a Polygon Mesh object
+        /**
+         * Two primitives belong to the same piece if they share an edge, or are linked by a chain of primitives that do. Edges are matched by where their ends lie, so unlike
+         * \ref getPolymeshObjectConnectedComponents() this does not need the object to have a face table, and surfaces that only touch at a point are separate pieces. Use it to tell the leaves of a plant
+         * apart when the whole plant was loaded as a single mesh by \ref loadOBJ() or \ref loadPLY().
+         * \param[in] ObjID object ID of the Polygon Mesh object
+         * \return Vector of pieces, each a vector of primitive UUIDs.
+         * \note Can be called from several threads at once, as long as none of them changes the mesh.
+         */
+        [[nodiscard]] std::vector<std::vector<uint>> getPolymeshObjectConnectedPrimitives(uint ObjID) const;
+
         //! Get the total surface area of the faces of a Polygon Mesh object
         /**
          * \param[in] ObjID object ID of the Polygon Mesh object
@@ -9456,6 +9510,7 @@ namespace helios {
         }
 
         HeliosDataType registerOrValidateObjectDataType(const std::string &label, HeliosDataType data_type) {
+            markObjectDataModified(label); // called by every setter of object data
             auto it = object_data_type_registry.find(label);
             if (it == object_data_type_registry.end()) {
                 // First time this label is used - register the type
@@ -9711,5 +9766,6 @@ namespace helios {
 } // namespace helios
 
 #include "MaterialFirstData.h"
+#include "ContinuousSurface.h"
 
 #endif

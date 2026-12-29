@@ -927,7 +927,7 @@ DOCTEST_TEST_CASE("LeafOptics GetPropertiesFromLibrary - LOPEX93 Species Library
     LeafOptics leafoptics(&context_test);
     leafoptics.disableMessages();
 
-    // Test all 9 LOPEX93 species in the library
+    // All 9 LOPEX93 species in the library
     struct SpeciesTestData {
         std::string name;
         float expected_N;
@@ -935,7 +935,7 @@ DOCTEST_TEST_CASE("LeafOptics GetPropertiesFromLibrary - LOPEX93 Species Library
         float expected_drymass;
     };
 
-    std::vector<SpeciesTestData> species_data = {{"garden_lettuce", 2.00517f, 30.2697f, 0.0052668f}, {"alfalfa", 2.00758f, 43.6375f, 0.00473702f},        {"corn", 1.59203f, 22.8664f, 0.00441283f},
+    std::vector<SpeciesTestData> species_data = {{"garden_lettuce", 2.00517f, 30.2697f, 0.0052668f}, {"alfalfa", 2.00758f, 43.6375f, 0.00473702f},        {"corn", 1.4f, 55.42f, 0.00417f},
                                                  {"sunflower", 1.76358f, 54.0514f, 0.00644855f},     {"english_walnut", 1.56274f, 55.9211f, 0.00583351f}, {"rice", 1.67081f, 37.233f, 0.00484587f},
                                                  {"soybean", 1.5375f, 46.4121f, 0.00292814f},        {"wine_grape", 1.42673f, 50.918f, 0.00599315f},      {"tomato", 1.40304f, 48.3467f, 0.00261571f}};
 
@@ -2021,6 +2021,88 @@ DOCTEST_TEST_CASE("Nitrogen Mode - Bins Track Nitrogen Beyond the Initial Range"
     }
 }
 
+DOCTEST_TEST_CASE("Nitrogen Mode - updateNitrogenBasedSpectra Follows Nitrogen As run() Does") {
+    // The update never rebuilt the bins, so leaves whose nitrogen left the range of the first run() kept the spectrum of the outermost bin: a canopy that started with uniform nitrogen, which has a single bin, never
+    // changed at all.
+    for (float initial_spread: {0.f, 0.1f}) {
+        DOCTEST_CAPTURE(initial_spread);
+        const int leaf_count = 5;
+        Context contexts[2];
+        LeafOptics leafoptics_run(&contexts[0]), leafoptics_update(&contexts[1]);
+        LeafOptics *models[2] = {&leafoptics_run, &leafoptics_update};
+        std::vector<uint> objIDs[2], UUIDs[2];
+        LeafOpticsProperties_Nauto params;
+        for (int m = 0; m < 2; m++) {
+            models[m]->disableMessages();
+            models[m]->optionalOutputPrimitiveData("chlorophyll");
+            for (int i = 0; i < leaf_count; i++) {
+                objIDs[m].push_back(contexts[m].addTileObject(make_vec3(float(i) * 0.2f, 0, 0), make_vec2(0.1f, 0.1f), nullrotation, make_int2(2, 1)));
+                contexts[m].setObjectData(objIDs[m].back(), "leaf_nitrogen_gN_m2", 2.f + initial_spread * float(i));
+            }
+            UUIDs[m] = contexts[m].getAllUUIDs();
+            models[m]->run(UUIDs[m], params);
+        }
+
+        for (float nitrogen: {1.4f, 0.8f, 0.5f, 1.8f}) {
+            DOCTEST_CAPTURE(nitrogen);
+            for (int m = 0; m < 2; m++) {
+                for (int i = 0; i < leaf_count; i++) {
+                    contexts[m].setObjectData(objIDs[m].at(i), "leaf_nitrogen_gN_m2", nitrogen + 0.02f * float(i));
+                }
+            }
+            leafoptics_run.run(UUIDs[0], params);
+            leafoptics_update.updateNitrogenBasedSpectra();
+            for (int i = 0; i < leaf_count; i++) {
+                float chlorophyll[2];
+                std::vector<vec2> reflectivity[2];
+                for (int m = 0; m < 2; m++) {
+                    const uint UUID = contexts[m].getObjectPrimitiveUUIDs(objIDs[m].at(i)).front();
+                    contexts[m].getPrimitiveData(UUID, "chlorophyll", chlorophyll[m]);
+                    std::string label;
+                    contexts[m].getPrimitiveData(UUID, "reflectivity_spectrum", label);
+                    contexts[m].getGlobalData(label.c_str(), reflectivity[m]);
+                }
+                const float expected = (nitrogen + 0.02f * float(i)) * 100.f * params.f_photosynthetic * params.N_to_Cab_coefficient;
+                DOCTEST_CHECK(chlorophyll[1] == doctest::Approx(expected).epsilon(0.05).scale(0));
+                DOCTEST_CHECK(chlorophyll[1] == doctest::Approx(chlorophyll[0]).epsilon(1e-4).scale(0));
+                DOCTEST_CHECK(reflectivity[1] == reflectivity[0]);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("Nitrogen Mode - updateNitrogenBasedSpectra After Leaves Are Shed Or Lose Primitives") {
+    // A plant sheds leaves as it grows, and the update then failed on the first leaf that was gone
+    Context context_test;
+    LeafOptics leafoptics(&context_test);
+    leafoptics.disableMessages();
+    leafoptics.optionalOutputPrimitiveData("chlorophyll");
+    std::vector<uint> objIDs;
+    for (int i = 0; i < 4; i++) {
+        objIDs.push_back(context_test.addTileObject(make_vec3(float(i) * 0.2f, 0, 0), make_vec2(0.1f, 0.1f), nullrotation, make_int2(2, 1)));
+        context_test.setObjectData(objIDs.back(), "leaf_nitrogen_gN_m2", 2.f);
+    }
+    const LeafOpticsProperties_Nauto params;
+    leafoptics.run(context_test.getAllUUIDs(), params);
+
+    context_test.deleteObject(objIDs.at(1));
+    context_test.deletePrimitive(context_test.getObjectPrimitiveUUIDs(objIDs.at(2)).front());
+    for (int i: {0, 2, 3}) {
+        context_test.setObjectData(objIDs.at(i), "leaf_nitrogen_gN_m2", 1.f);
+    }
+    DOCTEST_REQUIRE_NOTHROW(leafoptics.updateNitrogenBasedSpectra());
+    const float expected = 100.f * params.f_photosynthetic * params.N_to_Cab_coefficient;
+    for (uint UUID: context_test.getAllUUIDs()) {
+        float chlorophyll;
+        context_test.getPrimitiveData(UUID, "chlorophyll", chlorophyll);
+        DOCTEST_CHECK(chlorophyll == doctest::Approx(expected).epsilon(0.05).scale(0));
+    }
+
+    // With every leaf gone there is nothing left to update
+    context_test.deleteObject(std::vector<uint>{objIDs.at(0), objIDs.at(2), objIDs.at(3)});
+    DOCTEST_CHECK_NOTHROW(leafoptics.updateNitrogenBasedSpectra());
+}
+
 DOCTEST_TEST_CASE("LeafOptics Zero Absorption - PROSPECT-PRO with no water") {
     // Regression test: when every absorption term vanishes, the mean absorption
     // coefficient k is exactly zero. The reference PROSPECT implementation sets
@@ -2069,6 +2151,98 @@ DOCTEST_TEST_CASE("LeafOptics Zero Absorption - PROSPECT-PRO with no water") {
     DOCTEST_CHECK(reflectivities.at(1000).y + transmissivities.at(1000).y > 0.99f);
 }
 
+DOCTEST_TEST_CASE("LeafOptics species library agrees with the default leaf spectra of the radiation plug-in") {
+    // The radiation plug-in ships the spectra of the species that leaves of the PlantArchitecture library have by default, calculated beforehand so that they do not need LeafOptics. A changed species entry
+    // must be followed by running utilities/make_default_organ_spectra.py. The file is read from the source tree, since the radiation plug-in need not be part of this build.
+    const std::filesystem::path library = std::filesystem::path(__FILE__).parent_path() / "../../radiation/spectral_data/plant_organ_default_spectral_library.xml";
+    Context context;
+    context.loadXML(library.string().c_str(), true);
+    LeafOptics leafoptics(&context);
+    leafoptics.disableMessages();
+    const std::string prefix = "default_leaf_reflectivity_";
+    size_t species_count = 0;
+    for (const std::string &label: context.listGlobalData()) {
+        if (label.compare(0, prefix.size(), prefix) != 0) {
+            continue;
+        }
+        species_count++;
+        const std::string species = label.substr(prefix.size());
+        DOCTEST_CAPTURE(species);
+        LeafOpticsProperties properties;
+        leafoptics.getPropertiesFromLibrary(species, properties);
+        std::vector<vec2> reflectivity, transmissivity, default_reflectivity, default_transmissivity;
+        leafoptics.getLeafSpectra(properties, reflectivity, transmissivity);
+        context.getGlobalData(label.c_str(), default_reflectivity);
+        context.getGlobalData(("default_leaf_transmissivity_" + species).c_str(), default_transmissivity);
+        float largest_difference = 0.f;
+        for (size_t i = 0; i < default_reflectivity.size(); i++) {
+            const size_t index = size_t(std::lround(default_reflectivity.at(i).x)) - 400;
+            largest_difference = std::max({largest_difference, std::fabs(default_reflectivity.at(i).y - reflectivity.at(index).y), std::fabs(default_transmissivity.at(i).y - transmissivity.at(index).y)});
+        }
+        DOCTEST_CHECK(largest_difference < 2e-4f);
+    }
+    DOCTEST_CHECK(species_count == 18);
+}
+
+DOCTEST_TEST_CASE("LeafOptics::runFromLeafSpecies gives each leaf the spectra of its own species") {
+    Context context;
+    const uint tomato = context.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 1));
+    const uint rice = context.addTileObject(make_vec3(2, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 1));
+    const uint stem = context.addTileObject(make_vec3(4, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 1));
+    context.setObjectData(tomato, "leaf_optics_species", "tomato");
+    context.setObjectData(rice, "leaf_optics_species", "rice");
+    LeafOptics leafoptics(&context);
+    leafoptics.disableMessages();
+
+    const std::vector<uint> leaves = context.getObjectPrimitiveUUIDs(std::vector<uint>{tomato, rice});
+    leafoptics.runFromLeafSpecies(leaves);
+    std::string spectrum;
+    context.getPrimitiveData(context.getObjectPrimitiveUUIDs(tomato).back(), "reflectivity_spectrum", spectrum);
+    DOCTEST_CHECK(spectrum == "leaf_reflectivity_tomato");
+    context.getPrimitiveData(context.getObjectPrimitiveUUIDs(rice).front(), "transmissivity_spectrum", spectrum);
+    DOCTEST_CHECK(spectrum == "leaf_transmissivity_rice");
+    DOCTEST_CHECK(context.doesGlobalDataExist("fluspect_biochem_rice"));
+
+    // An organ that is not a leaf, a primitive of no object, and a species that is not in the library are errors that change nothing
+    context.clearPrimitiveData(leaves, "reflectivity_spectrum");
+    std::vector<uint> with_stem = leaves;
+    with_stem.push_back(context.getObjectPrimitiveUUIDs(stem).front());
+    DOCTEST_CHECK_THROWS_AS(leafoptics.runFromLeafSpecies(with_stem), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(leafoptics.runFromLeafSpecies({context.addPatch()}), std::runtime_error);
+    context.setObjectData(rice, "leaf_optics_species", "unknown_species");
+    DOCTEST_CHECK_THROWS_AS(leafoptics.runFromLeafSpecies(leaves), std::runtime_error);
+    DOCTEST_CHECK(!context.doesPrimitiveDataExist(leaves.front(), "reflectivity_spectrum"));
+}
+
+DOCTEST_TEST_CASE("LeafOptics species fitted to reflectance and transmittance reproduce the transmittance") {
+    // "common_bean" and "cowpea" used to be fitted to scans whose reflectance and transmittance had been exchanged, so their spectra reflected what a leaf transmits: the transmittance of the bean
+    // leaf at 800 nm, for one, came out at 0.51 where 0.44 is measured. "corn" used to be fitted to the reflectance of one leaf, which gave it half the chlorophyll measured. The measured transmittance is compared because the measured reflectance has a known excess (see utilities/fit_prospect_RT.py).
+    Context context;
+    LeafOptics leafoptics(&context);
+    leafoptics.disableMessages();
+    context.loadXML(helios::resolvePluginAsset("leafoptics", "spectral_data/measured_leaf_spectra.xml").string().c_str(), true);
+    for (const std::string species: {"corn", "common_bean", "cowpea", "sorghum", "almond", "pistachio", "sugar_beet", "bell_pepper", "western_redbud", "bindweed"}) {
+        DOCTEST_CAPTURE(species);
+        LeafOpticsProperties properties;
+        leafoptics.getPropertiesFromLibrary(species, properties);
+        std::vector<vec2> reflectivity, transmissivity, measured;
+        leafoptics.getLeafSpectra(properties, reflectivity, transmissivity);
+        context.getGlobalData((species + "_leaf_transmittance_measured").c_str(), measured);
+        double squared_error = 0;
+        size_t count = 0;
+        for (const vec2 &point: measured) {
+            if (point.x >= 500 && point.x <= 2250) {
+                squared_error += std::pow(transmissivity.at(size_t(std::lround(point.x)) - 400).y - point.y, 2);
+                count++;
+            }
+        }
+        DOCTEST_CHECK(std::sqrt(squared_error / double(count)) < 0.025);
+        // Leaf mass per area of herbaceous and deciduous leaves
+        DOCTEST_CHECK(properties.drymass > 0.002f);
+        DOCTEST_CHECK(properties.drymass < 0.012f);
+    }
+}
+
 DOCTEST_TEST_CASE("LeafOptics Spectra Are Finite For All Library Species") {
     // Broad guard: no species in the built-in library may produce non-finite or
     // out-of-range spectra.
@@ -2077,7 +2251,8 @@ DOCTEST_TEST_CASE("LeafOptics Spectra Are Finite For All Library Species") {
     LeafOptics leafoptics(&context_test);
     leafoptics.disableMessages();
 
-    std::vector<std::string> species = {"default", "garden_lettuce", "alfalfa", "corn", "sunflower", "english_walnut", "rice", "soybean", "wine_grape", "tomato", "common_bean", "cowpea"};
+    std::vector<std::string> species = {"default",     "garden_lettuce", "alfalfa", "corn",   "sunflower", "english_walnut", "rice",        "soybean",        "wine_grape", "tomato",
+                                        "common_bean", "cowpea",         "sorghum", "almond", "pistachio", "sugar_beet",     "bell_pepper", "western_redbud", "bindweed",   "apple"};
 
     for (const auto &name: species) {
         LeafOpticsProperties props;

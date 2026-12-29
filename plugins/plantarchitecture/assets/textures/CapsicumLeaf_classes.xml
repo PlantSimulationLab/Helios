@@ -1,0 +1,19 @@
+<helios>
+  <!-- Class definitions of CapsicumLeaf_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to CapsicumLeaf_albedo.png relative to the LeafOptics library leaf 'bell_pepper'. -->
+  <leaf_class_map species="bell_pepper" provenance="CapsicumLeaf.png via utilities/leaf_class_maps (fitted to CapsicumLeaf_albedo.png, relative to LeafOptics 'bell_pepper')">
+    <class id="1" chlorophyll_scale="0.8559" visible_reflectance_scale="0.5227" texels="15863" source_srgb="55 92 26"/>
+    <class id="2" chlorophyll_scale="0.8997" visible_reflectance_scale="0.7033" texels="45653" source_srgb="64 102 35"/>
+    <class id="3" chlorophyll_scale="0.9942" visible_reflectance_scale="0.8757" texels="59994" source_srgb="70 108 42"/>
+    <class id="4" chlorophyll_scale="0.9942" visible_reflectance_scale="0.9938" texels="56585" source_srgb="76 114 46"/>
+    <class id="5" chlorophyll_scale="1.045" visible_reflectance_scale="1.152" texels="39000" source_srgb="81 119 51"/>
+    <class id="6" chlorophyll_scale="1.045" visible_reflectance_scale="1.303" texels="20060" source_srgb="87 125 55"/>
+    <class id="7" chlorophyll_scale="1.045" visible_reflectance_scale="1.492" texels="9952" source_srgb="95 131 59"/>
+    <class id="8" chlorophyll_scale="1.045" visible_reflectance_scale="1.745" texels="5195" source_srgb="104 139 64"/>
+    <class id="9" chlorophyll_scale="1.155" visible_reflectance_scale="2.173" texels="2933" source_srgb="114 148 70"/>
+    <class id="10" chlorophyll_scale="1.41" visible_reflectance_scale="2.842" texels="2046" source_srgb="126 159 79"/>
+    <class id="11" chlorophyll_scale="1.722" visible_reflectance_scale="3.67" texels="820" source_srgb="139 171 92"/>
+    <class id="12" chlorophyll_scale="2" visible_reflectance_scale="5.69" texels="59" source_srgb="171 198 134"/>
+  </leaf_class_map>
+</helios>

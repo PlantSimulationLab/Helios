@@ -1513,13 +1513,125 @@ DOCTEST_TEST_CASE("Plant Library - sorghum, maize and wheat leaves carry the cla
     DOCTEST_CHECK(transparent_triangles > 0);
 }
 
-DOCTEST_TEST_CASE("Plant Library - a leaf class map that does not match a changed leaf texture raises an error until it is cleared") {
+DOCTEST_TEST_CASE("Plant Library - the library's class map is dropped with a warning when the texture is replaced by one it does not fit") {
+    // The class maps come with the model, so a user who changes an image need not know of them. The rest of the plant keeps its own.
+    const auto numberMapped = [](Context &context, const std::vector<uint> &objIDs) {
+        size_t mapped = 0;
+        for (uint UUID: context.getObjectPrimitiveUUIDs(objIDs)) {
+            mapped += context.doesPrimitiveDataExist(UUID, "spectral_class_map");
+        }
+        return mapped;
+    };
+
+    DOCTEST_SUBCASE("a leaf texture") {
+        for (const bool define: {false, true}) {
+            DOCTEST_CAPTURE(define);
+            Context context;
+            PlantArchitecture plantarchitecture(&context);
+            plantarchitecture.loadPlantModelFromLibrary("sorghum");
+            ShootParameters shoot_parameters = plantarchitecture.getCurrentShootParameters("mainstem");
+            shoot_parameters.phytomer_parameters.leaf.prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+            std::string warnings;
+            {
+                capture_cerr capture;
+                if (define) {
+                    plantarchitecture.defineShootType("mainstem", shoot_parameters);
+                } else {
+                    plantarchitecture.updateCurrentShootParameters("mainstem", shoot_parameters);
+                }
+                warnings = capture.get_captured_output();
+            }
+            DOCTEST_CHECK(warnings.find("SorghumLeaf_classes.png") != std::string::npos);
+            DOCTEST_CHECK(warnings.find("AlmondLeaf.png") != std::string::npos);
+            DOCTEST_CHECK(plantarchitecture.getCurrentShootParameters("mainstem").phytomer_parameters.leaf.prototype.leaf_class_map_file.empty());
+            plantarchitecture.disableMessages();
+            uint plantID = 0;
+            DOCTEST_REQUIRE_NOTHROW(plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20));
+            DOCTEST_CHECK(numberMapped(context, plantarchitecture.getPlantLeafObjectIDs(plantID)) == 0);
+        }
+    }
+
+    DOCTEST_SUBCASE("one leaflet of three, by way of the full set of shoot types") {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("bean");
+        std::map<std::string, ShootParameters> shoot_types = plantarchitecture.getCurrentShootParameters();
+        shoot_types.at("trifoliate").phytomer_parameters.leaf.prototype.leaf_texture_file.at(0) = "AlmondLeaf.png";
+        shoot_types.at("trifoliate").phytomer_parameters.leaf.prototype.leaf_texture_file.at(1) = "AlmondLeaf.png";
+        std::string warnings;
+        {
+            capture_cerr capture;
+            plantarchitecture.updateCurrentShootParameters(shoot_types);
+            warnings = capture.get_captured_output();
+        }
+        DOCTEST_CHECK(warnings.empty()); // messages are disabled
+        const std::map<int, std::string> class_maps = plantarchitecture.getCurrentShootParameters("trifoliate").phytomer_parameters.leaf.prototype.leaf_class_map_file;
+        DOCTEST_CHECK(class_maps == std::map<int, std::string>{{-1, "BeanLeaf_right_centered_classes.png"}, {0, ""}, {1, ""}});
+        uint plantID = 0;
+        DOCTEST_REQUIRE_NOTHROW(plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20));
+        const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+        std::set<std::string> recorded;
+        for (uint UUID: context.getObjectPrimitiveUUIDs(leaf_objIDs)) {
+            if (context.doesPrimitiveDataExist(UUID, "spectral_class_map")) {
+                std::string class_map;
+                context.getPrimitiveData(UUID, "spectral_class_map", class_map);
+                recorded.insert(std::filesystem::path(class_map).filename().string());
+            }
+        }
+        DOCTEST_CHECK(recorded == std::set<std::string>{"BeanLeaf_right_centered_classes.png", "BeanLeaf_unifoliate_centered_classes.png"});
+    }
+
+    DOCTEST_SUBCASE("a bark texture") {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.loadPlantModelFromLibrary("almond");
+        ShootParameters trunk = plantarchitecture.getCurrentShootParameters("trunk");
+        DOCTEST_REQUIRE(trunk.phytomer_parameters.internode.image_class_map_file == "AlmondBark_classes.png");
+        trunk.phytomer_parameters.internode.image_texture = "OliveBark.jpg";
+        std::string warnings;
+        {
+            capture_cerr capture;
+            plantarchitecture.updateCurrentShootParameters("trunk", trunk);
+            warnings = capture.get_captured_output();
+        }
+        DOCTEST_CHECK(warnings.find("AlmondBark_classes.png") != std::string::npos);
+        DOCTEST_CHECK(plantarchitecture.getCurrentShootParameters("trunk").phytomer_parameters.internode.image_class_map_file.empty());
+        DOCTEST_CHECK(!plantarchitecture.getCurrentShootParameters("trunk").phytomer_parameters.leaf.prototype.leaf_class_map_file.empty());
+        plantarchitecture.disableMessages();
+        DOCTEST_CHECK_NOTHROW(static_cast<void>(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 0.f)));
+    }
+
+    DOCTEST_SUBCASE("kept for an unchanged texture, and for another image of the same outline") {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.loadPlantModelFromLibrary("sorghum");
+        const std::string recolored = (std::filesystem::temp_directory_path() / "helios_recolored_sorghum_leaf.png").string();
+        std::filesystem::copy_file(helios::resolvePluginAsset("plantarchitecture", "assets/textures/SorghumLeaf.png"), recolored, std::filesystem::copy_options::overwrite_existing);
+        ShootParameters shoot_parameters = plantarchitecture.getCurrentShootParameters("mainstem");
+        std::string warnings;
+        {
+            capture_cerr capture;
+            plantarchitecture.updateCurrentShootParameters("mainstem", shoot_parameters);
+            shoot_parameters.phytomer_parameters.leaf.prototype.leaf_texture_file[0] = recolored;
+            plantarchitecture.updateCurrentShootParameters("mainstem", shoot_parameters);
+            warnings = capture.get_captured_output();
+        }
+        DOCTEST_CHECK(warnings.empty());
+        plantarchitecture.disableMessages();
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+        DOCTEST_CHECK(numberMapped(context, plantarchitecture.getPlantLeafObjectIDs(plantID)) > 0);
+        std::filesystem::remove(recolored);
+    }
+}
+
+DOCTEST_TEST_CASE("Plant Library - a leaf class map set by the user that does not match the leaf texture raises an error") {
     Context context;
     PlantArchitecture plantarchitecture(&context);
     plantarchitecture.disableMessages();
     plantarchitecture.loadPlantModelFromLibrary("sorghum");
     ShootParameters shoot_parameters = plantarchitecture.getCurrentShootParameters("mainstem");
-    shoot_parameters.phytomer_parameters.leaf.prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+    shoot_parameters.phytomer_parameters.leaf.prototype.leaf_class_map_file[0] = "AlmondLeaf_classes.png";
     plantarchitecture.updateCurrentShootParameters("mainstem", shoot_parameters);
     std::string message;
     try {
@@ -1529,19 +1641,44 @@ DOCTEST_TEST_CASE("Plant Library - a leaf class map that does not match a change
         message = error.what();
     }
     DOCTEST_CHECK(message.find("leaf_class_map_file") != std::string::npos);
+}
 
-    // A build that raised an error leaves the PlantArchitecture unusable, so this starts afresh
-    Context context_cleared;
-    PlantArchitecture plantarchitecture_cleared(&context_cleared);
-    plantarchitecture_cleared.disableMessages();
-    plantarchitecture_cleared.loadPlantModelFromLibrary("sorghum");
-    shoot_parameters.phytomer_parameters.leaf.prototype.leaf_class_map_file.clear();
-    plantarchitecture_cleared.updateCurrentShootParameters("mainstem", shoot_parameters);
-    uint plantID = 0;
-    DOCTEST_REQUIRE_NOTHROW(plantID = plantarchitecture_cleared.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20));
-    for (uint UUID: context_cleared.getObjectPrimitiveUUIDs(plantarchitecture_cleared.getPlantLeafObjectIDs(plantID))) {
-        DOCTEST_CHECK(!context_cleared.doesPrimitiveDataExist(UUID, "spectral_class_map"));
+DOCTEST_TEST_CASE("Plant Library - leaf class maps do not slow down building a plant") {
+    // Recording the class map on a leaf prototype asks of each of its triangles whether it covers a class. That used to measure every texel under
+    // the triangle, which made this plant take 50 times as long to build. It is compared with the same plant without class maps, so that the
+    // speed of the machine does not matter.
+    const auto secondsToBuild = [](bool with_class_maps) {
+        Context context;
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("bean");
+        if (!with_class_maps) {
+            for (const std::string label: {"unifoliate", "trifoliate"}) {
+                ShootParameters shoot_parameters = plantarchitecture.getCurrentShootParameters(label);
+                DOCTEST_REQUIRE(!shoot_parameters.phytomer_parameters.leaf.prototype.leaf_class_map_file.empty());
+                shoot_parameters.phytomer_parameters.leaf.prototype.leaf_class_map_file.clear();
+                plantarchitecture.updateCurrentShootParameters(label, shoot_parameters);
+            }
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+        bool has_class_map = false;
+        for (uint UUID: context.getObjectPrimitiveUUIDs(plantarchitecture.getPlantLeafObjectIDs(plantID))) {
+            has_class_map = has_class_map || context.doesPrimitiveDataExist(UUID, "spectral_class_map");
+        }
+        DOCTEST_CHECK(has_class_map == with_class_maps);
+        return seconds;
+    };
+    static_cast<void>(secondsToBuild(true)); // reads the class map images, which are kept
+    double seconds_without = std::numeric_limits<double>::max();
+    double seconds_with = std::numeric_limits<double>::max();
+    for (int repeat = 0; repeat < 3; repeat++) { // the fastest of a few, since other work on the machine can slow any one of them
+        seconds_without = std::min(seconds_without, secondsToBuild(false));
+        seconds_with = std::min(seconds_with, secondsToBuild(true));
     }
+    DOCTEST_CHECK_MESSAGE(seconds_with < 10. * seconds_without, "building a bean took " << seconds_with << " s with class maps and " << seconds_without << " s without");
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture writeTreeQSM") {
@@ -9594,6 +9731,246 @@ DOCTEST_TEST_CASE("A plant read from XML keeps its dormancy and bud state, so gr
     DOCTEST_CHECK(bud_states(reloadedID).shoot_dormant.size() == shoots_at_save);
 }
 
+DOCTEST_TEST_CASE("A plant read from XML goes on growing stems of the girth of the plant that was written") {
+    // The reader builds every leaf at a scale of 1 m and then gives it the saved size. The leaf area each node supports, which sets the girth its stem grows to, kept the area of those 1 m leaves, so
+    // on the next time step the stems of a reloaded plant grew to several times the radius of the plant that was saved.
+    const std::string xml_filename = (std::filesystem::temp_directory_path() / "helios_test_plant_girth_after_reload.xml").string();
+    std::string model;
+    float age = 0.f;
+    // Files written before the supported leaf area was saved hold none, and it is then summed over the leaves in the file. That sum is somewhat smaller: the plant counted its first leaves at the size of a mature
+    // plant's, and the leaves it has shed are not in the file.
+    bool file_without_saved_area = false;
+    DOCTEST_SUBCASE("bean") {
+        model = "bean";
+        age = 40.f;
+    }
+    DOCTEST_SUBCASE("bean, from a file written before the supported leaf area was saved") {
+        model = "bean";
+        age = 40.f;
+        file_without_saved_area = true;
+    }
+    DOCTEST_SUBCASE("almond, which has shed the leaves of earlier seasons") {
+        model = "almond";
+        age = 500.f;
+    }
+    DOCTEST_CAPTURE(model);
+
+    Context context;
+    context.seedRandomGenerator(11);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary(model);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), age);
+    plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+    if (file_without_saved_area) {
+        std::ifstream file_in(xml_filename);
+        std::stringstream older_file;
+        std::string line;
+        while (std::getline(file_in, line)) {
+            if (line.find("downstream_leaf_area") == std::string::npos) {
+                older_file << line << "\n";
+            }
+        }
+        file_in.close();
+        std::ofstream(xml_filename) << older_file.str();
+    }
+    const uint reloadedID = plantarchitecture.readPlantStructureXML(xml_filename, true).front();
+    std::filesystem::remove(xml_filename);
+
+    auto liveShoots = [&](uint ID) {
+        std::vector<std::shared_ptr<Shoot>> shoots;
+        for (const auto &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, ID)) {
+            if (!shoot->phytomers.empty()) {
+                shoots.push_back(shoot);
+            }
+        }
+        return shoots;
+    };
+    const std::vector<std::shared_ptr<Shoot>> saved_shoots = liveShoots(plantID);
+    const std::vector<std::shared_ptr<Shoot>> reloaded_shoots = liveShoots(reloadedID);
+    DOCTEST_REQUIRE(saved_shoots.size() == reloaded_shoots.size());
+
+    float smallest_area_ratio = 1.f, largest_area_ratio = 1.f;
+    for (size_t s = 0; s < saved_shoots.size(); s++) {
+        DOCTEST_REQUIRE(saved_shoots.at(s)->phytomers.size() == reloaded_shoots.at(s)->phytomers.size());
+        for (size_t p = 0; p < saved_shoots.at(s)->phytomers.size(); p++) {
+            const float saved_area = saved_shoots.at(s)->phytomers.at(p)->downstream_leaf_area;
+            const float reloaded_area = reloaded_shoots.at(s)->phytomers.at(p)->downstream_leaf_area;
+            DOCTEST_REQUIRE(saved_area > 0.f);
+            smallest_area_ratio = std::min(smallest_area_ratio, reloaded_area / saved_area);
+            largest_area_ratio = std::max(largest_area_ratio, reloaded_area / saved_area);
+        }
+    }
+    DOCTEST_CHECK(largest_area_ratio < 1.001f);
+    DOCTEST_CHECK(smallest_area_ratio > (file_without_saved_area ? 0.6f : 0.999f));
+
+    auto basalRadius = [&](uint ID) { return liveShoots(ID).front()->shoot_internode_radii.front().front(); };
+    DOCTEST_REQUIRE(basalRadius(reloadedID) == doctest::Approx(basalRadius(plantID)).epsilon(1e-3).scale(0));
+    plantarchitecture.advanceTime(plantID, 5);
+    plantarchitecture.advanceTime(reloadedID, 5);
+    DOCTEST_CHECK(basalRadius(reloadedID) == doctest::Approx(basalRadius(plantID)).epsilon(0.05).scale(0));
+}
+
+DOCTEST_TEST_CASE("A plant read from XML keeps which of its buds have grown shoots, so none grows a second one") {
+    // Almond grows spurs from a fraction of the buds that did not break into a long shoot, and considers each bud once. The file did not record which buds had grown a shoot, nor which had been considered,
+    // so a reloaded tree drew again for all of them and nodes that already bore a shoot grew a second.
+    const std::string xml_filename = (std::filesystem::temp_directory_path() / "helios_test_plant_bud_shoots.xml").string();
+    Context context;
+    context.seedRandomGenerator(4);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("almond");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 500);
+
+    // Prune away one lateral. Its bud has grown a shoot, which the plant no longer has.
+    const auto &source_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    uint pruned_shootID = 0;
+    for (size_t s = 1; s < source_tree.size() && pruned_shootID == 0; s++) {
+        const auto &parent = source_tree.at(source_tree.at(s)->parent_shoot_ID);
+        if (source_tree.at(s)->phytomers.empty() || source_tree.at(s)->shoot_type_label == "spur") {
+            continue;
+        }
+        for (const auto &petiole: parent->phytomers.at(source_tree.at(s)->parent_node_index)->axillary_vegetative_buds) {
+            for (const auto &vbud: petiole) {
+                if (vbud.shoot_ID == uint(s)) {
+                    pruned_shootID = uint(s);
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(pruned_shootID > 0);
+    plantarchitecture.pruneBranch(plantID, pruned_shootID, 0);
+
+    uint copyID = 0;
+    bool from_file_without_bud_shoots = false;
+    DOCTEST_SUBCASE("written and read back") {
+        plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+        copyID = plantarchitecture.readPlantStructureXML(xml_filename, true).front();
+        std::filesystem::remove(xml_filename);
+    }
+    DOCTEST_SUBCASE("read from a file written before the buds' shoots were saved") {
+        from_file_without_bud_shoots = true;
+        plantarchitecture.writePlantStructureXML(plantID, xml_filename);
+        std::ifstream file_in(xml_filename);
+        std::stringstream older_file;
+        std::string line;
+        while (std::getline(file_in, line)) {
+            if (line.find("vegetative_bud_shoot") == std::string::npos) {
+                older_file << line << "\n";
+            }
+        }
+        file_in.close();
+        std::ofstream(xml_filename) << older_file.str();
+        copyID = plantarchitecture.readPlantStructureXML(xml_filename, true).front();
+        std::filesystem::remove(xml_filename);
+    }
+    DOCTEST_SUBCASE("duplicated") {
+        copyID = plantarchitecture.duplicatePlantInstance(plantID, make_vec3(5, 0, 0), make_AxisRotation(0, 0, 0), 500);
+    }
+    DOCTEST_REQUIRE(copyID != 0);
+
+    const auto &copy_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, copyID);
+    std::vector<std::shared_ptr<Shoot>> source_shoots;
+    for (const auto &shoot: source_tree) {
+        if (!shoot->phytomers.empty()) {
+            source_shoots.push_back(shoot);
+        }
+    }
+    DOCTEST_REQUIRE(source_shoots.size() == copy_tree.size());
+
+    size_t grown_buds = 0, considered_buds = 0, shoot_mismatches = 0, label_mismatches = 0;
+    for (size_t s = 0; s < source_shoots.size(); s++) {
+        for (size_t p = 0; p < source_shoots.at(s)->phytomers.size(); p++) {
+            const auto &source_buds = source_shoots.at(s)->phytomers.at(p)->axillary_vegetative_buds;
+            const auto &copy_buds = copy_tree.at(s)->phytomers.at(p)->axillary_vegetative_buds;
+            DOCTEST_REQUIRE(source_buds.size() == copy_buds.size());
+            for (size_t petiole = 0; petiole < source_buds.size(); petiole++) {
+                DOCTEST_REQUIRE(source_buds.at(petiole).size() == copy_buds.at(petiole).size());
+                for (size_t b = 0; b < source_buds.at(petiole).size(); b++) {
+                    const VegetativeBud &source_bud = source_buds.at(petiole).at(b);
+                    const VegetativeBud &copy_bud = copy_buds.at(petiole).at(b);
+                    if (copy_bud.shoot_type_label != source_bud.shoot_type_label) {
+                        label_mismatches++;
+                    }
+                    if (source_bud.shoot_ID == uint(-1)) {
+                        considered_buds += source_bud.shoot_type_label == "spur" ? 1 : 0;
+                        // The scaffold limbs were put on the trunk when the tree was built rather than grown from a bud. An older file does not tell them apart, so they are taken to have grown from the bud
+                        // at the place they are attached to.
+                        const bool names_limb_here = from_file_without_bud_shoots && copy_bud.shoot_ID < copy_tree.size() && copy_tree.at(copy_bud.shoot_ID)->shoot_type_label == "scaffold" &&
+                                                     copy_tree.at(copy_bud.shoot_ID)->parent_shoot_ID == int(s) && copy_tree.at(copy_bud.shoot_ID)->parent_node_index == p;
+                        shoot_mismatches += (copy_bud.shoot_ID == uint(-1) || names_limb_here) ? 0 : 1;
+                        continue;
+                    }
+                    grown_buds++;
+                    if (source_bud.shoot_ID == pruned_shootID) {
+                        // An older file has nothing to tell this bud from one that never grew
+                        shoot_mismatches += (copy_bud.shoot_ID == VegetativeBud::pruned_shoot_ID || from_file_without_bud_shoots) ? 0 : 1;
+                        continue;
+                    }
+                    // The bud names the copy of the shoot it grew
+                    const auto &source_child = source_tree.at(source_bud.shoot_ID);
+                    if (copy_bud.shoot_ID >= copy_tree.size() || copy_tree.at(copy_bud.shoot_ID)->parent_shoot_ID != int(s) || copy_tree.at(copy_bud.shoot_ID)->parent_node_index != source_child->parent_node_index ||
+                        copy_tree.at(copy_bud.shoot_ID)->phytomers.size() != source_child->phytomers.size()) {
+                        shoot_mismatches++;
+                    }
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(grown_buds > 10);
+    DOCTEST_REQUIRE(considered_buds > 10);
+    DOCTEST_CHECK(shoot_mismatches == 0);
+    if (!from_file_without_bud_shoots) {
+        DOCTEST_CHECK(label_mismatches == 0);
+
+        // Growing both on in the middle of the season gives neither of them more shoots
+        const size_t shoots_before = source_shoots.size();
+        plantarchitecture.advanceTime(plantID, 2);
+        plantarchitecture.advanceTime(copyID, 2);
+        size_t source_shoots_after = 0;
+        for (const auto &shoot: PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID)) {
+            source_shoots_after += shoot->phytomers.empty() ? 0 : 1;
+        }
+        DOCTEST_REQUIRE(source_shoots_after == shoots_before);
+        DOCTEST_CHECK(PlantArchitectureTestHelper::getShootTree(plantarchitecture, copyID).size() == shoots_before);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture soft collision avoidance avoids a wall however it is divided") {
+    // Whether there was anything to avoid was judged by the distance to the centers of the primitives. The center of a wall made of a single patch is far from most of the plants growing beside it, so they grew
+    // straight through it, but not through the same wall made of small patches.
+    for (int divisions: {1, 20}) {
+        DOCTEST_CAPTURE(divisions);
+        Context context;
+        context.seedRandomGenerator(7);
+        const float wall_position = 0.08f, wall_size = 2.f;
+        std::vector<uint> wall_UUIDs;
+        for (int i = 0; i < divisions; i++) {
+            for (int j = 0; j < divisions; j++) {
+                const vec3 center = make_vec3(wall_position, wall_size * ((float(i) + 0.5f) / float(divisions) - 0.5f), wall_size * (float(j) + 0.5f) / float(divisions));
+                wall_UUIDs.push_back(context.addPatch(center, make_vec2(wall_size, wall_size) / float(divisions), make_SphericalCoord(0.5f * float(M_PI), 0.5f * float(M_PI))));
+            }
+        }
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary("cowpea");
+        plantarchitecture.enableSoftCollisionAvoidance(wall_UUIDs);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 25);
+
+        size_t stem_nodes = 0, nodes_past_wall = 0, nodes_near_wall = 0;
+        for (uint objID: plantarchitecture.getPlantInternodeObjectIDs(plantID)) {
+            for (const vec3 &node: context.getTubeObjectNodes(objID)) {
+                stem_nodes++;
+                nodes_past_wall += node.x > wall_position ? 1 : 0;
+                nodes_near_wall += node.x > wall_position - 0.05f ? 1 : 0;
+            }
+        }
+        DOCTEST_REQUIRE(stem_nodes > 20);
+        DOCTEST_REQUIRE(nodes_near_wall > 0); // the plant does grow toward it
+        DOCTEST_CHECK(nodes_past_wall == 0);
+    }
+}
+
 DOCTEST_TEST_CASE("Nitrogen Model - Initialization") {
     Context context;
     PlantArchitecture plantarchitecture(&context);
@@ -11809,6 +12186,338 @@ DOCTEST_TEST_CASE("getPlantArticulation links, joints, and source objects") {
     DOCTEST_CHECK(leaf_links > 0);
 
     DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID + 1)));
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation gives each leaf the mass of its own blade") {
+    // Leaves on one plant range from just emerged to full size, and the leaflets of a compound leaf differ in size
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+    USDExportParameters params;
+    params.leaf_mass_per_area = 0.08f;
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID, params);
+
+    const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<float> leaf_areas = plantarchitecture.getPlantLeafAreas(plantID);
+    DOCTEST_REQUIRE(leaf_objIDs.size() == leaf_areas.size());
+    std::map<uint, float> area_of_leaf;
+    float smallest_area = std::numeric_limits<float>::max();
+    float largest_area = 0.f;
+    for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+        area_of_leaf[leaf_objIDs[i]] = leaf_areas[i];
+        smallest_area = std::min(smallest_area, leaf_areas[i]);
+        largest_area = std::max(largest_area, leaf_areas[i]);
+    }
+    DOCTEST_REQUIRE(largest_area > 4.f * smallest_area);
+
+    float largest_error = 0.f;
+    uint leaves_checked = 0;
+    for (const PlantArticulationLink &link: articulation.links) {
+        if (link.type == ARTICULATION_LINK_LEAF) {
+            // A milligram is the least that a leaf link weighs
+            const float expected_mass = std::max(1e-6f, params.leaf_mass_per_area * area_of_leaf.at(link.source_objID));
+            largest_error = std::max(largest_error, std::abs(link.mass - expected_mass) / expected_mass);
+            leaves_checked++;
+        }
+    }
+    DOCTEST_CHECK(largest_error < 1e-3f);
+    // However small, every leaf is there
+    DOCTEST_CHECK(leaves_checked == leaf_objIDs.size());
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation divides leaf blades into hinged segments") {
+    // Tomato leaflets are curved, drooped and stalked, and strawberry has another lattice that three does not divide evenly
+    for (const std::string plant_model: {"tomato", "strawberry", "bean"}) {
+        DOCTEST_CAPTURE(plant_model);
+        Context context;
+        context.seedRandomGenerator(7);
+        PlantArchitecture plantarchitecture(&context);
+        plantarchitecture.disableMessages();
+        plantarchitecture.loadPlantModelFromLibrary(plant_model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+        auto rotate = [](const PlantArticulationLink &link, const vec3 &v) {
+            const vec3 q = make_vec3(link.qx, link.qy, link.qz);
+            const vec3 t = 2.f * cross(q, v);
+            return v + link.qw * t + cross(q, t);
+        };
+        const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+        const std::vector<float> leaf_areas = plantarchitecture.getPlantLeafAreas(plantID);
+        std::map<uint, float> area_of_leaf;
+        for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+            area_of_leaf[leaf_objIDs[i]] = leaf_areas[i];
+        }
+
+        const PlantArticulation whole = plantarchitecture.getPlantArticulation(plantID);
+        for (uint segment_count: {2u, 3u, 5u}) {
+            DOCTEST_CAPTURE(segment_count);
+            USDExportParameters params;
+            params.leaf_segments = segment_count;
+            params.leaf_bending_stiffness = 1e-3f;
+            params.petiole_elastic_modulus = 1e8f;
+            const PlantArticulation divided = plantarchitecture.getPlantArticulation(plantID, params);
+
+            std::map<uint, std::vector<size_t>> links_of_leaf;
+            std::set<std::string> names;
+            size_t other_links = 0;
+            for (size_t i = 0; i < divided.links.size(); i++) {
+                names.insert(divided.links[i].name);
+                if (divided.links[i].type == ARTICULATION_LINK_LEAF) {
+                    links_of_leaf[divided.links[i].source_objID].push_back(i);
+                } else {
+                    other_links++;
+                    DOCTEST_CHECK(divided.links[i].leaf_segment_count == 1);
+                }
+            }
+            DOCTEST_CHECK(names.size() == divided.links.size());
+            DOCTEST_CHECK(links_of_leaf.size() == leaf_objIDs.size());
+            DOCTEST_CHECK(other_links + leaf_objIDs.size() == whole.links.size());
+            std::vector<const PlantArticulationJoint *> joint_of_link(divided.links.size(), nullptr);
+            for (const PlantArticulationJoint &joint: divided.joints) {
+                joint_of_link.at(joint.child_index) = &joint;
+            }
+
+            uint divided_leaves = 0;
+            float mass_error = 0.f, surface_error = 0.f, pivot_error = 0.f;
+            bool vertices_assigned_once = true, joints_as_expected = true, bends_down = true;
+            for (const auto &[objID, segments]: links_of_leaf) {
+                if (segments.size() == 1) {
+                    continue; // too small to divide
+                }
+                divided_leaves++;
+                DOCTEST_REQUIRE(segments.size() == segment_count);
+                float mass = 0.f;
+                float surface = 0.f;
+                std::vector<int> times_assigned(context.getPolymeshObjectVertexCount(objID), 0);
+                for (uint k = 0; k < segment_count; k++) {
+                    const PlantArticulationLink &link = divided.links[segments[k]];
+                    const PlantArticulationJoint &joint = *joint_of_link[segments[k]];
+                    mass += link.mass;
+                    for (size_t v = 0; v + 2 < link.segment_triangles.size(); v += 3) {
+                        surface += 0.5f * cross(link.segment_triangles[v + 1] - link.segment_triangles[v], link.segment_triangles[v + 2] - link.segment_triangles[v]).magnitude();
+                    }
+                    for (uint vertex: link.segment_vertices) {
+                        times_assigned.at(vertex)++;
+                    }
+                    joints_as_expected = joints_as_expected && link.leaf_segment == k && link.leaf_segment_count == segment_count && joint.is_hinge == (k > 0) && joint.stiffness > 0.f;
+                    joints_as_expected = joints_as_expected && joint.damping == doctest::Approx(params.damping_time_constant * joint.stiffness);
+                    if (k > 0) {
+                        const PlantArticulationLink &inner = divided.links[segments[k - 1]];
+                        joints_as_expected = joints_as_expected && link.parent_index == static_cast<int>(segments[k - 1]);
+                        // The two sides of the hinge meet, on the way from one segment to the next
+                        const vec3 pivot = inner.position + rotate(inner, joint.anchor_in_parent);
+                        pivot_error = std::max(pivot_error, (pivot - (link.position + rotate(link, joint.anchor_in_child))).magnitude());
+                        bends_down = bends_down && (link.position - pivot) * rotate(link, make_vec3(1, 0, 0)) > 0.f && (pivot - inner.position) * rotate(inner, make_vec3(1, 0, 0)) > 0.f;
+                        // Turning about the hinge by a positive angle moves the outer segment toward the underside of the blade
+                        const vec3 upper_side = rotate(link, make_vec3(0, 0, 1));
+                        bends_down = bends_down && cross(rotate(link, joint.hinge_axis), link.position - pivot) * upper_side < 0.f;
+                    }
+                }
+                const float expected_mass = params.leaf_mass_per_area * area_of_leaf.at(objID);
+                if (expected_mass > 1e-5f * float(segment_count)) { // segments at the least mass of a link add up to more
+                    mass_error = std::max(mass_error, std::abs(mass / expected_mass - 1.f));
+                }
+                float object_surface = 0.f;
+                for (uint UUID: context.filterPrimitivesByData(context.getObjectPrimitiveUUIDs(objID), "object_label", "leaf")) {
+                    const std::vector<vec3> corners = context.getPrimitiveVertices(UUID);
+                    object_surface += 0.5f * cross(corners[1] - corners[0], corners[2] - corners[0]).magnitude();
+                }
+                surface_error = std::max(surface_error, std::abs(surface / object_surface - 1.f));
+                vertices_assigned_once = vertices_assigned_once && std::all_of(times_assigned.begin(), times_assigned.end(), [](int count) { return count == 1; });
+            }
+            DOCTEST_CHECK(divided_leaves > leaf_objIDs.size() / 2);
+            DOCTEST_CHECK(mass_error < 1e-3f);
+            DOCTEST_CHECK(surface_error < 1e-3f);
+            DOCTEST_CHECK(pivot_error < 1e-6f);
+            DOCTEST_CHECK(vertices_assigned_once);
+            DOCTEST_CHECK(joints_as_expected);
+            DOCTEST_CHECK(bends_down);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation keeps the leaves and fruit of a plant whose lowest internodes are too short for links") {
+    // The crown of a strawberry is a stack of internodes shorter than they are thick, from which its leaves and trusses grow
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("strawberry");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 90);
+
+    std::set<uint> linked_objects;
+    uint root_count = 0;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID).links) {
+        linked_objects.insert(link.source_objID);
+        root_count += link.parent_index < 0;
+    }
+    DOCTEST_CHECK(root_count == 1);
+    const std::vector<uint> fruit = plantarchitecture.getPlantFruitObjectIDs(plantID);
+    DOCTEST_REQUIRE(!fruit.empty());
+    const std::vector<uint> leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_CHECK(std::count_if(leaves.begin(), leaves.end(), [&](uint objID) { return linked_objects.count(objID) == 0; }) == 0);
+    DOCTEST_CHECK(std::count_if(fruit.begin(), fruit.end(), [&](uint objID) { return linked_objects.count(objID) == 0; }) == 0);
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation divides only the leaves asked for, such as those near fruit") {
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("strawberry");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 90);
+
+    const std::vector<uint> all_leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<uint> near_leaves = plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 0.05f);
+    DOCTEST_REQUIRE(!near_leaves.empty());
+    DOCTEST_CHECK(near_leaves.size() < all_leaves.size());
+    DOCTEST_CHECK(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 100.f).size() == all_leaves.size());
+
+    USDExportParameters params;
+    params.leaf_segments = 3;
+    params.leaf_bending_stiffness = 1e-3f;
+    params.petiole_elastic_modulus = 1e8f;
+    params.segmented_leaf_objIDs = near_leaves;
+    std::set<uint> divided;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID, params).links) {
+        if (link.leaf_segment_count > 1) {
+            divided.insert(link.source_objID);
+        }
+    }
+    DOCTEST_CHECK(!divided.empty());
+    const std::set<uint> near_set(near_leaves.begin(), near_leaves.end());
+    DOCTEST_CHECK(std::includes(near_set.begin(), near_set.end(), divided.begin(), divided.end()));
+
+    // An object that is not a leaf of the plant
+    params.segmented_leaf_objIDs = plantarchitecture.getPlantFruitObjectIDs(plantID);
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    // An empty list divides none, as when no leaf is near a fruit
+    params.segmented_leaf_objIDs = std::vector<uint>();
+    const std::vector<PlantArticulationLink> undivided = plantarchitecture.getPlantArticulation(plantID, params).links;
+    DOCTEST_CHECK(std::all_of(undivided.begin(), undivided.end(), [](const PlantArticulationLink &link) { return link.leaf_segment_count == 1; }));
+    params.segmented_leaf_objIDs.reset();
+    // Segments need a blade stiffness, which has no default
+    params.leaf_bending_stiffness = 0.f;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    params.leaf_segments = 0;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    // A blade far too weak to carry itself
+    params.leaf_segments = 3;
+    params.leaf_bending_stiffness = 1e-9f;
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantArticulation(plantID, params)));
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, -1.f)));
+    DOCTEST_CHECK_THROWS(static_cast<void>(plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID + 1, 0.1f)));
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation pivots each leaflet of a compound leaf at its own base") {
+    // Lateral leaflets grow at points along the petiole, so each must hang from the petiole segment it grows on,
+    // and turn about its own base rather than about the tip of the petiole.
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+
+    auto rotate = [](float qw, float qx, float qy, float qz, const vec3 &v) {
+        const vec3 q = make_vec3(qx, qy, qz);
+        const vec3 t = 2.f * cross(q, v);
+        return v + qw * t + cross(q, t);
+    };
+
+    const std::vector<uint> leaf_objIDs = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    const std::vector<vec3> leaf_bases = plantarchitecture.getPlantLeafBases(plantID);
+    DOCTEST_REQUIRE(leaf_objIDs.size() == leaf_bases.size());
+    std::map<uint, vec3> base_of_leaf;
+    for (size_t i = 0; i < leaf_objIDs.size(); i++) {
+        base_of_leaf[leaf_objIDs[i]] = leaf_bases[i];
+    }
+
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID);
+    uint leaflets_checked = 0;
+    uint lateral_leaflets = 0;
+    float largest_pivot_error = 0.f;
+    for (const auto &joint: articulation.joints) {
+        const PlantArticulationLink &child = articulation.links.at(joint.child_index);
+        if (child.type != ARTICULATION_LINK_LEAF) {
+            continue;
+        }
+        DOCTEST_REQUIRE(base_of_leaf.count(child.source_objID) == 1);
+        const vec3 base = base_of_leaf.at(child.source_objID);
+        const PlantArticulationLink &parent = articulation.links.at(joint.parent_index);
+        const vec3 pivot = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, joint.anchor_in_parent);
+        largest_pivot_error = std::max(largest_pivot_error, (pivot - base).magnitude());
+        leaflets_checked++;
+
+        // A lateral leaflet grows short of the petiole tip, and hangs from the petiole segment it grows on. (A leaf on a petiole too
+        // short to have segment links hangs from the internode instead.)
+        if (parent.type == ARTICULATION_LINK_PETIOLE) {
+            const vec3 petiole_tip = context.getTubeObjectNodes(parent.source_objID).back();
+            if ((base - petiole_tip).magnitude() > 0.005f) {
+                lateral_leaflets++;
+                const vec3 segment_start = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, -parent.half_length));
+                const vec3 segment_end = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, parent.half_length));
+                const vec3 axis = segment_end - segment_start;
+                const float along = clamp((base - segment_start) * axis / (axis * axis), 0.f, 1.f);
+                DOCTEST_CHECK((base - (segment_start + along * axis)).magnitude() < parent.radius + 0.002f);
+            }
+        }
+    }
+    DOCTEST_REQUIRE(leaflets_checked > 0);
+    DOCTEST_CHECK(lateral_leaflets > 0);
+    DOCTEST_CHECK(largest_pivot_error < 1e-4f);
+}
+
+DOCTEST_TEST_CASE("getPlantArticulation pivots each flower and fruit of a truss where it is attached") {
+    // Flowers and fruit grow at points along the peduncle, so each must hang from the peduncle segment it grows on,
+    // and turn about its own point of attachment rather than about the tip of the peduncle.
+    auto rotate = [](float qw, float qx, float qy, float qz, const vec3 &v) {
+        const vec3 q = make_vec3(qx, qy, qz);
+        const vec3 t = 2.f * cross(q, v);
+        return v + qw * t + cross(q, t);
+    };
+
+    // At this age the plant carries both flowers and fruit
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+    uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 120);
+
+    std::map<uint, uint> organs_short_of_tip; // keyed by link type
+    float largest_pivot_error = 0.f;
+    float largest_distance_from_parent = 0.f;
+    const PlantArticulation articulation = plantarchitecture.getPlantArticulation(plantID);
+    for (const auto &joint: articulation.joints) {
+        const PlantArticulationLink &child = articulation.links.at(joint.child_index);
+        if (child.joint.type != PLANT_JOINT_PEDICEL) {
+            continue;
+        }
+        const vec3 attachment = plantarchitecture.getPlantJointFrame(plantID, child.joint).pivot;
+        const PlantArticulationLink &parent = articulation.links.at(joint.parent_index);
+        const vec3 pivot = parent.position + rotate(parent.qw, parent.qx, parent.qy, parent.qz, joint.anchor_in_parent);
+        largest_pivot_error = std::max(largest_pivot_error, (pivot - attachment).magnitude());
+
+        if (parent.type == ARTICULATION_LINK_PEDUNCLE) {
+            const vec3 half_axis = rotate(parent.qw, parent.qx, parent.qy, parent.qz, make_vec3(0, 0, parent.half_length));
+            const float along = clamp((attachment - parent.position) * half_axis / (half_axis * half_axis), -1.f, 1.f);
+            largest_distance_from_parent = std::max(largest_distance_from_parent, (attachment - (parent.position + along * half_axis)).magnitude() - parent.radius);
+
+            const vec3 peduncle_tip = context.getTubeObjectNodes(parent.source_objID).back();
+            if ((attachment - peduncle_tip).magnitude() > 0.005f) {
+                organs_short_of_tip[child.type]++;
+            }
+        }
+    }
+    DOCTEST_CHECK(organs_short_of_tip[ARTICULATION_LINK_FLOWER] > 0);
+    DOCTEST_CHECK(organs_short_of_tip[ARTICULATION_LINK_FRUIT] > 0);
+    DOCTEST_CHECK(largest_pivot_error < 1e-4f);
+    DOCTEST_CHECK(largest_distance_from_parent < 0.002f);
 }
 
 DOCTEST_TEST_CASE("USD export joint frames agree with the rest pose") {
@@ -16035,6 +16744,52 @@ DOCTEST_TEST_CASE("USD export writes the normal maps of materials") {
     std::filesystem::remove(bump);
 }
 
+DOCTEST_TEST_CASE("USD export writes the mass of small leaves without rounding it") {
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 40);
+    const USDExportParameters params;
+
+    const std::string filename = "test_usd_leaf_mass.usda";
+    plantarchitecture.writePlantStructureUSD(plantID, filename, params);
+    std::ifstream file(filename);
+    DOCTEST_REQUIRE(file.is_open());
+
+    // Mass of each rigid body, by the name of its prim. The first mass after a prim's name is its own.
+    std::map<std::string, float> written_mass;
+    const std::string prim_label = "def Xform \"";
+    const std::string mass_label = "float physics:mass = ";
+    std::string line, prim;
+    while (std::getline(file, line)) {
+        const size_t prim_position = line.find(prim_label);
+        const size_t mass_position = line.find(mass_label);
+        if (prim_position != std::string::npos) {
+            const size_t start = prim_position + prim_label.size();
+            prim = line.substr(start, line.find('"', start) - start);
+        } else if (mass_position != std::string::npos) {
+            written_mass.emplace(prim, std::stof(line.substr(mass_position + mass_label.size())));
+        }
+    }
+    file.close();
+    std::remove(filename.c_str());
+
+    float smallest_mass = std::numeric_limits<float>::max();
+    float largest_error = 0.f;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID, params).links) {
+        if (link.type == ARTICULATION_LINK_LEAF) {
+            DOCTEST_CAPTURE(link.name);
+            DOCTEST_REQUIRE(written_mass.count(link.name) == 1);
+            smallest_mass = std::min(smallest_mass, link.mass);
+            largest_error = std::max(largest_error, std::abs(written_mass.at(link.name) / link.mass - 1.f));
+        }
+    }
+    DOCTEST_REQUIRE(smallest_mass < 1e-4f);
+    DOCTEST_CHECK(largest_error < 1e-5f);
+}
+
 DOCTEST_TEST_CASE("USD export physics properties") {
     Context context;
     PlantArchitecture plantarchitecture(&context);
@@ -16102,7 +16857,7 @@ DOCTEST_TEST_CASE("USD export joints are sprung D6 joints PhysX can simulate") {
 
     // Defaults of USDExportParameters
     const float damping_time_constant = 0.02f;
-    const float armature_stability_ratio = 8.f;
+    const float armature_stability_ratio = 1.f;
     const float physics_steps_per_second = 60.f;
     const float organ_spring_stiffness = 10.f;
     const float organ_spring_damping = 1.f;
@@ -16172,6 +16927,176 @@ DOCTEST_TEST_CASE("USD export joints are sprung D6 joints PhysX can simulate") {
     DOCTEST_CHECK(organ_joint_count > 0);
 }
 
+DOCTEST_TEST_CASE("Plant articulation links of leaves, flowers and fruit are at their centers of mass") {
+    // An origin averaged over the vertices of the mesh is pulled toward the parts that have many of them, such as a leaflet's stalk or a fruit's calyx
+    Context context;
+    context.seedRandomGenerator(1);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+
+    auto length_of = [&](uint objID) {
+        vec3 lower, upper;
+        context.getObjectBoundingBox(objID, lower, upper);
+        return (upper - lower).magnitude();
+    };
+
+    size_t leaves = 0, fruit = 0, flowers = 0;
+    for (const auto &crop: {std::pair<const char *, float>{"cherrytomato", 150.f}, {"strawberry", 90.f}, {"bean", 45.f}}) {
+        const char *model = crop.first;
+        const float age = crop.second;
+        DOCTEST_CAPTURE(model);
+        plantarchitecture.loadPlantModelFromLibrary(model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), age);
+        const PlantArticulation whole = plantarchitecture.getPlantArticulation(plantID);
+
+        float worst_leaf = 0, worst_flower = 0, worst_fruit = 0;
+        std::map<uint, vec3> leaf_centers;
+        for (const PlantArticulationLink &link: whole.links) {
+            if (link.type != ARTICULATION_LINK_LEAF && link.type != ARTICULATION_LINK_FRUIT && link.type != ARTICULATION_LINK_FLOWER) {
+                continue;
+            }
+            // Center of the surface, without a leaflet's stalk, which has no mass here
+            vec3 surface_center = nullorigin;
+            float area = 0;
+            for (uint UUID: context.getObjectPrimitiveUUIDs(link.source_objID)) {
+                std::string label;
+                if (context.doesPrimitiveDataExist(UUID, "object_label")) {
+                    context.getPrimitiveData(UUID, "object_label", label);
+                }
+                const std::vector<vec3> corners = context.getPrimitiveVertices(UUID);
+                if (label == "petiolule" || corners.size() != 3) {
+                    continue;
+                }
+                const float a = context.getPrimitiveArea(UUID);
+                area += a;
+                surface_center = surface_center + a / 3.f * (corners[0] + corners[1] + corners[2]);
+            }
+            DOCTEST_REQUIRE(area > 0.f);
+            surface_center = surface_center / area;
+            const float size = length_of(link.source_objID);
+
+            if (link.type == ARTICULATION_LINK_FRUIT) {
+                // Center of the volume, from the tetrahedra between a point and each triangle
+                vec3 moment = nullorigin;
+                float volume = 0;
+                for (uint UUID: context.getObjectPrimitiveUUIDs(link.source_objID)) {
+                    const std::vector<vec3> corners = context.getPrimitiveVertices(UUID);
+                    const vec3 p = corners.at(0) - surface_center, q = corners.at(1) - surface_center, r = corners.at(2) - surface_center;
+                    const float v = p * cross(q, r) / 6.f;
+                    volume += v;
+                    moment = moment + v / 4.f * (p + q + r);
+                }
+                worst_fruit = std::max(worst_fruit, (surface_center + moment / volume - link.position).magnitude() / size);
+                fruit++;
+            } else if (link.type == ARTICULATION_LINK_FLOWER) {
+                worst_flower = std::max(worst_flower, (surface_center - link.position).magnitude() / size);
+                flowers++;
+            } else {
+                worst_leaf = std::max(worst_leaf, (surface_center - link.position).magnitude() / size);
+                leaf_centers[link.source_objID] = link.position;
+                leaves++;
+            }
+        }
+        DOCTEST_CHECK(worst_leaf < 1e-3f);
+        DOCTEST_CHECK(worst_flower < 1e-3f);
+        DOCTEST_CHECK(worst_fruit < 1e-3f);
+
+        // Dividing a leaf does not move its center of mass
+        USDExportParameters divided;
+        divided.leaf_segments = 3;
+        divided.leaf_bending_stiffness = 2e-4f;
+        std::map<uint, std::pair<vec3, float>> pieces;
+        for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID, divided).links) {
+            if (link.leaf_segment_count > 1) {
+                auto &[moment, mass] = pieces[link.source_objID];
+                moment = moment + link.mass * link.position;
+                mass += link.mass;
+            }
+        }
+        for (const auto &[objID, piece]: pieces) {
+            // The least mass of a link shifts the center of very small leaves
+            if (piece.second > 1e-4f) {
+                DOCTEST_CHECK((piece.first / piece.second - leaf_centers.at(objID)).magnitude() < 2e-3f * length_of(objID));
+            }
+        }
+    }
+    DOCTEST_CHECK(leaves > 100);
+    DOCTEST_CHECK(fruit > 10);
+    DOCTEST_CHECK(flowers > 10);
+}
+
+DOCTEST_TEST_CASE("USD export states the center of mass of every link") {
+    // Without it, PhysX takes the center of the convex hull, and joints preloaded for the true one do not balance the weight
+    Context context;
+    context.seedRandomGenerator(1);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 150);
+
+    const std::string filename = "test_usd_center_of_mass.usda";
+    plantarchitecture.writePlantStructureUSD(plantID, filename);
+    std::ifstream file(filename);
+    DOCTEST_REQUIRE(file.is_open());
+    std::string line;
+    size_t bodies = 0, centers = 0;
+    while (std::getline(file, line)) {
+        bodies += line.find("\"PhysicsRigidBodyAPI\"") != std::string::npos;
+        centers += line.find("point3f physics:centerOfMass = (0, 0, 0)") != std::string::npos;
+    }
+    file.close();
+    std::remove(filename.c_str());
+    DOCTEST_CHECK(bodies > 100);
+    DOCTEST_CHECK(centers == bodies);
+}
+
+DOCTEST_TEST_CASE("USD export draws peduncles where they are") {
+    Context context;
+    context.seedRandomGenerator(1);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cherrytomato");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 150);
+
+    const std::string filename = "test_usd_peduncles.usda";
+    plantarchitecture.writePlantStructureUSD(plantID, filename);
+    std::ifstream file(filename);
+    DOCTEST_REQUIRE(file.is_open());
+    const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+    std::remove(filename.c_str());
+
+    size_t drawn = 0;
+    for (const PlantArticulationLink &link: plantarchitecture.getPlantArticulation(plantID).links) {
+        const size_t start = content.find("def Xform \"" + link.name + "\"");
+        if (link.type != ARTICULATION_LINK_PEDUNCLE || start == std::string::npos) {
+            continue;
+        }
+        const size_t end = content.find("        def Xform \"", start + 1);
+        const size_t mesh = content.find("def Mesh \"Visual\"", start);
+        if (mesh == std::string::npos || mesh > end) {
+            continue;
+        }
+        // Bounding box of the drawn mesh, in world coordinates
+        std::istringstream points(content.substr(content.find("points = [", mesh) + 10, content.find(']', content.find("points = [", mesh)) - content.find("points = [", mesh) - 10));
+        vec3 lower = make_vec3(1e6f, 1e6f, 1e6f), upper = -1.f * lower, v;
+        char mark;
+        while (points >> mark >> v.x >> mark >> v.y >> mark >> v.z >> mark) {
+            const vec3 q = make_vec3(link.qx, link.qy, link.qz);
+            const vec3 world = link.position + v + 2.f * link.qw * cross(q, v) + 2.f * cross(q, cross(q, v));
+            lower = make_vec3(std::min(lower.x, world.x), std::min(lower.y, world.y), std::min(lower.z, world.z));
+            upper = make_vec3(std::max(upper.x, world.x), std::max(upper.y, world.y), std::max(upper.z, world.z));
+            points >> mark; // the comma between points
+        }
+        vec3 expected_lower, expected_upper;
+        context.getObjectBoundingBox(link.source_objID, expected_lower, expected_upper);
+        DOCTEST_CHECK((lower - expected_lower).magnitude() < 1e-4f);
+        DOCTEST_CHECK((upper - expected_upper).magnitude() < 1e-4f);
+        drawn++;
+    }
+    DOCTEST_CHECK(drawn > 0);
+}
+
 DOCTEST_TEST_CASE("USD export joint damping and armature follow the export parameters") {
     Context context;
     PlantArchitecture plantarchitecture(&context);
@@ -16223,6 +17148,49 @@ DOCTEST_TEST_CASE("USD export joint damping and armature follow the export param
     bad_params.physics_steps_per_second = 0.f;
     DOCTEST_CHECK_THROWS(plantarchitecture.writePlantStructureUSD(plantID, filename, bad_params));
     std::remove(filename.c_str());
+}
+
+DOCTEST_TEST_CASE("USD export solver, soft contact and joint speed cap follow the export parameters") {
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20);
+    const std::string filename = "test_usd_push_stability.usda";
+    auto written = [&](const USDExportParameters &params) {
+        plantarchitecture.writePlantStructureUSD(plantID, filename, params);
+        std::ifstream in(filename);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        std::remove(filename.c_str());
+        return text;
+    };
+
+    // Defaults, with which pushed plants hold together in PhysX. Fruit keep rigid contact.
+    USDExportParameters params;
+    const std::string soft = written(params);
+    DOCTEST_CHECK(soft.find("solverType = \"PGS\"") != std::string::npos);
+    DOCTEST_CHECK(soft.find("solverPositionIterationCount = 8\n") != std::string::npos);
+    DOCTEST_CHECK(soft.find("compliantContactStiffness = 200") != std::string::npos);
+    DOCTEST_CHECK(soft.find("compliantContactDamping = 2") != std::string::npos);
+    DOCTEST_CHECK(soft.find("PhysicsMaterials/SoftTissueMaterial>") != std::string::npos);
+    DOCTEST_CHECK(soft.find("maxJointVelocity = 3000") != std::string::npos);
+
+    params.physx_solver_type = "TGS";
+    params.solver_position_iterations = 32;
+    params.contact_stiffness = 0;
+    params.max_joint_velocity = 0;
+    const std::string rigid = written(params);
+    DOCTEST_CHECK(rigid.find("solverType = \"TGS\"") != std::string::npos);
+    DOCTEST_CHECK(rigid.find("solverPositionIterationCount = 32\n") != std::string::npos);
+    DOCTEST_CHECK(rigid.find("SoftTissueMaterial") == std::string::npos);
+    DOCTEST_CHECK(rigid.find("maxJointVelocity") == std::string::npos);
+
+    params.physx_solver_type = "other";
+    DOCTEST_CHECK_THROWS(plantarchitecture.writePlantStructureUSD(plantID, filename, params));
+    params.physx_solver_type = "PGS";
+    params.contact_stiffness = -1;
+    DOCTEST_CHECK_THROWS(plantarchitecture.writePlantStructureUSD(plantID, filename, params));
 }
 
 DOCTEST_TEST_CASE("USD export branching topology") {
@@ -19217,6 +20185,89 @@ DOCTEST_TEST_CASE("PlantArchitecture duplicatePlantInstance copies the state of 
         const std::vector<uint> source_fruit = plantarchitecture.getPlantFruitObjectIDs(plantID);
         DOCTEST_CHECK(std::find(source_fruit.begin(), source_fruit.end(), objID) == source_fruit.end());
     }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture duplicatePlantInstance gives each organ the size it has on the source") {
+    // The first leaves of an annual are small because the plant was young when it made them. The copy replayed the phytomer creation function at the plant's present age, so they came back full size: the copy
+    // of a 15-day soybean had almost five times the leaf area of its source. The mature sizes that are drawn at random were drawn anew as well.
+    std::string model;
+    float age = 0.f;
+    float copy_age = 0.f;
+    DOCTEST_SUBCASE("soybean in its juvenile stage") {
+        model = "soybean";
+        age = 15.f;
+        copy_age = 15.f;
+    }
+    DOCTEST_SUBCASE("soybean, giving the copy an age of zero") {
+        model = "soybean";
+        age = 30.f;
+        copy_age = 0.f;
+    }
+    DOCTEST_SUBCASE("tomato, a compound leaf") {
+        model = "tomato";
+        age = 30.f;
+        copy_age = 30.f;
+    }
+    DOCTEST_SUBCASE("grapevine, a woody plant") {
+        model = "grapevine_VSP";
+        age = 60.f;
+        copy_age = 60.f;
+    }
+    DOCTEST_CAPTURE(model);
+    DOCTEST_CAPTURE(copy_age);
+
+    Context context;
+    context.seedRandomGenerator(3);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary(model);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), age);
+    const uint copyID = plantarchitecture.duplicatePlantInstance(plantID, make_vec3(3, 0, 0), make_AxisRotation(0, 0, 0), copy_age);
+
+    const auto &source_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, plantID);
+    const auto &copy_tree = PlantArchitectureTestHelper::getShootTree(plantarchitecture, copyID);
+    DOCTEST_REQUIRE(source_tree.size() == copy_tree.size());
+
+    float leaf_size_error = 0.f, internode_error = 0.f, petiole_error = 0.f, supported_area_error = 0.f;
+    size_t leaves = 0;
+    auto relativeError = [](float value, float expected) { return std::fabs(value - expected) / std::max(std::fabs(expected), 1e-6f); };
+    for (size_t s = 0; s < source_tree.size(); s++) {
+        DOCTEST_REQUIRE(source_tree.at(s)->phytomers.size() == copy_tree.at(s)->phytomers.size());
+        for (size_t p = 0; p < source_tree.at(s)->phytomers.size(); p++) {
+            const Phytomer &source = *source_tree.at(s)->phytomers.at(p);
+            const Phytomer &copy = *copy_tree.at(s)->phytomers.at(p);
+            internode_error = std::max(internode_error, relativeError(copy.getInternodeLength(), source.getInternodeLength()));
+            internode_error = std::max(internode_error, relativeError(copy.internode_length_max, source.internode_length_max));
+            supported_area_error = std::max(supported_area_error, relativeError(copy.downstream_leaf_area, source.downstream_leaf_area));
+            DOCTEST_REQUIRE(source.leaf_objIDs.size() == copy.leaf_objIDs.size());
+            for (size_t petiole = 0; petiole < source.leaf_objIDs.size(); petiole++) {
+                DOCTEST_REQUIRE(source.leaf_objIDs.at(petiole).size() == copy.leaf_objIDs.at(petiole).size());
+                petiole_error = std::max(petiole_error, relativeError(copy.petiole_length.at(petiole), source.petiole_length.at(petiole)));
+                petiole_error = std::max(petiole_error, relativeError(copy.petiole_length_max.at(petiole), source.petiole_length_max.at(petiole)));
+                petiole_error = std::max(petiole_error, relativeError(copy.petiole_radii.at(petiole).front(), source.petiole_radii.at(petiole).front()));
+                for (size_t leaf = 0; leaf < source.leaf_objIDs.at(petiole).size(); leaf++) {
+                    leaves++;
+                    leaf_size_error = std::max(leaf_size_error, relativeError(copy.leaf_size_max.at(petiole).at(leaf), source.leaf_size_max.at(petiole).at(leaf)));
+                    leaf_size_error = std::max(leaf_size_error, relativeError(copy.current_leaf_scale_factor.at(petiole), source.current_leaf_scale_factor.at(petiole)));
+                }
+            }
+        }
+    }
+    DOCTEST_REQUIRE(leaves > 0);
+    DOCTEST_CHECK(leaf_size_error < 1e-3f);
+    DOCTEST_CHECK(internode_error < 1e-2f);
+    DOCTEST_CHECK(petiole_error < 1e-3f);
+    DOCTEST_CHECK(supported_area_error < 1e-3f);
+
+    // The blades are built at that size, not only recorded at it. Each is a copy of a randomly picked prototype, whose shapes differ a little in area.
+    auto leafArea = [&](uint ID) {
+        float area = 0.f;
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(ID)) {
+            area += context.getObjectArea(objID);
+        }
+        return area;
+    };
+    DOCTEST_CHECK(leafArea(copyID) == doctest::Approx(leafArea(plantID)).epsilon(0.05).scale(0));
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture duplicatePlantInstance is independent of its source") {
@@ -31819,6 +32870,196 @@ DOCTEST_TEST_CASE("PlantArchitecture caches leaf prototypes per leaflet count wi
     DOCTEST_REQUIRE_MESSAGE(larger_count_followed_smaller, "no seed grew a phytomer with more leaflets than its shoot's first phytomer, so the cache was never indexed past the count it was built for");
 }
 
+namespace {
+    //! Texture file names of a plant's leaf blades
+    std::set<std::string> bladeTextures(const Context &context, const PlantArchitecture &plantarchitecture, uint plantID) {
+        std::set<std::string> textures;
+        for (uint UUID: context.getObjectPrimitiveUUIDs(plantarchitecture.getPlantLeafObjectIDs(plantID))) {
+            const std::string texture = context.getPrimitiveTextureFile(UUID);
+            if (!texture.empty()) {
+                textures.insert(std::filesystem::path(texture).filename().string());
+            }
+        }
+        return textures;
+    }
+
+    bool isSameShape(const std::vector<float> &a, const std::vector<float> &b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.size(); i++) {
+            if (std::fabs(a.at(i) - b.at(i)) > 0.01f / float(a.size())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    //! The distinct shapes of a plant's blades that have a given texture, each as the shares of the blade's area its triangles have, which do not depend on the size and pose of a leaf that does not bend
+    std::vector<std::vector<float>> bladeShapes(const Context &context, const PlantArchitecture &plantarchitecture, uint plantID, const std::string &texture) {
+        std::vector<std::vector<float>> shapes;
+        for (uint objID: plantarchitecture.getPlantLeafObjectIDs(plantID)) {
+            std::vector<float> shape;
+            for (uint UUID: context.getObjectPrimitiveUUIDs(objID)) {
+                if (std::filesystem::path(context.getPrimitiveTextureFile(UUID)).filename() == texture) {
+                    const std::vector<vec3> vertices = context.getPrimitiveVertices(UUID);
+                    shape.push_back(0.5f * cross(vertices.at(1) - vertices.at(0), vertices.at(2) - vertices.at(0)).magnitude());
+                }
+            }
+            if (shape.empty()) {
+                continue;
+            }
+            const float total = std::accumulate(shape.begin(), shape.end(), 0.f);
+            for (float &area: shape) {
+                area /= total;
+            }
+            if (std::none_of(shapes.begin(), shapes.end(), [&](const std::vector<float> &other) { return isSameShape(shape, other); })) {
+                shapes.push_back(shape);
+            }
+        }
+        return shapes;
+    }
+
+    //! Rigid blades of another image and a random shape, with one shape for each leaflet of the compound leaf so that a plant has them all
+    void editBlade(LeafPrototype &prototype) {
+        prototype.leaf_texture_file = {{0, "SoybeanLeaf.png"}};
+        prototype.leaf_class_map_file.clear();
+        prototype.longitudinal_curvature.uniformDistribution(-0.8f, 0.8f);
+        prototype.midrib_fold_fraction.uniformDistribution(0.f, 0.6f);
+        prototype.flexibility = 0.f;
+        prototype.build_petiolule = false;
+        prototype.unique_prototypes = 1;
+    }
+} // namespace
+
+DOCTEST_TEST_CASE("PlantArchitecture a plant built after its leaf parameters were edited has the edited leaves") {
+    // The leaves of a shoot type are copies of a few cached blades. The cache once went by an identifier that a copy of the parameters keeps, so after one plant had been built, a changed leaf image or
+    // shape was ignored without a word until the model was loaded again.
+    Context context_first;
+    context_first.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture_first(&context_first);
+    plantarchitecture_first.disableMessages();
+    plantarchitecture_first.loadPlantModelFromLibrary("cowpea");
+    ShootParameters shoot_parameters = plantarchitecture_first.getCurrentShootParameters("trifoliate");
+    editBlade(shoot_parameters.phytomer_parameters.leaf.prototype);
+    plantarchitecture_first.updateCurrentShootParameters("trifoliate", shoot_parameters);
+    const uint plantID_edited_first = plantarchitecture_first.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 25);
+
+    Context context;
+    context.seedRandomGenerator(7);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("cowpea");
+    const ShootParameters library_parameters = plantarchitecture.getCurrentShootParameters("trifoliate");
+    const uint plantID_before = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 15);
+    DOCTEST_REQUIRE(bladeTextures(context, plantarchitecture, plantID_before).count("CowpeaLeaf_tip_centered.png") == 1);
+    shoot_parameters = library_parameters;
+    editBlade(shoot_parameters.phytomer_parameters.leaf.prototype);
+    plantarchitecture.updateCurrentShootParameters("trifoliate", shoot_parameters);
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(1, 0, 0), 25);
+
+    const std::set<std::string> edited_textures = {"CowpeaLeaf_unifoliate_centered.png", "SoybeanLeaf.png"};
+    DOCTEST_CHECK(bladeTextures(context_first, plantarchitecture_first, plantID_edited_first) == edited_textures);
+    DOCTEST_CHECK(bladeTextures(context, plantarchitecture, plantID) == edited_textures);
+
+    // The blades are those of the plant whose parameters were edited before anything was built
+    const std::vector<std::vector<float>> shapes = bladeShapes(context, plantarchitecture, plantID, "SoybeanLeaf.png");
+    const std::vector<std::vector<float>> shapes_edited_first = bladeShapes(context_first, plantarchitecture_first, plantID_edited_first, "SoybeanLeaf.png");
+    DOCTEST_CHECK(shapes.size() == 3); // the three leaflets, whose shapes are drawn at random
+    DOCTEST_CHECK(shapes_edited_first.size() == 3);
+    for (const std::vector<float> &shape: shapes) {
+        DOCTEST_CHECK(std::any_of(shapes_edited_first.begin(), shapes_edited_first.end(), [&](const std::vector<float> &other) { return isSameShape(shape, other); }));
+    }
+
+    // The first plant keeps its own leaves as it grows, and going back to the library's parameters gives the library's leaves again, from the blades already made
+    plantarchitecture.advanceTime(plantID_before, 5);
+    DOCTEST_CHECK(bladeTextures(context, plantarchitecture, plantID_before).count("CowpeaLeaf_tip_centered.png") == 1);
+    plantarchitecture.defineShootType("trifoliate", library_parameters);
+    const uint plantID_restored = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(2, 0, 0), 15);
+    DOCTEST_CHECK(bladeTextures(context, plantarchitecture, plantID_restored) == bladeTextures(context, plantarchitecture, plantID_before));
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a shoot type copied from another and edited has its own leaves") {
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    ShootParameters shoot_parameters = plantarchitecture.getCurrentShootParameters("mainstem");
+    editBlade(shoot_parameters.phytomer_parameters.leaf.prototype);
+    plantarchitecture.defineShootType("edited", shoot_parameters);
+    std::vector<std::set<std::string>> textures;
+    for (const std::string label: {"mainstem", "edited"}) {
+        const uint plantID = plantarchitecture.addPlantInstance(nullorigin, 0);
+        plantarchitecture.addBaseStemShoot(plantID, 3, make_AxisRotation(0, 0, 0), 0.003f, 0.05f, 1.f, 1.f, 0.f, label);
+        textures.push_back(bladeTextures(context, plantarchitecture, plantID));
+    }
+    DOCTEST_CHECK(textures.front() == std::set<std::string>{"TomatoLeaf_blade.png"});
+    DOCTEST_CHECK(textures.back() == std::set<std::string>{"SoybeanLeaf.png"});
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a shoot type read and written back unchanged reuses its cached leaves") {
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("tomato");
+    const auto numberHidden = [&]() { return context.getPrimitiveCount(true) - context.getPrimitiveCount(false); }; // the cached blades are hidden
+    static_cast<void>(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 20));
+    const size_t hidden = numberHidden();
+    DOCTEST_REQUIRE(hidden > 0);
+    plantarchitecture.updateCurrentShootParameters(plantarchitecture.getCurrentShootParameters());
+    static_cast<void>(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(1, 0, 0), 20));
+    DOCTEST_CHECK(numberHidden() == hidden);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture a plant built after its fruit parameters were edited has the edited fruit") {
+    // Flowers and fruit are copies of a cached set, which once kept the size and class map it was first built with: a larger number of unique prototypes read past its end, and a changed class map was ignored
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("strawberry");
+    const auto numberHidden = [&]() { return context.getPrimitiveCount(true) - context.getPrimitiveCount(false); }; // the cached organs are hidden
+    const auto numberMapped = [&](uint plantID) {
+        size_t mapped = 0;
+        for (uint UUID: context.getObjectPrimitiveUUIDs(plantarchitecture.getPlantFruitObjectIDs(plantID))) {
+            mapped += context.doesPrimitiveDataExist(UUID, "spectral_class_map");
+        }
+        return mapped;
+    };
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 80);
+    DOCTEST_REQUIRE(!plantarchitecture.getPlantFruitObjectIDs(plantID).empty());
+    DOCTEST_REQUIRE(numberMapped(plantID) > 0);
+    const size_t hidden = numberHidden();
+    const std::map<std::string, ShootParameters> library_parameters = plantarchitecture.getCurrentShootParameters();
+
+    DOCTEST_SUBCASE("more unique prototypes, then fewer") {
+        std::map<std::string, ShootParameters> parameters = library_parameters;
+        for (auto &shoot_type: parameters) {
+            shoot_type.second.phytomer_parameters.inflorescence.unique_prototypes += 6;
+        }
+        plantarchitecture.updateCurrentShootParameters(parameters);
+        uint plantID_more = 0;
+        DOCTEST_REQUIRE_NOTHROW(plantID_more = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(1, 0, 0), 80));
+        DOCTEST_CHECK(!plantarchitecture.getPlantFruitObjectIDs(plantID_more).empty());
+        const size_t hidden_more = numberHidden();
+        DOCTEST_CHECK(hidden_more > hidden);
+        plantarchitecture.updateCurrentShootParameters(library_parameters);
+        DOCTEST_CHECK_NOTHROW(static_cast<void>(plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(2, 0, 0), 80)));
+        DOCTEST_CHECK(numberHidden() == hidden_more); // taken from the set there is
+    }
+
+    DOCTEST_SUBCASE("no class map") {
+        std::map<std::string, ShootParameters> parameters = library_parameters;
+        for (auto &shoot_type: parameters) {
+            shoot_type.second.phytomer_parameters.inflorescence.fruit_class_map_file.clear();
+        }
+        plantarchitecture.updateCurrentShootParameters(parameters);
+        const uint plantID_cleared = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(1, 0, 0), 80);
+        DOCTEST_REQUIRE(!plantarchitecture.getPlantFruitObjectIDs(plantID_cleared).empty());
+        DOCTEST_CHECK(numberMapped(plantID_cleared) == 0);
+        DOCTEST_CHECK(numberMapped(plantID) > 0);
+    }
+}
+
 DOCTEST_TEST_CASE("PlantArchitecture leaf prototype cache is deterministic across plants and an XML round trip") {
     // The cached blades are drawn from a private random stream seeded on the leaf prototype identifier, so that a plant
     // reloaded from XML gets the shapes the saved plant was built from however much randomness each path had drawn
@@ -35454,6 +36695,144 @@ DOCTEST_TEST_CASE("PlantArchitecture - pruneSelfIntersectingShoots") {
         DOCTEST_CHECK(pa.getPlantShoot(plantID, loop)->phytomers.size() == 3);
         DOCTEST_CHECK(pa.pruneSelfIntersectingShoots(plantID, 0.002f) == 0);
     }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture default organ spectra - every library model has a spectrum for each organ it can grow") {
+    // The spectra are in the libraries of the radiation plug-in, which need not be part of this build, so their labels are looked up in the source tree
+    std::string library_text;
+    for (const std::string library: {"leaf_surface_spectral_library.xml", "bark_surface_spectral_library.xml", "fruit_surface_spectral_library.xml", "plant_organ_default_spectral_library.xml"}) {
+        std::ifstream file(std::filesystem::path(__FILE__).parent_path() / "../../radiation/spectral_data" / library);
+        DOCTEST_REQUIRE(file.good());
+        library_text += std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    auto inLibrary = [&](const std::string &label) { return library_text.find("label=\"" + label + "\"") != std::string::npos; };
+
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    for (const std::string &model: plantarchitecture.getAvailablePlantModels()) {
+        DOCTEST_CAPTURE(model);
+        plantarchitecture.loadPlantModelFromLibrary(model);
+        bool has_flower = false;
+        bool has_fruit = false;
+        for (const auto &shoot_type: plantarchitecture.getCurrentShootParameters()) {
+            has_flower = has_flower || shoot_type.second.phytomer_parameters.inflorescence.flower_prototype_function != nullptr;
+            has_fruit = has_fruit || shoot_type.second.phytomer_parameters.inflorescence.fruit_prototype_function != nullptr;
+        }
+        for (const std::string organ: {"internode", "petiole", "leaf", "peduncle", "flower", "fruit"}) {
+            DOCTEST_CAPTURE(organ);
+            const DefaultOrganSpectra spectra = plantarchitecture.getPlantModelDefaultOrganSpectra(model, organ);
+            const bool carries_its_own = model == "cucumber" && (organ == "flower" || organ == "fruit");
+            const bool can_grow = organ == "flower" ? has_flower : (organ == "fruit" ? has_fruit : true);
+            DOCTEST_CHECK((!spectra.reflectivity_spectrum.empty() || !can_grow || carries_its_own));
+            DOCTEST_CHECK((spectra.reflectivity_spectrum.empty() || inLibrary(spectra.reflectivity_spectrum)));
+            DOCTEST_CHECK((spectra.transmissivity_spectrum.empty() || inLibrary(spectra.transmissivity_spectrum)));
+            DOCTEST_CHECK(spectra.leaf_optics_species.empty() == (organ != "leaf"));
+        }
+    }
+    DOCTEST_CHECK_THROWS_AS(static_cast<void>(plantarchitecture.getPlantModelDefaultOrganSpectra("no_such_plant", "leaf")), std::runtime_error);
+    DOCTEST_CHECK_THROWS_AS(static_cast<void>(plantarchitecture.getPlantModelDefaultOrganSpectra("bean", "root")), std::runtime_error);
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture default organ spectra - the tissues of every textured library leaf have spectra") {
+    // RadiationModel::applySpectralClassMaps() looks for these labels, made from the species of the leaf and the name of its class map, and leaves the leaf uniform if it does not find them. The library is
+    // read from the source tree, since the radiation plug-in need not be part of this build.
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path() / "../../radiation/spectral_data/plant_leaf_class_spectral_library.xml");
+    DOCTEST_REQUIRE(file.good());
+    const std::string library_text = std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+
+    Context context;
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    // No class map: asparagus and cheeseweed leaves have no texture, and rice leaves change image as they age, which cannot be combined with one
+    const std::set<std::string> without_class_map = {"asparagus", "bindweed", "cheeseweed", "rice"};
+    for (const std::string &model: plantarchitecture.getAvailablePlantModels()) {
+        DOCTEST_CAPTURE(model);
+        plantarchitecture.loadPlantModelFromLibrary(model);
+        std::set<std::string> class_maps;
+        for (const auto &shoot_type: plantarchitecture.getCurrentShootParameters()) {
+            for (const auto &[leaflet, class_map]: shoot_type.second.phytomer_parameters.leaf.prototype.leaf_class_map_file) {
+                class_maps.insert(std::filesystem::path(class_map).stem().string());
+            }
+        }
+        if (model == "olive") { // recorded by the leaf prototype itself
+            class_maps.insert("OliveLeaf_upper_classes");
+        } else if (model == "cucumber") { // recorded as each leaf is made
+            class_maps.insert("CucumberLeaf_0_classes");
+        }
+        DOCTEST_CHECK(class_maps.empty() == (without_class_map.count(model) > 0));
+        const std::string species = plantarchitecture.getPlantModelDefaultOrganSpectra(model, "leaf").leaf_optics_species;
+        for (const std::string &class_map: class_maps) {
+            DOCTEST_CAPTURE(class_map);
+            DOCTEST_CHECK(library_text.find("label=\"default_leaf_reflectivity_" + species + "_" + class_map + "_class1\"") != std::string::npos);
+            DOCTEST_CHECK(library_text.find("label=\"default_leaf_transmissivity_" + species + "_" + class_map + "_class1\"") != std::string::npos);
+        }
+    }
+
+    // The class maps match their textures and reach the leaves, whatever prototype makes them
+    for (const std::string model: {"tomato", "bean", "olive"}) {
+        DOCTEST_CAPTURE(model);
+        plantarchitecture.loadPlantModelFromLibrary(model);
+        const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), model == "olive" ? 300 : 20);
+        const std::vector<uint> leaf_UUIDs = context.getObjectPrimitiveUUIDs(plantarchitecture.getPlantLeafObjectIDs(plantID));
+        DOCTEST_CHECK(std::any_of(leaf_UUIDs.begin(), leaf_UUIDs.end(), [&](uint UUID) { return context.doesPrimitiveDataExist(UUID, "spectral_class_map"); }));
+    }
+}
+
+DOCTEST_TEST_CASE("PlantArchitecture default organ spectra - carried by organs as they are built, grown and read from file") {
+    Context context;
+    context.seedRandomGenerator(0);
+    PlantArchitecture plantarchitecture(&context);
+    plantarchitecture.disableMessages();
+    plantarchitecture.loadPlantModelFromLibrary("bean");
+    const uint plantID = plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 10);
+
+    auto label = [&](uint objID, const char *data) {
+        std::string value;
+        if (context.doesObjectDataExist(objID, data)) {
+            context.getObjectData(objID, data, value);
+        }
+        return value;
+    };
+    auto countWithout = [&](const std::vector<uint> &objIDs, const std::string &expected) { return std::count_if(objIDs.begin(), objIDs.end(), [&](uint objID) { return label(objID, "default_reflectivity_spectrum") != expected; }); };
+    const std::vector<uint> young_leaves = plantarchitecture.getPlantLeafObjectIDs(plantID);
+    DOCTEST_REQUIRE(young_leaves.size() > 1);
+    DOCTEST_CHECK(countWithout(young_leaves, "default_leaf_reflectivity_common_bean") == 0);
+    DOCTEST_CHECK(label(young_leaves.front(), "default_transmissivity_spectrum") == "default_leaf_transmissivity_common_bean");
+    DOCTEST_CHECK(label(young_leaves.front(), "leaf_optics_species") == "common_bean");
+    // The primitives themselves are left without optical data, so that anything the user sets on them is all there is
+    DOCTEST_CHECK(!context.doesPrimitiveDataExist(context.getObjectPrimitiveUUIDs(young_leaves.front()).front(), "reflectivity_spectrum"));
+
+    // Organs that appear as the plant grows get theirs, and one the user changed keeps the change
+    const uint changed_stem = plantarchitecture.getPlantInternodeObjectIDs(plantID).front();
+    context.setObjectData(changed_stem, "default_reflectivity_spectrum", "my_spectrum");
+    plantarchitecture.advanceTime(plantID, 50);
+    DOCTEST_CHECK(label(changed_stem, "default_reflectivity_spectrum") == "my_spectrum");
+    DOCTEST_CHECK(plantarchitecture.getPlantLeafObjectIDs(plantID).size() > young_leaves.size());
+    DOCTEST_CHECK(countWithout(plantarchitecture.getPlantLeafObjectIDs(plantID), "default_leaf_reflectivity_common_bean") == 0);
+    DOCTEST_CHECK(countWithout(plantarchitecture.getPlantPetioleObjectIDs(plantID), "default_stem_reflectivity_green") == 0);
+    const std::vector<uint> flowers_and_fruit = [&]() {
+        std::vector<uint> objIDs = plantarchitecture.getPlantFlowerObjectIDs(plantID);
+        const std::vector<uint> fruit = plantarchitecture.getPlantFruitObjectIDs(plantID);
+        objIDs.insert(objIDs.end(), fruit.begin(), fruit.end());
+        return objIDs;
+    }();
+    DOCTEST_CHECK(!flowers_and_fruit.empty());
+    DOCTEST_CHECK(countWithout(flowers_and_fruit, "") == long(flowers_and_fruit.size())); // none is without
+
+    // A plant read from file
+    const std::string file = (std::filesystem::temp_directory_path() / "helios_default_organ_spectra.xml").string();
+    plantarchitecture.writePlantStructureXML(plantID, file);
+    Context context_read;
+    PlantArchitecture plantarchitecture_read(&context_read);
+    plantarchitecture_read.disableMessages();
+    plantarchitecture_read.loadPlantModelFromLibrary("bean");
+    const std::vector<uint> read_plantIDs = plantarchitecture_read.readPlantStructureXML(file, true);
+    std::filesystem::remove(file);
+    DOCTEST_CHECK(plantarchitecture_read.getPlantName(read_plantIDs.front()) == "bean"); // it used to be "custom" whatever model the file named
+    const std::vector<uint> read_leaves = plantarchitecture_read.getPlantLeafObjectIDs(read_plantIDs.front());
+    DOCTEST_REQUIRE(!read_leaves.empty());
+    DOCTEST_CHECK(context_read.doesObjectDataExist(read_leaves.back(), "default_reflectivity_spectrum"));
 }
 
 DOCTEST_TEST_CASE("PlantArchitecture - pruneSelfIntersectingShoots keeps the structure of a library grapevine") {

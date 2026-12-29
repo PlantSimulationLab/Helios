@@ -7958,10 +7958,18 @@ void LiDARcloud::floodfill(size_t t, std::vector<Triangulation> &cloud_triangles
 }
 
 void LiDARcloud::leafReconstructionAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, const char *mask_file) {
-    leafReconstructionAlphaMask(minimum_leaf_group_area, maximum_leaf_group_area, leaf_aspect_ratio, -1.f, mask_file);
+    reconstructLeavesAlphaMask(minimum_leaf_group_area, maximum_leaf_group_area, leaf_aspect_ratio, std::nullopt, mask_file);
 }
 
 void LiDARcloud::leafReconstructionAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, float leaf_length_constant, const char *mask_file) {
+    if (!(leaf_length_constant > 0.f)) {
+        helios_runtime_error("ERROR (LiDARcloud::leafReconstructionAlphaMask): The constant leaf length must be positive, but " + std::to_string(leaf_length_constant) +
+                             " was given. Call the version of this function without a leaf length to have the size of the leaves estimated from the scan.");
+    }
+    reconstructLeavesAlphaMask(minimum_leaf_group_area, maximum_leaf_group_area, leaf_aspect_ratio, leaf_length_constant, mask_file);
+}
+
+void LiDARcloud::reconstructLeavesAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, std::optional<float> leaf_length, const char *mask_file) {
 
     if (printmessages) {
         cout << "Performing alphamask leaf reconstruction..." << flush;
@@ -8003,6 +8011,14 @@ void LiDARcloud::leafReconstructionAlphaMask(float minimum_leaf_group_area, floa
     std::vector<std::vector<float>> group_areas;
     group_areas.resize(getGridCellCount());
 
+    // This reconstruction replaces an earlier one
+    reconstructed_triangles.clear();
+    reconstructed_alphamasks_center.clear();
+    reconstructed_alphamasks_size.clear();
+    reconstructed_alphamasks_rotation.clear();
+    reconstructed_alphamasks_gridcell.clear();
+    reconstructed_alphamasks_direct_flag.clear();
+
     reconstructed_alphamasks_maskfile = mask_file;
 
     leafReconstructionFloodfill();
@@ -8037,12 +8053,18 @@ void LiDARcloud::leafReconstructionAlphaMask(float minimum_leaf_group_area, floa
         }
     }
 
+    // Square root of the solid area of a leaf in each grid cell
     vector<float> Lavg;
     Lavg.resize(getGridCellCount(), 0.f);
 
     int Navg = 20;
 
     for (int v = 0; v < getGridCellCount(); v++) {
+
+        if (leaf_length) {
+            Lavg.at(v) = *leaf_length * sqrtf(solidfraction / leaf_aspect_ratio);
+            continue;
+        }
 
         std::sort(group_areas.at(v).begin(), group_areas.at(v).end());
         // std::partial_sort( group_areas.at(v).begin(), group_areas.at(v).begin()+Navg,group_areas.at(v).end(), std::greater<float>() );
@@ -8099,15 +8121,17 @@ void LiDARcloud::leafReconstructionAlphaMask(float minimum_leaf_group_area, floa
 
     backfillLeavesAlphaMask(Lavg, leaf_aspect_ratio, solidfraction, group_filter_flag);
 
-    for (int group = 0; group < reconstructed_triangles.size(); group++) {
-
-        if (!group_filter_flag.at(group)) {
-            std::swap(reconstructed_triangles.at(group), reconstructed_triangles.back());
-            reconstructed_triangles.pop_back();
+    // Keep the triangle groups that passed the area thresholds
+    size_t groups_kept = 0;
+    for (size_t group = 0; group < reconstructed_triangles.size(); group++) {
+        if (group_filter_flag.at(group)) {
+            if (groups_kept != group) {
+                reconstructed_triangles.at(groups_kept) = std::move(reconstructed_triangles.at(group));
+            }
+            groups_kept++;
         }
     }
-
-    // reconstructed_triangles.resize(0);
+    reconstructed_triangles.resize(groups_kept);
 }
 
 
@@ -8139,14 +8163,23 @@ void LiDARcloud::backfillLeavesAlphaMask(const vector<float> &leaf_size, float l
         if (group_filter_flag.at(g)) {
             if (reconstructed_triangles.at(g).size() > 0) {
                 cell = reconstructed_triangles.at(g).front().gridcell;
-                leaf_area_current.at(cell) += leaf_size.at(cell) * leaf_size.at(cell) * solidfraction;
+                // The size of a leaf is the square root of its solid area: what its mask leaves out has already been allowed for
+                leaf_area_current.at(cell) += leaf_size.at(cell) * leaf_size.at(cell);
                 group_gridcell.at(cell).push_back(count);
             }
             count++;
         }
     }
 
-    std::vector<int> deleted_groups;
+    // Number of whole leaves that make up an area. The part of a leaf left over is rounded up or down at random, in proportion to its size, so that the leaf area of the cells is right on average however few
+    // leaves each of them holds.
+    auto leafCountForArea = [](float area, float area_of_leaf) {
+        const float count = area / area_of_leaf;
+        const float whole_leaves = std::floor(count);
+        return size_t(whole_leaves) + ((randu() < count - whole_leaves) ? 1 : 0);
+    };
+
+    std::vector<uint> deleted_groups;
     int backfill_count = 0;
 
     helios::WarningAggregator backfill_warnings;
@@ -8156,8 +8189,6 @@ void LiDARcloud::backfillLeavesAlphaMask(const vector<float> &leaf_size, float l
     for (uint v = 0; v < Ncells; v++) {
 
         float leaf_area_total = getCellLeafArea(v);
-
-        float reconstruct_frac = (leaf_area_total - leaf_area_current.at(v)) / leaf_area_total;
 
         if (leaf_area_total == 0 || reconstructed_alphamasks_size.size() == 0) { // no leaves in gridcell
             backfill_warnings.addWarning("volume_no_measured_leaf_area", "skipping volume #" + std::to_string(v) + " because it has no measured leaf area.");
@@ -8178,84 +8209,69 @@ void LiDARcloud::backfillLeavesAlphaMask(const vector<float> &leaf_size, float l
                 }
             }
 
-            while (leaf_area_current.at(v) < leaf_area_total) {
+            if (tri_rots.empty()) {
+                backfill_warnings.addWarning("volume_no_triangles", "skipping volume #" + std::to_string(v) + " because it has no triangles.");
+                continue;
+            }
+
+            const vec2 size_of_leaf = reconstructed_alphamasks_size.front();
+            const size_t leaves_to_add = leafCountForArea(leaf_area_total, size_of_leaf.x * size_of_leaf.y * solidfraction);
+            for (size_t leaf = 0; leaf < leaves_to_add; leaf++) {
 
                 int randi = randu(0, int(tri_rots.size()) - 1); // unbiased over all indices
 
                 helios::vec3 cellsize = getCellSize(v);
-                helios::vec3 cellcenter = getCellCenterUnrotated(v);
-                float rotation = getCellRotationRadians(v);
+                helios::vec3 position = getCellCenterUnrotated(v) + helios::make_vec3((randu() - 0.5) * cellsize.x, (randu() - 0.5) * cellsize.y, (randu() - 0.5) * cellsize.z);
+                position = rotatePointAboutLine(position, getCellGlobalAnchor(v), make_vec3(0, 0, 1), getCellRotationRadians(v));
 
-                helios::vec3 shift = cellcenter + rotatePoint(helios::make_vec3((randu() - 0.5) * cellsize.x, (randu() - 0.5) * cellsize.y, (randu() - 0.5) * cellsize.z), 0, rotation);
-
-                reconstructed_alphamasks_center.push_back(shift);
-                reconstructed_alphamasks_size.push_back(reconstructed_alphamasks_size.front());
+                reconstructed_alphamasks_center.push_back(position);
+                reconstructed_alphamasks_size.push_back(size_of_leaf);
                 reconstructed_alphamasks_rotation.push_back(tri_rots.at(randi));
                 reconstructed_alphamasks_gridcell.push_back(v);
                 reconstructed_alphamasks_direct_flag.push_back(0);
 
-                leaf_area_current.at(v) += reconstructed_alphamasks_size.back().x * reconstructed_alphamasks_size.back().y * solidfraction;
+                backfill_count++;
             }
 
 
         } else if (leaf_area_current.at(v) > leaf_area_total) { // too much leaf area in gridcell
 
-            while (leaf_area_current.at(v) > leaf_area_total) {
-
-                int randi = randu(0, int(group_gridcell.at(v).size()) - 1); // unbiased over all indices
-
-                int group_index = group_gridcell.at(v).at(randi);
-
-                deleted_groups.push_back(group_index);
-
-                leaf_area_current.at(v) -= reconstructed_alphamasks_size.at(group_index).x * reconstructed_alphamasks_size.at(group_index).y * solidfraction;
+            // Each leaf can be deleted only once, so it is taken off the list it is drawn from
+            std::vector<uint> remaining_groups = group_gridcell.at(v);
+            const size_t leaves_to_delete = std::min(remaining_groups.size(), leafCountForArea(leaf_area_current.at(v) - leaf_area_total, leaf_size.at(v) * leaf_size.at(v)));
+            for (size_t leaf = 0; leaf < leaves_to_delete; leaf++) {
+                const int randi = randu(0, int(remaining_groups.size()) - 1); // unbiased over all indices
+                deleted_groups.push_back(remaining_groups.at(randi));
+                remaining_groups.at(randi) = remaining_groups.back();
+                remaining_groups.pop_back();
             }
 
         } else { // not enough leaf area in gridcell
 
-            while (leaf_area_current.at(v) < leaf_area_total) {
+            const size_t leaves_to_add = leafCountForArea(leaf_area_total - leaf_area_current.at(v), leaf_size.at(v) * leaf_size.at(v));
+            for (size_t leaf = 0; leaf < leaves_to_add; leaf++) {
 
                 int randi = randu(0, int(group_gridcell.at(v).size()) - 1); // unbiased over all indices
 
-                int group_index = group_gridcell.at(v).at(randi);
+                uint group_index = group_gridcell.at(v).at(randi);
 
+                // Gaussian shift about the group along the axes of the cell. The group is where the scan found it, so only the shift turns with the grid.
                 helios::vec3 cellsize = getCellSize(v);
-                helios::vec3 cellcenter = getCellCenterUnrotated(v);
-                float rotation = getCellRotationRadians(v);
-                helios::vec3 cellanchor = getCellGlobalAnchor(v);
+                helios::vec3 shift = helios::make_vec3(0.25 * randn(generator) * cellsize.x, 0.25 * randn(generator) * cellsize.y, 0.25 * randn(generator) * cellsize.z);
+                shift = rotatePointAboutLine(shift, nullorigin, make_vec3(0, 0, 1), getCellRotationRadians(v));
 
-                // helios::vec3 shift = reconstructed_alphamasks_center.at(group_index) + helios::make_vec3( 0.45*(randu()-0.5)*cellsize.x, 0.45*(randu()-0.5)*cellsize.y, 0.45*(randu()-0.5)*cellsize.z ); //uniform shift about group
-                helios::vec3 shift = reconstructed_alphamasks_center.at(group_index) + helios::make_vec3(0.25 * randn(generator) * cellsize.x, 0.25 * randn(generator) * cellsize.y, 0.25 * randn(generator) * cellsize.z); // Gaussian shift about group
-                // helios::vec3 shift = cellcenter + helios::make_vec3( (randu()-0.5)*cellsize.x, (randu()-0.5)*cellsize.y, (randu()-0.5)*cellsize.z ); //uniform shift within voxel
-                shift = rotatePointAboutLine(shift, cellanchor, make_vec3(0, 0, 1), rotation);
-
-                if (group_index >= reconstructed_alphamasks_center.size()) {
-                    helios_runtime_error("FAILED: " + std::to_string(group_index) + " " + std::to_string(reconstructed_alphamasks_center.size()) + " " + std::to_string(randi));
-                } else if (reconstructed_alphamasks_gridcell.at(group_index) != v) {
-                    helios_runtime_error("FAILED: selected leaf group is not from this grid cell");
+                if (reconstructed_alphamasks_gridcell.at(group_index) != v) {
+                    helios_runtime_error("ERROR (LiDARcloud::leafReconstructionAlphaMask): Leaf group " + std::to_string(group_index) + " selected to fill in volume #" + std::to_string(v) + " belongs to volume #" +
+                                         std::to_string(reconstructed_alphamasks_gridcell.at(group_index)) + ". This is a bug in the LiDAR plug-in.");
                 }
 
-                reconstructed_alphamasks_center.push_back(shift);
+                reconstructed_alphamasks_center.push_back(reconstructed_alphamasks_center.at(group_index) + shift);
                 reconstructed_alphamasks_size.push_back(reconstructed_alphamasks_size.at(group_index));
                 reconstructed_alphamasks_rotation.push_back(reconstructed_alphamasks_rotation.at(group_index));
                 reconstructed_alphamasks_gridcell.push_back(v);
                 reconstructed_alphamasks_direct_flag.push_back(0);
 
-                leaf_area_current.at(v) += reconstructed_alphamasks_size.at(group_index).x * reconstructed_alphamasks_size.at(group_index).y * solidfraction;
-
                 backfill_count++;
-            }
-        }
-    }
-
-    for (uint v = 0; v < Ncells; v++) {
-
-        float leaf_area_total = getCellLeafArea(v);
-
-        float current_area = 0;
-        for (uint i = 0; i < reconstructed_alphamasks_size.size(); i++) {
-            if (reconstructed_alphamasks_gridcell.at(i) == v) {
-                current_area += reconstructed_alphamasks_size.at(i).x * reconstructed_alphamasks_size.at(i).y * solidfraction;
             }
         }
     }
@@ -8265,21 +8281,20 @@ void LiDARcloud::backfillLeavesAlphaMask(const vector<float> &leaf_size, float l
         cout << "Deleted " << deleted_groups.size() << " total leaf groups." << endl;
     }
 
-    for (int i = deleted_groups.size() - 1; i >= 0; i--) {
-        int group_index = deleted_groups.at(i);
-        if (group_index >= 0 && group_index < reconstructed_alphamasks_center.size()) {
-            // use swap-and-pop method
-            std::swap(reconstructed_alphamasks_center.at(group_index), reconstructed_alphamasks_center.back());
-            reconstructed_alphamasks_center.pop_back();
-            std::swap(reconstructed_alphamasks_size.at(group_index), reconstructed_alphamasks_size.back());
-            reconstructed_alphamasks_size.pop_back();
-            std::swap(reconstructed_alphamasks_rotation.at(group_index), reconstructed_alphamasks_rotation.back());
-            reconstructed_alphamasks_rotation.pop_back();
-            std::swap(reconstructed_alphamasks_gridcell.at(group_index), reconstructed_alphamasks_gridcell.back());
-            reconstructed_alphamasks_gridcell.pop_back();
-            std::swap(reconstructed_alphamasks_direct_flag.at(group_index), reconstructed_alphamasks_direct_flag.back());
-            reconstructed_alphamasks_direct_flag.pop_back();
-        }
+    // Deleted from the last to the first, so that the leaf moved from the end into the place of a deleted one is never itself due to be deleted
+    std::sort(deleted_groups.begin(), deleted_groups.end(), std::greater<uint>());
+    for (uint group_index: deleted_groups) {
+        // use swap-and-pop method
+        std::swap(reconstructed_alphamasks_center.at(group_index), reconstructed_alphamasks_center.back());
+        reconstructed_alphamasks_center.pop_back();
+        std::swap(reconstructed_alphamasks_size.at(group_index), reconstructed_alphamasks_size.back());
+        reconstructed_alphamasks_size.pop_back();
+        std::swap(reconstructed_alphamasks_rotation.at(group_index), reconstructed_alphamasks_rotation.back());
+        reconstructed_alphamasks_rotation.pop_back();
+        std::swap(reconstructed_alphamasks_gridcell.at(group_index), reconstructed_alphamasks_gridcell.back());
+        reconstructed_alphamasks_gridcell.pop_back();
+        std::swap(reconstructed_alphamasks_direct_flag.at(group_index), reconstructed_alphamasks_direct_flag.back());
+        reconstructed_alphamasks_direct_flag.pop_back();
     }
 
     backfill_warnings.report(std::cerr);
@@ -9810,7 +9825,8 @@ void LiDARcloud::leafAreaAccumulateSlice(uint scanID, const ScanBeamSlice &slice
 
                     float ct0, ct1;
                     if (cellSlab(origin_L, direction, cmin, cmax, ct0, ct1) && ct1 > 1e-6f) {
-                        float drval = fabs(ct1 - ct0);
+                        // A beam that starts inside the voxel has crossed it only from the scanner on
+                        float drval = ct1 - std::max(ct0, 0.f);
                         // Classify each return of this beam against [ct0,ct1]. A stand-in miss keeps its
                         // path length (it set the beam direction) but is left out of the counts.
                         for (size_t j = 0; j < Nret; j++) {
@@ -9988,7 +10004,7 @@ void LiDARcloud::leafAreaAccumulateSlice(uint scanID, const ScanBeamSlice &slice
                 // beam is a transmission event regardless of where (or whether) it eventually
                 // returned.
                 if (t0 < t1 && t1 > 1e-6f) {
-                    dr[i] = fabs(t1 - t0);
+                    dr[i] = t1 - std::max(t0, 0.f); // a beam that starts inside the voxel has crossed it only from the scanner on
 
                     if (standin_local[i]) {
                         hit_location[i] = 0; // stand-in miss: path length only, not counted (see inferSliceHiddenReturns)

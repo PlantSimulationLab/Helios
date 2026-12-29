@@ -337,18 +337,27 @@ public:
         return visualizer.addSegmentationMaskOverlay(masks, image_extent, fill_opacity, line_width, fontsize, show_labels);
     }
 
-    //! Visibility flag of every point geometry element, in the order the points were added
+    //! Whether each point is drawn, in the order the points were added
     /**
-     * Point culling writes these flags, and nothing public reads them back, so this is the only way
-     * to check that a culled flag landed on the point it was computed for.
+     * Nothing public tells which points culling leaves out, so this is the only way to check that the
+     * outcome landed on the point it was computed for.
      */
     static std::vector<char> getPointVisibilityFlags(const Visualizer &visualizer) {
-        return *visualizer.geometry_handler.getVisibilityFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+        std::vector<char> drawn = *visualizer.geometry_handler.getVisibilityFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+        for (size_t i = 0; i < visualizer.point_is_culled.size(); i++) {
+            drawn.at(i) = drawn.at(i) && !visualizer.point_is_culled.at(i);
+        }
+        return drawn;
     }
 
     //! Rendered size of every point, in point storage order
     static std::vector<float> getPointSizes(const Visualizer &visualizer) {
-        return *visualizer.geometry_handler.getSizeData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+        return visualizer.point_drawn_size.empty() ? *visualizer.geometry_handler.getSizeData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT) : visualizer.point_drawn_size;
+    }
+
+    //! Draw calls issued for lines and points so far
+    static size_t getSizedDrawCallCount(const Visualizer &visualizer) {
+        return visualizer.sized_draw_call_count;
     }
 
     //! Switch the rendering target to the offscreen buffer
@@ -10497,6 +10506,92 @@ DOCTEST_TEST_CASE("Visualizer - distant points keep the same enlarged size from 
         }
     }
     DOCTEST_CHECK(far_points_at_added_size >= point_count / 2);
+}
+
+DOCTEST_TEST_CASE("Visualizer - lines and points are drawn together rather than one at a time") {
+    // Every line and every point took a draw call of its own, so a wireframe grid of a few thousand lines took most of a second per frame
+    if (!headlessContextAvailable()) {
+        // Skip test silently when no OpenGL context can be created, not even an offscreen one
+        return;
+    }
+    Visualizer visualizer(300, 200, 0, true, true);
+    visualizer.disableMessages();
+    visualizer.hideNavigationGizmo(); // it has lines of its own
+    visualizer.setCameraPosition(make_vec3(0, -5, 0), make_vec3(0, 0, 0));
+    visualizer.setPointCullingEnabled(false);
+    for (int i = 0; i < 500; i++) {
+        const float x = 0.004f * float(i) - 1.f;
+        visualizer.addLine(make_vec3(x, 0, -1), make_vec3(x, 0, -0.5f), RGB::red, float(1 + i % 2), Visualizer::COORDINATES_CARTESIAN);
+        visualizer.addPoint(make_vec3(x, 0, 0.5f), RGB::blue, float(1 + i % 3), Visualizer::COORDINATES_CARTESIAN);
+    }
+    size_t calls_before = VisualizerTestHelper::getSizedDrawCallCount(visualizer);
+    visualizer.plotUpdate(true);
+    DOCTEST_CHECK(VisualizerTestHelper::getSizedDrawCallCount(visualizer) - calls_before == 5); // 2 widths of line and 3 sizes of point
+
+    // Distant points are enlarged by how far away they are, which gave each its own size and so its own draw call
+    visualizer.setPointCullingEnabled(true);
+    visualizer.setPointCullingThreshold(1);
+    visualizer.setPointMaxRenderDistance(6.f);
+    visualizer.setPointLODFactor(1.f);
+    calls_before = VisualizerTestHelper::getSizedDrawCallCount(visualizer);
+    visualizer.plotUpdate(true);
+    const std::vector<float> sizes = VisualizerTestHelper::getPointSizes(visualizer);
+    DOCTEST_REQUIRE(*std::max_element(sizes.begin(), sizes.end()) > 9.f);
+    DOCTEST_CHECK(VisualizerTestHelper::getSizedDrawCallCount(visualizer) - calls_before < 20);
+}
+
+DOCTEST_TEST_CASE("Visualizer - point culling leaves nothing to upload and is undone when it is turned off") {
+    // Culling marked every point as changed on every update, so the whole point cloud was uploaded to the GPU again for each frame, even of a view that had not changed. And because it wrote its outcome into the
+    // points, those it had hidden stayed hidden after it was turned off.
+    if (!headlessContextAvailable()) {
+        // Skip test silently when no OpenGL context can be created, not even an offscreen one
+        return;
+    }
+    auto addPoints = [](Visualizer &visualizer) {
+        visualizer.disableMessages();
+        visualizer.setCameraPosition(make_vec3(0, -5, 0), make_vec3(0, 0, 0));
+        for (int i = 0; i < 2000; i++) {
+            // Half of the points are farther away than points are drawn
+            const vec3 position = make_vec3(0.05f * float(i % 50) - 1.25f, (i % 2 == 0) ? 0.f : 20.f, 0.05f * float(i / 50) - 1.f);
+            visualizer.addPoint(position, (i % 2 == 0) ? RGB::red : RGB::blue, 2.f, Visualizer::COORDINATES_CARTESIAN);
+        }
+    };
+    auto pixelsOf = [](Visualizer &visualizer) {
+        std::vector<uint> pixels;
+        uint width, height;
+        visualizer.getWindowPixelsRGB(pixels, width, height);
+        return pixels;
+    };
+
+    Visualizer visualizer(300, 200, 0, true, true);
+    addPoints(visualizer);
+    visualizer.setPointCullingEnabled(true);
+    visualizer.setPointCullingThreshold(1);
+    visualizer.setPointMaxRenderDistance(18.f);
+    visualizer.plotUpdate(true);
+    const std::vector<char> drawn = VisualizerTestHelper::getPointVisibilityFlags(visualizer);
+    DOCTEST_REQUIRE(std::count(drawn.begin(), drawn.end(), char(0)) >= 1000);
+    const std::vector<uint> culled_pixels = pixelsOf(visualizer);
+
+    visualizer.plotUpdate(true);
+    DOCTEST_CHECK(VisualizerTestHelper::getPartialUploadCount(visualizer) == 0);
+    DOCTEST_CHECK(pixelsOf(visualizer) == culled_pixels);
+
+    // Moving the camera changes which points are drawn, but none of the points
+    visualizer.setCameraPosition(make_vec3(0, -8, 0), make_vec3(0, 0, 0));
+    visualizer.plotUpdate(true);
+    DOCTEST_CHECK(VisualizerTestHelper::getPartialUploadCount(visualizer) == 0);
+    visualizer.setCameraPosition(make_vec3(0, -5, 0), make_vec3(0, 0, 0));
+
+    visualizer.setPointCullingEnabled(false);
+    visualizer.plotUpdate(true);
+    Visualizer never_culled(300, 200, 0, true, true);
+    addPoints(never_culled);
+    never_culled.setPointCullingEnabled(false);
+    never_culled.plotUpdate(true);
+    const std::vector<uint> all_pixels = pixelsOf(never_culled);
+    DOCTEST_REQUIRE(all_pixels != culled_pixels);
+    DOCTEST_CHECK(pixelsOf(visualizer) == all_pixels);
 }
 
 DOCTEST_TEST_CASE("Visualizer - point culling uses the camera of the frame being drawn") {

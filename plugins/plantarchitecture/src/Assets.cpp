@@ -2693,6 +2693,10 @@ uint OliveLeafPrototype(helios::Context *context_ptr, LeafPrototype *prototype_p
                                                          helios::resolvePluginAsset("plantarchitecture", "assets/textures/OliveLeaf_lower.png").string().c_str());
     context_ptr->rotatePrimitive(UUIDs_lower, M_PI, "x");
 
+    // The class map of the upper side: its veins and blade, fitted from the texture (utilities/leaf_class_maps)
+    PlantArchitecture::recordSpectralClassMap(context_ptr, UUIDs_upper, helios::resolvePluginAsset("plantarchitecture", "assets/textures/OliveLeaf_upper.png").string(), "OliveLeaf_upper_classes.png", "leaf",
+                                              " It is part of the olive leaf prototype, so its files have been changed.");
+
     UUIDs_upper.insert(UUIDs_upper.end(), UUIDs_lower.begin(), UUIDs_lower.end());
     uint objID = context_ptr->addPolymeshObject(UUIDs_upper);
     return objID;

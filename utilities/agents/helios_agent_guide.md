@@ -82,6 +82,13 @@ Helios makes images in three ways. Pick by what the image is for, and ask the us
   emits from every primitive at its `temperature` primitive data, and at 300 K where none is set.
   Stems or panicles excluded from the energy balance therefore radiate at a fixed 300 K all season.
   Write `temperature` onto them yourself (e.g. the air temperature) before each longwave run.
+- **Use `RadiationModel::enableEmissionReferenceField()` for longwave in enclosed or near-isothermal
+  scenes** (greenhouse interiors, growth chambers), above all where surfaces differ in emissivity. It
+  traces only departures from a uniform blackbody field, so sampling noise scales with the temperature
+  differences instead of the full flux; mean fluxes are unchanged. Leave it off (the default) for open
+  canopies under a clear, cold sky, where it can add about 5-10% noise on leaves. The band needs
+  emission enabled, a scattering depth of at least 1 and at least 1 diffuse ray, and must not contain
+  translucent covers or be a SIF emission band; `runBand()` raises an error otherwise.
 - **Radiation camera images need `SolarPosition` for realistic light:** the sun direction plus
   `calculateDirectSolarSpectrum()` and `calculateDiffuseSolarSpectrum()`, and for the most realistic
   sky `enablePragueSkyModel()` / `updatePragueSkyModel()`. Without a diffuse flux the sky renders

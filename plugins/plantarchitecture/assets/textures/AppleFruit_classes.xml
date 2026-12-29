@@ -1,9 +1,9 @@
 <helios>
   <!-- Class definitions of AppleFruit_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
-       The surface has a specular layer of refractive index 1.45 (--layer), so reflectance_scale scales the body under it (scales="body"), and the class's total reflectance is
-       a(1) + reflectance_scale (rho - a(1)): its luminance is the source's mean luminance times the ratio of the class's luminance to the source's mean luminance, raised to the power 0.50 (--scale-exponent).
-       No class reflects more than 0.6 at any wavelength from 400 to 700 nm (--max-reflectance).
-       Fitted by utilities/leaf_class_maps/fit_classes --surface to AppleFruit.jpg. -->
+       The surface has a specular layer of refractive index 1.45, so reflectance_scale scales the body under it (scales="body"), and the class's total reflectance is
+       a(1) + reflectance_scale (rho - a(1)): its luminance is the source's mean luminance times the ratio of the class's luminance to the source's mean luminance, raised to the power 0.50.
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to AppleFruit.jpg. -->
   <surface_class_map scales="body" reflectivity_spectrum="apple_fruit_reflectivity_0000" transmissivity_spectrum="" provenance="AppleFruit.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to AppleFruit.jpg, relative to apple_fruit_reflectivity_0000)">
     <class id="1" reflectance_scale="0.05775" texels="26614" source_srgb="66 40 20"/>
     <class id="2" reflectance_scale="0.5403" texels="60244" source_srgb="130 42 34"/>

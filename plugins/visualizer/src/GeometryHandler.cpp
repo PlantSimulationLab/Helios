@@ -943,6 +943,7 @@ void GeometryHandler::clearAllGeometry() {
     // flag the buffers for a full re-upload. Without this the GPU keeps the previously uploaded
     // geometry and continues to render the scene that was just cleared.
     buffer_needs_full_update = true;
+    change_revision++;
 }
 
 void GeometryHandler::clearContextGeometry() {
@@ -976,39 +977,36 @@ void GeometryHandler::getDomainBoundingBox(helios::vec2 &xbounds, helios::vec2 &
     zbounds.x = 1e8;
     zbounds.y = -1e8;
 
-    for (const auto &[UUID, index_map]: UUID_map) {
-        // Only primitives with Cartesian coordinates should be included in bounding box
-        if (coordinate_flag_data.at(index_map.geometry_type).at(index_map.coordinate_flag_index) == 0) {
-            continue;
-        }
-        // Deleted geometry keeps its slot until the buffers are defragmented, and a hidden Context primitive keeps its geometry flagged
-        // invisible; neither is displayed, and counting them fitted the default camera to primitives that are not there. Invisible
-        // geometry that is not a Context primitive (e.g., a point culled for being outside the view) still counts.
-        if (delete_flag_data.at(index_map.geometry_type).at(index_map.delete_flag_index) ||
-            (context_geometry_flag_data.at(index_map.geometry_type).at(index_map.context_geometry_flag_index) && !visible_flag_data.at(index_map.geometry_type).at(index_map.visible_index))) {
-            continue;
+    // Each per-primitive array of a geometry type holds one entry per slot, and the vertex array holds the vertices of the slots in the same order (see getShadowCasterBoundingBox()). Sweeping the arrays is
+    // much faster than visiting every primitive through UUID_map, which matters for a point cloud.
+    for (const auto &[geometry_type, vertices]: vertex_data) {
+        const std::vector<int> &coordinate_flags = coordinate_flag_data.at(geometry_type);
+        const std::vector<char> &visible_flags = visible_flag_data.at(geometry_type);
+        const std::vector<bool> &delete_flags = delete_flag_data.at(geometry_type);
+        const std::vector<bool> &context_flags = context_geometry_flag_data.at(geometry_type);
+        const size_t slot_count = visible_flags.size();
+        const size_t floats_per_slot = 3 * size_t(getVertexCount(geometry_type));
+        if (coordinate_flags.size() != slot_count || delete_flags.size() != slot_count || context_flags.size() != slot_count || vertices.size() != slot_count * floats_per_slot) {
+            helios::helios_runtime_error("ERROR (GeometryHandler::getDomainBoundingBox): The geometry buffers of one geometry type hold different numbers of primitives. This is an internal error in the Visualizer plug-in.");
         }
 
-        const auto &vertices = getVertices(UUID);
-
-        for (const auto &vertex: vertices) {
-            if (vertex.x < xbounds.x) {
-                xbounds.x = vertex.x;
+        for (size_t slot = 0; slot < slot_count; slot++) {
+            // Only primitives with Cartesian coordinates should be included in bounding box
+            if (coordinate_flags[slot] == 0) {
+                continue;
             }
-            if (vertex.x > xbounds.y) {
-                xbounds.y = vertex.x;
+            // Deleted geometry keeps its slot until the buffers are defragmented, and a hidden Context primitive keeps its geometry flagged
+            // invisible; neither is displayed, and counting them fitted the default camera to primitives that are not there.
+            if (delete_flags[slot] || (context_flags[slot] && !visible_flags[slot])) {
+                continue;
             }
-            if (vertex.y < ybounds.x) {
-                ybounds.x = vertex.y;
-            }
-            if (vertex.y > ybounds.y) {
-                ybounds.y = vertex.y;
-            }
-            if (vertex.z < zbounds.x) {
-                zbounds.x = vertex.z;
-            }
-            if (vertex.z > zbounds.y) {
-                zbounds.y = vertex.z;
+            for (size_t offset = slot * floats_per_slot; offset < (slot + 1) * floats_per_slot; offset += 3) {
+                xbounds.x = std::min(xbounds.x, vertices[offset]);
+                xbounds.y = std::max(xbounds.y, vertices[offset]);
+                ybounds.x = std::min(ybounds.x, vertices[offset + 1]);
+                ybounds.y = std::max(ybounds.y, vertices[offset + 1]);
+                zbounds.x = std::min(zbounds.x, vertices[offset + 2]);
+                zbounds.y = std::max(zbounds.y, vertices[offset + 2]);
             }
         }
     }
@@ -1231,6 +1229,7 @@ void GeometryHandler::defragmentBuffers() {
     // GPU's copy corresponds to none of them. The incremental upload path writes only the dirty
     // primitives' new slots, which would leave every other primitive rendering from a stale one.
     buffer_needs_full_update = true;
+    change_revision++;
 }
 
 void GeometryHandler::registerUUID(size_t UUID, const VisualizerGeometryType &geometry_type) {
@@ -1274,6 +1273,7 @@ char GeometryHandler::getVertexCount(const VisualizerGeometryType &geometry_type
 
 void GeometryHandler::markDirty(size_t UUID) {
     dirty_UUIDs.insert(UUID);
+    change_revision++;
 }
 
 const std::unordered_set<size_t> &GeometryHandler::getDirtyUUIDs() const {
@@ -1287,6 +1287,10 @@ void GeometryHandler::clearDirtyUUIDs() {
 
 size_t GeometryHandler::getLayoutRevision() const {
     return layout_revision;
+}
+
+size_t GeometryHandler::getChangeRevision() const {
+    return change_revision;
 }
 
 size_t GeometryHandler::getShadowCasterRevision() const {

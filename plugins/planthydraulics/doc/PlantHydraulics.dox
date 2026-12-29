@@ -71,7 +71,8 @@ C(\psi_{stem})\frac{d\psi_{stem}}{dt} = K_{stem}(\psi_{root}-\psi_{stem}) - E_{p
 \f]
 where \f$C(\psi)\f$ and \f$K(\psi)\f$ are hydraulic capacitance and conductance, respectively, that depend on the
 current water status. When a timespan is specified, a backward Euler scheme is implemented to implicitly solve
-the equations with  \f$C(\psi)\f$ and \f$K(\psi)\f$ at the next timestep. When a timespan is not specified,
+the equations with  \f$C(\psi)\f$ and \f$K(\psi)\f$ at the next timestep. The water content of each leaf is advanced
+implicitly in the same way, so the solution is stable however short the time constant of a leaf is compared with the timestep. When a timespan is not specified,
 steady-state water potential is solved for with \f$\frac{d\psi}{dt}=0\f$ as
 
 \f[

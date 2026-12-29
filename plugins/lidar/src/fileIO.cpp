@@ -1431,6 +1431,35 @@ void LiDARcloud::exportPointCloud(const char *filename, bool write_header) {
 }
 
 
+//! Write a number with the fewest digits from which the same value is read back
+/**
+ * Most values, such as an intensity of 0.25 or a return index, need only a few digits; a timestamp may need all 17 that a double can.
+ * \param[in,out] stream Stream to write to.
+ * \param[in] value Value to write.
+ */
+static void writeLossless(std::ostream &stream, double value) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.15g", value);
+    if (std::strtod(text, nullptr) != value) {
+        std::snprintf(text, sizeof(text), "%.17g", value);
+    }
+    stream << text;
+}
+
+//! Write a single-precision number with the fewest digits from which the same value is read back
+/**
+ * \param[in,out] stream Stream to write to.
+ * \param[in] value Value to write.
+ */
+static void writeLossless(std::ostream &stream, float value) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.6g", double(value));
+    if (std::strtof(text, nullptr) != value) {
+        std::snprintf(text, sizeof(text), "%.9g", double(value));
+    }
+    stream << text;
+}
+
 void LiDARcloud::exportPointCloud(const char *filename, uint scanID, bool write_header) {
 
     ensureOutputDirectoryExists(filename);
@@ -1491,7 +1520,9 @@ void LiDARcloud::exportPointCloud(const char *filename, uint scanID, bool write_
         COL_B255 = -9,
         COL_ZENITH = -10,
         COL_AZIMUTH = -11,
-        COL_ABSENT = -12
+        COL_ZENITH_RAD = -12,
+        COL_AZIMUTH_RAD = -13,
+        COL_ABSENT = -14
     };
     std::vector<int> col_resolved(ASCII_format.size());
     for (size_t c = 0; c < ASCII_format.size(); c++) {
@@ -1518,6 +1549,10 @@ void LiDARcloud::exportPointCloud(const char *filename, uint scanID, bool write_
             col_resolved[c] = COL_ZENITH;
         } else if (tok == "azimuth") {
             col_resolved[c] = COL_AZIMUTH;
+        } else if (tok == "zenith_rad") {
+            col_resolved[c] = COL_ZENITH_RAD;
+        } else if (tok == "azimuth_rad") {
+            col_resolved[c] = COL_AZIMUTH_RAD;
         } else {
             int slot = getHitDataColumnIndex(tok.c_str());
             col_resolved[c] = (slot >= 0) ? slot : COL_ABSENT;
@@ -1542,27 +1577,31 @@ void LiDARcloud::exportPointCloud(const char *filename, uint scanID, bool write_
                 if (size_t(r) >= hit_data_columns[code].size()) {
                     const std::string &lbl = hit_data_labels[size_t(code)];
                     if (doesHitDataExist(uint(r), lbl.c_str())) {
-                        file << getHitData(uint(r), lbl.c_str());
+                        writeLossless(file, getHitData(uint(r), lbl.c_str()));
                     } else {
                         file << -9999;
                     }
                 } else if (hit_data_columns[code].isPresent(size_t(r))) {
-                    file << hit_data_columns[code].get(size_t(r));
+                    if (hit_data_columns[code].type == HitDataType::FLOAT32) {
+                        writeLossless(file, float(hit_data_columns[code].get(size_t(r))));
+                    } else {
+                        writeLossless(file, hit_data_columns[code].get(size_t(r)));
+                    }
                 } else {
                     file << -9999;
                 }
             } else if (code == COL_X) {
-                file << xyz.x;
+                writeLossless(file, xyz.x);
             } else if (code == COL_Y) {
-                file << xyz.y;
+                writeLossless(file, xyz.y);
             } else if (code == COL_Z) {
-                file << xyz.z;
+                writeLossless(file, xyz.z);
             } else if (code == COL_R) {
-                file << color.r;
+                writeLossless(file, color.r);
             } else if (code == COL_G) {
-                file << color.g;
+                writeLossless(file, color.g);
             } else if (code == COL_B) {
-                file << color.b;
+                writeLossless(file, color.b);
             } else if (code == COL_R255) {
                 file << round(color.r * 255);
             } else if (code == COL_G255) {
@@ -1570,9 +1609,13 @@ void LiDARcloud::exportPointCloud(const char *filename, uint scanID, bool write_
             } else if (code == COL_B255) {
                 file << round(color.b * 255);
             } else if (code == COL_ZENITH) {
-                file << getHitRaydir(r).zenith;
+                writeLossless(file, rad2deg(getHitRaydir(r).zenith));
             } else if (code == COL_AZIMUTH) {
-                file << getHitRaydir(r).azimuth;
+                writeLossless(file, rad2deg(getHitRaydir(r).azimuth));
+            } else if (code == COL_ZENITH_RAD) {
+                writeLossless(file, getHitRaydir(r).zenith);
+            } else if (code == COL_AZIMUTH_RAD) {
+                writeLossless(file, getHitRaydir(r).azimuth);
             } else { // COL_ABSENT
                 file << -9999;
             }
@@ -1743,7 +1786,12 @@ void LiDARcloud::exportScans(const char *filename) {
             for (size_t k = 0; k < sm.traj_t.size(); k++) {
                 const vec3 &p = sm.traj_pos.at(k);
                 const vec4 &q = sm.traj_quat.at(k);
-                traj_file << sm.traj_t.at(k) << " " << p.x << " " << p.y << " " << p.z << " " << q.x << " " << q.y << " " << q.z << " " << q.w << "\n";
+                writeLossless(traj_file, sm.traj_t.at(k));
+                for (float value: {p.x, p.y, p.z, q.x, q.y, q.z, q.w}) {
+                    traj_file << " ";
+                    writeLossless(traj_file, value);
+                }
+                traj_file << "\n";
             }
             traj_file.close();
             append_text_child("trajectoryFile", traj_basename);
@@ -1886,7 +1934,13 @@ void LiDARcloud::exportPointCloudPTX(const char *filename, uint scanID) {
 
     for (int j = 0; j < Ny; j++) {
         for (int i = 0; i < Nx; i++) {
-            file << xyzi.at(j).at(i).x << " " << xyzi.at(j).at(i).y << " " << xyzi.at(j).at(i).z << " " << xyzi.at(j).at(i).w << std::endl;
+            const vec4 &point = xyzi.at(j).at(i);
+            writeLossless(file, point.x);
+            for (float value: {point.y, point.z, point.w}) {
+                file << " ";
+                writeLossless(file, value);
+            }
+            file << std::endl;
         }
     }
 

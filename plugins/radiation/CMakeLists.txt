@@ -315,6 +315,13 @@ if(HAVE_VULKAN)
 	target_link_libraries(radiation PUBLIC ${Vulkan_LIBRARIES})
 endif()
 
+# The OptiX device code sums radiation with double-precision atomic additions, which need compute capability 6.0 (Pascal) or higher. CUDA toolkits before 13 compile for
+# an older architecture by default; later ones compile for a newer one, and reject this flag.
+set(OPTIX_DEVICE_ARCH_FLAGS "")
+if((HAVE_OPTIX8 OR HAVE_OPTIX) AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
+	set(OPTIX_DEVICE_ARCH_FLAGS -arch=compute_60)
+endif()
+
 # ========== OptiX 8.1 Backend Configuration ==========
 if(HAVE_OPTIX8)
 
@@ -345,6 +352,7 @@ set(OPTIX8_IR_OUTPUT "${CMAKE_BINARY_DIR}/plugins/radiation/OptiX8DeviceCode.opt
 
 set(OPTIX8_NVCC_FLAGS
 	--optix-ir
+	${OPTIX_DEVICE_ARCH_FLAGS}
 	--use_fast_math
 	-diag-suppress 20044
 	-I${CMAKE_CURRENT_SOURCE_DIR}/src/optix8
@@ -503,6 +511,7 @@ set( CUDA_SOURCES
 # Prepare OptiX-specific compilation flags  
 set(OPTIX_NVCC_FLAGS
 	--ptx
+	${OPTIX_DEVICE_ARCH_FLAGS}
 	--use_fast_math
 	-I${CMAKE_CURRENT_SOURCE_DIR}/include
 	-I${OPTIX_PATH}include

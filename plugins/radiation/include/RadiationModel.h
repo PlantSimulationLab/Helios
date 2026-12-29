@@ -1109,7 +1109,7 @@ public:
     //! Set the position/direction of radiation source based on a Cartesian vector
     /**
      * \param[in] source_ID Identifier of radiation source
-     * \param[in] position If point source - (x,y,z) position of the radiation source. If collimated source - (nx,ny,nz) unit vector pointing toward the source.
+     * \param[in] position If the source is at a finite distance (sphere, rectangle or disk) - (x,y,z) position of the radiation source. If collimated or sun sphere source - (nx,ny,nz) vector pointing toward the source, whose length is ignored.
      */
     void setSourcePosition(uint source_ID, const helios::vec3 &position);
 
@@ -1515,8 +1515,11 @@ public:
      * surface class map: the labels of the reflectivity (and optionally transmissivity) spectra of the surface, from the spectral library or the Context's global data, and a reflectance_scale for
      * each class (see \ref RadSpectralTexture). For each class map this registers the scaled spectra of its classes as global data "[spectrum]_[class map]_class[k]" (each class's reflectivity and
      * transmissivity are kept from summing to more than 1), registers the palette "surface_[class map]", where [class map] is the class map's file name without its extension, and assigns the
-     * spectral texture to the primitives (see \ref helios::Context::setPrimitiveSpectralTexture()). Primitives without the data are left alone, as are those carrying a class map defined
-     * relative to a leaf (a <leaf_class_map>, as PlantArchitecture records on leaves), whose classes LeafOptics::run() derives from the leaf's properties; so a plant can be given whole.
+     * spectral texture to the primitives (see \ref helios::Context::setPrimitiveSpectralTexture()). Primitives without the data are left alone.
+     *
+     * A leaf of a PlantArchitecture library plant carries a class map defined relative to a leaf (a <leaf_class_map>). A leaf that still has the default spectra of its species, and no optical properties
+     * of its own, is given the spectra of its tissues from the spectral library "plant_leaf_class_spectral_library.xml". Other leaves are left alone, since LeafOptics::run() derives their classes from
+     * the properties it is given; so a plant can be given whole.
      *
      * A class map marked scales="body" is for a surface with a specular surface layer: each class's reflectance_scale s scales only the body under the layer, so its reflectivity is
      * a(1) + s (rho - a(1)) and its transmissivity s tau, where a(1) is what the layer of the primitives (their "specular_roughness" and "specular_n") reflects at normal incidence. The primitives'
@@ -1575,6 +1578,21 @@ public:
      * \sa enableCameraFluxSmoothing()
      */
     void disableCameraFluxSmoothing();
+
+    //! Use the default spectra of an object for its primitives that have no optical properties of their own
+    /**
+     * This is the default. A primitive for which nothing sets a reflectivity or transmissivity in any band of the model without emission (no spectrum, band value, glass or spectral texture, on the primitive or on its
+     * material) takes the spectra named by the object data "default_reflectivity_spectrum" and "default_transmissivity_spectrum" of its parent object, if it has them, as the plants of the
+     * PlantArchitecture library do. They are not used in a band with emission, or in a band they do not cover.
+     * \sa disableDefaultSurfaceSpectra()
+     */
+    void enableDefaultSurfaceSpectra();
+
+    //! Ignore the default spectra of objects, so that a primitive with no optical properties of its own absorbs everything
+    /**
+     * \sa enableDefaultSurfaceSpectra()
+     */
+    void disableDefaultSurfaceSpectra();
 
     //! Query whether camera flux smoothing is enabled
     /**
@@ -1834,6 +1852,7 @@ public:
 
     //! Calculate G(theta) (i.e., projected area fraction) for a group of primitives given a certain viewing direction
     /**
+     * The group is all primitives given to the radiation model by \ref updateGeometry(), which must have been called. Each primitive, including every one that makes up a compound object, counts in proportion to its area.
      * \param[in] context Pointer to Helios context
      * \param[in] view_direction Viewing direction for projected area
      * \return Projected area fraction G(theta)
@@ -2599,7 +2618,7 @@ protected:
      * runBand() rebuilds the radiative properties only when this is false, since rebuilding reads the data of every primitive.
      * They hold as long as nothing they were computed from has changed: the primitive data they are read from (by
      * Context::getPrimitiveDataRevision(), so that primitive data written by this and other plug-ins as output does not
-     * count), materials and their data, spectral textures, the global data of every spectrum used, the geometry, and the
+     * count), the object data naming default spectra, materials and their data, spectral textures, the global data of every spectrum used, the geometry, and the
      * bands, sources and cameras of the model (see radiativePropertyModelState()). With spectrum interpolation set up
      * (interpolateSpectrumFromPrimitiveData() or interpolateSpectrumFromObjectData()), which reads object data that has
      * no revision, they are rebuilt on every call.
@@ -2775,6 +2794,7 @@ protected:
      * \param[in] band_labels Labels for all bands to be launched
      * \note Reads Prague spectral parameters from Context global data (set by SolarPosition plugin)
      * \note Skips bands where power-law extinction is already set (priority 1)
+     * \note Skips bands with emission enabled, and bands whose spectrum does not overlap the Prague wavelengths, clearing their parameters (isotropic distribution used)
      * \note If Prague data unavailable, parameters remain at zero (isotropic distribution used)
      */
     void updatePragueParametersForGeneralDiffuse(const std::vector<std::string> &band_labels);
@@ -3047,6 +3067,14 @@ protected:
     //! The UUIDs given to enforcePeriodicBoundary() to exclude from the periodic boundary, sorted and without duplicates; raises an error for a primitive that does not exist
     [[nodiscard]] std::vector<uint> validatePeriodicExcludedUUIDs(const std::vector<uint> &excluded_UUIDs) const;
 
+    //! Give the primitives of a leaf class map that are on the default spectra of their species the spectra of its classes, for \ref applySpectralClassMaps()
+    /**
+     * \param[in] class_map_file Path of the class map, as the primitives carry it
+     * \param[in] class_count Number of classes it defines
+     * \param[in] UUIDs Primitives carrying the class map
+     */
+    void applyDefaultLeafClassSpectra(const std::string &class_map_file, size_t class_count, const std::vector<uint> &UUIDs);
+
     //! Set by changes to the model that make the radiative properties out of date whatever else has changed (see radiativePropertiesAreCurrent())
     bool radiativepropertiesneedupdate = true;
 
@@ -3055,6 +3083,12 @@ protected:
 
     //! Revision of each primitive data label the radiative properties were last built from (see helios::Context::getPrimitiveDataRevision())
     std::map<std::string, uint64_t> radiative_property_data_revisions;
+
+    //! Revision of each object data label the radiative properties were last built from (see helios::Context::getObjectDataRevision())
+    std::map<std::string, uint64_t> radiative_property_object_data_revisions;
+
+    //! Whether primitives without optical properties of their own take the default spectra of their parent object (see enableDefaultSurfaceSpectra())
+    bool default_surface_spectra_enabled = true;
 
     //! Version of the global data of each spectrum and palette albedo the radiative properties were last built from (see helios::Context::getGlobalDataVersion())
     std::map<std::string, uint64_t> radiative_property_global_data_versions;

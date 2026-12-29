@@ -586,10 +586,10 @@ DOCTEST_TEST_CASE("PlantHydraulicsModel - negative or NaN hydraulic conductance 
 DOCTEST_TEST_CASE("PlantHydraulicsModel - non-steady-state leaf dynamics normalization") {
     // Bug 2: Leaf transient update added mol/m² to dimensionless RWC without dividing by Wsat.
     // Bug 6: Adaptive timestep delta_psi could be negative (missing fabs).
-    // Strategy: Run two simulations differing ONLY in Wsat (1 vs 10).
-    // With correct normalization (dividing by Wsat), a larger water reservoir (Wsat=10)
-    // should produce less negative leaf WP (more buffered). With the bug (no division),
-    // Wsat doesn't affect the transient dynamics, so both produce the same leaf WP.
+    // Strategy: Run two simulations differing ONLY in Wsat (100 vs 1000). Both leaves start drier than their steady state and refill.
+    // With correct normalization (dividing by Wsat), the leaf with the larger water reservoir refills more slowly and so has a more
+    // negative leaf WP after the run. With the bug (no division), Wsat doesn't affect the transient dynamics, so both produce the same
+    // leaf WP. The leaves have time constants of about 13 and 130 s, so after 100 s one has settled and the other has not.
 
     auto run_transient = [](float Wsat) -> float {
         Context ctx;
@@ -615,13 +615,12 @@ DOCTEST_TEST_CASE("PlantHydraulicsModel - non-steady-state leaf dynamics normali
         return leaf_wp;
     };
 
-    float wp_wsat1 = run_transient(1.f);
-    float wp_wsat10 = run_transient(10.f);
+    float wp_wsat100 = run_transient(100.f);
+    float wp_wsat1000 = run_transient(1000.f);
 
-    // With the fix, Wsat=10 buffers the leaf water content (slower RWC change),
-    // producing a less negative leaf WP than Wsat=1. With the bug, both are identical
-    // because Wsat is not used in the update formula.
-    DOCTEST_CHECK(wp_wsat1 != doctest::Approx(wp_wsat10).epsilon(1e-3));
+    const float wp_steady_state = -0.05f - 200.f / 44000.f * (1.f / 0.5f + 1.f / 0.5f + 1.f / 0.5f); // default conductances of 0.5 mol/m^2/s/MPa
+    DOCTEST_CHECK(std::fabs(wp_wsat100 - wp_steady_state) < 0.01f);
+    DOCTEST_CHECK(wp_wsat1000 < wp_wsat100 - 0.05f);
 }
 
 DOCTEST_TEST_CASE("PlantHydraulicsModel - Documentation Example 2") {
@@ -837,4 +836,132 @@ DOCTEST_TEST_CASE("PlantHydraulicsModel - a time-stepped run integrates the requ
     PlantHydraulicsModel hydraulics_invalid(&context_invalid);
     std::vector<uint> leaves_invalid = setup(context_invalid, hydraulics_invalid);
     DOCTEST_CHECK_THROWS(hydraulics_invalid.run(leaves_invalid, timespan, 0));
+}
+
+DOCTEST_TEST_CASE("PlantHydraulicsModel - a time-stepped leaf settles at its steady state whatever its conductance") {
+    // The leaf water content was advanced explicitly in steps of at least 10 s. A leaf of ordinary conductance settles within seconds, so the solution jumped between full turgor and a very dry leaf from one
+    // call to the next: with the default conductance and hourly calls, between 0 and -4 MPa where the steady state is -0.06 MPa.
+    const float K_root = 0.5f, K_stem = 0.5f; // mol/m^2/s/MPa
+    const float psi_soil = -0.05f;
+    const float transpiration = 0.001f; // mol/m^2/s
+
+    for (float K_leaf: {0.01f, 0.05f, 0.5f, 5.f}) {
+        for (int timestep: {1, 100, 3600}) {
+            DOCTEST_CAPTURE(K_leaf);
+            DOCTEST_CAPTURE(timestep);
+            Context context;
+            PlantHydraulicsModel hydraulics(&context);
+            const uint objID = context.addTileObject(nullorigin, make_vec2(1, 1), nullrotation, make_int2(2, 1));
+            const std::vector<uint> leaves = context.getObjectPrimitiveUUIDs(objID);
+            context.setObjectData(objID, "plantID", 1);
+            context.setPrimitiveData(leaves, "latent_flux", 44000.f * transpiration);
+            PlantHydraulicsModelCoefficients coeffs;
+            coeffs.setRootHydraulicConductance(K_root);
+            coeffs.setStemHydraulicConductance(K_stem);
+            coeffs.setLeafHydraulicConductance(K_leaf);
+            coeffs.setRootHydraulicCapacitance(0.5f);
+            coeffs.setStemHydraulicCapacitance(0.5f);
+            coeffs.setLeafHydraulicCapacitanceFromLibrary("pistachio");
+            hydraulics.setModelCoefficients(coeffs);
+            hydraulics.setSoilWaterPotentialOfPlant(1, psi_soil);
+
+            const float psi_steady_state = psi_soil - transpiration * (1.f / K_root + 1.f / K_stem + 1.f / K_leaf);
+            for (int hour = 0; hour < 4; hour++) {
+                hydraulics.run(leaves, 3600, timestep);
+                if (hour < 2) {
+                    continue; // time for the slowest leaf to settle
+                }
+                for (uint UUID: leaves) {
+                    float psi_leaf, turgor, osmotic;
+                    context.getPrimitiveData(UUID, "water_potential", psi_leaf);
+                    context.getPrimitiveData(UUID, "turgor_pressure", turgor);
+                    context.getPrimitiveData(UUID, "osmotic_potential", osmotic);
+                    DOCTEST_CHECK(psi_leaf == doctest::Approx(psi_steady_state).epsilon(0.02).scale(0));
+                    DOCTEST_CHECK(turgor + osmotic == doctest::Approx(psi_leaf).epsilon(0.01).scale(0));
+                }
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PlantHydraulicsModel - a time-stepped leaf with a vulnerability curve follows its transpiration through the day") {
+    // The coefficients of the second documentation example, called every half hour. The explicit leaf solution locked at the driest water content the model allows, -100 MPa, in the middle of the day.
+    Context context;
+    PlantHydraulicsModel hydraulics(&context);
+    const uint objID = context.addTileObject(nullorigin, make_vec2(1, 1), nullrotation, make_int2(2, 1));
+    const std::vector<uint> leaves = context.getObjectPrimitiveUUIDs(objID);
+    context.setObjectData(objID, "plantID", 1);
+    context.setPrimitiveData(leaves, "temperature", 298.f);
+    PlantHydraulicsModelCoefficients coeffs;
+    coeffs.setLeafHydraulicConductance(0.05f, -1.5f, 2.f);
+    coeffs.setStemHydraulicConductance(0.5f);
+    coeffs.setRootHydraulicConductance(0.5f);
+    coeffs.setLeafHydraulicCapacitance(-2.f, 0.8f, 1.f);
+    coeffs.setStemHydraulicCapacitance(0.5f);
+    coeffs.setRootHydraulicCapacitance(0.5f);
+    hydraulics.setModelCoefficients(coeffs);
+    const float psi_soil = -0.05f;
+    hydraulics.setSoilWaterPotentialOfPlant(1, psi_soil);
+
+    for (int half_hour = 0; half_hour <= 24; half_hour++) {
+        DOCTEST_CAPTURE(half_hour);
+        const float latent_flux = 250.f * std::sin(float(M_PI) * float(half_hour) / 24.f);
+        context.setPrimitiveData(leaves, "latent_flux", latent_flux);
+        hydraulics.run(leaves, 1800);
+        float psi_leaf;
+        context.getPrimitiveData(leaves.front(), "water_potential", psi_leaf);
+
+        // The steady state for this transpiration, found by bisection. The leaf and stem settle well within the half hour.
+        const float transpiration = latent_flux / 44000.f;
+        const float psi_stem = psi_soil - transpiration * (1.f / 0.5f + 1.f / 0.5f);
+        float low = -1.4f, high = 0.f;
+        for (int iteration = 0; iteration < 60; iteration++) {
+            const float middle = 0.5f * (low + high);
+            const float conductance = 0.05f / (1.f + std::pow(middle / -1.5f, 2.f));
+            (conductance * (psi_stem - middle) > transpiration ? low : high) = middle;
+        }
+        DOCTEST_CHECK(std::fabs(psi_leaf - 0.5f * (low + high)) < 0.01f);
+    }
+}
+
+DOCTEST_TEST_CASE("PlantHydraulicsModel - a slow leaf follows its own time constant whatever the timestep") {
+    // A leaf holding 200 mol/m^2 of water settles over many minutes, so its water potential after 10 minutes depends on the time stepping. The reference integrates the leaf's water balance in steps of 0.01 s.
+    const float K_leaf = 0.02f, W_saturated = 200.f, transpiration = 0.002f, psi_soil = -0.05f;
+    const float osmotic_potential = -2.f, turgor_loss = 0.8f;
+    const int timespan = 600;
+
+    std::vector<float> results;
+    for (int timestep: {1, 100}) {
+        Context context;
+        PlantHydraulicsModel hydraulics(&context);
+        const uint objID = context.addTileObject(nullorigin, make_vec2(1, 1), nullrotation, make_int2(1, 1));
+        const std::vector<uint> leaves = context.getObjectPrimitiveUUIDs(objID);
+        context.setObjectData(objID, "plantID", 1);
+        context.setPrimitiveData(leaves, "latent_flux", 44000.f * transpiration);
+        PlantHydraulicsModelCoefficients coeffs;
+        coeffs.setRootHydraulicConductance(50.f); // so that the stem is at the soil water potential throughout
+        coeffs.setStemHydraulicConductance(50.f);
+        coeffs.setRootHydraulicCapacitance(0.5f);
+        coeffs.setStemHydraulicCapacitance(0.5f);
+        coeffs.setLeafHydraulicConductance(K_leaf);
+        coeffs.setLeafHydraulicCapacitance(osmotic_potential, turgor_loss, 1.f, W_saturated);
+        hydraulics.setModelCoefficients(coeffs);
+        hydraulics.setSoilWaterPotentialOfPlant(1, psi_soil);
+        hydraulics.run(leaves, timespan, timestep);
+        float relative_water_content;
+        context.getPrimitiveData(leaves.front(), "relative_water_content", relative_water_content);
+        results.push_back(relative_water_content);
+    }
+    const double psi_stem = psi_soil - transpiration * (1. / 50. + 1. / 50.);
+    double reference = 1.;
+    for (int step = 0; step < 100 * timespan; step++) {
+        const double psi_leaf = -osmotic_potential * std::max(0., (reference - turgor_loss) / (1. - turgor_loss)) + osmotic_potential / reference;
+        reference += 0.01 * (K_leaf * (psi_stem - psi_leaf) - transpiration) / W_saturated;
+    }
+    const double steady_state_loss = 0.0124; // for a leaf water potential of psi_stem - transpiration/K_leaf = -0.15 MPa
+    DOCTEST_REQUIRE(1. - reference > 0.3 * steady_state_loss); // it has moved...
+    DOCTEST_REQUIRE(1. - reference < 0.7 * steady_state_loss); // ...and has not settled
+    for (float result: results) {
+        DOCTEST_CHECK(std::fabs(result - reference) < 0.05 * (1. - reference));
+    }
 }

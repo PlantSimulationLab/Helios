@@ -966,6 +966,16 @@ namespace helios {
      */
     [[nodiscard]] std::vector<std::pair<uint16_t, float>> classMapAreaFractions(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv);
 
+    //! Whether a primitive's (u,v) polygon covers any texel of a class above 0 of a class map
+    /**
+     * The same as asking whether \ref helios::classMapAreaFractions() returns anything, but much faster, since it stops at the first texel found.
+     * \param[in] classes Class of each texel, row by row from the top of the image (index at classes[row*width+column]).
+     * \param[in] resolution Width and height of the class map.
+     * \param[in] uv (u,v) coordinates of the polygon's corners, in order (three for a triangle, four for a patch).
+     * \return True if the polygon covers part of a texel of a class above 0.
+     */
+    [[nodiscard]] bool coversClassMap(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv);
+
     //! Function to read a JPEG image file into pixel data array
     /**
      * \param[in] filename Name of the JPEG image file, resolved with resolveFilePath()

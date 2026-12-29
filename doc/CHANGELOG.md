@@ -1,5 +1,101 @@
 # Changelog
 
+# [1.3.102] 2026-12-29
+
+## Core
+- Added `Context::getObjectDataRevision()`, a counter that advances whenever object data with a given label changes, as `getPrimitiveDataRevision()` does for primitive data.
+- Added `Context::getPolymeshObjectConnectedPrimitives()`, which gives the primitives of each connected piece of a mesh, such as the leaves of a plant loaded from an OBJ or PLY file, with or without a face table. The new helper `helios::ContinuousSurfaceLookup` (header `ContinuousSurface.h`, included by `Context.h`) finds the leaf or other surface that a primitive is part of.
+- Fixed `Context::getPolymeshObjectVolume()` returning a wrong volume for small objects away from the origin, such as the fruit of a plant in a field: a 2 cm sphere 100 m away reported many times its volume.
+- Adding primitives with a texture that has an alpha channel is much faster when each has (u,v) coordinates of its own, as in a mesh loaded from an OBJ or XML file: the whole image was copied for every such primitive, which took about 4 minutes for 100,000 triangles with a 2048 x 2048 image.
+- Fixed triangles and patches that cover less than one texel of a texture with an alpha channel being given a solid fraction, and so an area, of zero: a finely divided surface with a coarse texture lost most of its area.
+- Added `helios::coversClassMap()`, which tells whether a primitive covers any class of a class map, much faster than `helios::classMapAreaFractions()`.
+
+## Radiation
+- **Behavior change:** A primitive with no reflectivity or transmissivity of its own in any band without emission now takes the spectra named by its object's data `default_reflectivity_spectrum` and `default_transmissivity_spectrum`, which plants of the PlantArchitecture library carry. Such plants used to be black. Anything set on a primitive or its material turns the defaults off for it, they are not used in bands with emission or that they do not cover, and `RadiationModel::disableDefaultSurfaceSpectra()` restores the previous behavior.
+- Added the spectral library `plant_organ_default_spectral_library.xml`, with default spectra for leaves, petals, green stalks, green pods and grape berries, each documented with its source and how far it rests on measurements.
+- Fixed the library spectra `cowpea_leaf_*_0000`, `cowpea_leaf_*_0001` and `bean_leaf_*_0000`, whose reflectivity and transmissivity were exchanged.
+- Fixed `rice_leaf_reflectivity_0000` and `rice_leaf_transmissivity_0000`, which were copies of the soybean spectra; they are now the LOPEX93 rice leaf.
+- **Behavior change:** The library spectra `strawberry_reflectivity_0000` and `apple_fruit_reflectivity_0000`, measured to 998 nm, are continued to 2500 nm with an estimate, so that these fruit are no longer black in the near infrared beyond 998 nm.
+- Removed the first of two definitions of `almond_leaf_reflectivity_0000`, which had a reflectivity above 1 and was replaced by the second when the file was loaded.
+- `RadiationModel::applySpectralClassMaps()` gives leaves of library plants that are on their default spectra the spectra of their tissues, such as veins and blade, without LeafOptics. The spectra are in the new library `plant_leaf_class_spectral_library.xml`.
+- Fixed `RadiationModel::setSourcePosition()` changing the flux of a sun sphere source when it was given a direction that was not a unit vector: (1,1,1) gave a third of the flux. Only the direction is now used, as when the source is created. A zero vector raises an error for collimated and sun sphere sources.
+- Fixed `RadiationModel::calculateGtheta()` counting only the first primitive of each compound object other than tiles, which gave a G-function of 1 or 0 for a sphere and errors of up to 60% for plants. It raises an error if the geometry has not been updated, instead of returning a value that is not a number.
+- **Behavior change:** Fixed the Prague sky model shaping the diffuse radiation of bands it does not describe: bands with emission enabled, and bands whose spectrum lies outside 360-1480 nm. Their sky was darker toward the horizon or brighter around the sun, so that surfaces that are not horizontal received the wrong diffuse flux; it is now isotropic unless `RadiationModel::setDiffuseRadiationExtinctionCoeff()` is set.
+- **Behavior change:** Fixed absorbed and scattered radiation being summed over rays in single precision with the OptiX backends, so that a primitive's flux could jump when the radiation reaching it changed very slightly (absorbed longwave by 0.1 to 0.4 W/m^2 for a change of 0.0001 K in the temperature of a surface filling a leaf's view), and could be off by a few percent at very high ray counts (2% at 1,000,000 rays per primitive in one test). The sums are now in double precision, which needs a GPU of compute capability 6.0 (Pascal) or higher: an older NVIDIA GPU now uses the Vulkan backend if it was built, and otherwise creating a `RadiationModel` raises an error.
+
+## Leaf Optics
+- **Behavior change:** The species library entries `common_bean` and `cowpea` were fitted to spectra whose reflectance and transmittance were exchanged, so these leaves reflected what they should transmit, with too little dry mass. They are refitted to 150 bean and 74 cowpea leaves.
+- **Behavior change:** The species library entry `corn` is refitted to the reflectance and transmittance of 20 leaves instead of the reflectance of one, which had given it half the chlorophyll measured on those leaves (23 instead of 47 µg/cm²; now 55).
+- Added the species `sorghum`, `almond`, `pistachio`, `apple`, `bell_pepper`, `sugar_beet`, `western_redbud` and `bindweed` to the species library.
+- **Behavior change:** `LeafOptics::run()` now gives the leaves of nearly all library models a spectral texture, where before it did so only for apple, cucumber, sorghum, maize and wheat, because their textures now have class maps. This takes more memory and time in the radiation model for a large canopy. To keep one spectrum per leaf, call `Context::clearPrimitiveData()` for "spectral_class_map" on the leaves first.
+- Added `LeafOptics::runFromLeafSpecies()`, which gives each leaf of a PlantArchitecture library plant the spectra of its own species.
+- Fixed `LeafOptics::updateNitrogenBasedSpectra()` keeping the spectra of leaves unchanged once their nitrogen had left the range it had at the first `LeafOptics::run()`; leaves that all started with the same nitrogen never changed. It also failed with an unhelpful error if a leaf had been deleted.
+
+## Plant Architecture
+- The organs of plants built from the library carry the labels of default spectra as object data (`default_reflectivity_spectrum`, `default_transmissivity_spectrum`, and `leaf_optics_species` on leaves), which the radiation model uses for organs given no optical properties. `PlantArchitecture::getPlantModelDefaultOrganSpectra()` returns them for a model and organ, and the new documentation page "Default Organ Spectra" says where each comes from.
+- Added class maps, which divide a texture into tissues with their own spectra, for the leaf textures of all library models but rice, for the bark of almond, grape, olive, pistachio, redbud and walnut, and for the strawberry fruit. `LeafOptics` and `RadiationModel::applySpectralClassMaps()` use them.
+- If the leaf or bark texture of a library model is replaced, or its leaves are given a `leaf_texture_series`, a class map of the model that no longer fits is dropped with a warning. Before, this raised an error for the apple, sorghum, maize and wheat models. A class map set by the user still raises an error if it does not fit.
+- The apple leaf class map is refitted: its veins had 3 times the chlorophyll and up to 14 times the visible reflectance of the leaf.
+- Fixed changes to the leaf parameters of a shoot type being ignored without a warning if a plant had already been built with that shoot type: the new plant had the leaves of the first one until the model was loaded again. The same happened to a shoot type copied from another and edited.
+- Fixed changes to `InflorescenceParameters::unique_prototypes` and `fruit_class_map_file` after a plant had been built. A larger number of unique prototypes raised an error that said only "vector" (or its equivalent), and a changed class map was ignored.
+- Fixed `PlantArchitecture::readPlantStructureXML()` naming every plant "custom". `writePlantStructureXML()` now records the library model of every plant built from one, not only of those given build parameters, and the plant read back is named for it.
+- Fixed plants read with `PlantArchitecture::readPlantStructureXML()` growing stems several times too thick once time was advanced (up to 90 times the stem volume after 10 days). The leaf area each node supports is now saved by `writePlantStructureXML()`; for older files it is summed over the leaves in the file.
+- Fixed plants read with `PlantArchitecture::readPlantStructureXML()` growing extra shoots, such as a second spur on nodes that already had one in almond, apple and pistachio. The shoot and shoot type of each vegetative bud are now saved by `writePlantStructureXML()`.
+- Fixed `PlantArchitecture::duplicatePlantInstance()` giving the copy organs of the wrong size. The first leaves of an annual came out at full size, so a 15-day soybean was copied with almost 5 times its leaf area, and sizes drawn at random were drawn anew. Leaves, petioles and internodes now have the sizes they have on the source.
+- Growing plants with `PlantArchitecture::enableSoftCollisionAvoidance()` is faster, the more so the larger the canopy: every new node searched all of the geometry for anything close by.
+- Fixed `PlantArchitecture::enableSoftCollisionAvoidance()` overlooking large primitives, such as a wall or trellis made of one patch, unless the plant was near their center.
+- Fixed the joints of leaflets, flowers and fruit in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: they pivoted about the tip of the petiole or peduncle instead of where the organ is attached, up to 13 cm away in a tomato plant. Each organ now hangs from the petiole or peduncle segment nearest its base.
+- Leaves can bend in a physics simulation: `USDExportParameters::leaf_segments` divides leaf blades into rigid segments joined by hinges, with stiffness from `USDExportParameters::leaf_bending_stiffness`, in both `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`. Off by default.
+- Added `USDExportParameters::segmented_leaf_objIDs`, which limits the division to chosen leaves, and `PlantArchitecture::getPlantLeafObjectIDsNearFruit()`, which finds the leaves close to fruit.
+- Added `USDExportParameters::petiole_elastic_modulus`, a Young's modulus for petioles separate from that of wood.
+- Added `USDExportParameters::gravity_preload`, which makes the joints carry the plant's weight in the pose it was grown in, so that it does not sag when gravity is applied.
+- Added `USDExportParameters::damping_ratio`, which damps each joint for the weight it carries, so that leaves on soft petioles do not sway for seconds after they are let go.
+- **Behavior change:** Fixed the mass of leaves in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: every leaf at a node was given an equal share of the area its leaves would have when full grown, so young leaves and small leaflets were far too heavy. Each leaf now has the mass of its own current area.
+- Fixed leaves and fruit missing from `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()` when they grow on a compressed crown, as in strawberry, where about half of the leaves were left out.
+- Fixed masses in the file written by `PlantArchitecture::writePlantStructureUSD()` being rounded to the nearest milligram.
+- **Behavior change:** Fixed the position, joint moments and inertia of leaves, flowers and fruit in `PlantArchitecture::writePlantStructureUSD()` and `PlantArchitecture::getPlantArticulation()`: the average of the mesh's vertices was used as the center of mass, typically 2 cm from the true one in a tomato leaflet and 2.6 cm in a strawberry with its stalk.
+- `PlantArchitecture::writePlantStructureUSD()` now writes the center of mass of every link. PhysX used the center of the collision shape instead, so preloaded leaves sagged.
+- **Behavior change:** The default of `USDExportParameters::armature_stability_ratio` is now 1 instead of 8, at which PhysX does not hold plants up.
+- Added `USDExportParameters::physx_solver_type`, `contact_stiffness`, `contact_damping` and `max_joint_velocity`, which set the PhysX solver, the softness of contact with everything but fruit, and a cap on joint speed.
+- **Behavior change:** Files written by `PlantArchitecture::writePlantStructureUSD()` now ask for the PGS solver with 8 position iterations, slightly soft contact and a joint speed cap, instead of TGS with 32 iterations and rigid contact, with which about 1 in 10 plants was thrown apart when pushed. A stage that references the plant has to set the solver in its own physics scene, and the iteration count on its robot.
+- Fixed the display mesh of peduncles in files written by `PlantArchitecture::writePlantStructureUSD()`, which was drawn away from the peduncle.
+
+## Physics Engine
+- Fixed plants with compound leaves being thrown apart when collisions within the plant are enabled (`PhysicsEngineParameters::articulation_collisions`): `PlantPhysics` now leaves out contacts between an organ and the stem segments that reach its attachment point, and between leaves attached at the same point.
+- Added a hinge joint (`PHYSICS_JOINT_HINGE`, `PhysicsLink::hinge_axis`), and `PhysicsLink::spring_preload`, which holds a link in its rest pose against its weight.
+- Added `PhysicsEngine::bindPolymeshVerticesToLinks()`, which makes a Context mesh bend with the links its vertices follow. `addPlantToPhysicsEngine()` uses it for leaves divided into segments.
+
+## Energy Balance
+- **Behavior change:** The default length scale of the boundary layer of a primitive in a mesh object is now that of the connected piece of the mesh the primitive is in, instead of the whole object. Since v1.3.83 a plant loaded from an OBJ or PLY file is a single object, so its leaves were given the size of the whole plant, and were several degrees too hot unless `object_length` was set.
+
+## Boundary-Layer Conductance
+- **Behavior change:** The default length scale, and the leaf shape of the "Graefe" model, are those of the connected piece of a mesh object that a primitive is in, instead of the whole object, as in the energy balance model.
+- `BLConductanceModel::run()` is much faster for objects of many primitives: it computed the area of the object again for each of its primitives, which took 19 s for a tile object of 25,600 sub-patches and minutes for a large mesh.
+
+## Simple Canopy
+- **Behavior change:** The leaf length and leaf ellipse of leaves in a mesh object are those of the connected piece of the mesh, as in the boundary-layer conductance model.
+
+## Plant Hydraulics
+- Fixed time-stepped runs (`PlantHydraulicsModel::run()` with a timespan) giving unstable leaf water potentials for ordinary leaf conductances: with the default conductance and hourly calls, the leaf alternated between 0 and about -4 MPa, and with a vulnerability curve it could stay at -100 MPa. The leaf water balance is now solved implicitly, like that of the stem and roots.
+
+## LiDAR
+- **Behavior change:** Fixed `LiDARcloud::leafReconstructionAlphaMask()` creating 1.2 to 2.8 times the measured leaf area, more so with more scans. The leaves of each grid cell now have the leaf area measured in it. A second call replaces the first reconstruction instead of adding to it, and leaves filled in on a rotated grid stay with their grid cell.
+- Fixed the `leaf_length_constant` argument of `LiDARcloud::leafReconstructionAlphaMask()` being ignored.
+- Fixed `LiDARcloud::addReconstructedTriangleGroupsToContext()` including triangle groups outside the area thresholds and leaving out groups within them.
+- Fixed `LiDARcloud::exportPointCloud()`, `exportPointCloudPTX()` and `exportScans()` writing values with only six significant digits, which merged the timestamps of different pulses and rounded large coordinates. Values are now written so that the same value is read back.
+- **Behavior change:** `LiDARcloud::exportPointCloud()` writes the columns `zenith` and `azimuth` in degrees, as they are defined and read, instead of radians, and writes `zenith_rad` and `azimuth_rad`, which were written as -9999.
+- **Behavior change:** Fixed `LiDARcloud::calculateLeafArea()` giving about half the leaf area in grid cells that have a scanner inside them. The path length of a beam included the part of the cell behind the scanner.
+
+## Collision Detection
+- Added `CollisionDetection::isGeometryWithinDistance()`, which tells whether any primitive comes within a distance of a point.
+
+## Visualizer
+- Lines and points are drawn much faster, with one draw call for each different size instead of one for each line and point, and point culling no longer uploads all points to the GPU again for every frame.
+- Fixed points hidden by point culling staying hidden after it was turned off with `Visualizer::setPointCullingEnabled()`, and in `Visualizer::plotInteractive()` and `Visualizer::plotOnce()` when the camera moved away from the view they were culled for.
+
+## Canopy Generator
+- **Behavior change:** Fixed VSP grapevines (`VSPGrapevineParameters`) having a third to a half too much leaf area with the default parameters, and varying widely from vine to vine. The leaf spacing of each shoot varied between zero and twice `leaf_spacing_fraction`, whatever the value of `leaf_spacing_fraction_spread`.
+
 # [1.3.101] 2026-12-10
 
 🚨+ NEW PLUG-INs + 🚨

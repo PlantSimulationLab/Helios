@@ -1,0 +1,16 @@
+<helios>
+  <!-- Class definitions of OliveBark_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
+       reflectance_scale multiplies the surface's reflectivity (and transmissivity) spectrum: the ratio of the class's luminance to the source's mean luminance, raised to the power 0.70.
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to OliveBark_albedo.png. -->
+  <surface_class_map reflectivity_spectrum="pistachio_trunk_reflectivity_0000" transmissivity_spectrum="" provenance="OliveBark.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to OliveBark_albedo.png, relative to pistachio_trunk_reflectivity_0000)">
+    <class id="1" reflectance_scale="0.4084" texels="31310" source_srgb="107 104 80"/>
+    <class id="2" reflectance_scale="0.6004" texels="55242" source_srgb="139 135 104"/>
+    <class id="3" reflectance_scale="0.7427" texels="78377" source_srgb="159 155 122"/>
+    <class id="4" reflectance_scale="0.8625" texels="111119" source_srgb="175 170 137"/>
+    <class id="5" reflectance_scale="0.9629" texels="156315" source_srgb="188 183 150"/>
+    <class id="6" reflectance_scale="1.049" texels="204722" source_srgb="199 192 163"/>
+    <class id="7" reflectance_scale="1.124" texels="240266" source_srgb="206 201 176"/>
+    <class id="8" reflectance_scale="1.196" texels="171225" source_srgb="213 209 189"/>
+  </surface_class_map>
+</helios>

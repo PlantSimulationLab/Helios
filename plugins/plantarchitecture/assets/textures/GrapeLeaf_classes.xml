@@ -1,0 +1,19 @@
+<helios>
+  <!-- Class definitions of GrapeLeaf_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to GrapeLeaf_albedo.png relative to the LeafOptics library leaf 'wine_grape'. -->
+  <leaf_class_map species="wine_grape" provenance="GrapeLeaf.png via utilities/leaf_class_maps (fitted to GrapeLeaf_albedo.png, relative to LeafOptics 'wine_grape')">
+    <class id="1" chlorophyll_scale="1.099" visible_reflectance_scale="0.4819" texels="445" source_srgb="71 98 33"/>
+    <class id="2" chlorophyll_scale="0.8997" visible_reflectance_scale="0.6388" texels="2750" source_srgb="87 121 38"/>
+    <class id="3" chlorophyll_scale="0.9457" visible_reflectance_scale="0.799" texels="5511" source_srgb="96 132 45"/>
+    <class id="4" chlorophyll_scale="1.903" visible_reflectance_scale="1.388" texels="293" source_srgb="109 131 80"/>
+    <class id="5" chlorophyll_scale="0.9457" visible_reflectance_scale="0.9073" texels="8059" source_srgb="103 139 50"/>
+    <class id="6" chlorophyll_scale="0.9942" visible_reflectance_scale="1.042" texels="7168" source_srgb="109 144 56"/>
+    <class id="7" chlorophyll_scale="0.9942" visible_reflectance_scale="1.158" texels="4135" source_srgb="115 150 62"/>
+    <class id="8" chlorophyll_scale="2" visible_reflectance_scale="2.042" texels="140" source_srgb="132 153 106"/>
+    <class id="9" chlorophyll_scale="1.045" visible_reflectance_scale="1.356" texels="1910" source_srgb="123 157 70"/>
+    <class id="10" chlorophyll_scale="1.155" visible_reflectance_scale="1.69" texels="879" source_srgb="133 167 80"/>
+    <class id="11" chlorophyll_scale="1.341" visible_reflectance_scale="2.238" texels="307" source_srgb="147 179 95"/>
+    <class id="12" chlorophyll_scale="1.41" visible_reflectance_scale="2.946" texels="92" source_srgb="165 199 115"/>
+  </leaf_class_map>
+</helios>

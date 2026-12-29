@@ -1,0 +1,16 @@
+<helios>
+  <!-- Class definitions of AlmondBark_classes.png, relative to the spectra named below from the radiation plugin's spectral library (see the radiation plugin documentation, "Spectral Textures").
+       reflectance_scale multiplies the surface's reflectivity (and transmissivity) spectrum: the ratio of the class's luminance to the source's mean luminance, raised to the power 0.70.
+       No class reflects more than 0.6 at any wavelength from 400 to 700 nm.
+       Fitted by utilities/leaf_class_maps/fit_classes (surface mode) to AlmondBark_albedo.png. -->
+  <surface_class_map reflectivity_spectrum="bark_reflectivity_0000" transmissivity_spectrum="" provenance="AlmondBark.jpg via utilities/leaf_class_maps/fit_classes --surface (fitted to AlmondBark_albedo.png, relative to bark_reflectivity_0000)">
+    <class id="1" reflectance_scale="0.5377" texels="580403" source_srgb="71 52 43"/>
+    <class id="2" reflectance_scale="0.7551" texels="281975" source_srgb="88 68 57"/>
+    <class id="3" reflectance_scale="1.081" texels="111957" source_srgb="111 88 75"/>
+    <class id="4" reflectance_scale="1.485" texels="61667" source_srgb="138 109 93"/>
+    <class id="5" reflectance_scale="1.945" texels="42566" source_srgb="166 130 110"/>
+    <class id="6" reflectance_scale="2.43" texels="35340" source_srgb="193 149 125"/>
+    <class id="7" reflectance_scale="2.91" texels="32196" source_srgb="219 167 137"/>
+    <class id="8" reflectance_scale="3.166" texels="20296" source_srgb="238 191 159"/>
+  </surface_class_map>
+</helios>

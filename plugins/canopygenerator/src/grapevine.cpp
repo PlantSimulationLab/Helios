@@ -398,7 +398,7 @@ uint CanopyGenerator::grapevineVSP(const VSPGrapevineParameters &params, const v
             if (unif_distribution(generator) < 0.5) {
                 flip = 1;
             }
-            float leaf_spacing_fraction = std::max(0.f, params.leaf_spacing_fraction + getVariation(params.leaf_spacing_fraction, generator));
+            float leaf_spacing_fraction = std::max(0.f, params.leaf_spacing_fraction + getVariation(params.leaf_spacing_fraction_spread, generator));
             float lfrac = 1.f;
             int iter = 0;
             while (lfrac > 0.5 * leaf_width && iter < 100) {

@@ -729,6 +729,52 @@ DOCTEST_TEST_CASE("Graefe model leaf shape from the parent object") {
     DOCTEST_CHECK(overridden.total == doctest::Approx(along_x.total).epsilon(1e-4).scale(0));
 }
 
+//! A Context holding separate leaves of 5 x 4 cm, each made of several primitives, and the same leaves as a file loader leaves them: all in one mesh object
+struct LeavesAsMesh {
+    Context context;
+    std::vector<uint> leaf_UUIDs;
+    Context context_mesh;
+    std::vector<uint> mesh_UUIDs;
+
+    LeavesAsMesh() {
+        for (int leaf = 0; leaf < 40; leaf++) {
+            const uint objID = context.addTileObject(make_vec3(0.1f * float(leaf % 8), 0.1f * float(leaf / 8), 1.f + 0.01f * float(leaf)), make_vec2(0.05f, 0.04f), make_SphericalCoord(0.3f + 0.02f * float(leaf), 0.4f * float(leaf)), make_int2(2, 2));
+            const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(objID);
+            leaf_UUIDs.insert(leaf_UUIDs.end(), UUIDs.begin(), UUIDs.end());
+        }
+        const std::string filename = (std::filesystem::temp_directory_path() / "helios_test_blc_mesh.obj").string();
+        context.writeOBJ(filename, leaf_UUIDs, true);
+        mesh_UUIDs = context_mesh.loadOBJ(filename.c_str(), true);
+        std::filesystem::remove(filename);
+    }
+};
+
+DOCTEST_TEST_CASE("Leaves loaded from a file as one mesh keep the conductance of separate leaves") {
+    // A file loader puts everything it reads in one mesh object, and the length scale was the square root of the area of that object: the area of the whole plant instead of that of a leaf
+    LeavesAsMesh leaves;
+    DOCTEST_REQUIRE(leaves.context_mesh.getUniquePrimitiveParentObjectIDs(leaves.mesh_UUIDs).size() == 1);
+
+    for (const std::string model: {"Pohlhausen", "InclinedPlate", "Sphere", "Graefe"}) {
+        DOCTEST_CAPTURE(model);
+        std::vector<float> mean_conductance;
+        for (int as_mesh = 0; as_mesh < 2; as_mesh++) {
+            Context &context = as_mesh ? leaves.context_mesh : leaves.context;
+            const std::vector<uint> &UUIDs = as_mesh ? leaves.mesh_UUIDs : leaves.leaf_UUIDs;
+            context.setPrimitiveData(UUIDs, "air_temperature", 293.15f);
+            context.setPrimitiveData(UUIDs, "temperature", 296.15f);
+            context.setPrimitiveData(UUIDs, "wind_speed", 1.f);
+            BLConductanceModel blc(&context);
+            blc.disableMessages();
+            blc.setBoundaryLayerModel(UUIDs, model.c_str());
+            blc.run(UUIDs);
+            float mean = 0.f;
+            context.calculatePrimitiveDataAreaWeightedMean(UUIDs, "boundarylayer_conductance", mean);
+            mean_conductance.push_back(mean);
+        }
+        DOCTEST_CHECK(mean_conductance.at(1) == doctest::Approx(mean_conductance.at(0)).epsilon(0.01).scale(0));
+    }
+}
+
 DOCTEST_TEST_CASE("Graefe model leaf ellipse is available to other plug-ins") {
     // getLeafEllipse() must give the ellipse the "Graefe" model uses, so that a primitive given it through "leaf_length" and "leaf_width" gets the
     // conductance of the leaf it stands for.

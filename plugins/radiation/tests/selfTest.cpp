@@ -3947,6 +3947,53 @@ GPU_TEST_CASE("RadiationModel Prague Sky Angular Distribution") {
     DOCTEST_CHECK(flux > 0.70f); // Sanity: flux is reasonable
 }
 
+GPU_TEST_CASE("RadiationModel Prague sky is not applied to emission bands or bands outside its wavelengths") {
+    // A one-sided vertical patch under an isotropic sky receives half of the diffuse flux. The Prague parameters below (one wavelength, at 550 nm) give
+    // no band outside 550 nm any data to average; before these bands were skipped, the average was zero circumsolar strength and zero horizon
+    // brightness, a sky darkening toward the horizon as cos(zenith) under which the vertical patch received 1/pi (about 0.32) instead of 0.5.
+    Context context;
+
+    // Far apart so that neither patch sees the other.
+    uint horizontal_UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    uint vertical_UUID = context.addPatch(make_vec3(1000, 0, 0), make_vec2(1, 1), make_SphericalCoord(0.5f * float(M_PI), 0.f));
+    std::vector<uint> UUIDs = {horizontal_UUID, vertical_UUID};
+    context.setPrimitiveData(UUIDs, "twosided_flag", uint(0));
+    // The emission band's patches emit nothing, so they absorb only the sky.
+    context.setPrimitiveData(UUIDs, "temperature", 0.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+
+    radiation.addRadiationBand("LW", 2500, 10000);
+    radiation.enableEmission("LW");
+    radiation.addRadiationBand("SWIR", 2000, 2500);
+    radiation.disableEmission("SWIR");
+    for (const char *band: {"LW", "SWIR"}) {
+        radiation.setDiffuseRayCount(band, 100000);
+        radiation.setDiffuseRadiationFlux(band, 1.f);
+        radiation.setScatteringDepth(band, 0);
+    }
+
+    radiation.updateGeometry();
+
+    context.setGlobalData("prague_sky_valid", 1);
+    context.setGlobalData("prague_sky_sun_direction", make_vec3(0, 0.707f, 0.707f));
+    context.setGlobalData("prague_sky_visibility_km", 50.0f);
+    context.setGlobalData("prague_sky_ground_albedo", 0.2f);
+    std::vector<float> prague_params = {550.0f, 0.1f, 8.0f, 10.0f, 2.0f, 0.0f};
+    context.setGlobalData("prague_sky_spectral_params", prague_params);
+
+    radiation.runBand(std::vector<std::string>{"LW", "SWIR"});
+
+    for (const char *band: {"LW", "SWIR"}) {
+        float horizontal, vertical;
+        context.getPrimitiveData(horizontal_UUID, (std::string("radiation_flux_") + band).c_str(), horizontal);
+        context.getPrimitiveData(vertical_UUID, (std::string("radiation_flux_") + band).c_str(), vertical);
+        DOCTEST_CHECK(horizontal == doctest::Approx(1.f).epsilon(0.02));
+        DOCTEST_CHECK(vertical == doctest::Approx(0.5f).epsilon(0.03));
+    }
+}
+
 GPU_TEST_CASE("RadiationModel diffuse sky radiation arrives only from above the horizon") {
     // Isolated black patches under an isotropic sky with nothing below them. Rays that leave a patch heading
     // below the horizon see no sky by default, so a two-sided horizontal patch absorbs the flux on its top face
@@ -4108,6 +4155,90 @@ static ThermalTestScene buildThermalTestScene(Context &context, const std::strin
         }
     }
     return result;
+}
+
+GPU_TEST_CASE("RadiationModel::runBand absorbed longwave varies smoothly with the temperature of a surface that fills a leaf's view") {
+    Context context;
+    const uint source = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));
+    const uint leaf = context.addPatch(make_vec3(0, 0, 0.05), make_vec2(0.1, 0.1), make_SphericalCoord(0.2, 0.3));
+    context.setPrimitiveData(leaf, "temperature", 301.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.addRadiationBand("LW");
+    radiation.setDiffuseRayCount("LW", 2048);
+    radiation.setDiffuseRadiationFlux("LW", 420.f);
+    radiation.setScatteringDepth("LW", 0);
+    radiation.updateGeometry();
+
+    float temperature = 300.f;
+    float previous_flux = 0.f;
+    float largest_change = 0.f;
+    float largest_change_temperature = 0.f;
+    for (int step = 0; step < 40; step++) {
+        context.setPrimitiveData(source, "temperature", temperature);
+        context.seedRandomGenerator(1); // the same rays at every step
+        radiation.runBand("LW");
+        float flux;
+        context.getPrimitiveData(leaf, "radiation_flux_LW", flux);
+        if (step > 0 && fabsf(flux - previous_flux) > largest_change) {
+            largest_change = fabsf(flux - previous_flux);
+            largest_change_temperature = temperature;
+        }
+        previous_flux = flux;
+        for (int k = 0; k < 4; k++) {
+            temperature = std::nextafter(temperature, 1e9f);
+        }
+    }
+    DOCTEST_INFO("largest change in one step: " << largest_change << " W/m2 at " << largest_change_temperature << " K");
+    // The smooth change per step is 0.00075 W/m2
+    DOCTEST_CHECK(largest_change < 0.02f);
+}
+
+GPU_TEST_CASE("RadiationModel::runBand absorbed longwave varies smoothly with the temperature of a surface seen through a transmitting sheet") {
+    // The leaf sees only the sheet, so the radiation it absorbs is what the sheet has transmitted: a sum in the scattered-radiation buffers, over rays that all reach the
+    // same surface and so all add the same value
+    Context context;
+    const uint source = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const uint sheet = context.addPatch(make_vec3(0, 0, 0.05), make_vec2(4, 4));
+    const uint leaf = context.addPatch(make_vec3(0, 0, 0.1), make_vec2(0.1, 0.1), make_SphericalCoord(0.2, 0.3));
+    context.setPrimitiveData(sheet, "temperature", 300.f);
+    context.setPrimitiveData(sheet, "emissivity_LW", 0.1f);
+    context.setPrimitiveData(sheet, "transmissivity_LW", 0.9f);
+    context.setPrimitiveData(leaf, "temperature", 301.f);
+
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.addRadiationBand("LW");
+    radiation.setDiffuseRayCount("LW", 2048);
+    radiation.setDiffuseRadiationFlux("LW", 420.f);
+    radiation.setScatteringDepth("LW", 1);
+    radiation.updateGeometry();
+
+    float temperature = 300.033f; // the sweep passes 300.0366 K, where the rounding of each ray's contribution to a single-precision sum changes
+    float previous_flux = 0.f;
+    float largest_change = 0.f;
+    float largest_change_temperature = 0.f;
+    for (int step = 0; step < 40; step++) {
+        context.setPrimitiveData(source, "temperature", temperature);
+        context.seedRandomGenerator(1); // the same rays at every step
+        radiation.runBand("LW");
+        float flux;
+        context.getPrimitiveData(leaf, "radiation_flux_LW", flux);
+        if (step > 0 && fabsf(flux - previous_flux) > largest_change) {
+            largest_change = fabsf(flux - previous_flux);
+            largest_change_temperature = temperature;
+        }
+        previous_flux = flux;
+        for (int k = 0; k < 4; k++) {
+            temperature = std::nextafter(temperature, 1e9f);
+        }
+    }
+    DOCTEST_INFO("largest change in one step: " << largest_change << " W/m2 at " << largest_change_temperature << " K");
+    // The smooth change per step is 0.0007 W/m2. The Vulkan backend still sums in single precision, and by how much it departs from that depends on the subgroup size of the
+    // device (0.003 W/m2 for 32 invocations, 0.012 for 8), so its limit is only a coarse one.
+    const bool sums_in_double_precision = radiation.getBackendName().find("OptiX") != std::string::npos;
+    DOCTEST_CHECK(largest_change < (sums_in_double_precision ? 0.005f : 0.05f));
 }
 
 GPU_TEST_CASE("RadiationModel emission reference field puts isothermal scenes with mixed surface properties in exact equilibrium") {
@@ -10001,6 +10132,77 @@ GPU_TEST_CASE("RadiationModel camera sees the horizon sky of the same azimuth be
         DOCTEST_CHECK(first_row > 0.f);
         DOCTEST_CHECK(second_row > 0.f);
         DOCTEST_CHECK(first_row == doctest::Approx(second_row).epsilon(0.01));
+    }
+}
+
+DOCTEST_TEST_CASE("Surface spectral libraries hold physically possible, distinct and documented spectra") {
+    // Checks the library files themselves, so that a mislabelled or duplicated spectrum is caught when it is added. No radiation model is needed.
+    std::map<std::string, std::vector<vec2>> spectra;
+    for (const std::string library: {"leaf_surface_spectral_library.xml", "bark_surface_spectral_library.xml", "fruit_surface_spectral_library.xml", "plant_organ_default_spectral_library.xml"}) {
+        DOCTEST_CAPTURE(library);
+        pugi::xml_document document;
+        DOCTEST_REQUIRE(document.load_file(helios::resolvePluginAsset("radiation", "spectral_data/" + library).string().c_str(), pugi::parse_default | pugi::parse_comments));
+        bool after_comment = false;
+        for (const pugi::xml_node node: document.child("helios").children()) {
+            if (node.type() == pugi::node_comment) {
+                after_comment = std::string(node.value()).find_first_not_of(" \t\r\n") != std::string::npos;
+                continue;
+            }
+            const std::string label = node.attribute("label").as_string();
+            DOCTEST_CAPTURE(label);
+            std::vector<vec2> values;
+            std::istringstream text(node.child_value());
+            float wavelength, value;
+            while (text >> wavelength >> value) {
+                values.push_back(make_vec2(wavelength, value));
+            }
+            DOCTEST_CHECK(values.size() > 1);
+            DOCTEST_CHECK(spectra.find(label) == spectra.end()); // a second definition would silently replace the first
+            // The transmissivity of a pair may share the comment of the reflectivity before it
+            DOCTEST_CHECK((after_comment || label.find("transmissivity") != std::string::npos));
+            const auto range = std::minmax_element(values.begin(), values.end(), [](const vec2 &a, const vec2 &b) { return a.y < b.y; });
+            DOCTEST_CHECK(range.first->y >= 0.f);
+            DOCTEST_CHECK(range.second->y <= 1.f);
+            spectra.emplace(label, std::move(values));
+            after_comment = false;
+        }
+    }
+
+    auto valueAt = [](const std::vector<vec2> &spectrum, float wavelength) {
+        const auto upper = std::lower_bound(spectrum.begin(), spectrum.end(), wavelength, [](const vec2 &point, float w) { return point.x < w; });
+        return upper == spectrum.end() ? spectrum.back().y : upper->y;
+    };
+    std::map<std::string, std::string> leaf_of_values;
+    for (const auto &spectrum: spectra) {
+        const std::string &label = spectrum.first;
+        const std::vector<vec2> &reflectivity = spectrum.second;
+        DOCTEST_CAPTURE(label);
+        const size_t position = label.find("reflectivity");
+        if (position == std::string::npos) {
+            continue;
+        }
+        std::string pair_label = label;
+        pair_label.replace(position, std::string("reflectivity").size(), "transmissivity");
+        const auto pair = spectra.find(pair_label);
+        if (pair != spectra.end()) {
+            float largest_sum = 0.f;
+            for (float wavelength = 450.f; wavelength <= 2200.f; wavelength += 10.f) {
+                largest_sum = std::max(largest_sum, valueAt(reflectivity, wavelength) + valueAt(pair->second, wavelength));
+            }
+            DOCTEST_CHECK(largest_sum <= 1.f);
+            // At 670 nm a green leaf's surface alone reflects about 4%, and almost nothing passes through it, so a pair with more transmitted than reflected has its labels exchanged
+            if (label.find("leaf") != std::string::npos && label != "bean_leaf_reflectivity_0001") { // whose source was not recorded, and which is noted as suspect in the library
+                DOCTEST_CHECK(valueAt(reflectivity, 670.f) > valueAt(pair->second, 670.f));
+            }
+        }
+        std::ostringstream values;
+        for (const vec2 &point: reflectivity) {
+            values << point.x << " " << point.y << " ";
+        }
+        const auto same = leaf_of_values.emplace(values.str(), label);
+        DOCTEST_CAPTURE(same.first->second);
+        const bool documented_stand_in = label == "default_leaf_reflectivity_tomato" && same.first->second == "cucumber_leaf_reflectivity";
+        DOCTEST_CHECK((same.second || documented_stand_in)); // one measurement under two names is a copying mistake
     }
 }
 
@@ -17138,6 +17340,180 @@ GPU_TEST_CASE("Spectral weighting - a band value of 0 overrides a surface spectr
     DOCTEST_CHECK(runBandError(model, "FAR").empty());
 }
 
+//! Spectra, a two-band scene and an accessor for the tests of the default surface spectra
+namespace default_spectra_test {
+    //! A leaf object of 2x2 patches lit from above, whose object data name default spectra: reflectivity 0.1 and transmissivity 0.05 in 400-700 nm, 0.5 and 0.4 in 700-2500 nm
+    uint addLeafObject(Context &context) {
+        context.setGlobalData("dflt_rho", std::vector<vec2>{make_vec2(400, 0.1f), make_vec2(699, 0.1f), make_vec2(701, 0.5f), make_vec2(2500, 0.5f)});
+        context.setGlobalData("dflt_tau", std::vector<vec2>{make_vec2(400, 0.05f), make_vec2(699, 0.05f), make_vec2(701, 0.4f), make_vec2(2500, 0.4f)});
+        const uint objID = context.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 2));
+        context.setObjectData(objID, "default_reflectivity_spectrum", "dflt_rho");
+        context.setObjectData(objID, "default_transmissivity_spectrum", "dflt_tau");
+        return objID;
+    }
+
+    void addBands(RadiationModel &model, const std::vector<std::pair<std::string, vec2>> &bands) {
+        model.disableMessages();
+        model.optionalOutputPrimitiveData("reflectivity");
+        model.optionalOutputPrimitiveData("transmissivity");
+        const uint source = model.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+        for (const auto &band: bands) {
+            model.addRadiationBand(band.first, band.second.x, band.second.y);
+            model.disableEmission(band.first);
+            model.setScatteringDepth(band.first, 1);
+            model.setDirectRayCount(band.first, 100);
+            model.setDiffuseRayCount(band.first, 100);
+            model.setSourceFlux(source, band.first, 100.f);
+            model.setDiffuseRadiationFlux(band.first, 0.f);
+        }
+    }
+
+    vec2 opticsInBand(const Context &context, uint UUID, const std::string &band) {
+        vec2 optics(-1.f, -1.f);
+        context.getPrimitiveData(UUID, ("reflectivity_0_" + band).c_str(), optics.x);
+        context.getPrimitiveData(UUID, ("transmissivity_0_" + band).c_str(), optics.y);
+        return optics;
+    }
+
+    const std::vector<std::pair<std::string, vec2>> shortwave_bands = {{"VIS", make_vec2(400, 698)}, {"NIR", make_vec2(702, 2500)}};
+} // namespace default_spectra_test
+
+GPU_TEST_CASE("Default surface spectra - used for a primitive with no optical properties of its own, and only for one") {
+    // Object data "default_reflectivity_spectrum" and "default_transmissivity_spectrum" give an object's primitives spectra to fall back on. Anything set on a primitive or its material in any band
+    // of the model, even one constant, means the user has described that surface, so none of the defaults apply to it: mixing the two could give a reflectivity from one and a transmissivity from the
+    // other.
+    using namespace default_spectra_test;
+    Context context;
+    const uint leaf = addLeafObject(context);
+    const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(leaf);
+    const uint bare = context.addPatch(make_vec3(5, 0, 0), make_vec2(1, 1)); // no object, no defaults
+    context.setPrimitiveData(UUIDs.at(1), "reflectivity_VIS", 0.3f);
+    context.setGlobalData("own_rho", std::vector<vec2>{make_vec2(400, 0.2f), make_vec2(2500, 0.2f)});
+    context.setPrimitiveData(UUIDs.at(2), "reflectivity_spectrum", "own_rho");
+    context.setPrimitiveData(UUIDs.at(3), "emissivity_VIS", 0.95f); // says nothing of what it reflects
+
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    addBands(model, shortwave_bands);
+    model.updateGeometry();
+    model.runBand(std::vector<std::string>{"VIS", "NIR"});
+
+    auto check = [&](uint UUID, const std::string &band, float rho, float tau) {
+        const vec2 optics = opticsInBand(context, UUID, band);
+        DOCTEST_CAPTURE(UUID);
+        DOCTEST_CAPTURE(band);
+        DOCTEST_CHECK(optics.x == doctest::Approx(rho).epsilon(1e-4));
+        DOCTEST_CHECK(optics.y == doctest::Approx(tau).epsilon(1e-4));
+    };
+    check(UUIDs.at(0), "VIS", 0.1f, 0.05f);
+    check(UUIDs.at(0), "NIR", 0.5f, 0.4f);
+    check(UUIDs.at(1), "VIS", 0.3f, 0.f);
+    check(UUIDs.at(1), "NIR", 0.f, 0.f);
+    check(UUIDs.at(2), "VIS", 0.2f, 0.f);
+    check(UUIDs.at(2), "NIR", 0.2f, 0.f);
+    check(UUIDs.at(3), "VIS", 0.1f, 0.05f);
+    check(bare, "VIS", 0.f, 0.f);
+
+    float absorbed = 0.f;
+    context.getPrimitiveData(UUIDs.at(0), "radiation_flux_NIR", absorbed);
+    DOCTEST_CHECK(std::fabs(absorbed - 10.f) < 0.5f); // 100 x (1 - 0.5 - 0.4)
+
+    // A value on the material counts as the primitive's own
+    context.addMaterial("dflt_test_material");
+    context.setMaterialData("dflt_test_material", "transmissivity_NIR", 0.25f);
+    context.assignMaterialToPrimitive(UUIDs.at(0), "dflt_test_material");
+    model.updateGeometry();
+    model.runBand(std::vector<std::string>{"VIS", "NIR"});
+    check(UUIDs.at(0), "VIS", 0.f, 0.f);
+    check(UUIDs.at(0), "NIR", 0.f, 0.25f);
+}
+
+GPU_TEST_CASE("Default surface spectra - never make a band an error, and are not used in a band with emission") {
+    // A leaf spectrum ends at 2500 nm. The same spectrum given as primitive data is an error in a longwave band; a default must leave such a band as it is for a primitive with no optical
+    // properties, or every scene with a plant and a longwave band would stop running.
+    using namespace default_spectra_test;
+    Context context;
+    const uint leaf = addLeafObject(context);
+    const uint UUID = context.getObjectPrimitiveUUIDs(leaf).front();
+
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    addBands(model, {{"VIS", make_vec2(400, 698)}, {"TIR", make_vec2(8000, 14000)}, {"HOT", make_vec2(2000, 14000)}});
+    model.enableEmission("HOT");
+    model.updateGeometry();
+    for (const std::string band: {"VIS", "TIR", "HOT"}) {
+        DOCTEST_CAPTURE(band);
+        DOCTEST_CHECK(runBandError(model, band).empty());
+    }
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.1f).epsilon(1e-4));
+    DOCTEST_CHECK(opticsInBand(context, UUID, "TIR").x == 0.f);
+    DOCTEST_CHECK(opticsInBand(context, UUID, "HOT").x == 0.f); // its emissivity is 1
+    DOCTEST_CHECK(opticsInBand(context, UUID, "HOT").y == 0.f);
+
+    // Longwave properties set by the user say nothing of what the surface reflects in the other bands, which keep their defaults
+    context.setPrimitiveData(UUID, "emissivity_HOT", 0.95f);
+    context.setPrimitiveData(UUID, "reflectivity_HOT", 0.05f);
+    DOCTEST_CHECK(runBandError(model, "HOT").empty());
+    DOCTEST_CHECK(opticsInBand(context, UUID, "HOT").x == doctest::Approx(0.05f).epsilon(1e-4));
+    DOCTEST_CHECK(runBandError(model, "VIS").empty());
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.1f).epsilon(1e-4));
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").y == doctest::Approx(0.05f).epsilon(1e-4));
+}
+
+GPU_TEST_CASE("Default surface spectra - changes are seen by the next run") {
+    using namespace default_spectra_test;
+    Context context;
+    const uint leaf = addLeafObject(context);
+    const uint UUID = context.getObjectPrimitiveUUIDs(leaf).front();
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    addBands(model, {{"VIS", make_vec2(400, 698)}});
+    model.updateGeometry();
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.1f).epsilon(1e-4));
+
+    // Another spectrum, the same spectrum with other values, a spectrum of its own, and no default
+    context.setGlobalData("dflt_rho_other", std::vector<vec2>{make_vec2(400, 0.6f), make_vec2(2500, 0.6f)});
+    context.setObjectData(leaf, "default_reflectivity_spectrum", "dflt_rho_other");
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.6f).epsilon(1e-4));
+    context.setGlobalData("dflt_rho_other", std::vector<vec2>{make_vec2(400, 0.7f), make_vec2(2500, 0.7f)});
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.7f).epsilon(1e-4));
+    context.setPrimitiveData(UUID, "reflectivity_VIS", 0.2f);
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.2f).epsilon(1e-4));
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").y == 0.f);
+    context.clearPrimitiveData(UUID, "reflectivity_VIS");
+    context.clearObjectData(leaf, "default_reflectivity_spectrum");
+    context.clearObjectData(leaf, "default_transmissivity_spectrum");
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == 0.f);
+
+    // Turned off and on
+    context.setObjectData(leaf, "default_reflectivity_spectrum", "dflt_rho");
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.1f).epsilon(1e-4));
+    model.disableDefaultSurfaceSpectra();
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == 0.f);
+    model.enableDefaultSurfaceSpectra();
+    model.runBand("VIS");
+    DOCTEST_CHECK(opticsInBand(context, UUID, "VIS").x == doctest::Approx(0.1f).epsilon(1e-4));
+
+    // Without scattering no surface reflects anything, but the user set nothing that is being ignored, so there is no warning
+    model.setScatteringDepth("VIS", 0);
+    std::string warning;
+    {
+        capture_cerr capture;
+        model.runBand("VIS");
+        warning = capture.get_captured_output();
+    }
+    DOCTEST_CHECK(warning.empty());
+    model.setScatteringDepth("VIS", 1);
+
+    // A default that names no spectrum is a mistake in the scene, not a surface without optical properties
+    context.setObjectData(leaf, "default_reflectivity_spectrum", "dflt_no_such_spectrum");
+    DOCTEST_CHECK(runBandError(model, "VIS").find("dflt_no_such_spectrum") != std::string::npos);
+}
+
 GPU_TEST_CASE("Spectral weighting - flux in a band where the spectrum has no energy is an error") {
     // Source 1's spectrum lies entirely outside the 400-700 nm band, but its band flux was set by hand.
     // The rho/tau its direct rays would use is a ratio of two zero integrals; it used to be taken as 0,
@@ -20826,6 +21202,85 @@ GPU_TEST_CASE("RadiationModel - a limited number of periodic copies matches the 
     DOCTEST_CHECK(unlimited < 0.98f * two_copies);
 }
 
+GPU_TEST_CASE("RadiationModel - calculateGtheta averages over every primitive of an object") {
+    // Only the first primitive of each compound object was counted, so the G-function of a sphere, which is 0.5 in every direction, came out as 1 or 0
+    const std::vector<vec3> directions = {make_vec3(0, 0, 1), make_vec3(1, 0, 0), make_vec3(1, 1, 1)};
+
+    Context context_sphere;
+    context_sphere.addSphereObject(30, make_vec3(0, 0, 1), 0.5f);
+    RadiationModel radiation_sphere = RadiationModelTestHelper::createWithSharedDevice(&context_sphere);
+    radiation_sphere.disableMessages();
+    // Nothing can be averaged before the geometry has been given to the model. This returned a value that is not a number.
+    DOCTEST_CHECK_THROWS(static_cast<void>(radiation_sphere.calculateGtheta(&context_sphere, make_vec3(0, 0, 1))));
+    radiation_sphere.updateGeometry();
+    for (const vec3 &direction: directions) {
+        DOCTEST_CHECK(radiation_sphere.calculateGtheta(&context_sphere, direction) == doctest::Approx(0.5f).epsilon(0.02).scale(0));
+    }
+
+    // Loose primitives beside objects of several kinds, against the average taken directly
+    Context context;
+    context.addTubeObject(8, {make_vec3(0, 0, 0), make_vec3(0.1f, 0, 1), make_vec3(0.4f, 0, 1.5f)}, {0.1f, 0.08f, 0.02f});
+    context.addTileObject(make_vec3(1, 0, 1), make_vec2(0.5f, 0.8f), make_SphericalCoord(0.4f, 0.3f), make_int2(3, 4));
+    context.addPatch(make_vec3(2, 0, 1), make_vec2(0.6f, 0.3f), make_SphericalCoord(1.1f, 0.7f));
+    context.addTriangle(make_vec3(3, 0, 0), make_vec3(4, 0, 0.5f), make_vec3(3, 1, 1));
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.updateGeometry();
+    for (vec3 direction: directions) {
+        const float Gtheta = radiation.calculateGtheta(&context, direction);
+        direction.normalize();
+        double projected_area = 0., area = 0.;
+        for (uint UUID: context.getAllUUIDs()) {
+            projected_area += std::fabs(context.getPrimitiveNormal(UUID) * direction) * context.getPrimitiveArea(UUID);
+            area += context.getPrimitiveArea(UUID);
+        }
+        DOCTEST_CHECK(Gtheta == doctest::Approx(projected_area / area).epsilon(1e-4).scale(0));
+    }
+}
+
+GPU_TEST_CASE("RadiationModel - setSourcePosition takes only the direction of a sun sphere") {
+    // The vector was scaled to the distance of the sun without being normalized first, as it is when the source is created and for a collimated source. Its length then stood for the distance of the sun, and
+    // the flux fell with the square of it.
+    const float flux = 1000.f;
+    Context context;
+    const uint UUID = context.addPatch();
+    RadiationModel radiation = RadiationModelTestHelper::createWithSharedDevice(&context);
+    radiation.disableMessages();
+    radiation.addRadiationBand("PAR");
+    radiation.disableEmission("PAR");
+    const uint sun = radiation.addSunSphereRadiationSource(make_vec3(0, 0, 1));
+    const uint collimated = radiation.addCollimatedRadiationSource(make_vec3(0, 0, 1));
+    radiation.updateGeometry();
+
+    for (uint source: {sun, collimated}) {
+        DOCTEST_CAPTURE(source);
+        radiation.setSourceFlux(source, "PAR", flux);
+        radiation.setSourceFlux(source == sun ? collimated : sun, "PAR", 0.f);
+        for (const vec3 &direction: {make_vec3(0, 0, 2), make_vec3(1, 1, 1), make_vec3(0.3f, 0.2f, 1), make_vec3(0, 0, 0.5f)}) {
+            DOCTEST_CAPTURE(direction.x);
+            DOCTEST_CAPTURE(direction.z);
+            radiation.setSourcePosition(source, direction);
+            radiation.runBand("PAR");
+            float absorbed;
+            context.getPrimitiveData(UUID, "radiation_flux_PAR", absorbed);
+            DOCTEST_CHECK(absorbed == doctest::Approx(flux * direction.z / direction.magnitude()).epsilon(0.01).scale(0));
+        }
+        // The radius of a spherical direction is ignored
+        radiation.setSourcePosition(source, make_SphericalCoord(3.f, 0.5f * float(M_PI), 0.f));
+        radiation.runBand("PAR");
+        float absorbed;
+        context.getPrimitiveData(UUID, "radiation_flux_PAR", absorbed);
+        DOCTEST_CHECK(absorbed == doctest::Approx(flux).epsilon(0.01).scale(0));
+
+        DOCTEST_CHECK_THROWS(radiation.setSourcePosition(source, make_vec3(0, 0, 0)));
+    }
+
+    // The position of a source at a finite distance is kept as it is given
+    const uint sphere = radiation.addSphereRadiationSource(make_vec3(0, 0, 5), 0.1f);
+    radiation.setSourcePosition(sphere, make_vec3(0, 3, 4));
+    DOCTEST_CHECK((radiation.getSourcePosition(sphere) - make_vec3(0, 3, 4)).magnitude() < 1e-5f);
+}
+
 GPU_TEST_CASE("RadiationModel - a ray that leaves a limited field of periodic copies reaches the sun") {
     // The sun is 0.03 degrees above the horizon toward -x, over x-periodic ground strips 1 m wide with a repeated wall 1 m tall along
     // their edge y = 1, parallel to the sunlight. A ray from the ground climbs above the wall only after about 1900 m, so in an
@@ -21753,6 +22208,62 @@ GPU_TEST_CASE("RadiationModel::applySpectralClassMaps builds classes that scale 
         DOCTEST_CHECK(message.find("applySpectralClassMaps() again") != std::string::npos);
     }
     removeSurfaceClassMap(stem);
+}
+
+GPU_TEST_CASE("RadiationModel::applySpectralClassMaps gives leaves on their default spectra the spectra of their tissues") {
+    // A leaf of a library plant names its species and carries the class map of its texture. The spectra of the classes for that species are in the spectral library, so no LeafOptics is needed. A leaf the
+    // user has given optical properties, or other default spectra, is not that species' leaf any more and is left as it is.
+    using namespace spectral_texture_test;
+    Context context;
+    const std::string class_map = writeClassMap("helios_radiation_leaf_default.png", 3, 1, {1, 2, 2});
+    std::ofstream(std::filesystem::path(class_map).replace_extension(".xml")) << "<helios><leaf_class_map species=\"testplant\" provenance=\"test\"><class id=\"1\" chlorophyll_scale=\"1\" visible_reflectance_scale=\"1\"/>"
+                                                                                 "<class id=\"2\" chlorophyll_scale=\"1\" visible_reflectance_scale=\"1\"/></leaf_class_map></helios>";
+    addFlatSpectrum(context, "default_leaf_reflectivity_testplant", 0.3f);
+    addFlatSpectrum(context, "default_leaf_transmissivity_testplant", 0.1f);
+    addFlatSpectrum(context, "default_leaf_reflectivity_testplant_helios_radiation_leaf_default_class1", 0.1f);
+    addFlatSpectrum(context, "default_leaf_transmissivity_testplant_helios_radiation_leaf_default_class1", 0.f);
+    addFlatSpectrum(context, "default_leaf_reflectivity_testplant_helios_radiation_leaf_default_class2", 0.5f);
+    addFlatSpectrum(context, "default_leaf_transmissivity_testplant_helios_radiation_leaf_default_class2", 0.2f);
+    addFlatSpectrum(context, "other_rho", 0.7f);
+    std::vector<uint> objIDs, UUIDs;
+    for (uint i = 0; i < 5; i++) {
+        objIDs.push_back(context.addTileObject(make_vec3(3.f * float(i), 0, 0), make_vec2(1, 1), nullrotation, make_int2(1, 1)));
+        UUIDs.push_back(context.getObjectPrimitiveUUIDs(objIDs.back()).front());
+    }
+    context.setObjectData(objIDs, "leaf_optics_species", "testplant");
+    context.setObjectData(objIDs, "default_reflectivity_spectrum", "default_leaf_reflectivity_testplant");
+    context.setObjectData(objIDs, "default_transmissivity_spectrum", "default_leaf_transmissivity_testplant");
+    context.setPrimitiveData(UUIDs, "spectral_class_map", class_map);
+    context.setPrimitiveData(UUIDs.at(1), "reflectivity_VIS", 0.4f); // its own value
+    context.setPrimitiveData(UUIDs.at(2), "reflectivity_spectrum", "other_rho"); // its own spectrum
+    context.setObjectData(objIDs.at(3), "default_reflectivity_spectrum", "other_rho"); // another default
+    context.setObjectData(objIDs.at(4), "leaf_optics_species", "unknown_plant"); // no tissue spectra for its species
+    context.setObjectData(objIDs.at(4), "default_reflectivity_spectrum", "default_leaf_reflectivity_unknown_plant");
+    addFlatSpectrum(context, "default_leaf_reflectivity_unknown_plant", 0.25f);
+
+    RadiationModel model = RadiationModelTestHelper::createWithSharedDevice(&context);
+    addOverheadBeam(model, 100);
+    model.optionalOutputPrimitiveData("reflectivity");
+    model.applySpectralClassMaps();
+    model.updateGeometry();
+    model.runBand("VIS");
+    const std::vector<float> expected = {0.3f, 0.4f, 0.7f, 0.7f, 0.25f}; // the first is the mean of its halves of 0.1 and 0.5
+    for (size_t i = 0; i < UUIDs.size(); i++) {
+        DOCTEST_CAPTURE(i);
+        float rho = -1.f;
+        context.getPrimitiveData(UUIDs.at(i), "reflectivity_0_VIS", rho);
+        DOCTEST_CHECK(rho == doctest::Approx(expected.at(i)).epsilon(1e-4));
+        DOCTEST_CHECK(context.primitiveHasSpectralTexture(UUIDs.at(i)) == (i == 0));
+    }
+
+    // Again, as after a plant has grown; and not with the default spectra turned off
+    DOCTEST_CHECK_NOTHROW(model.applySpectralClassMaps());
+    context.clearPrimitiveSpectralTexture(UUIDs.at(0));
+    model.disableDefaultSurfaceSpectra();
+    model.applySpectralClassMaps();
+    DOCTEST_CHECK(!context.primitiveHasSpectralTexture(UUIDs.at(0)));
+    std::filesystem::remove(class_map);
+    std::filesystem::remove(std::filesystem::path(class_map).replace_extension(".xml"));
 }
 
 GPU_TEST_CASE("RadiationModel::applySpectralClassMaps leaves a leaf class map alone and rejects bad definitions") {

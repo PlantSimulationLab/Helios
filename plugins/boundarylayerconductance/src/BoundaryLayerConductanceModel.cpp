@@ -95,7 +95,8 @@ void BLConductanceModel::run() {
 
 void BLConductanceModel::run(const std::vector<uint> &UUIDs) {
 
-    // leaf shapes of the parent objects for the "Graefe" model, computed once per object
+    // the leaf that each primitive is part of, and the leaf shapes for the "Graefe" model, computed once per leaf
+    helios::ContinuousSurfaceLookup continuous_surfaces(context);
     std::map<uint, LeafShape> leaf_shape_cache;
 
     std::vector<float> gH_total(UUIDs.size());
@@ -135,7 +136,7 @@ void BLConductanceModel::run(const std::vector<uint> &UUIDs) {
 
         FaceConductances faces{};
         if (model == 4) {
-            faces = calculateGraefeConductances(UUID, U, T, Ta, Nsides, leaf_shape_cache);
+            faces = calculateGraefeConductances(UUID, U, T, Ta, Nsides, continuous_surfaces, leaf_shape_cache);
         } else {
             float L;
             if (context->doesPrimitiveDataExist(UUID, "object_length")) {
@@ -143,11 +144,8 @@ void BLConductanceModel::run(const std::vector<uint> &UUIDs) {
                 if (L == 0) {
                     L = sqrt(context->getPrimitiveArea(UUID));
                 }
-            } else if (context->getPrimitiveParentObjectID(UUID) > 0) {
-                uint objID = context->getPrimitiveParentObjectID(UUID);
-                L = sqrt(context->getObjectArea(objID));
             } else {
-                L = sqrt(context->getPrimitiveArea(UUID));
+                L = sqrt(continuous_surfaces.getArea(UUID));
             }
 
             if (model == 1) {
@@ -298,7 +296,7 @@ BLConductanceModel::FaceConductances BLConductanceModel::calculateInclinedPlateC
     return faces;
 }
 
-BLConductanceModel::FaceConductances BLConductanceModel::calculateGraefeConductances(uint UUID, float U, float TL, float Ta, char Nsides, std::map<uint, LeafShape> &leaf_shape_cache) const {
+BLConductanceModel::FaceConductances BLConductanceModel::calculateGraefeConductances(uint UUID, float U, float TL, float Ta, char Nsides, helios::ContinuousSurfaceLookup &continuous_surfaces, std::map<uint, LeafShape> &leaf_shape_cache) const {
 
     const std::string primitive_string = "primitive " + std::to_string(UUID);
 
@@ -306,14 +304,14 @@ BLConductanceModel::FaceConductances BLConductanceModel::calculateGraefeConducta
         helios_runtime_error("ERROR (BLConductanceModel::run): The \"Graefe\" boundary-layer conductance model is for flat leaves, but " + primitive_string + " is a voxel. Use a different model for this primitive.");
     }
 
-    // Leaf shape: equivalent ellipse of the parent object (the whole leaf), or of the primitive itself if it has no parent object
+    // Leaf shape: equivalent ellipse of the surface the primitive is part of (the whole leaf), which is the primitive itself if it has no parent object
     const std::string leaf_shape_error_prefix = "ERROR (BLConductanceModel::run): Could not determine the leaf shape for the \"Graefe\" model of primitive " + std::to_string(UUID);
     LeafShape shape{};
-    uint objID = context->getPrimitiveParentObjectID(UUID);
-    if (objID > 0) {
-        auto cached = leaf_shape_cache.find(objID);
+    if (context->getPrimitiveParentObjectID(UUID) > 0) {
+        const uint surfaceID = continuous_surfaces.getSurfaceID(UUID);
+        auto cached = leaf_shape_cache.find(surfaceID);
         if (cached == leaf_shape_cache.end()) {
-            cached = leaf_shape_cache.emplace(objID, calculateLeafShape(context, context->getObjectPrimitiveUUIDs(objID), context->getObjectArea(objID), leaf_shape_error_prefix)).first;
+            cached = leaf_shape_cache.emplace(surfaceID, calculateLeafShape(context, continuous_surfaces.getPrimitiveUUIDs(UUID), continuous_surfaces.getArea(UUID), leaf_shape_error_prefix)).first;
         }
         shape = cached->second;
     } else {

@@ -676,6 +676,9 @@ std::vector<helios::vec3> Visualizer::plotInteractive() {
         }
     }
 
+    // The camera moves freely from here on, so points culled for the view of an earlier plotUpdate() are drawn again
+    clearPointCulling();
+
     // Colorbar - update with aspect ratio correction
     updateColorbar();
 
@@ -806,6 +809,9 @@ void Visualizer::plotOnce(bool getKeystrokes) {
     // Unlike plotUpdate(), this deliberately does NOT call buildContextGeometry_private():
     // plotOnce() is the cheap re-render path and must not re-walk the Context. transferBufferData()
     // returns immediately when no geometry is dirty, so the steady-state cost is a single branch.
+    //
+    // The camera may have moved since the last plotUpdate(), so points culled for that view are drawn again.
+    clearPointCulling();
     transferBufferData();
 
     bool shadow_flag = (primaryLightingModel == Visualizer::LIGHTING_PHONG_SHADOWED);
@@ -1975,41 +1981,8 @@ void Visualizer::render(bool shadow) const {
 
             glBindVertexArray(lineShader.vertex_array_IDs.at(line_ind));
 
-            // Group lines by width and render each group separately
-            const std::vector<float> *size_data = geometry_handler.getSizeData_ptr(GeometryHandler::GEOMETRY_TYPE_LINE);
-            if (size_data && !size_data->empty()) {
-                // Create map of line width -> line indices for grouped rendering
-                std::map<float, std::vector<size_t>> width_groups;
-                for (size_t i = 0; i < size_data->size(); ++i) {
-                    float width = size_data->at(i);
-                    if (width <= 0)
-                        width = 1.0f; // Default width for invalid values
-                    width_groups[width].push_back(i);
-                }
-
-                // Get the uniform location for line width
-                GLint lineWidthLoc = glGetUniformLocation(lineShader.shaderID, "lineWidth");
-
-                // Render each width group separately
-                for (const auto &group: width_groups) {
-                    float width = group.first;
-                    const std::vector<size_t> &line_indices = group.second;
-
-                    // Set line width uniform for geometry shader
-                    glUniform1f(lineWidthLoc, width);
-
-                    // Render each line individually
-                    // The geometry shader will expand each line into a quad
-                    for (size_t line_idx: line_indices) {
-                        glDrawArrays(GL_LINES, static_cast<GLint>(line_idx * 2), 2);
-                    }
-                }
-            } else {
-                // Fallback to default width of 1.0 if no size data available
-                GLint lineWidthLoc = glGetUniformLocation(lineShader.shaderID, "lineWidth");
-                glUniform1f(lineWidthLoc, 1.0f);
-                glDrawArrays(GL_LINES, 0, line_count * 2);
-            }
+            const GLint lineWidthLoc = glGetUniformLocation(lineShader.shaderID, "lineWidth");
+            drawSizedElements(GeometryHandler::GEOMETRY_TYPE_LINE, [lineWidthLoc](float width) { glUniform1f(lineWidthLoc, width); });
 
             // Switch back to primary shader for subsequent rendering
             primaryShader.useShader();
@@ -2071,36 +2044,7 @@ void Visualizer::render(bool shadow) const {
 
             glBindVertexArray(primaryShader.vertex_array_IDs.at(point_ind));
 
-            // Group points by size and render each group separately
-            const std::vector<float> *size_data = geometry_handler.getSizeData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
-            if (size_data && !size_data->empty()) {
-                // Create map of point size -> point indices for grouped rendering
-                std::map<float, std::vector<size_t>> size_groups;
-                for (size_t i = 0; i < size_data->size(); ++i) {
-                    float size = size_data->at(i);
-                    if (size <= 0)
-                        size = 1.0f; // Default size for invalid values
-                    size_groups[size].push_back(i);
-                }
-
-                // Render each size group separately
-                for (const auto &group: size_groups) {
-                    float size = group.first;
-                    const std::vector<size_t> &point_indices = group.second;
-
-                    glPointSize(size);
-
-                    // For simplicity, render each point individually
-                    // In a more optimized implementation, we would batch points with same size
-                    for (size_t point_idx: point_indices) {
-                        glDrawArrays(GL_POINTS, point_idx, 1);
-                    }
-                }
-            } else {
-                // Fallback to default behavior if no size data available
-                glPointSize(point_width);
-                glDrawArrays(GL_POINTS, 0, point_count);
-            }
+            drawSizedElements(GeometryHandler::GEOMETRY_TYPE_POINT, [](float size) { glPointSize(size); });
         }
 
         // if( !positionData["sky"].empty() ){
@@ -2165,11 +2109,6 @@ void Visualizer::prepareFrameGeometry() {
         }
     }
 
-    // Apply point cloud culling for performance optimization. The camera matrices are brought up to date first, after the
-    // view has been fitted above: culling against the matrices of the frame before hid or showed points one frame late.
-    updatePerspectiveTransformation();
-    updatePointCulling();
-
     // Colorbar - update with aspect ratio correction
     updateColorbar();
 
@@ -2184,6 +2123,12 @@ void Visualizer::prepareFrameGeometry() {
             previous_camera_lookat_center = camera_lookat_center;
         }
     }
+
+    // Apply point cloud culling for performance optimization. The camera matrices are brought up to date first, after the
+    // view has been fitted above: culling against the matrices of the frame before hid or showed points one frame late. It
+    // comes after everything above that changes the geometry, since its outcome holds only until the geometry changes.
+    updatePerspectiveTransformation();
+    updatePointCulling();
 
     transferBufferData();
 }
@@ -3949,109 +3894,6 @@ void Visualizer::getViewKeystrokes(vec3 &eye, vec3 &center) {
     camera_eye_location = sphere2cart(make_SphericalCoord(radius, theta, phi)) + center;
 }
 
-void Visualizer::cullPointsByFrustum() {
-    const std::vector<float> *vertex_data = geometry_handler.getVertexData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
-    if (!vertex_data || vertex_data->empty()) {
-        return;
-    }
-
-    std::vector<glm::vec4> frustum_planes = extractFrustumPlanes();
-
-    // One pass over the geometry: a point's slot in the vertex array is recorded in its index map, so
-    // the point is read from there directly. Searching the UUID list for the i-th point instead is
-    // both quadratic in the point count and wrong, because the UUID map iterates in hash order rather
-    // than insertion order.
-    for (const size_t UUID: geometry_handler.getAllGeometryIDs()) {
-        const auto &index_map = geometry_handler.getIndexMap(UUID);
-        if (index_map.geometry_type != GeometryHandler::GEOMETRY_TYPE_POINT) {
-            continue;
-        }
-        const size_t v = index_map.vertex_index;
-        const glm::vec3 point(vertex_data->at(v), vertex_data->at(v + 1), vertex_data->at(v + 2));
-
-        bool inside_frustum = true;
-        for (const auto &plane: frustum_planes) {
-            // Plane equation: ax + by + cz + d = 0
-            // Point is outside if dot(plane.xyz, point) + plane.w < 0
-            if (glm::dot(glm::vec3(plane), point) + plane.w < 0) {
-                inside_frustum = false;
-                break;
-            }
-        }
-        geometry_handler.setVisibility(UUID, inside_frustum);
-    }
-}
-
-void Visualizer::cullPointsByDistance(float maxDistance, float lodFactor) {
-    const std::vector<float> *vertex_data = geometry_handler.getVertexData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
-    if (!vertex_data || vertex_data->empty()) {
-        return;
-    }
-    const std::vector<char> *visible_flags = geometry_handler.getVisibilityFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
-
-    glm::vec3 camera_pos(camera_eye_location.x, camera_eye_location.y, camera_eye_location.z);
-
-    // The size each point was added with, carried over from the last pass. A point seen for the first time has not been
-    // enlarged yet, so its stored size is that size. Rebuilding the map each pass also drops points that no longer exist.
-    std::unordered_map<size_t, float> base_sizes;
-    base_sizes.reserve(point_base_sizes.size());
-
-    // Apply distance-based culling with level-of-detail and adaptive sizing. This runs after the
-    // frustum pass and only ever hides points: a point the frustum pass has already culled stays
-    // culled.
-    for (const size_t UUID: geometry_handler.getAllGeometryIDs()) {
-        const auto &index_map = geometry_handler.getIndexMap(UUID);
-        if (index_map.geometry_type != GeometryHandler::GEOMETRY_TYPE_POINT) {
-            continue;
-        }
-
-        const auto known_base_size = point_base_sizes.find(UUID);
-        float base_size = (known_base_size != point_base_sizes.end()) ? known_base_size->second : geometry_handler.getSize(UUID);
-        if (base_size <= 0) {
-            base_size = 1.0f;
-        }
-        base_sizes[UUID] = base_size;
-        const size_t v = index_map.vertex_index;
-        const size_t i = v / 3;
-        const glm::vec3 point(vertex_data->at(v), vertex_data->at(v + 1), vertex_data->at(v + 2));
-
-        float distance = glm::length(point - camera_pos);
-        bool should_render = true;
-        float adaptive_size = 1.0f; // Default point size
-
-        // Cull points beyond max distance
-        if (distance > maxDistance) {
-            should_render = false;
-        }
-        // Apply level-of-detail culling and adaptive sizing
-        else if (distance > maxDistance * 0.3f) { // Start LOD at 30% of max distance
-            float distance_ratio = distance / maxDistance;
-            float lod_threshold = distance_ratio * lodFactor;
-
-            // Cull every Nth point based on distance
-            if ((i % static_cast<size_t>(std::max(1.0f, lod_threshold))) != 0) {
-                should_render = false;
-            } else {
-                // For distant points that we keep, increase their size to maintain visual coverage
-                adaptive_size = 1.0f + (distance_ratio * 3.0f); // Scale up to 4x size for far points
-            }
-        }
-
-        const bool currently_visible = visible_flags->at(index_map.visible_index) != 0;
-        geometry_handler.setVisibility(UUID, currently_visible && should_render);
-        if (currently_visible && should_render) {
-            // Apply adaptive sizing to maintain visual quality, always from the size the point was added with. Written only
-            // when it changes, so that a static view does not mark every point for re-upload.
-            const float adapted_size = base_size * adaptive_size;
-            if (geometry_handler.getSize(UUID) != adapted_size) {
-                geometry_handler.setSize(UUID, adapted_size);
-            }
-        }
-    }
-
-    point_base_sizes = std::move(base_sizes);
-}
-
 void Visualizer::updatePointCulling() {
     // Update total point count
     points_total_count = geometry_handler.getPointCount();
@@ -4060,14 +3902,23 @@ void Visualizer::updatePointCulling() {
     if (!point_culling_enabled || points_total_count < point_culling_threshold) {
         points_rendered_count = points_total_count;
         last_culling_time_ms = 0;
+        clearPointCulling();
+        return;
+    }
+
+    PointCullingInputs inputs;
+    inputs.view_projection = cameraProjectionMatrix * cameraViewMatrix;
+    inputs.camera_position = camera_eye_location;
+    inputs.max_render_distance = point_max_render_distance;
+    inputs.lod_factor = point_lod_factor;
+    inputs.geometry_revision = geometry_handler.getChangeRevision();
+    if (!point_is_culled.empty() && inputs == point_culling_inputs) {
+        last_culling_time_ms = 0; // the last outcome still stands
         return;
     }
 
     // Measure culling performance
     auto start_time = std::chrono::high_resolution_clock::now();
-
-    // Apply frustum culling first
-    cullPointsByFrustum();
 
     // Calculate max distance if not set
     float max_distance = point_max_render_distance;
@@ -4078,21 +3929,171 @@ void Visualizer::updatePointCulling() {
         max_distance = scene_size * 5.0f; // Render points up to 5x scene size
     }
 
-    // Apply distance-based culling with configurable parameters
-    cullPointsByDistance(max_distance, point_lod_factor);
+    const std::vector<glm::vec4> frustum_planes = extractFrustumPlanes();
+    const glm::vec3 camera_pos(camera_eye_location.x, camera_eye_location.y, camera_eye_location.z);
 
-    // Update metrics: the points that survived both passes.
+    // The arrays hold one entry per point, in the order the points were added
+    const std::vector<float> &vertices = *geometry_handler.getVertexData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+    const std::vector<char> &visible_flags = *geometry_handler.getVisibilityFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+    const std::vector<int> &coordinate_flags = *geometry_handler.getCoordinateFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+    const std::vector<float> &added_sizes = *geometry_handler.getSizeData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
+
+    const size_t point_count = visible_flags.size();
+    point_is_culled.assign(point_count, 0);
+    point_drawn_size = added_sizes;
     points_rendered_count = 0;
-    const std::vector<char> *visible_flags = geometry_handler.getVisibilityFlagData_ptr(GeometryHandler::GEOMETRY_TYPE_POINT);
-    for (const size_t UUID: geometry_handler.getAllGeometryIDs()) {
-        const auto &index_map = geometry_handler.getIndexMap(UUID);
-        if (index_map.geometry_type == GeometryHandler::GEOMETRY_TYPE_POINT && visible_flags->at(index_map.visible_index) != 0) {
+    for (size_t i = 0; i < point_count; i++) {
+        if (!visible_flags[i]) {
+            continue; // hidden or deleted
+        }
+        if (coordinate_flags[i] == 0) {
+            points_rendered_count++; // in window coordinates, so it has a place in the window rather than in the scene
+            continue;
+        }
+        const glm::vec3 point(vertices[3 * i], vertices[3 * i + 1], vertices[3 * i + 2]);
+
+        // Cull points outside the view. Plane equation: ax + by + cz + d = 0, and a point is outside if dot(plane.xyz, point) + plane.w < 0.
+        bool should_render = true;
+        for (const auto &plane: frustum_planes) {
+            if (glm::dot(glm::vec3(plane), point) + plane.w < 0) {
+                should_render = false;
+                break;
+            }
+        }
+
+        if (should_render) {
+            const float distance = glm::length(point - camera_pos);
+            if (distance > max_distance) {
+                // Cull points beyond max distance
+                should_render = false;
+            } else if (distance > max_distance * 0.3f) {
+                // Apply level-of-detail culling and adaptive sizing, starting at 30% of max distance
+                const float distance_ratio = distance / max_distance;
+                const float lod_threshold = distance_ratio * point_lod_factor;
+                if ((i % static_cast<size_t>(std::max(1.0f, lod_threshold))) != 0) {
+                    // Cull every Nth point based on distance
+                    should_render = false;
+                } else {
+                    // Distant points that are kept are drawn up to 4 times as large, to maintain visual coverage. The size is rounded to an eighth of a pixel, which cannot be seen, because points of the same
+                    // size are drawn together: sizes that differ for every point take a draw call each.
+                    const float added_size = (added_sizes[i] > 0) ? added_sizes[i] : 1.0f;
+                    point_drawn_size[i] = std::round(8.f * added_size * (1.0f + distance_ratio * 3.0f)) / 8.f;
+                }
+            }
+        }
+
+        if (should_render) {
             points_rendered_count++;
+        } else {
+            point_is_culled[i] = 1;
         }
     }
+    point_culling_inputs = inputs;
+    point_culling_revision++;
 
     auto end_time = std::chrono::high_resolution_clock::now();
     last_culling_time_ms = std::chrono::duration<float, std::milli>(end_time - start_time).count();
+}
+
+void Visualizer::clearPointCulling() {
+    if (!point_is_culled.empty()) {
+        point_is_culled.clear();
+        point_drawn_size.clear();
+        point_culling_revision++;
+    }
+}
+
+void Visualizer::updateSizedDrawList(GeometryHandler::VisualizerGeometryType geometry_type, SizedDrawList &list) const {
+
+    const size_t geometry_revision = geometry_handler.getChangeRevision();
+    if (list.valid && list.geometry_revision == geometry_revision && list.culling_revision == point_culling_revision) {
+        return;
+    }
+
+    const std::vector<char> &visible_flags = *geometry_handler.getVisibilityFlagData_ptr(geometry_type);
+    const size_t element_count = visible_flags.size();
+    const size_t vertices_per_element = GeometryHandler::getVertexCount(geometry_type);
+
+    // The outcome of culling applies to the points it was worked out for. Points added since then are drawn as they are.
+    const bool culled = geometry_type == GeometryHandler::GEOMETRY_TYPE_POINT && point_is_culled.size() == element_count && point_drawn_size.size() == element_count && point_culling_inputs.geometry_revision == geometry_revision;
+    const std::vector<float> &sizes = culled ? point_drawn_size : *geometry_handler.getSizeData_ptr(geometry_type);
+
+    list.groups.clear();
+    list.indexed = false;
+    list.valid = true;
+    list.geometry_revision = geometry_revision;
+    list.culling_revision = point_culling_revision;
+
+    // Elements to draw, by size, each size in the order the elements were added
+    std::map<float, std::vector<uint>> elements_of_size;
+    std::vector<uint> *elements = nullptr;
+    float previous_size = 0.f;
+    bool any_culled = false;
+    for (size_t i = 0; i < element_count; i++) {
+        if (!visible_flags[i]) {
+            continue;
+        }
+        if (culled && point_is_culled[i]) {
+            any_culled = true;
+            continue;
+        }
+        const float size = (sizes[i] > 0) ? sizes[i] : 1.0f; // Default size for invalid values
+        if (elements == nullptr || size != previous_size) {
+            elements = &elements_of_size[size];
+            previous_size = size;
+        }
+        elements->push_back(uint(i));
+    }
+    if (elements_of_size.empty()) {
+        return;
+    }
+
+    if (elements_of_size.size() == 1 && !any_culled) {
+        // One size throughout, as for most point clouds: the vertex buffers are drawn as they are. Hidden elements in between are left out by the shader.
+        const auto &[size, drawn] = *elements_of_size.begin();
+        list.groups.push_back({size, drawn.front() * vertices_per_element, (size_t(drawn.back()) - drawn.front() + 1) * vertices_per_element});
+        return;
+    }
+
+    std::vector<uint> indices;
+    for (const auto &[size, drawn]: elements_of_size) {
+        list.groups.push_back({size, indices.size(), drawn.size() * vertices_per_element});
+        for (uint element: drawn) {
+            for (size_t v = 0; v < vertices_per_element; v++) {
+                indices.push_back(uint(element * vertices_per_element + v));
+            }
+        }
+    }
+    list.indexed = true;
+    if (list.index_buffer == 0) {
+        glGenBuffers(1, &list.index_buffer);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, list.index_buffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(indices.size() * sizeof(uint)), indices.data(), GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+}
+
+void Visualizer::drawSizedElements(GeometryHandler::VisualizerGeometryType geometry_type, const std::function<void(float)> &set_size) const {
+    const bool lines = geometry_type == GeometryHandler::GEOMETRY_TYPE_LINE;
+    SizedDrawList &list = lines ? line_draw_list : point_draw_list;
+    updateSizedDrawList(geometry_type, list);
+
+    const GLenum mode = lines ? GL_LINES : GL_POINTS;
+    if (list.indexed) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, list.index_buffer);
+    }
+    for (const SizedDrawList::Group &group: list.groups) {
+        set_size(group.size);
+        if (list.indexed) {
+            glDrawElements(mode, GLsizei(group.count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(group.first * sizeof(uint)));
+        } else {
+            glDrawArrays(mode, GLint(group.first), GLsizei(group.count));
+        }
+        sized_draw_call_count++;
+    }
+    if (list.indexed) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
 }
 
 std::vector<glm::vec4> Visualizer::extractFrustumPlanes() const {

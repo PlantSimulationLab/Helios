@@ -1,0 +1,19 @@
+<helios>
+  <!-- Class definitions of AlmondLeaf_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to AlmondLeaf_albedo.png relative to the LeafOptics library leaf 'almond'. -->
+  <leaf_class_map species="almond" provenance="AlmondLeaf.png via utilities/leaf_class_maps (fitted to AlmondLeaf_albedo.png, relative to LeafOptics 'almond')">
+    <class id="1" chlorophyll_scale="1.341" visible_reflectance_scale="0.6036" texels="661" source_srgb="61 76 33"/>
+    <class id="2" chlorophyll_scale="1.155" visible_reflectance_scale="0.7571" texels="3020" source_srgb="71 93 33"/>
+    <class id="3" chlorophyll_scale="1.045" visible_reflectance_scale="0.8388" texels="5361" source_srgb="78 101 35"/>
+    <class id="4" chlorophyll_scale="1.045" visible_reflectance_scale="0.9624" texels="5574" source_srgb="84 108 38"/>
+    <class id="5" chlorophyll_scale="0.9942" visible_reflectance_scale="1.056" texels="4578" source_srgb="90 114 41"/>
+    <class id="6" chlorophyll_scale="0.9457" visible_reflectance_scale="1.159" texels="3089" source_srgb="97 120 44"/>
+    <class id="7" chlorophyll_scale="0.8997" visible_reflectance_scale="1.293" texels="1739" source_srgb="106 127 48"/>
+    <class id="8" chlorophyll_scale="0.8142" visible_reflectance_scale="1.439" texels="816" source_srgb="117 136 55"/>
+    <class id="9" chlorophyll_scale="0.4047" visible_reflectance_scale="1.124" texels="388" source_srgb="131 146 65"/>
+    <class id="10" chlorophyll_scale="0.3153" visible_reflectance_scale="1.292" texels="102" source_srgb="151 163 79"/>
+    <class id="11" chlorophyll_scale="0.2853" visible_reflectance_scale="1.866" texels="17" source_srgb="184 204 98"/>
+    <class id="12" chlorophyll_scale="0.2012" visible_reflectance_scale="1.684" texels="2" source_srgb="228 248 87"/>
+  </leaf_class_map>
+</helios>

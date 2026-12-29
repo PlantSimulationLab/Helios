@@ -266,14 +266,26 @@ public:
      */
     void runFromObjectData(const std::vector<uint> &UUIDs, const std::string &object_data_label, const std::vector<LeafOpticsProperties> &properties, const std::string &label);
 
+    //! Give each leaf the spectra of its own species, for plants of the PlantArchitecture library
+    /**
+     * Reads the object data "leaf_optics_species" of each primitive's parent object, which the plants of the PlantArchitecture library carry on their leaves, and gives the primitives the spectra calculated
+     * from that entry of the species library (see getPropertiesFromLibrary()), as run(const std::vector<uint> &, const LeafOpticsProperties &, const std::string &) does with the species as label.
+     * Without this the radiation model gives such leaves the same spectra by default. Calling it adds what needs the leaf optics model: spectra for the classes of a leaf with a class map, and the
+     * properties that chlorophyll fluorescence is calculated from.
+     * \param[in] UUIDs Primitive UUIDs of leaf surfaces. Every one must belong to an object with the object data.
+     */
+    void runFromLeafSpecies(const std::vector<uint> &UUIDs);
+
     //! Update nitrogen-based spectra for currently tracked primitives
     /**
-     * Efficient update method for when nitrogen values have changed but the primitive set is
-     * unchanged. Re-reads nitrogen from parent objects and reassigns primitives if the change
-     * exceeds configured thresholds.
+     * Efficient update method for when nitrogen values have changed but no leaves have been added.
+     * Re-reads nitrogen from parent objects and reassigns primitives if the change exceeds configured
+     * thresholds. If the nitrogen of a leaf has moved outside the range of the existing bins, the bins
+     * are rebuilt over the present nitrogen values, as run() does. Leaves that have been deleted since
+     * are no longer tracked.
      *
      * This is equivalent to calling run() with the same UUIDs but faster since it skips
-     * primitive grouping and add/remove processing.
+     * primitive grouping and the search for new leaves.
      *
      * \note Nitrogen mode must be active (run() called with LeafOpticsProperties_Nauto)
      */

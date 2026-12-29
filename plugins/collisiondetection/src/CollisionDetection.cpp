@@ -3913,6 +3913,54 @@ std::vector<uint> CollisionDetection::filterGeometryByDistance(const helios::vec
     return filtered_UUIDs;
 }
 
+bool CollisionDetection::isGeometryWithinDistance(const helios::vec3 &point, float distance) {
+
+    if (!(distance >= 0.f)) {
+        helios_runtime_error("ERROR (CollisionDetection::isGeometryWithinDistance): The distance must not be negative, but " + std::to_string(distance) + " was given.");
+    }
+
+    ensureBVHCurrent();
+
+    auto isBoxWithinDistance = [&point, distance](const helios::vec3 &box_min, const helios::vec3 &box_max) {
+        const float dx = std::max({box_min.x - point.x, 0.f, point.x - box_max.x});
+        const float dy = std::max({box_min.y - point.y, 0.f, point.y - box_max.y});
+        const float dz = std::max({box_min.z - point.z, 0.f, point.z - box_max.z});
+        return dx * dx + dy * dy + dz * dz <= distance * distance;
+    };
+
+    std::vector<uint> pending;
+    if (!bvh_nodes.empty()) {
+        pending.push_back(0);
+    }
+    while (!pending.empty()) {
+        const BVHNode &node = bvh_nodes.at(pending.back());
+        pending.pop_back();
+        if (!isBoxWithinDistance(node.aabb_min, node.aabb_max)) {
+            continue;
+        }
+        if (!node.is_leaf) {
+            for (uint child: {node.left_child, node.right_child}) {
+                if (child != 0xFFFFFFFF) {
+                    pending.push_back(child);
+                }
+            }
+            continue;
+        }
+        for (uint i = 0; i < node.primitive_count; i++) {
+            const uint UUID = primitive_indices.at(node.primitive_start + i);
+            if (!context->doesPrimitiveExist(UUID)) {
+                continue;
+            }
+            helios::vec3 box_min, box_max;
+            context->getPrimitiveBoundingBox(UUID, box_min, box_max);
+            if (isBoxWithinDistance(box_min, box_max)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // -------- VOXEL RAY PATH LENGTH CALCULATIONS --------
 
 void CollisionDetection::calculateVoxelRayPathLengths(const vec3 &grid_center, const vec3 &grid_size, const helios::int3 &grid_divisions, const std::vector<vec3> &ray_origins, const std::vector<vec3> &ray_directions) {

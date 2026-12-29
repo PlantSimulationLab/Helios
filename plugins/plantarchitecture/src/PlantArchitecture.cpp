@@ -20,6 +20,7 @@
 #include "CollisionDetection.h"
 #include "PlantArchitectureInternal.h"
 
+#include <cstdint>
 #include <unordered_set>
 #include <utility>
 
@@ -696,11 +697,8 @@ std::vector<std::string> PlantArchitecture::generateLeafTextureStages(const std:
     return stage_files;
 }
 
-std::string PlantArchitecture::resolveTextureFile(const std::string &texture_file) {
-    // Empty path returns empty string
-    if (texture_file.empty()) {
-        return "";
-    }
+//! Resolved path of a texture or model file, or an empty string if it is not found. See PlantArchitecture::resolveTextureFile().
+static std::string tryResolveTextureFile(const std::string &texture_file) {
 
     std::filesystem::path filepath(texture_file);
 
@@ -736,9 +734,112 @@ std::string PlantArchitecture::resolveTextureFile(const std::string &texture_fil
         }
     }
 
-    // None of the resolution strategies worked
-    helios_runtime_error("ERROR (PlantArchitecture): Could not resolve asset file: " + texture_file + ". Tried: direct path, plugin asset path, and assets/ subdirectory prefix.");
-    return ""; // Never reached
+    return "";
+}
+
+std::string PlantArchitecture::resolveTextureFile(const std::string &texture_file) {
+    // Empty path returns empty string
+    if (texture_file.empty()) {
+        return "";
+    }
+    const std::string resolved_file = tryResolveTextureFile(texture_file);
+    if (resolved_file.empty()) {
+        helios_runtime_error("ERROR (PlantArchitecture): Could not resolve asset file: " + texture_file + ". Tried: direct path, plugin asset path, and assets/ subdirectory prefix.");
+    }
+    return resolved_file;
+}
+
+//! Whether a class map has the resolution of a texture, and class 0 on exactly its transparent texels, as PlantArchitecture::recordSpectralClassMap() requires
+static bool classMapFitsTexture(const std::string &class_map, const std::string &texture_file) {
+    uint width, height;
+    std::vector<uint16_t> classes;
+    helios::readPNGSingleChannel(class_map, width, height, classes);
+    const helios::Texture texture(texture_file.c_str());
+    const helios::int2 resolution = texture.getImageResolution();
+    if (resolution.x != int(width) || resolution.y != int(height)) {
+        return false;
+    }
+    if (!texture.hasTransparencyChannel()) {
+        return std::find(classes.begin(), classes.end(), 0) == classes.end();
+    }
+    const std::vector<std::vector<bool>> *opaque = texture.getTransparencyData();
+    for (size_t texel = 0; texel < classes.size(); texel++) {
+        if (opaque->at(texel / width).at(texel % width) == (classes.at(texel) == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void PlantArchitecture::recordLibraryClassMaps() {
+    library_class_maps.clear();
+    for (const auto &[shoot_type_label, parameters]: shoot_types) {
+        const LeafPrototype &prototype = parameters.phytomer_parameters.leaf.prototype;
+        for (const auto &[compound_leaf_index, class_map]: prototype.leaf_class_map_file) {
+            const auto texture = prototype.leaf_texture_file.find(compound_leaf_index);
+            if (!class_map.empty() && texture != prototype.leaf_texture_file.end()) {
+                library_class_maps[class_map] = texture->second;
+            }
+        }
+        const PhytomerParameters::InternodeParameters &internode = parameters.phytomer_parameters.internode;
+        if (!internode.image_class_map_file.empty()) {
+            library_class_maps[internode.image_class_map_file] = internode.image_texture;
+        }
+    }
+}
+
+void PlantArchitecture::dropReplacedLibraryClassMaps(const std::string &shoot_type_label) {
+    PhytomerParameters &parameters = shoot_types.at(shoot_type_label).phytomer_parameters;
+
+    // A class map the user has set is not touched, so that a wrong one raises an error when it is used. An image that is not found is left for the build to report.
+    const auto isReplaced = [&](const std::string &class_map, const std::string &texture_file) {
+        const auto library_class_map = library_class_maps.find(class_map);
+        if (library_class_map == library_class_maps.end() || texture_file == library_class_map->second) {
+            return false;
+        }
+        const std::string texture = tryResolveTextureFile(texture_file);
+        return !texture.empty() && !classMapFitsTexture(resolveTextureFile(class_map), texture);
+    };
+    const auto warn = [&](const std::string &organ, const std::string &class_map, const std::string &reason, const std::string &parameter) {
+        if (printmessages) {
+            std::cerr << "WARNING (PlantArchitecture): The " << organ << " class map " << class_map << " of the library model was made for " << library_class_maps.at(class_map) << " and does not fit shoot type \"" << shoot_type_label << "\", which " << reason
+                      << ". It is dropped, so the " << organ << " has one spectrum. To give its parts their own spectra, set " << parameter << " to a class map made for the new image (see utilities/leaf_class_maps); to avoid this warning, clear it." << std::endl;
+        }
+    };
+
+    LeafPrototype &prototype = parameters.leaf.prototype;
+    bool has_leaf_class_map = false;
+    for (auto &[compound_leaf_index, class_map]: prototype.leaf_class_map_file) {
+        std::string reason;
+        if (!prototype.leaf_texture_series.empty()) {
+            if (library_class_maps.count(class_map) > 0) {
+                reason = "has a texture series";
+            }
+        } else {
+            // A single entry of either map is for every leaflet
+            for (const auto &[texture_index, texture_file]: prototype.leaf_texture_file) {
+                const bool worn_together = prototype.leaf_class_map_file.size() == 1 || prototype.leaf_texture_file.size() == 1 || texture_index == compound_leaf_index;
+                if (worn_together && isReplaced(class_map, texture_file)) {
+                    reason = "has the texture " + texture_file;
+                    break;
+                }
+            }
+        }
+        if (!reason.empty()) {
+            warn("leaf", class_map, reason, "LeafPrototype::leaf_class_map_file");
+            class_map.clear(); // not erased, since a single entry that remained would be taken for every leaflet
+        }
+        has_leaf_class_map = has_leaf_class_map || !class_map.empty();
+    }
+    if (!has_leaf_class_map) {
+        prototype.leaf_class_map_file.clear();
+    }
+
+    PhytomerParameters::InternodeParameters &internode = parameters.internode;
+    if (!internode.image_texture.empty() && isReplaced(internode.image_class_map_file, internode.image_texture)) {
+        warn("internode", internode.image_class_map_file, "has the texture " + internode.image_texture, "InternodeParameters::image_class_map_file");
+        internode.image_class_map_file.clear();
+    }
 }
 
 void PlantArchitecture::recordSpectralClassMap(helios::Context *context, const std::vector<uint> &UUIDs, const std::string &texture_file, const std::string &class_map_file, const std::string &organ, const std::string &remedy) {
@@ -810,7 +911,7 @@ void PlantArchitecture::recordSpectralClassMap(helios::Context *context, const s
         // Every texel of a texture without transparency has a class, so every triangle covers one; only a triangle of a texture with
         // transparency can lie wholly on transparent texels, and the test (which clips every texel cell under the triangle) is costly on
         // the thousands of triangles of a tube.
-        if (!has_transparency || !helios::classMapAreaFractions(classes, map_size, context->getPrimitiveTextureUV(UUID)).empty()) {
+        if (!has_transparency || helios::coversClassMap(classes, map_size, context->getPrimitiveTextureUV(UUID))) {
             context->setPrimitiveData(UUID, "spectral_class_map", class_map);
         }
     }
@@ -952,6 +1053,57 @@ std::minstd_rand0 *LeafPrototype::setRandomGenerator(std::minstd_rand0 *rand_gen
     leaf_buckle_angle.setRandomGenerator(rand_generator);
     HELIOS_POP_IGNORE_DEPRECATED
     return previous_generator;
+}
+
+std::string LeafPrototype::getBladeDefinition() const {
+    std::ostringstream definition;
+    definition << std::hexfloat; // so that values that differ at all give different text
+    const auto addParameter = [&definition](const RandomParameter_float &parameter) {
+        definition << parameter.distribution;
+        if (parameter.distribution == "constant") {
+            definition << ' ' << parameter.val();
+        } else { // its value is only the last sample
+            for (float distribution_parameter: parameter.distribution_parameters) {
+                definition << ' ' << distribution_parameter;
+            }
+        }
+        definition << '\n';
+    };
+    const auto addTextures = [&definition](const std::map<int, std::string> &files) {
+        for (const auto &[compound_leaf_index, file]: files) {
+            definition << compound_leaf_index << ' ' << std::quoted(file) << ' ';
+        }
+        definition << '\n';
+    };
+
+    definition << reinterpret_cast<std::uintptr_t>(prototype_function) << ' ' << std::quoted(OBJ_model_file) << ' ' << leaf_offset.x << ' ' << leaf_offset.y << ' ' << leaf_offset.z << ' ' << subdivisions << ' ' << unique_prototypes << ' '
+               << build_petiolule << '\n';
+    addTextures(leaf_texture_file);
+    addTextures(leaf_class_map_file);
+    for (const auto &[compound_leaf_index, variants]: leaf_texture_series) {
+        definition << compound_leaf_index << ' ';
+        for (const std::vector<std::string> &variant: variants) {
+            definition << "( ";
+            for (const std::string &file: variant) {
+                definition << std::quoted(file) << ' ';
+            }
+            definition << ") ";
+        }
+    }
+    definition << '\n';
+    for (const auto &[compound_leaf_index, length]: petiolule_length) {
+        definition << compound_leaf_index << ' ' << length << ' ';
+    }
+    definition << '\n';
+    for (const RandomParameter_float *parameter: {&leaf_aspect_ratio, &midrib_fold_fraction, &longitudinal_curvature, &longitudinal_curvature_exponent, &lateral_curvature, &roll_fraction, &sweep_curvature, &petiole_roll, &wave_period,
+                                                  &wave_amplitude, &flexibility, &flexibility_taper, &flexibility_aging, &flexibility_aging_max}) {
+        addParameter(*parameter);
+    }
+    HELIOS_PUSH_IGNORE_DEPRECATED
+    addParameter(leaf_buckle_length);
+    addParameter(leaf_buckle_angle);
+    HELIOS_POP_IGNORE_DEPRECATED
+    return definition.str();
 }
 
 float LeafPrototype::resolveFlexibility() const {
@@ -1265,6 +1417,8 @@ void PlantArchitecture::defineShootType(const std::string &shoot_type_label, con
     } else {
         this->shoot_types.emplace(shoot_type_label, shoot_params);
     }
+    dropReplacedLibraryClassMaps(shoot_type_label);
+    assignLeafPrototypeRevision(shoot_type_label);
 }
 
 std::vector<helios::vec3> Phytomer::getInternodeNodePositions() const {
@@ -1613,155 +1767,34 @@ void Phytomer::setFloralBudState(BudState state, FloralBud &fbud) {
     }
 }
 
-helios::vec3 Phytomer::calculateCollisionAvoidanceDirection(const helios::vec3 &internode_base_origin, const helios::vec3 &internode_axis, bool &collision_detection_active) const {
-    vec3 collision_optimal_direction;
+helios::vec3 Phytomer::calculateCollisionAvoidanceDirection(const helios::vec3 &origin, const helios::vec3 &proposed_axis, bool &collision_detection_active) const {
     collision_detection_active = false;
 
-    if (plantarchitecture_ptr->collision_detection_enabled && plantarchitecture_ptr->collision_detection_ptr != nullptr) {
-
-        // BVH should already be built at timestep level - just use it
-        if (!plantarchitecture_ptr->bvh_cached_for_current_growth) {
-            if (plantarchitecture_ptr->printmessages) {
-                std::cout << "WARNING: BVH not cached - this indicates rebuildBVHForTimestep() was not called" << std::endl;
-            }
-            return collision_optimal_direction; // Skip collision avoidance if BVH not ready
-        }
-
-        // Apply cone-aware culling based on actual collision detection geometry
-        std::vector<uint> filtered_geometry;
-
-        // Calculate spherical sector culling distance
-        // The "cone" is actually a spherical sector with radius = look-ahead distance
-        float look_ahead_distance = plantarchitecture_ptr->collision_cone_height;
-
-        // Only obstacles within the look-ahead distance can be detected by collision rays
-        // Add small buffer for obstacles at sector boundary
-        float max_relevant_distance = look_ahead_distance * 1.1f; // 10% buffer
-
-
-        // Always apply cone-aware culling for performance (no arbitrary thresholds)
-        filtered_geometry = plantarchitecture_ptr->collision_detection_ptr->filterGeometryByDistance(internode_base_origin, max_relevant_distance, plantarchitecture_ptr->cached_target_geometry);
-
-
-        // Update cached filtered geometry for this specific collision check
-        plantarchitecture_ptr->cached_filtered_geometry = filtered_geometry;
-
-        if (plantarchitecture_ptr->bvh_cached_for_current_growth && !plantarchitecture_ptr->cached_filtered_geometry.empty()) {
-            // Set up cone parameters for optimal path finding
-            vec3 apex = internode_base_origin;
-            vec3 central_axis = internode_axis;
-            central_axis.normalize();
-            float height = plantarchitecture_ptr->collision_cone_height;
-            float half_angle = plantarchitecture_ptr->collision_cone_half_angle_rad;
-            int samples = plantarchitecture_ptr->collision_sample_count;
-
-            // Find optimal cone path using gap detection (inertia blending handled later in PlantArchitecture)
-            auto optimal_result = plantarchitecture_ptr->collision_detection_ptr->findOptimalConePath(apex, central_axis, half_angle, height, samples);
-
-            // Store the optimal direction for later blending
-            if (optimal_result.confidence > 0.0f) {
-                collision_optimal_direction = optimal_result.direction;
-                collision_optimal_direction.normalize();
-                collision_detection_active = true;
-            }
-        }
+    if (!plantarchitecture_ptr->collision_detection_enabled || plantarchitecture_ptr->collision_detection_ptr == nullptr) {
+        return {};
     }
-    return collision_optimal_direction;
-}
 
-helios::vec3 Phytomer::calculatePetioleCollisionAvoidanceDirection(const helios::vec3 &petiole_base_origin, const helios::vec3 &proposed_petiole_axis, bool &collision_detection_active) const {
-    vec3 collision_optimal_direction;
-    collision_detection_active = false;
-
-    if (plantarchitecture_ptr->collision_detection_enabled && plantarchitecture_ptr->collision_detection_ptr != nullptr) {
-        // Build restricted BVH with target geometry only
-        std::vector<uint> target_geometry;
-        if (!plantarchitecture_ptr->collision_target_UUIDs.empty()) {
-            target_geometry = plantarchitecture_ptr->collision_target_UUIDs;
-        } else if (!plantarchitecture_ptr->collision_target_object_IDs.empty()) {
-            for (uint objID: plantarchitecture_ptr->collision_target_object_IDs) {
-                std::vector<uint> obj_primitives = context_ptr->getObjectPrimitiveUUIDs(objID);
-                target_geometry.insert(target_geometry.end(), obj_primitives.begin(), obj_primitives.end());
-            }
-        } else {
-            // If no specific targets provided, use ALL geometry in Context for collision avoidance
-            target_geometry = context_ptr->getAllUUIDs();
-        }
-
-        // Use cached BVH if available (same cache as internode collision avoidance)
-        if (plantarchitecture_ptr->bvh_cached_for_current_growth && !plantarchitecture_ptr->cached_filtered_geometry.empty()) {
-            // Set up cone parameters for optimal path finding using petiole-specific parameters
-            vec3 apex = petiole_base_origin;
-            vec3 central_axis = proposed_petiole_axis;
-            central_axis.normalize();
-            float height = plantarchitecture_ptr->collision_cone_height;
-            float half_angle = plantarchitecture_ptr->collision_cone_half_angle_rad;
-            int samples = plantarchitecture_ptr->collision_sample_count;
-
-            // Find optimal cone path using gap detection for petiole direction
-            auto optimal_result = plantarchitecture_ptr->collision_detection_ptr->findOptimalConePath(apex, central_axis, half_angle, height, samples);
-
-            // Store the optimal direction for later blending
-            if (optimal_result.confidence > 0.0f) {
-                collision_optimal_direction = optimal_result.direction;
-                collision_optimal_direction.normalize();
-                collision_detection_active = true;
-            }
-        }
+    // The BVH is built once per timestep (see PlantArchitecture::rebuildBVHForTimestep()), and is missing if there is nothing to avoid
+    if (!plantarchitecture_ptr->bvh_cached_for_current_growth) {
+        return {};
     }
-    return collision_optimal_direction;
-}
 
-helios::vec3 Phytomer::calculateFruitCollisionAvoidanceDirection(const helios::vec3 &fruit_base_origin, const helios::vec3 &proposed_fruit_axis, bool &collision_detection_active) const {
-    vec3 collision_optimal_direction;
-    collision_detection_active = false;
-
-
-    if (plantarchitecture_ptr->collision_detection_enabled && plantarchitecture_ptr->collision_detection_ptr != nullptr) {
-        // Build restricted BVH with target geometry only
-        std::vector<uint> target_geometry;
-        if (!plantarchitecture_ptr->collision_target_UUIDs.empty()) {
-            target_geometry = plantarchitecture_ptr->collision_target_UUIDs;
-        } else if (!plantarchitecture_ptr->collision_target_object_IDs.empty()) {
-            for (uint objID: plantarchitecture_ptr->collision_target_object_IDs) {
-                std::vector<uint> obj_primitives = context_ptr->getObjectPrimitiveUUIDs(objID);
-                target_geometry.insert(target_geometry.end(), obj_primitives.begin(), obj_primitives.end());
-            }
-        } else {
-            // If no specific targets provided, use ALL geometry in Context for collision avoidance
-            target_geometry = context_ptr->getAllUUIDs();
-        }
-
-        // Use cached BVH if available (same cache as internode collision avoidance)
-        if (plantarchitecture_ptr->bvh_cached_for_current_growth && !plantarchitecture_ptr->cached_filtered_geometry.empty()) {
-            // Set up cone parameters for optimal path finding using fruit-specific parameters
-            vec3 apex = fruit_base_origin;
-            vec3 central_axis = proposed_fruit_axis;
-            central_axis.normalize();
-            float height = plantarchitecture_ptr->collision_cone_height;
-            float half_angle = plantarchitecture_ptr->collision_cone_half_angle_rad;
-            int samples = plantarchitecture_ptr->collision_sample_count;
-
-            // Find optimal cone path using gap detection for fruit direction
-            auto optimal_result = plantarchitecture_ptr->collision_detection_ptr->findOptimalConePath(apex, central_axis, half_angle, height, samples);
-
-            // Store the optimal direction for later blending
-            if (optimal_result.confidence > 0.0f) {
-                collision_optimal_direction = optimal_result.direction;
-                collision_optimal_direction.normalize();
-                collision_detection_active = true;
-            }
-
-            // Debug: track when collision detection doesn't find anything
-            static int no_collision_count = 0;
-            if (optimal_result.confidence <= 0.0f) {
-                no_collision_count++;
-            }
-        } else {
-            static int no_bvh_count = 0;
-            no_bvh_count++;
-        }
+    // An organ with nothing around it keeps the direction it would have grown in. The buffer allows for what has moved since the BVH was built.
+    const float look_ahead_distance = plantarchitecture_ptr->collision_cone_height;
+    if (!plantarchitecture_ptr->collision_detection_ptr->isGeometryWithinDistance(origin, 1.1f * look_ahead_distance)) {
+        return {};
     }
+
+    // Find the way through the widest gap in the cone (inertia blending is handled by the caller)
+    vec3 central_axis = proposed_axis;
+    central_axis.normalize();
+    const auto optimal_result = plantarchitecture_ptr->collision_detection_ptr->findOptimalConePath(origin, central_axis, plantarchitecture_ptr->collision_cone_half_angle_rad, look_ahead_distance, plantarchitecture_ptr->collision_sample_count);
+    if (optimal_result.confidence <= 0.0f) {
+        return {};
+    }
+    vec3 collision_optimal_direction = optimal_result.direction;
+    collision_optimal_direction.normalize();
+    collision_detection_active = true;
     return collision_optimal_direction;
 }
 
@@ -3438,8 +3471,8 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
         bool petiole_collision_active = false;
 
         if (plantarchitecture_ptr->petiole_collision_detection_enabled) {
-            collision_optimal_petiole_direction = calculatePetioleCollisionAvoidanceDirection(phytomer_internode_vertices.back(), // petiole base position
-                                                                                              petiole_axis_actual, petiole_collision_active);
+            collision_optimal_petiole_direction = calculateCollisionAvoidanceDirection(phytomer_internode_vertices.back(), // petiole base position
+                                                                                       petiole_axis_actual, petiole_collision_active);
         }
 
         if (petiole_collision_active) {
@@ -3536,7 +3569,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
         // which is measured from the count, so the set built for one count cannot serve a petiole carrying a different
         // number of leaflets. Keying on the identifier alone let a one-leaflet cotyledon type sharing a compound type's
         // prototype -- or a single shoot type whose leaflet count is a random parameter -- read past the end of the set.
-        const PlantArchitecture::LeafPrototypeCacheKey leaf_prototype_cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(std::max(leaves_per_petiole, 0)));
+        const PlantArchitecture::LeafPrototypeCacheKey leaf_prototype_cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(std::max(leaves_per_petiole, 0)));
         if (phytomer_parameters.leaf.prototype.unique_prototypes > 0 && plantarchitecture_ptr->unique_leaf_prototype_objIDs.find(leaf_prototype_cache_key) == plantarchitecture_ptr->unique_leaf_prototype_objIDs.end()) {
             plantarchitecture_ptr->unique_leaf_prototype_objIDs[leaf_prototype_cache_key].resize(phytomer_parameters.leaf.prototype.unique_prototypes);
             plantarchitecture_ptr->unique_leaf_prototype_rest_geometry[leaf_prototype_cache_key].resize(phytomer_parameters.leaf.prototype.unique_prototypes);
@@ -3584,7 +3617,7 @@ Phytomer::Phytomer(const PhytomerParameters &params, Shoot *parent_shoot, uint p
                 int prototype = context_ptr->randu(0, phytomer_parameters.leaf.prototype.unique_prototypes - 1);
                 leaf_prototype_source = prototype;
                 objID_leaf = context_ptr->copyObject(
-                        plantarchitecture_ptr->getCachedLeafPrototypeObjID(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaves_per_petiole), uint(prototype), uint(leaf), "PlantArchitecture::Phytomer"));
+                        plantarchitecture_ptr->getCachedLeafPrototypeObjID(phytomer_parameters.leaf.prototype, uint(leaves_per_petiole), uint(prototype), uint(leaf), "PlantArchitecture::Phytomer"));
             } else {
                 // load a new prototype
                 objID_leaf = buildLeafPrototype(leaves_per_petiole, ind_from_tip);
@@ -3709,7 +3742,7 @@ uint Phytomer::makeInflorescenceObject(const FloralBud &fbud, bool is_open_flowe
         if (phytomer_parameters.inflorescence.unique_prototypes > 0) {
             // Copy existing prototype
             int prototype = context_ptr->randu(0, int(phytomer_parameters.inflorescence.unique_prototypes - 1));
-            objID_fruit = context_ptr->copyObject(plantarchitecture_ptr->unique_fruit_prototype_objIDs.at({phytomer_parameters.inflorescence.fruit_prototype_function, build_parameters}).at(prototype));
+            objID_fruit = context_ptr->copyObject(plantarchitecture_ptr->unique_fruit_prototype_objIDs.at({phytomer_parameters.inflorescence.fruit_prototype_function, build_parameters, phytomer_parameters.inflorescence.fruit_class_map_file}).at(prototype));
         } else {
             // Load new prototype
             objID_fruit = phytomer_parameters.inflorescence.fruit_prototype_function(context_ptr, 1, plantarchitecture_ptr->sampleOrganBuildParameters(build_parameters));
@@ -3929,40 +3962,41 @@ FloralBudHold Phytomer::captureFloralBudHold(const FloralBud &fbud) const {
 void PlantArchitecture::ensureInflorescencePrototypesInitialized(const PhytomerParameters &params, uint plantID) {
     if (params.inflorescence.unique_prototypes > 0) {
         const std::string &plant_name = plant_instances.at(plantID).plant_name;
-        // Each prototype of a set is built from its own sample of the plant's organ parameters, so that a set shared by every plant with the same distributions spans them
+        // Each prototype of a set is built from its own sample of the plant's organ parameters, so that a set shared by every plant with the same distributions spans them. A set is added to when a plant asks
+        // for more prototypes than those before it, and one that asks for fewer draws from the first of them.
         const std::map<std::string, BuildParameterDistribution> &build_parameters = plant_instances.at(plantID).organ_build_parameters;
         // Initialize closed flower prototypes
         const auto flower_key = std::make_pair(params.inflorescence.flower_prototype_function, build_parameters);
-        if (params.inflorescence.flower_prototype_function != nullptr && unique_closed_flower_prototype_objIDs.find(flower_key) == unique_closed_flower_prototype_objIDs.end()) {
+        if (params.inflorescence.flower_prototype_function != nullptr) {
             std::vector<uint> &prototypes = unique_closed_flower_prototype_objIDs[flower_key];
-            prototypes.resize(params.inflorescence.unique_prototypes);
-            for (uint &objID_flower: prototypes) {
-                objID_flower = params.inflorescence.flower_prototype_function(context_ptr, 1, false, sampleOrganBuildParameters(build_parameters));
+            while (prototypes.size() < params.inflorescence.unique_prototypes) {
+                const uint objID_flower = params.inflorescence.flower_prototype_function(context_ptr, 1, false, sampleOrganBuildParameters(build_parameters));
                 nameOrganMaterials(objID_flower, plant_name + "_flower_closed");
                 context_ptr->hideObject(objID_flower);
+                prototypes.push_back(objID_flower);
             }
         }
         // Initialize open flower prototypes
-        if (params.inflorescence.flower_prototype_function != nullptr && unique_open_flower_prototype_objIDs.find(flower_key) == unique_open_flower_prototype_objIDs.end()) {
+        if (params.inflorescence.flower_prototype_function != nullptr) {
             std::vector<uint> &prototypes = unique_open_flower_prototype_objIDs[flower_key];
-            prototypes.resize(params.inflorescence.unique_prototypes);
-            for (uint &objID_flower: prototypes) {
-                objID_flower = params.inflorescence.flower_prototype_function(context_ptr, 1, true, sampleOrganBuildParameters(build_parameters));
+            while (prototypes.size() < params.inflorescence.unique_prototypes) {
+                const uint objID_flower = params.inflorescence.flower_prototype_function(context_ptr, 1, true, sampleOrganBuildParameters(build_parameters));
                 nameOrganMaterials(objID_flower, plant_name + "_flower_open");
                 context_ptr->hideObject(objID_flower);
+                prototypes.push_back(objID_flower);
             }
         }
         // Initialize fruit prototypes
-        const auto fruit_key = std::make_pair(params.inflorescence.fruit_prototype_function, build_parameters);
-        if (params.inflorescence.fruit_prototype_function != nullptr && unique_fruit_prototype_objIDs.find(fruit_key) == unique_fruit_prototype_objIDs.end()) {
+        const auto fruit_key = std::make_tuple(params.inflorescence.fruit_prototype_function, build_parameters, params.inflorescence.fruit_class_map_file);
+        if (params.inflorescence.fruit_prototype_function != nullptr) {
             std::vector<uint> &prototypes = unique_fruit_prototype_objIDs[fruit_key];
-            prototypes.resize(params.inflorescence.unique_prototypes);
-            for (uint &objID_fruit: prototypes) {
-                objID_fruit = params.inflorescence.fruit_prototype_function(context_ptr, 1, sampleOrganBuildParameters(build_parameters));
+            while (prototypes.size() < params.inflorescence.unique_prototypes) {
+                const uint objID_fruit = params.inflorescence.fruit_prototype_function(context_ptr, 1, sampleOrganBuildParameters(build_parameters));
                 nameOrganMaterials(objID_fruit, plant_name + "_fruit");
                 makeClosedFruitSurfacesOneSided(context_ptr, objID_fruit, plant_name + "_fruit");
                 recordFruitClassMap(context_ptr, objID_fruit, params);
                 context_ptr->hideObject(objID_fruit);
+                prototypes.push_back(objID_fruit);
             }
         }
     }
@@ -4192,7 +4226,7 @@ void Phytomer::updateInflorescence(FloralBud &fbud, const FloralBudHold *hold) {
     bool peduncle_collision_active = false;
 
     if (plantarchitecture_ptr->fruit_collision_detection_enabled) {
-        collision_optimal_peduncle_direction = calculateFruitCollisionAvoidanceDirection(fbud.base_position, peduncle_axis, peduncle_collision_active);
+        collision_optimal_peduncle_direction = calculateCollisionAvoidanceDirection(fbud.base_position, peduncle_axis, peduncle_collision_active);
     }
 
     if (peduncle_collision_active) {
@@ -4778,9 +4812,13 @@ void Phytomer::setPetioleAndLeafScaleFraction(uint petiole_index, float petiole_
     bendPetioleUnderLeafWeight(petiole_index);
 }
 
-uint PlantArchitecture::getCachedLeafPrototypeObjID(uint prototype_identifier, uint leaves_per_petiole, uint prototype_index, uint leaf_index, const std::string &calling_function) const {
+PlantArchitecture::LeafPrototypeCacheKey PlantArchitecture::leafPrototypeCacheKey(const LeafPrototype &prototype, uint leaves_per_petiole) {
+    return {prototype.unique_prototype_identifier, prototype.unique_prototype_revision, leaves_per_petiole};
+}
 
-    const auto cached_prototypes = unique_leaf_prototype_objIDs.find(LeafPrototypeCacheKey(prototype_identifier, leaves_per_petiole));
+uint PlantArchitecture::getCachedLeafPrototypeObjID(const LeafPrototype &prototype_params, uint leaves_per_petiole, uint prototype_index, uint leaf_index, const std::string &calling_function) const {
+
+    const auto cached_prototypes = unique_leaf_prototype_objIDs.find(leafPrototypeCacheKey(prototype_params, leaves_per_petiole));
     if (cached_prototypes == unique_leaf_prototype_objIDs.end()) {
         helios_runtime_error("ERROR (" + calling_function + "): No leaf blade prototypes have been cached for a petiole of " + std::to_string(leaves_per_petiole) +
                              " leaflets. The cached blades of a leaf prototype are built for one leaflet count at a time, and this count was never built.");
@@ -4840,7 +4878,7 @@ void PlantArchitecture::recordLeafPrototypeRestGeometry(const LeafPrototype &pro
             rest_geometry.subdivisions_x = 0;
         }
     }
-    unique_leaf_prototype_rest_geometry[LeafPrototypeCacheKey(prototype_params.unique_prototype_identifier, uint(std::max(leaves_per_petiole, 0)))].at(prototype_index).push_back(rest_geometry);
+    unique_leaf_prototype_rest_geometry[leafPrototypeCacheKey(prototype_params, uint(std::max(leaves_per_petiole, 0)))].at(prototype_index).push_back(rest_geometry);
 }
 
 float Phytomer::compoundLeafRotation(int leaves_per_petiole, int leaf_index, float leaflet_offset_val) {
@@ -5148,6 +5186,26 @@ void Phytomer::updateLeafTextureStage() {
             context_ptr->setPrimitiveColorTexture(blade_UUIDs, stage == 0 ? "" : PlantArchitecture::resolveTextureFile(variant.at(stage)));
         }
     }
+}
+
+void PlantArchitecture::assignLeafPrototypeRevision(const std::string &shoot_type_label) {
+    PhytomerParameters &parameters = shoot_types.at(shoot_type_label).phytomer_parameters;
+    LeafPrototype &prototype = parameters.leaf.prototype;
+
+    std::string definition = prototype.getBladeDefinition();
+    if (prototype.build_petiolule) {
+        // The petiolule's radius is worked out from these (Phytomer::buildLeafPrototype())
+        std::ostringstream petiolule_definition;
+        petiolule_definition << std::hexfloat;
+        for (const RandomParameter_float *parameter: {&parameters.petiole.radius, &parameters.petiole.taper, &parameters.leaf.leaflet_offset, &parameters.leaf.leaflet_scale, &parameters.leaf.intercalary_leaflet_scale,
+                                                      &parameters.leaf.prototype_scale}) {
+            petiolule_definition << distributionMean(*parameter) << ' ';
+        }
+        definition += petiolule_definition.str();
+    }
+
+    std::map<std::string, uint> &revisions = leaf_prototype_revisions[prototype.unique_prototype_identifier];
+    prototype.unique_prototype_revision = revisions.emplace(definition, uint(revisions.size())).first->second;
 }
 
 uint Phytomer::buildLeafPrototype(int leaves_per_petiole, float ind_from_tip, uint prototype_index, float leaflet_size_own, float petiole_radius_own, float petiolule_length_own) {
@@ -5501,7 +5559,7 @@ void Phytomer::deformLeafUnderSelfWeight(uint petiole_index, uint leaf_index) {
         }
 
         // The rest shapes are cached per leaflet count alongside the blades themselves, so the lookup is keyed on the number of leaflets this petiole carries.
-        const PlantArchitecture::LeafPrototypeCacheKey rest_cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+        const PlantArchitecture::LeafPrototypeCacheKey rest_cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
         auto rest_cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(rest_cache_key);
         if (rest_cache == plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() || rest_cache->second.size() <= uint(prototype) || rest_cache->second.at(prototype).size() <= leaf_index) {
             return;
@@ -5840,10 +5898,10 @@ void Phytomer::setPetioleLeafGeometry(uint petiole_index, const std::vector<heli
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf);
         if (prototype >= 0 && phytomer_parameters.leaf.prototype.unique_prototypes > 0 && leaf_stalk_lengths_new.empty() && leaf_stalk_bases_new.empty()) {
             // A leaf that still carries a prototype index was copied from the set cached for this petiole's own leaflet count: setPetioleLeafCount() clears the index of every leaf it rebuilds.
-            objID_leaf_new = context_ptr->copyObject(plantarchitecture_ptr->getCachedLeafPrototypeObjID(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaves_per_petiole), uint(prototype),
+            objID_leaf_new = context_ptr->copyObject(plantarchitecture_ptr->getCachedLeafPrototypeObjID(phytomer_parameters.leaf.prototype, uint(leaves_per_petiole), uint(prototype),
                                                                                                        uint(leaf), "PlantArchitecture::setPetioleLeafGeometry"));
             // The prototype index is cleared below, so the shape the copy has is recorded on the phytomer while it can still be looked up.
-            const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaves_per_petiole));
+            const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaves_per_petiole));
             const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
             if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf &&
                 cache->second.at(prototype).at(leaf).has_shape) {
@@ -6087,6 +6145,58 @@ void Phytomer::scaleLeafSizeMax(const float scale_factor) {
                 setPetioleAndLeafScaleFraction(petiole_index, current_petiole_scale_factor.at(petiole_index), 1.f);
             }
         }
+    }
+}
+
+void Phytomer::matchOrganSizes(const Phytomer &source) {
+
+    // Internode
+    const float present_length = internode_length_max * current_internode_scale_factor;
+    const float source_length = source.internode_length_max * source.current_internode_scale_factor;
+    if (present_length > 0.f && source_length > 0.f) {
+        internode_length_max = source.internode_length_max;
+        if (std::fabs(present_length / source_length - 1.f) > 1e-5f) {
+            // Expressed as a fraction of the new full length, the present length is what the geometry is scaled from
+            current_internode_scale_factor = present_length / internode_length_max;
+            setInternodeLengthScaleFraction(source.current_internode_scale_factor, true);
+        }
+        current_internode_scale_factor = source.current_internode_scale_factor;
+    }
+
+    // The petiole vectors are emptied when a phytomer loses its leaves (see removeLeaf())
+    for (uint petiole = 0; petiole < std::min(petiole_length.size(), source.petiole_length.size()); petiole++) {
+
+        // Leaves, about the point where they are attached
+        const size_t source_leaf_count = source.leaf_objIDs.at(petiole).size();
+        if (source_leaf_count > 0 && leaf_objIDs.at(petiole).size() != source_leaf_count) {
+            setPetioleLeafCount(petiole, uint(source_leaf_count));
+        }
+        for (size_t leaf = 0; leaf < std::min(leaf_objIDs.at(petiole).size(), source_leaf_count); leaf++) {
+            const float source_size = source.leaf_size_max.at(petiole).at(leaf);
+            float &size = leaf_size_max.at(petiole).at(leaf);
+            if (size > 0.f && source_size > 0.f && size != source_size) {
+                context_ptr->scaleObjectAboutPoint(leaf_objIDs.at(petiole).at(leaf), source_size / size * make_vec3(1, 1, 1), leaf_bases.at(petiole).at(leaf));
+                size = source_size;
+            }
+        }
+
+        // Petiole, at the fraction of its full length that it has now
+        const float source_radius_fraction = petioleRadiusFraction(source.current_petiole_scale_factor.at(petiole));
+        const float radius_fraction = petioleRadiusFraction(current_petiole_scale_factor.at(petiole));
+        if (petiole_radii.at(petiole).size() == source.petiole_radii.at(petiole).size()) {
+            for (size_t node = 0; node < petiole_radii.at(petiole).size(); node++) {
+                petiole_radii.at(petiole).at(node) = source.petiole_radii.at(petiole).at(node) / source_radius_fraction * radius_fraction;
+            }
+            petiole_taper.at(petiole) = source.petiole_taper.at(petiole);
+        }
+        const float target_length = source.petiole_length_max.at(petiole) * current_petiole_scale_factor.at(petiole);
+        const float target_radius = source.petiole_radii.at(petiole).front() / source_radius_fraction * radius_fraction;
+        if (target_length > 0.f && target_radius > 0.f) {
+            scalePetioleGeometry(petiole, target_length, target_radius);
+        }
+
+        // How far each has grown toward its full size. On a shoot type whose leaves expand at a rate of their own, a petiole outlives its blade's expansion, so the two fractions are taken separately.
+        setPetioleAndLeafScaleFraction(petiole, source.current_petiole_scale_factor.at(petiole), source.current_leaf_scale_factor.at(petiole));
     }
 }
 
@@ -6440,7 +6550,7 @@ vec3 Phytomer::leafLatticeFrameOffset(uint petiole_index, uint leaf_index) const
     if (petiole_index < leaf_prototype_index.size() && leaf_index < leaf_prototype_index.at(petiole_index).size()) {
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
         if (prototype >= 0) {
-            const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+            const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
             const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
             if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
                 cache->second.at(prototype).at(leaf_index).has_shape) {
@@ -6465,7 +6575,7 @@ LeafShapeValues Phytomer::getLeafShape(uint petiole_index, uint leaf_index) cons
     if (petiole_index < leaf_prototype_index.size() && leaf_index < leaf_prototype_index.at(petiole_index).size()) {
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
         if (prototype >= 0) {
-            const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+            const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
             const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
             if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
                 cache->second.at(prototype).at(leaf_index).has_shape) {
@@ -6553,7 +6663,7 @@ void Phytomer::reshapeLeaf(uint petiole_index, uint leaf_index, const LeafShapeV
             rest_appended_vertices = state_existing->second.rest_appended_vertices;
         }
     } else if (leaf_flexibility > 0.f && leaf_prototype_index.at(petiole_index).at(leaf_index) >= 0) {
-        const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+        const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
         const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
         if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
@@ -6798,7 +6908,7 @@ std::vector<vec3> Phytomer::leafRestLatticeLocal(uint petiole_index, uint leaf_i
         }
     } else if (petiole_index < leaf_prototype_index.size() && leaf_index < leaf_prototype_index.at(petiole_index).size() && leaf_prototype_index.at(petiole_index).at(leaf_index) >= 0) {
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
-        const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+        const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
         const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
         if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
             cache->second.at(prototype).at(leaf_index).vertices.size() == lattice_count) {
@@ -6831,7 +6941,7 @@ std::vector<vec3> Phytomer::leafRestAppendedVerticesLocal(uint petiole_index, ui
         }
     } else if (petiole_index < leaf_prototype_index.size() && leaf_index < leaf_prototype_index.at(petiole_index).size() && leaf_prototype_index.at(petiole_index).at(leaf_index) >= 0) {
         const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
-        const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+        const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
         const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
         if (cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
             cache->second.at(prototype).at(leaf_index).appended_vertices.size() == appended_count) {
@@ -6870,7 +6980,7 @@ bool Phytomer::doesLeafDroop(uint petiole_index, uint leaf_index) const {
         return false;
     }
     const int prototype = leaf_prototype_index.at(petiole_index).at(leaf_index);
-    const PlantArchitecture::LeafPrototypeCacheKey cache_key(phytomer_parameters.leaf.prototype.unique_prototype_identifier, uint(leaf_prototype_index.at(petiole_index).size()));
+    const PlantArchitecture::LeafPrototypeCacheKey cache_key = PlantArchitecture::leafPrototypeCacheKey(phytomer_parameters.leaf.prototype, uint(leaf_prototype_index.at(petiole_index).size()));
     const auto cache = plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.find(cache_key);
     return cache != plantarchitecture_ptr->unique_leaf_prototype_rest_geometry.end() && cache->second.size() > uint(prototype) && cache->second.at(prototype).size() > leaf_index &&
            !cache->second.at(prototype).at(leaf_index).vertices.empty() && cache->second.at(prototype).at(leaf_index).subdivisions_x > 0;
@@ -12377,6 +12487,64 @@ std::vector<uint> PlantArchitecture::getPlantFruitObjectIDs(uint plantID) const 
     return objIDs;
 }
 
+std::vector<uint> PlantArchitecture::getPlantLeafObjectIDsNearFruit(uint plantID, float distance) const {
+    if (plant_instances.find(plantID) == plant_instances.end()) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantLeafObjectIDsNearFruit): Plant with ID of " + std::to_string(plantID) + " does not exist.");
+    }
+    if (!(distance >= 0.f)) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantLeafObjectIDsNearFruit): The distance must not be negative, but " + std::to_string(distance) + " was given.");
+    }
+
+    // Vertices of an object, and a sphere around them to pass over the pairs that are far apart
+    struct Surface {
+        std::vector<vec3> vertices;
+        vec3 center = nullorigin;
+        float radius = 0.f;
+    };
+    auto surfaceOf = [this](uint objID) {
+        Surface surface;
+        for (const uint UUID: context_ptr->getObjectPrimitiveUUIDs(objID)) {
+            for (const vec3 &vertex: context_ptr->getPrimitiveVertices(UUID)) {
+                surface.vertices.push_back(vertex);
+                surface.center = surface.center + vertex;
+            }
+        }
+        if (!surface.vertices.empty()) {
+            surface.center = surface.center / float(surface.vertices.size());
+        }
+        for (const vec3 &vertex: surface.vertices) {
+            surface.radius = std::max(surface.radius, (vertex - surface.center).magnitude());
+        }
+        return surface;
+    };
+
+    std::vector<Surface> fruits;
+    for (const uint objID: getPlantFruitObjectIDs(plantID)) {
+        if (context_ptr->doesObjectExist(objID)) {
+            fruits.push_back(surfaceOf(objID));
+        }
+    }
+
+    std::vector<uint> near_objIDs;
+    if (fruits.empty()) {
+        return near_objIDs;
+    }
+    for (const uint objID: getPlantLeafObjectIDs(plantID)) {
+        const Surface leaf = surfaceOf(objID);
+        const bool is_near = std::any_of(fruits.begin(), fruits.end(), [&](const Surface &fruit) {
+            if ((leaf.center - fruit.center).magnitude() > leaf.radius + fruit.radius + distance) {
+                return false;
+            }
+            return std::any_of(leaf.vertices.begin(), leaf.vertices.end(), [&](const vec3 &leaf_vertex) {
+                return std::any_of(fruit.vertices.begin(), fruit.vertices.end(), [&](const vec3 &fruit_vertex) { return (leaf_vertex - fruit_vertex).magnitude() <= distance; });
+            });
+        });
+        if (is_near) {
+            near_objIDs.push_back(objID);
+        }
+    }
+    return near_objIDs;
+}
 
 void PlantArchitecture::updateShootFruitCounts(uint plantID) const {
     if (plant_instances.find(plantID) == plant_instances.end()) {
@@ -12698,6 +12866,9 @@ uint PlantArchitecture::duplicatePlantInstance(uint plantID, const helios::vec3 
             float internode_scale_factor_fraction = phytomer->current_internode_scale_factor;
             float leaf_scale_factor_fraction = 1.f; // phytomer->current_leaf_scale_factor;
 
+            // The phytomer creation function is given the age of the plant, which a species may size or arrange its organs by, so it is replayed at the age the source had when it grew this phytomer
+            plant_instances.at(plantID_new).current_age = std::max(0.f, plant_instances.at(plantID).current_age - phytomer->age);
+
             if (node == 0) {
                 // first phytomer on shoot
                 AxisRotation original_base_rotation = shoot->base_rotation;
@@ -12743,15 +12914,11 @@ uint PlantArchitecture::duplicatePlantInstance(uint plantID, const helios::vec3 
                 appendPhytomerToShoot(plantID_new, shootID_new, phytomer->phytomer_parameters, internode_radius, internode_length_max, internode_scale_factor_fraction,
                                       leaf_scale_factor_fraction);
             }
-            auto phytomer_new = plant_instances.at(plantID_new).shoot_tree.at(shootID_new)->phytomers.back();
-            for (uint petiole_index = 0; petiole_index < phytomer->petiole_objIDs.size(); petiole_index++) {
-                // Both fractions are carried over. On a shoot type whose leaves expand at a rate of their own, a petiole
-                // outlives its blade's expansion, so copying only the leaf's fraction would put the duplicate's petioles
-                // back where its blades are and shorten every petiole that had gone on extending.
-                phytomer_new->setPetioleAndLeafScaleFraction(petiole_index, phytomer->current_petiole_scale_factor.at(petiole_index), phytomer->current_leaf_scale_factor.at(petiole_index));
-            }
+            // The sizes just drawn, or set by the creation function, are not those of the source
+            plant_instances.at(plantID_new).shoot_tree.at(shootID_new)->phytomers.back()->matchOrganSizes(*phytomer);
         }
     }
+    plant_instances.at(plantID_new).current_age = current_age;
 
     // The tree above is rebuilt by replaying shoot creation, which reproduces the architecture but not where each shoot, phytomer
     // and bud is in its season, nor the girth the wood has put on. Without this the copy of a plant in flower came back with every
@@ -12816,6 +12983,8 @@ uint PlantArchitecture::duplicatePlantInstance(uint plantID, const helios::vec3 
             Phytomer &new_phytomer = *new_shoot.phytomers.at(node);
             new_phytomer.age = source_phytomer.age;
             new_phytomer.isdormant = source_phytomer.isdormant;
+            // The leaf area the node supports counts the leaves that have fallen, and sets the girth the internode goes on growing to
+            new_phytomer.downstream_leaf_area = source_phytomer.downstream_leaf_area;
             // Leaves that have fallen, to dormancy or to age, are not regrown on the copy
             if (!source_phytomer.hasLeaf() && new_phytomer.hasLeaf()) {
                 new_phytomer.removeLeaf();
@@ -12826,7 +12995,7 @@ uint PlantArchitecture::duplicatePlantInstance(uint plantID, const helios::vec3 
             for (auto &petiole: new_phytomer.axillary_vegetative_buds) {
                 for (auto &vbud: petiole) {
                     if (vbud.shoot_ID != uint(-1)) {
-                        vbud.shoot_ID = (vbud.shoot_ID < copy_shootID_of_source.size() && copy_shootID_of_source.at(vbud.shoot_ID) >= 0) ? uint(copy_shootID_of_source.at(vbud.shoot_ID)) : uint(-1);
+                        vbud.shoot_ID = (vbud.shoot_ID < copy_shootID_of_source.size() && copy_shootID_of_source.at(vbud.shoot_ID) >= 0) ? uint(copy_shootID_of_source.at(vbud.shoot_ID)) : VegetativeBud::pruned_shoot_ID;
                     }
                 }
             }
@@ -13051,11 +13220,6 @@ void PlantArchitecture::advanceTime(const std::vector<uint> &plantIDs, float tim
 
     // Clear BVH cache at start of plant growth operation
     clearBVHCache();
-
-    // Rebuild BVH once at the start if collision detection is enabled
-    if (collision_detection_enabled && collision_detection_ptr != nullptr) {
-        rebuildBVHForTimestep();
-    }
 
     // accounting for case of time_step_days>phyllochron_min
     //
@@ -13821,6 +13985,11 @@ void PlantArchitecture::advanceTime(const std::vector<uint> &plantIDs, float tim
 
     // Ensure progress bar shows 100% completion
     progress_bar.finish();
+
+    // The organs that appeared
+    for (uint plantID: plantIDs) {
+        assignDefaultOrganSpectra(plantID);
+    }
 }
 
 void PlantArchitecture::adjustFruitForObstacleCollision() {
@@ -14576,8 +14745,6 @@ void PlantArchitecture::enableSolidObstacleAvoidance(const std::vector<uint> &ob
 
 void PlantArchitecture::clearBVHCache() const {
     bvh_cached_for_current_growth = false;
-    cached_target_geometry.clear();
-    cached_filtered_geometry.clear();
 }
 
 
@@ -14586,6 +14753,14 @@ void PlantArchitecture::rebuildBVHForTimestep() {
         return;
     }
 
+
+    // All plant geometry, to tell it apart from the obstacles around it
+    std::unordered_set<uint> plant_geometry;
+    {
+        const std::vector<uint> plant_UUIDs = getAllUUIDs();
+        plant_geometry.reserve(plant_UUIDs.size());
+        plant_geometry.insert(plant_UUIDs.begin(), plant_UUIDs.end());
+    }
 
     // Determine target geometry for BVH
     std::vector<uint> target_geometry;
@@ -14652,19 +14827,8 @@ void PlantArchitecture::rebuildBVHForTimestep() {
         target_geometry.insert(target_geometry.end(), preserved_solid_obstacles.begin(), preserved_solid_obstacles.end());
 
         // Add any external obstacles from Context (non-plant geometry)
-        std::vector<uint> all_context_geometry = context_ptr->getAllUUIDs();
-        std::set<uint> all_plant_geometry_set;
-        try {
-            std::vector<uint> all_plant = getAllUUIDs();
-            all_plant_geometry_set.insert(all_plant.begin(), all_plant.end());
-        } catch (const std::exception &e) {
-            if (printmessages) {
-                std::cout << "Warning: Could not get plant geometry for external obstacle filtering: " << e.what() << std::endl;
-            }
-        }
-
-        for (uint uuid: all_context_geometry) {
-            if (all_plant_geometry_set.find(uuid) == all_plant_geometry_set.end()) {
+        for (uint uuid: context_ptr->getAllUUIDs()) {
+            if (plant_geometry.find(uuid) == plant_geometry.end()) {
                 target_geometry.push_back(uuid); // Add external obstacles
             }
         }
@@ -14672,20 +14836,9 @@ void PlantArchitecture::rebuildBVHForTimestep() {
 
     if (!target_geometry.empty()) {
         // Separate static obstacles from plant geometry for hierarchical BVH
-        std::vector<uint> plant_geometry;
-        try {
-            plant_geometry = getAllUUIDs();
-        } catch (const std::exception &e) {
-            if (printmessages) {
-                std::cout << "Warning: Could not get plant geometry for hierarchical BVH: " << e.what() << std::endl;
-            }
-            plant_geometry.clear();
-        }
-        std::set<uint> plant_set(plant_geometry.begin(), plant_geometry.end());
-
         std::vector<uint> static_obstacles;
         for (uint uuid: target_geometry) {
-            if (plant_set.find(uuid) == plant_set.end()) {
+            if (plant_geometry.find(uuid) == plant_geometry.end()) {
                 static_obstacles.push_back(uuid); // Not plant geometry = static obstacle
             }
         }
@@ -14696,9 +14849,6 @@ void PlantArchitecture::rebuildBVHForTimestep() {
         collision_detection_ptr->updateBVH(target_geometry, true); // Force rebuild
 
 
-        // Cache the geometry for this growth cycle
-        cached_target_geometry = target_geometry;
-        cached_filtered_geometry = target_geometry; // No filtering at timestep level
         bvh_cached_for_current_growth = true;
     }
 }

@@ -95,6 +95,11 @@ int main(int argc, char **argv) {
     plant_physics.fruit_mass = 0.15f;
     plant_physics.physics_steps_per_second = 1.f / timestep;
     plant_physics.armature_stability_ratio = std::stof(arguments["armature_ratio"]);
+    // The PhysX settings that the results of this sample were made with
+    plant_physics.physx_solver_type = "TGS";
+    plant_physics.solver_position_iterations = 32;
+    plant_physics.contact_stiffness = 0.f;
+    plant_physics.max_joint_velocity = 0.f;
     const std::string ratio_tag = arguments["armature_ratio"] == "8" ? "" : "_ratio" + arguments["armature_ratio"];
 
     const std::string run_name = plant_model + "_dt" + arguments["dt"] + (arguments["settle"] == "1" ? "" : "_settle" + arguments["settle"]) + (use_armature ? "_armature" + ratio_tag : "_noarmature");

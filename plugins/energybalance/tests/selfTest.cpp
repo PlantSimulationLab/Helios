@@ -1927,6 +1927,57 @@ DOCTEST_TEST_CASE("EnergyBalanceModel Surface Energy Balance Closes With Reporte
     DOCTEST_CHECK(std::fabs(net_radiation - sensible - latent) < 0.5f);
 }
 
+//! A Context holding separate leaves of 5 x 4 cm, each made of several primitives, and the same leaves as a file loader leaves them: all in one mesh object
+struct LeavesAsMesh {
+    Context context;
+    std::vector<uint> leaf_UUIDs;
+    Context context_mesh;
+    std::vector<uint> mesh_UUIDs;
+
+    LeavesAsMesh() {
+        for (int leaf = 0; leaf < 40; leaf++) {
+            const uint objID = context.addTileObject(make_vec3(0.1f * float(leaf % 8), 0.1f * float(leaf / 8), 1.f + 0.01f * float(leaf)), make_vec2(0.05f, 0.04f), make_SphericalCoord(0.3f + 0.02f * float(leaf), 0.4f * float(leaf)), make_int2(2, 2));
+            const std::vector<uint> UUIDs = context.getObjectPrimitiveUUIDs(objID);
+            leaf_UUIDs.insert(leaf_UUIDs.end(), UUIDs.begin(), UUIDs.end());
+        }
+        const std::string filename = (std::filesystem::temp_directory_path() / "helios_test_energybalance_mesh.obj").string();
+        context.writeOBJ(filename, leaf_UUIDs, true);
+        mesh_UUIDs = context_mesh.loadOBJ(filename.c_str(), true);
+        std::filesystem::remove(filename);
+    }
+};
+
+DOCTEST_TEST_CASE("EnergyBalanceModel gives leaves loaded from a file as one mesh the temperature of separate leaves") {
+    // A file loader puts everything it reads in one mesh object, and the default length scale of the boundary layer was the square root of the area of that object: the area of the whole plant instead of
+    // that of a leaf, which made the leaves several degrees too hot
+    LeavesAsMesh leaves;
+    DOCTEST_REQUIRE(leaves.context_mesh.getUniquePrimitiveParentObjectIDs(leaves.mesh_UUIDs).size() == 1);
+
+    std::vector<float> mean_conductance, mean_temperature;
+    for (int as_mesh = 0; as_mesh < 2; as_mesh++) {
+        Context &context = as_mesh ? leaves.context_mesh : leaves.context;
+        const std::vector<uint> &UUIDs = as_mesh ? leaves.mesh_UUIDs : leaves.leaf_UUIDs;
+        context.setPrimitiveData(UUIDs, "radiation_flux_LW", float(2.f * 5.67e-8 * pow(300, 4)));
+        context.setPrimitiveData(UUIDs, "radiation_flux_SW", 400.f);
+        context.setPrimitiveData(UUIDs, "air_temperature", 300.f);
+        context.setPrimitiveData(UUIDs, "air_humidity", 0.5f);
+        context.setPrimitiveData(UUIDs, "wind_speed", 1.f);
+        EnergyBalanceModel energybalance(&context);
+        energybalance.disableMessages();
+        energybalance.addRadiationBand({"LW", "SW"});
+        energybalance.optionalOutputPrimitiveData("boundarylayer_conductance_out");
+        energybalance.run(UUIDs);
+        float mean = 0.f;
+        context.calculatePrimitiveDataAreaWeightedMean(UUIDs, "boundarylayer_conductance_out", mean);
+        mean_conductance.push_back(mean);
+        context.calculatePrimitiveDataAreaWeightedMean(UUIDs, "temperature", mean);
+        mean_temperature.push_back(mean);
+    }
+    DOCTEST_CHECK(mean_conductance.at(0) == doctest::Approx(0.135f * 2.f * std::sqrt(1.f / std::sqrt(0.05f * 0.04f))).epsilon(0.01).scale(0));
+    DOCTEST_CHECK(mean_conductance.at(1) == doctest::Approx(mean_conductance.at(0)).epsilon(0.01).scale(0));
+    DOCTEST_CHECK(std::fabs(mean_temperature.at(1) - mean_temperature.at(0)) < 0.05f);
+}
+
 DOCTEST_TEST_CASE("EnergyBalanceModel Canopy Airspace Requires Primitives In Run Set") {
     // Every primitive exchanging with the airspace must also have its surface energy balance solved, otherwise it
     // would be driven by an air state that nothing recomputes.

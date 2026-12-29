@@ -9,7 +9,7 @@
  <table>
    <tr>
       <th>Dependencies</th>
-      <td>Vulkan loader library (macOS/Linux only; no external dependencies on Windows) and/or NVIDIA CUDA 12.0+ with driver ≥ 560 (enables OptiX 8.1 backend); NVIDIA CUDA 9.0+ with driver &lt; 560 (enables OptiX 6.5 backend)</td>
+      <td>Vulkan loader library (macOS/Linux only; no external dependencies on Windows) and/or NVIDIA CUDA 12.0+ with driver ≥ 560 (enables OptiX 8.1 backend); NVIDIA CUDA 9.0+ with driver &lt; 560 (enables OptiX 6.5 backend). The OptiX backends need a GPU of compute capability 6.0 (Pascal) or higher.</td>
    </tr>
    <tr>	
      <th>CMakeLists.txt</th>
@@ -71,6 +71,8 @@ CMake automatically detects which backends are available and enables them. On NV
 \note <b>Feature coverage:</b> The radiation model traces patches, tiles and triangles on every backend. A scene containing voxel primitives is rejected with an error by \ref RadiationModel::updateGeometry() rather than traced as though the voxels were absent; pass \ref RadiationModel::updateGeometry(const std::vector<uint>&) "updateGeometry()" a list of UUIDs that leaves them out to trace the rest of the scene.
 
 \note <b>Performance:</b> The OptiX backend is strongly preferred on NVIDIA systems. For direct radiation source ray traces, performance between the two backends is broadly comparable. However, for diffuse radiation or scattering ray traces, the Vulkan backend can be significantly slower. If you have an NVIDIA GPU and are running simulations with diffuse radiation or multiple scattering iterations, it is strongly recommended to install CUDA and use the OptiX backend. On systems with driver ≥ 560, the OptiX 8.1 backend will be selected automatically.
+
+\note <b>OptiX device requirements:</b> The OptiX backends sum the radiation reaching each primitive in double precision, which needs an NVIDIA GPU of compute capability 6.0 (Pascal) or higher. An older GPU uses the Vulkan backend if it was built, and creating a RadiationModel raises an error if it was not. The Vulkan backend sums in single precision, so its fluxes can shift by around 0.01 W/m<sup>2</sup> when the radiation reaching a primitive changes very slightly.
 
 \note <b>Vulkan device requirements:</b> The Vulkan backend needs a device that supports subgroup operations (basic and arithmetic) in compute shaders and at least 5 bound descriptor sets (<tt>maxBoundDescriptorSets</tt>); a device that falls short is rejected with an error naming the missing capability. Float atomic add (<tt>shaderBufferFloat32AtomicAdd</tt>) is not required: devices without it, such as many Intel integrated GPUs on Windows, run shader variants that accumulate with compare-and-swap, which give the same results but can be slower.
 
@@ -392,6 +394,10 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
  The Helios radiation model has some pre-defined spectra in several XML files. These files are automatically resolved by the asset management system regardless of where the executable is run. The files "leaf_surface_spectral_library.xml", "soil_surface_spectral_library.xml", etc. have many surface reflectivity and/or transmissivity spectra; the file "light_spectral_library.xml" has several artificial light spectral flux spectra; the file "solar_spectrum_ASTMG173.xml" has the ASTM standard clear sky solar spectrum.
 
+ The file "plant_organ_default_spectral_library.xml" holds the spectra that the organs of PlantArchitecture library plants have by default (see \ref RadProps and \ref PlantOrganSpectraDoc).
+
+ \warning Many of the leaf, bark and fruit spectra in these libraries labelled "UCD", "UC Davis", "Davis CA" or "GEMINI" were measured before 2026 with a spectroradiometer that read increasingly high towards short wavelengths, below about 500 nm, and about 0.05 too high where a surface reflects little. They are kept so that earlier results can be reproduced. For leaves, prefer the LeafOptics plug-in or the default spectra.
+
  The radiation model finds the spectra in these libraries (and in the colorboard files under "spectral_data/color_board") by label on its own: a label given as primitive data "reflectivity_spectrum" or "transmissivity_spectrum", to \ref RadiationModel::setCameraSpectralResponse(), \ref RadiationModel::setSourceSpectrum() or \ref RadiationModel::setDiffuseSpectrum() that is not yet in the Context is loaded from whichever library contains it. A label that is found neither in the Context nor in the libraries, or that names global data that is not a spectrum, is an error, which names the label - a misspelled spectrum is never silently replaced by a reflectivity of 0 or a flat camera response.
 
  To use spectral data in your own code, or spectra from any other file, the XML file containing the data must be loaded into the Context as global data. This is done via the usual procedure:
@@ -436,7 +442,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
  Note that absorptivity is not directly set, rather it is calculated as \f$1-\rho-\tau\f$.  If \f$1-\rho-\tau\f$ is calculated to be negative or greater than 1, an error is thrown.
 
- If reflectivity or transmissivity primitive data does not exist for a primitive, a default value of 0 is assumed. Reflected and transmitted radiation is traced through scattering iterations, of which there are 3 by default (see \ref RadScatter). If the number of scattering iterations is set to 0, the modified radiative property values are overridden and set back to their default values (black surface).
+ If reflectivity or transmissivity primitive data does not exist for a primitive, a default value of 0 is assumed, unless its object has default spectra (see 3 below). Reflected and transmitted radiation is traced through scattering iterations, of which there are 3 by default (see \ref RadScatter). If the number of scattering iterations is set to 0, the modified radiative property values are overridden and set back to their default values (black surface).
 
  2\. Specifying reflectivity and transmissivity based on spectral data
 
@@ -494,6 +500,21 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
  Data cannot be set on the materials Helios creates automatically for primitives of the same color or texture (labels beginning with "__auto_", including the copies "__auto_copy_", and the default material), since every primitive of that color or texture shares them; \ref RadiationModel::runBand() raises an error naming the material if a primitive using one is reached. Assign such primitives a named material first, as above. When a primitive of a named material is given its own color or texture (e.g., Context::setPrimitiveColor()), Helios gives it a copy of the material labelled "__copy_...", which keeps the material's data, so its radiative properties do not change. A copy made in this way from an automatic material is labelled "__auto_copy_..." and is itself automatic. Changing a material's data is detected like a change of primitive data, and takes effect at the next run (Sect. \ref RadRun).
 
+ 3\. Default spectra of an object
+
+ A compound object can name spectra for its primitives to use when nothing else says what they reflect or transmit, with the string object data "default_reflectivity_spectrum" and "default_transmissivity_spectrum". The organs of plants built from the PlantArchitecture library carry these (\ref PlantOrganSpectraDoc), so such plants reflect and transmit realistically without being given any optical properties.
+
+ - They apply to a primitive only if it has no reflectivity or transmissivity of its own in any band of the model without emission: no "reflectivity_spectrum" or "transmissivity_spectrum", no "reflectivity_[*]", "transmissivity_[*]" or "glass_n_[*]", on the primitive or its material, and no spectral texture. Setting any one of these on a primitive turns the defaults off for it in every band, so the properties of a surface are never a mixture of the two. Values set for a band with emission, such as the longwave emissivity and reflectivity of a leaf, do not count.
+ - They are not used in a band with emission, nor in a band the spectrum does not overlap (such as a longwave band). The primitive has the default reflectivity and transmissivity of 0 there. A spectrum set on a primitive raises an error in those bands instead.
+ - As for any spectrum, the band needs wavelength bounds, or a camera with a spectral response for it. In a band created without bounds the primitive is black.
+ - \ref RadiationModel::disableDefaultSurfaceSpectra() ignores them everywhere.
+
+ ~~~~~~{.cpp}
+  uint objID = context.addTileObject( make_vec3(0,0,0), make_vec2(1,1), nullrotation, make_int2(10,10) );
+  context.setObjectData( objID, "default_reflectivity_spectrum", "default_leaf_reflectivity_tomato" );
+  context.setObjectData( objID, "default_transmissivity_spectrum", "default_leaf_transmissivity_tomato" );
+ ~~~~~~
+
  \subsection RadSpectralTexture Spectral Textures
 
  A primitive with a spectral texture (\ref helios::Context::setPrimitiveSpectralTexture( uint, const std::string &, const std::string & ); see \ref SpectralTexture in the user guide) takes its reflectivity and transmissivity from the class of its class map at each point, instead of from the primitive data "reflectivity_spectrum" and "transmissivity_spectrum", which it ignores. Each class's spectra are weighted exactly as a primitive's are (\ref RadProps), so a class has the same values a primitive with those spectra would have. A palette's spectra are loaded like a primitive's, from the Context's global data or the plug-in's spectral libraries, and a spectrum that cannot be found raises an error.
@@ -532,11 +553,11 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
    plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 1200);
 
    RadiationModel radiation(&context);
-   radiation.applySpectralClassMaps(); // bark and fruit; the leaves' class maps are for LeafOptics
+   radiation.applySpectralClassMaps(); // leaves, bark and fruit
    radiation.updateGeometry();
  ~~~~~~
 
- The fruit of the "apple" models also carries, as primitive data set by its prototype, a red-apple skin spectrum ("apple_fruit_reflectivity_0000") under a waxy surface layer (specular_roughness 0.15, specular_n 1.45), and its class map (AppleFruit_classes.png, the skin's blush) scales the body under that layer (scales="body"); a user overrides them by setting the same data after the plant is built and before calling applySpectralClassMaps(). Class maps of leaves are defined relative to the leaf's properties and are for LeafOptics instead (see the LeafOptics documentation, "Leaves with a class map"); primitives carrying one are left alone by this call, so a plant can be given whole. Class maps and their definitions can be made from a texture with utilities/leaf_class_maps/fit_classes (its surface mode, for anything that is not a leaf). A class scales the whole spectrum, so its colour in linear light is the spectrum's; the fitter holds every class below a visible reflectance of 0.6 by default, because the brightest parts of a photograph of a natural surface are gloss and lit curvature rather than reflectance, and a class scaled past that renders washed out.
+ The fruit of the "apple" models also carries, as primitive data set by its prototype, a red-apple skin spectrum ("apple_fruit_reflectivity_0000") under a waxy surface layer (specular_roughness 0.15, specular_n 1.45), and its class map (AppleFruit_classes.png, the skin's blush) scales the body under that layer (scales="body"); a user overrides them by setting the same data after the plant is built and before calling applySpectralClassMaps(). Class maps of leaves are defined relative to the leaf's properties. A leaf of a library plant that still has the default spectra of its species is given the spectra of its tissues from the spectral library "plant_leaf_class_spectral_library.xml" (see \ref PlantOrganSpectraDoc). Other leaves are left alone by this call, and are for LeafOptics, which derives the classes from the properties it is given (see the LeafOptics documentation, "Leaves with a class map"); so a plant can be given whole. Class maps and their definitions can be made from a texture with utilities/leaf_class_maps/fit_classes (its surface mode, for anything that is not a leaf). A class scales the whole spectrum, so its colour in linear light is the spectrum's; the fitter holds every class below a visible reflectance of 0.6 by default, because the brightest parts of a photograph of a natural surface are gloss and lit curvature rather than reflectance, and a class scaled past that renders washed out.
 
  Not yet supported, and raising an error if combined with a spectral texture:
  - Primitive data "reflectivity_[band]" or "transmissivity_[band]" in a band without thermal emission (including a fluorescence band), which would set one value for the whole primitive.
@@ -853,7 +874,7 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
 
 \f[ \frac{1}{\pi}\int\limits_0^{2\pi}\int\limits_0^{\pi/2}\,f_d\,\mathrm{cos}\,\theta\,\mathrm{sin}\,\theta\,d\theta d\phi = 1. \f]
 
- The figure below shows the diffuse distribution for different values of \f$K\f$ for a solar zenith of 45 degrees. Note that a value of \f$K=0\f$ yields an anisotropic distribution, and as \f$K\f$ gets large the distribution becomes increasingly anisotropic.
+ The figure below shows the diffuse distribution for different values of \f$K\f$ for a solar zenith of 45 degrees. Note that a value of \f$K=0\f$ yields an isotropic distribution, and as \f$K\f$ gets large the distribution becomes increasingly anisotropic.
 
  \image html diffuse_distribution.png
 
@@ -864,6 +885,8 @@ If you are using a PC with the OptiX backend, it is likely you will need to incr
  float K = 0.1; //diffuse radiation distribution extinction coefficient
  radiation.setDiffuseRadiationExtinctionCoeff("PAR", K, sun_dir);
  ~~~~~~
+
+ When the solar position plug-in has computed the Prague sky model (\ref SolarPosition::updatePragueSkyModel(), which sets the "prague_sky_valid" global data), a band whose extinction coefficient \f$K\f$ is 0 takes the Prague model's angular distribution instead, with its circumsolar and horizon brightening averaged over the band's spectrum. A value of \f$K>0\f$ takes priority over the Prague model. The Prague distribution is not applied to bands with emission enabled, whose diffuse flux is longwave emitted by the atmosphere, nor to bands with no overlap with the wavelengths of the Prague model (360-1480 nm); the diffuse radiation in these bands remains isotropic.
 
  \subsection RadScatter Scattering Iterations
  

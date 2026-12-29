@@ -2258,6 +2258,11 @@ Visualizer::~Visualizer() {
         glDeleteTextures((GLsizei) hidden_flag_texture_object.size(), hidden_flag_texture_object.data());
         glDeleteBuffers((GLsizei) sky_geometry_flag_buffer.size(), sky_geometry_flag_buffer.data());
         glDeleteTextures((GLsizei) sky_geometry_flag_texture_object.size(), sky_geometry_flag_texture_object.data());
+        for (const uint index_buffer: {line_draw_list.index_buffer, point_draw_list.index_buffer}) {
+            if (index_buffer != 0) {
+                glDeleteBuffers(1, &index_buffer);
+            }
+        }
 
         // Clean up texture array and UV rescaling resources
         if (texArray != 0) {

@@ -776,6 +776,17 @@ public:
     std::vector<uint> filterGeometryByDistance(const helios::vec3 &query_center, float max_radius, const std::vector<uint> &candidate_UUIDs = {});
 
     /**
+     * \brief Check whether any geometry of the BVH comes within a distance of a point
+     *
+     * Descends only into the parts of the BVH that lie within the distance, so the cost hardly depends on how much geometry there is. A primitive counts if its axis-aligned bounding box comes within the
+     * distance, wherever its center is.
+     * \param[in] point Center of the search
+     * \param[in] distance Largest distance from the point; must not be negative
+     * \return True if the bounding box of at least one primitive is within the distance of the point
+     */
+    [[nodiscard]] bool isGeometryWithinDistance(const helios::vec3 &point, float distance);
+
+    /**
      * \brief Determine the distance to the nearest primitive in any direction, filtered by direction component
      * \param[in] origin Origin location from which to search
      * \param[in] direction Direction vector used to filter "forward" surfaces (dot product > 0); normalized internally, must be non-zero

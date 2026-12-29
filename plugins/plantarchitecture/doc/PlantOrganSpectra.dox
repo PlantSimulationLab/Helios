@@ -1,0 +1,151 @@
+/*! \page PlantOrganSpectraDoc Default Organ Spectra
+
+\section SpectraIntro Overview
+
+The organs of plants built from the library know which spectra they have by default. The radiation model uses them for any organ that is given no optical properties of its own, so a plant reflects and transmits realistically without any setup:
+
+~~~~~~{.cpp}
+PlantArchitecture plantarchitecture(&context);
+plantarchitecture.loadPlantModelFromLibrary("tomato");
+plantarchitecture.buildPlantInstanceFromLibrary(make_vec3(0, 0, 0), 60);
+
+RadiationModel radiation(&context);
+radiation.addRadiationBand("PAR", 400, 700);   // the bands must have wavelength bounds
+radiation.disableEmission("PAR");
+~~~~~~
+
+Each organ carries the labels of its spectra as object data:
+
+| Object Data Label | Data Type | Organs | Description |
+|-------------------|-----------|--------|-------------|
+| default_reflectivity_spectrum | string | All | Label of a spectrum in the spectral libraries of the radiation plug-in |
+| default_transmissivity_spectrum | string | Leaves, flowers | As above. Absent for an organ that transmits nothing |
+| leaf_optics_species | string | Leaves | Entry of the LeafOptics species library that the leaf's spectra were calculated from |
+
+These are only labels, so the PlantArchitecture plug-in needs neither the radiation nor the LeafOptics plug-in. The same labels are returned by \ref PlantArchitecture::getPlantModelDefaultOrganSpectra(). Plants that are not built from a library model have no default spectra, and are given them by setting the object data.
+
+\section SpectraOverride Using Other Spectra
+
+- To set the optical properties of some organs, set them on their primitives or materials as for any other surface (see \ref RadProps). Setting any reflectivity or transmissivity on a primitive, other than for a band with emission, turns its defaults off in every band.
+- To change what an organ falls back on, set its object data "default_reflectivity_spectrum" and "default_transmissivity_spectrum" to other labels. Organs that have the data already are not changed as the plant grows, but new organs get the defaults listed below.
+- To calculate leaf spectra from leaf properties, use the LeafOptics plug-in: \ref LeafOptics::runFromLeafSpecies() starts from the species each leaf names, and the nitrogen-based mode makes the spectra follow leaf nitrogen.
+- To ignore all default spectra, so that organs without optical properties are black, call \ref RadiationModel::disableDefaultSurfaceSpectra().
+
+\section SpectraTable Spectra of Each Model
+
+The leaf column is the species in the LeafOptics library. The other columns are labels of the spectral libraries, without the word "reflectivity" and the number "0000". Petioles and peduncles of every model use default_stem_green.
+
+| Model | Leaf | Internode | Flower | Fruit |
+|-------|------|-----------|--------|-------|
+| almond | almond | bark | default_petal_white | almond_hull |
+| almond_aldrich | almond | bark | default_petal_white | almond_hull |
+| almond_independence | almond | bark | default_petal_white | almond_hull |
+| almond_wood_colony | almond | bark | default_petal_white | almond_hull |
+| apple | apple | bark | default_petal_white | apple_fruit |
+| apple_fruitingwall | apple | bark | default_petal_white | apple_fruit |
+| asparagus | default | default_stem_green | - | - |
+| bindweed | bindweed | default_stem_green | default_petal_white | - |
+| bean | common_bean | default_stem_green | default_petal_white | default_fruit_green_pod |
+| bougainvillea | default | default_stem_green | default_petal_pink | - |
+| capsicum | bell_pepper | default_stem_green | default_petal_white | cucumber_fruit |
+| cheeseweed | default | default_stem_green | - | - |
+| cowpea | cowpea | default_stem_green | default_petal_yellow | default_fruit_green_pod |
+| cucumber | tomato | default_stem_green | own | own |
+| easternredbud | western_redbud | bark | default_petal_pink | sorghum_grain |
+| grapevine_VSP | wine_grape | bark | - | default_fruit_grape_red |
+| grapevine_Wye | wine_grape | bark | - | default_fruit_grape_red |
+| groundcherryweed | default | default_stem_green | default_petal_white | - |
+| maize | corn | default_stem_green | - | sorghum_grain |
+| olive | default | pistachio_trunk | - | cucumber_fruit |
+| pistachio | pistachio | pistachio_trunk | - | pistachio_hull |
+| puncturevine | default | default_stem_green | default_petal_yellow | - |
+| rice | rice | default_stem_green | sorghum_grain | sorghum_grain |
+| butterlettuce | garden_lettuce | default_stem_green | - | - |
+| sorghum | sorghum | default_stem_green | - | sorghum_grain |
+| soybean | soybean | default_stem_green | default_petal_white | default_fruit_green_pod |
+| strawberry | default | default_stem_green | default_petal_white | strawberry |
+| sugarbeet | sugar_beet | default_stem_green | - | - |
+| tomato | tomato | default_stem_green | default_petal_yellow | strawberry |
+| cherrytomato | tomato | default_stem_green | default_petal_yellow | strawberry |
+| walnut | english_walnut | bark | default_petal_white | walnut_hull |
+| wheat | rice | default_stem_green | - | sorghum_grain |
+
+"own" marks organs whose prototypes carry their own spectra, tissue by tissue, as primitive data. The apple fruit also carries its own spectrum and waxy surface layer, which take the place of the default listed.
+
+\section SpectraTextures Spectra of Tissues
+
+To give the veins and blade of leaves, and the parts of bark and fruit, spectra of their own, as a radiation camera close to a plant should see them, call \ref RadiationModel::applySpectralClassMaps() before updating the geometry:
+
+~~~~~~{.cpp}
+RadiationModel radiation(&context);
+radiation.applySpectralClassMaps();
+radiation.updateGeometry();
+~~~~~~
+
+Every leaf texture of the library but those of rice has a <b>class map</b>, which divides it into tissues, as do the bark and the apple and strawberry fruit. The photograph gives only the pattern: the tissues of a leaf together are as bright as the leaf of its species, and each is that leaf with more or less chlorophyll and visible reflectance (\ref LeafOpticsClassMaps). LeafOptics is not needed, since the spectra of the tissues are in the library "plant_leaf_class_spectral_library.xml". Leaves that have been given optical properties or other default spectra are left as they are.
+
+The call is left to the user because each textured triangle then needs its own entry in the radiation model, which takes memory and time in a large canopy, and hardly changes the radiation a plant absorbs.
+
+Rice leaves change image as they age, which cannot be combined with a class map, and the leaves of asparagus, bindweed and cheeseweed have no texture. The lower side of the olive leaf has one spectrum. A pistachio hull has one spectrum although it is part red and part green, since the classes of a surface that is not a leaf differ only in brightness.
+
+\section SpectraSources Where the Spectra Come From
+
+Each spectrum has one of these grades. The library file "plant_organ_default_spectral_library.xml", which holds the leaves, petals, green stalks, green pods and grape berries, records it as an attribute; the other spectra are in the bark and fruit libraries, whose comments give their source.
+- <b>measured</b>: measured on that organ of that species.
+- <b>modelled</b>: calculated by PROSPECT-D from properties fitted to measured leaves of that species.
+- <b>proxy</b>: measured on something else, or extended beyond the wavelengths measured.
+- <b>judged</b>: calculated from properties chosen to look right, with no measurement behind them.
+
+\subsection SpectraLeaves Leaves
+
+All leaf spectra are calculated by PROSPECT-D from the properties in the LeafOptics species library (\ref LOLibrarySpecies), so that they are the spectra LeafOptics gives for the same species.
+
+| Species | Grade | Measurements |
+|---------|-------|--------------|
+| corn | modelled | The 20 fresh green corn leaves of LOPEX93 (below), with their contents near those measured |
+| garden_lettuce, english_walnut, rice, soybean, wine_grape, tomato | modelled | LOPEX93: Hosgood B. et al. (1994), Leaf Optical Properties Experiment 93, EUR 16095 EN. One leaf sample each |
+| cowpea | modelled | 74 field leaves, Davis CA, July-August 2026, integrating sphere |
+| sorghum | modelled | 98 field leaves, Davis CA, July-August 2026, integrating sphere |
+| common_bean | modelled | 150 field leaves, Davis CA, 2022, integrating sphere. Fitted from 500 nm |
+| almond | modelled | 4 leaves, Vacaville CA, August 2023, integrating sphere. Fitted from 500 nm, with water and dry mass near the means of 741 leaves (Chakraborty 2025, PhD thesis, UC Davis) |
+| pistachio | modelled | 4 leaves, May 2024, integrating sphere. Fitted from 500 nm |
+| sugar_beet | modelled | The 5 beet leaves of LOPEX93 |
+| bell_pepper | modelled | 119 plants, integrating sphere. Herrmann I. et al. (2014), EcoSIS, doi:10.21232/C2RP4W |
+| apple | modelled | 420 scans of one tree, July 2024-2026, leaf clip, reflectance only, so the transmissivity is inferred. Braun A. et al. (2026), Zenodo, doi:10.5281/zenodo.24761801, CC BY 4.0. Fitted from 500 nm |
+| western_redbud | modelled | UC Davis Arboretum, integrating sphere. Fitted from 500 nm |
+| bindweed | modelled | Davis CA, 2022, integrating sphere. Fitted from 500 nm |
+| default | judged | A generic green leaf |
+
+A leaf of "default" stands in for asparagus, bougainvillea, cheeseweed, ground cherry, olive, puncturevine and strawberry. The tomato leaf stands in for cucumber, the rice leaf for wheat, and the western redbud for the eastern. Olive is the least certain of these: measured olive leaves reflect about 0.70 and transmit about 0.21 at 800 nm, where this leaf has 0.46 and 0.49.
+
+An organ has one default spectrum, whatever its parts. The green calyx of a strawberry or a tomato therefore has the spectrum of the red fruit, unless its primitives are given another.
+
+By default a leaf has one spectrum over its whole blade; see \ref SpectraTextures for its veins.
+
+\subsection SpectraOther Other Organs
+
+| Spectrum | Grade | Used For | Source |
+|----------|-------|----------|--------|
+| default_stem_green | measured on cowpea, proxy for others | Green stems, petioles and peduncles of every species | Cowpea peduncle, UC Davis, 2024 (one spectrum), corrected as described below |
+| default_fruit_green_pod | measured on bean, proxy for others | Pods of bean, cowpea and soybean | Fresh bean pods, Davis CA, 4 August 2022 (mean of 3 scans), corrected as described below |
+| bark | proxy | Bark of all trees and vines but olive and pistachio, including young shoots | Bark of a cherry tree, UC Davis campus. Date not recorded in the library |
+| pistachio_trunk | measured for pistachio, proxy for olive | Bark | Pistachio trunk, UC Davis research orchards. Date not recorded |
+| default_petal_white | proxy | White petals of every species | Petals of a daisy, Erigeron speciosus (CHESS, below) |
+| default_petal_yellow | proxy | Yellow petals of every species but cucumber | Flowers of a cinquefoil, Potentilla subjuga (CHESS) |
+| default_petal_pink | proxy | Redbud flowers and bougainvillea bracts | Flowers of a legume, American vetch, Vicia americana (CHESS) |
+| almond_hull | measured | Almond fruit | UC Davis research orchards, 11 October 2022 (mean of 3 scans) |
+| pistachio_hull | measured | Pistachio fruit | UC Davis research orchards. Date not recorded |
+| walnut_hull | measured | Walnut fruit | Green hull, Davis CA, 29 August 2019 (one scan) |
+| sorghum_grain | measured for sorghum, proxy for maize tassel, rice, wheat and the dry pod of redbud | Panicles, spikes, tassels and dry pods | Dry sorghum grain. Date not recorded |
+| strawberry | measured to 998 nm, then proxy | Strawberry, and proxy for ripe tomato | Wang et al., Sensors, 2020. Continued beyond 998 nm with the shape of cucumber_fruit, at no less than the 0.042 that the skin's surface reflects |
+| default_fruit_grape_red | measured to 1000 nm, then proxy | Grape berries | Ripe Syrah berries, the third of 126 trays of 100 berries with the most sugar, hyperspectral camera. Ryckewaert M., Feilhes C. (2022), Mendeley Data, doi:10.17632/gjwx64sgkp.2, CC BY 4.0. Continued beyond 1000 nm as the strawberry. The library also has default_fruit_reflectivity_grape_white (Mauzac), for a white variety |
+| apple_fruit | proxy | Apple | The strawberry spectrum scaled by 0.6 up to 998 nm, continued in the same way |
+| cucumber_fruit | judged | Pepper and olive fruit | Modelled green skin over bright flesh |
+
+CHESS: Kanaley K. et al. (2025), Leaf clip spectra for the 2025 Colorado Headwaters Ecological Spectroscopy Study, EcoSIS, CC BY. Only the reflectance of the petals was measured. Their transmissivity is that of the PROSPECT layers which reflect as much at each wavelength, with the number of layers for which the petal absorbs 3% at 800 nm.
+
+The green stalk and pod were measured at UC Davis with the instrument described in the notes of \ref LOLibrarySpecies. The light taken to have missed the sample (4.8%, as found for bean and cowpea leaves) is removed, the part below 500 nm, where that instrument was at fault, is given the shape of the lupine pods of CHESS, and the part beyond 2400 nm, which is noise, is held constant. The source data are in plugins/leafoptics/spectral_data/measured_organ_spectra.xml.
+
+The bark, hull and grain spectra were measured with a spectroradiometer that, before 2026, read increasingly high below about 500 nm, so these surfaces look somewhat too blue or grey to a camera.
+
+*/

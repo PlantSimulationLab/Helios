@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 template<class datatype>
 class HitTable {
@@ -1462,6 +1463,23 @@ private:
 
     void leafReconstructionFloodfill();
 
+    //! Reconstruct leaves from the triangulation, as \ref leafReconstructionAlphaMask() does
+    /**
+     * \param[in] minimum_leaf_group_area Minimum allowable area of leaf triangular fill groups.
+     * \param[in] maximum_leaf_group_area Maximum area of leaf triangular fill groups.
+     * \param[in] leaf_aspect_ratio Ratio of the length of a leaf to its width.
+     * \param[in] leaf_length Length of every leaf, or none to estimate the size of the leaves of each grid cell from its triangle groups.
+     * \param[in] mask_file Path to PNG image file to be used with Alpha Mask.
+     */
+    void reconstructLeavesAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, std::optional<float> leaf_length, const char *mask_file);
+
+    //! Add or remove leaves at random so that the leaves in each grid cell have the leaf area measured in it
+    /**
+     * \param[in] leaf_size Square root of the solid area of a leaf in each grid cell.
+     * \param[in] leaf_aspect_ratio Ratio of the length of a leaf to its width.
+     * \param[in] solidfraction Fraction of the leaf mask that is solid.
+     * \param[in] group_filter_flag Whether each triangle group passed the area thresholds and was made into a leaf.
+     */
     void backfillLeavesAlphaMask(const std::vector<float> &leaf_size, float leaf_aspect_ratio, float solidfraction, const std::vector<bool> &group_filter_flag);
 
     void calculateLeafAngleCDF(uint Nbins, std::vector<std::vector<float>> &CDF_theta, std::vector<std::vector<float>> &CDF_phi);
@@ -3282,6 +3300,7 @@ public:
      * \param[in] write_header [optional] If true (default), a leading comment line beginning with '#' that lists the column field names is written at the top of each file. The loader ignores '#' comment lines, so headered files round-trip through
      * \ref loadXML().
      * \note If there are multiple scans in the point cloud, each scan will be exported to a different file with the scan ID appended to the filename. This is because different scans may have a different column format.
+     * \note Every value is written with as many digits as it takes to read the same value back, so timestamps still tell the pulses of a scan apart when the file is loaded again.
      */
     void exportPointCloud(const char *filename, bool write_header = true);
 
@@ -3291,6 +3310,7 @@ public:
      * \param[in] scanID Identifier of scan to be exported
      * \param[in] write_header [optional] If true (default), a leading comment line beginning with '#' that lists the column field names is written at the top of the file. The loader ignores '#' comment lines, so headered files round-trip through
      * \ref loadXML().
+     * \note Every value is written with as many digits as it takes to read the same value back, so timestamps still tell the pulses of a scan apart when the file is loaded again.
      */
     void exportPointCloud(const char *filename, uint scanID, bool write_header = true);
 
@@ -4632,6 +4652,7 @@ public:
      * \param[in] maximum_leaf_group_area Maximum area of leaf triangular fill groups. Leaf fill groups with total areas greater than maximum_leaf_group_area are not considered in the reconstruction.
      * \param[in] leaf_aspect_ratio Ratio of length of leaf along midrib to with of leaf perpendicular to leaf midrib.  This will generally be the length/width of leaf mask.
      * \param[in] mask_file Path to PNG image file to be used with Alpha Mask.
+     * \note The leaves of each grid cell are given the leaf area that \ref calculateLeafArea() measured in it, by adding or removing leaves at random. Calling this again replaces the earlier reconstruction.
      */
     void leafReconstructionAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, const char *mask_file);
 
@@ -4640,8 +4661,9 @@ public:
      * \param[in] minimum_leaf_group_area Minimum allowable area of leaf triangular fill groups. Leaf fill groups with total areas less than minimum_leaf_group_area are not considered in the reconstruction.
      * \param[in] maximum_leaf_group_area Maximum area of leaf triangular fill groups. Leaf fill groups with total areas greater than maximum_leaf_group_area are not considered in the reconstruction.
      * \param[in] leaf_aspect_ratio Ratio of length of leaf along midrib to with of leaf perpendicular to leaf midrib.  This will generally be the length/width of leaf mask.
-     * \param[in] leaf_length_constant Constant length of all reconstructed leaves.
+     * \param[in] leaf_length_constant Constant length of all reconstructed leaves. Must be positive.
      * \param[in] mask_file Path to PNG image file to be used with Alpha Mask.
+     * \note The leaves of each grid cell are given the leaf area that \ref calculateLeafArea() measured in it, by adding or removing leaves at random. Calling this again replaces the earlier reconstruction.
      */
     void leafReconstructionAlphaMask(float minimum_leaf_group_area, float maximum_leaf_group_area, float leaf_aspect_ratio, float leaf_length_constant, const char *mask_file);
 

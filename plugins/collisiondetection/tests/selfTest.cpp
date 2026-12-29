@@ -1584,6 +1584,56 @@ DOCTEST_TEST_CASE("CollisionDetection Tree-Based Culling Does Not Drop findColli
     DOCTEST_CHECK(culled == unculled);
 }
 
+DOCTEST_TEST_CASE("CollisionDetection isGeometryWithinDistance agrees with a search of every primitive") {
+    Context context;
+    context.seedRandomGenerator(4);
+    std::vector<uint> UUIDs;
+    for (int i = 0; i < 400; i++) {
+        const vec3 center = make_vec3(10.f * context.randu(), 10.f * context.randu(), 10.f * context.randu());
+        UUIDs.push_back(context.addPatch(center, make_vec2(0.05f + context.randu(), 0.05f + 0.3f * context.randu()), make_SphericalCoord(float(M_PI) * context.randu(), 2.f * float(M_PI) * context.randu())));
+    }
+    CollisionDetection collision(&context);
+    collision.disableMessages();
+    collision.buildBVH();
+
+    size_t found = 0, disagreements = 0;
+    const int query_count = 2000;
+    for (int query = 0; query < query_count; query++) {
+        const vec3 point = make_vec3(12.f * context.randu() - 1.f, 12.f * context.randu() - 1.f, 12.f * context.randu() - 1.f);
+        const float distance = 0.8f * context.randu();
+        bool expected = false;
+        for (uint UUID: UUIDs) {
+            vec3 box_min, box_max;
+            context.getPrimitiveBoundingBox(UUID, box_min, box_max);
+            const vec3 nearest = make_vec3(clamp(point.x, box_min.x, box_max.x), clamp(point.y, box_min.y, box_max.y), clamp(point.z, box_min.z, box_max.z));
+            if ((nearest - point).magnitude() <= distance) {
+                expected = true;
+                break;
+            }
+        }
+        found += expected ? 1 : 0;
+        disagreements += collision.isGeometryWithinDistance(point, distance) != expected ? 1 : 0;
+    }
+    DOCTEST_REQUIRE(found > query_count / 10); // both outcomes occur
+    DOCTEST_REQUIRE(found < 9 * query_count / 10);
+    DOCTEST_CHECK(disagreements == 0);
+
+    // The edge of a large primitive counts, however far away its center is
+    Context context_wall;
+    context_wall.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    CollisionDetection collision_wall(&context_wall);
+    collision_wall.disableMessages();
+    DOCTEST_CHECK(collision_wall.isGeometryWithinDistance(make_vec3(9, 9, 0.1f), 0.2f));
+    DOCTEST_CHECK_FALSE(collision_wall.isGeometryWithinDistance(make_vec3(9, 9, 0.3f), 0.2f));
+    DOCTEST_CHECK_THROWS(static_cast<void>(collision_wall.isGeometryWithinDistance(make_vec3(0, 0, 0), -1.f)));
+
+    // Nothing is near anything in an empty Context
+    Context context_empty;
+    CollisionDetection collision_empty(&context_empty);
+    collision_empty.disableMessages();
+    DOCTEST_CHECK_FALSE(collision_empty.isGeometryWithinDistance(make_vec3(0, 0, 0), 100.f));
+}
+
 DOCTEST_TEST_CASE("CollisionDetection filterGeometryByDistance Sees Moved Geometry") {
     Context context;
     uint UUID = context.addPatch(make_vec3(0, 0, 0), make_vec2(1, 1));

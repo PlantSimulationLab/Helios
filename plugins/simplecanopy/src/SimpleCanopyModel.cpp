@@ -257,8 +257,8 @@ SimpleCanopyModel::LeafCache
 SimpleCanopyModel::collectLeafSamplesFromUUIDs(const std::vector<uint> &leaf_UUIDs) const {
     LeafCache cache;
     cache.samples.reserve(leaf_UUIDs.size());
-    std::unordered_map<uint, float> object_length_by_parent;
-    std::unordered_map<uint, BLConductanceModel::LeafEllipse> ellipse_by_parent;
+    ContinuousSurfaceLookup continuous_surfaces(context_ptr_);
+    std::unordered_map<uint, BLConductanceModel::LeafEllipse> ellipse_by_surface;
 
     for (uint UUID : leaf_UUIDs) {
         if (!context_ptr_->doesPrimitiveExist(UUID)) {
@@ -280,45 +280,30 @@ SimpleCanopyModel::collectLeafSamplesFromUUIDs(const std::vector<uint> &leaf_UUI
         centroid = centroid / float(verts.size());
 
         // Characteristic length as BLConductanceModel takes it: "object_length" if set and
-        // positive, otherwise the square root of the parent object's area, or of the primitive's.
+        // positive, otherwise the square root of the area of the surface (the leaf) the primitive is part of.
         float characteristic_length = 0.f;
         if (context_ptr_->doesPrimitiveDataExist(UUID, "object_length") && context_ptr_->getPrimitiveDataType("object_length") == HELIOS_TYPE_FLOAT) {
             context_ptr_->getPrimitiveData(UUID, "object_length", characteristic_length);
         }
         if (characteristic_length <= 0.f) {
-            const uint parent = context_ptr_->getPrimitiveParentObjectID(UUID);
-            if (parent != 0 && context_ptr_->doesObjectExist(parent)) {
-                auto it_length = object_length_by_parent.find(parent);
-                if (it_length == object_length_by_parent.end()) {
-                    it_length = object_length_by_parent.emplace(parent, std::sqrt(context_ptr_->getObjectArea(parent))).first;
-                }
-                characteristic_length = it_length->second;
-            } else {
-                characteristic_length = std::sqrt(area);
-            }
+            characteristic_length = std::sqrt(continuous_surfaces.getArea(UUID));
         }
 
         // Leaf ellipse as the "Graefe" boundary-layer conductance model takes it: "leaf_length" and "leaf_width" if
-        // given, otherwise the equivalent ellipse of the parent object (the whole leaf), or of the primitive.
+        // given, otherwise the equivalent ellipse of the surface (the leaf) the primitive is part of.
         float ellipse_length = 0.f, ellipse_width = 0.f;
         if (context_ptr_->doesPrimitiveDataExist(UUID, "leaf_length") && context_ptr_->doesPrimitiveDataExist(UUID, "leaf_width")
             && context_ptr_->getPrimitiveDataType("leaf_length") == HELIOS_TYPE_FLOAT && context_ptr_->getPrimitiveDataType("leaf_width") == HELIOS_TYPE_FLOAT) {
             context_ptr_->getPrimitiveData(UUID, "leaf_length", ellipse_length);
             context_ptr_->getPrimitiveData(UUID, "leaf_width", ellipse_width);
         } else {
-            const uint parent = context_ptr_->getPrimitiveParentObjectID(UUID);
-            BLConductanceModel::LeafEllipse ellipse{};
-            if (parent != 0 && context_ptr_->doesObjectExist(parent)) {
-                auto it_ellipse = ellipse_by_parent.find(parent);
-                if (it_ellipse == ellipse_by_parent.end()) {
-                    it_ellipse = ellipse_by_parent.emplace(parent, BLConductanceModel::getLeafEllipse(context_ptr_, context_ptr_->getObjectPrimitiveUUIDs(parent))).first;
-                }
-                ellipse = it_ellipse->second;
-            } else {
-                ellipse = BLConductanceModel::getLeafEllipse(context_ptr_, {UUID});
+            const uint surfaceID = continuous_surfaces.getSurfaceID(UUID);
+            auto it_ellipse = ellipse_by_surface.find(surfaceID);
+            if (it_ellipse == ellipse_by_surface.end()) {
+                it_ellipse = ellipse_by_surface.emplace(surfaceID, BLConductanceModel::getLeafEllipse(context_ptr_, continuous_surfaces.getPrimitiveUUIDs(UUID))).first;
             }
-            ellipse_length = ellipse.length;
-            ellipse_width = ellipse.width;
+            ellipse_length = it_ellipse->second.length;
+            ellipse_width = it_ellipse->second.width;
         }
 
         LeafSample s;

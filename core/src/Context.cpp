@@ -191,20 +191,16 @@ float Texture::getSolidFraction(const std::vector<helios::vec2> &uvs) {
 
 float Texture::computeSolidFraction(const std::vector<helios::vec2> &uvs) const {
     // Early out for opaque textures or degenerate UVs
-    if (!hasTransparencyChannel() || uvs.size() < 3) {
+    if (!hasTransparencyChannel() || uvs.size() < 3 || solidfraction == 1.0f) {
         return 1.0f;
     }
 
-    // Fetch alpha mask and dimensions
-    const auto *alpha2D = getTransparencyData(); // vector<vector<bool>>
     int W = getImageResolution().x;
     int H = getImageResolution().y;
 
-    // Flatten mask to contiguous array
-    std::vector<uint8_t> mask(W * H);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x)
-            mask[y * W + x] = (*alpha2D)[H - 1 - y][x];
+    // Whether the texel in column i and row j, counted from the bottom of the image as v is, is solid. It is looked up in the mask as it is stored: this function runs for every primitive with (u,v)
+    // coordinates of its own, most of which cover a few texels, so it must not touch the whole image.
+    auto isSolid = [&](int i, int j) { return transparencydata[H - 1 - j][i]; };
 
     // Compute pixel‐space bounding box from UVs
     float minU = uvs[0].x, maxU = uvs[0].x, minV = uvs[0].y, maxV = uvs[0].y;
@@ -274,12 +270,21 @@ float Texture::computeSolidFraction(const std::vector<helios::vec2> &uvs) const 
                 continue;
 
             ++countTotal;
-            countOpaque += mask[j * W + i];
+            countOpaque += isSolid(i, j) ? 1 : 0;
         }
     }
 
-    float result = countTotal == 0 ? 0.0f : float(countOpaque) / float(countTotal);
-    return result;
+    if (countTotal == 0) {
+        // The polygon is so small that the center of no texel lies in it, so it takes the texel it lies on
+        vec2 center(0, 0);
+        for (const vec2 &uv: uvs) {
+            center = center + uv / float(N);
+        }
+        const int i = std::clamp(int(std::floor(center.x * float(W - 1))), 0, W - 1);
+        const int j = std::clamp(int(std::floor(center.y * float(H - 1))), 0, H - 1);
+        return isSolid(i, j) ? 1.0f : 0.0f;
+    }
+    return float(countOpaque) / float(countTotal);
 }
 
 void Context::markGeometryClean() {
@@ -311,6 +316,14 @@ uint64_t Context::getMaterialRevision() const {
 uint64_t Context::getPrimitiveDataRevision(const char *label) const {
     const auto revision = primitive_data_revisions.find(label);
     if (revision == primitive_data_revisions.end()) {
+        return 0;
+    }
+    return revision->second.read();
+}
+
+uint64_t Context::getObjectDataRevision(const char *label) const {
+    const auto revision = object_data_revisions.find(label);
+    if (revision == object_data_revisions.end()) {
         return 0;
     }
     return revision->second.read();
@@ -5962,6 +5975,10 @@ std::vector<helios::int2> Context::getPolymeshObjectBoundaryEdges(uint ObjID) co
 
 std::vector<std::vector<size_t>> Context::getPolymeshObjectConnectedComponents(uint ObjID) const {
     return getPolymeshObjectPointer_private(ObjID)->getConnectedComponents();
+}
+
+std::vector<std::vector<uint>> Context::getPolymeshObjectConnectedPrimitives(uint ObjID) const {
+    return getPolymeshObjectPointer_private(ObjID)->getConnectedPrimitives();
 }
 
 float Context::getPolymeshObjectSurfaceArea(uint ObjID) const {

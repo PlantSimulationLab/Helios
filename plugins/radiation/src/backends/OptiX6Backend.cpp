@@ -26,6 +26,33 @@ using namespace helios;
 // Forward declaration of error handling functions
 static void sutilHandleError(RTcontext context, RTresult code, const char *file, int line);
 
+//! Lowest major compute capability of a GPU that can run the device code, which needs double-precision atomic addition (6 = Pascal)
+static constexpr int MIN_COMPUTE_CAPABILITY_MAJOR = 6;
+
+//! Find the lowest major compute capability of the GPUs an OptiX context runs on
+static RTresult lowestComputeCapabilityMajor(RTcontext context, int &compute_capability_major) {
+    unsigned int device_count = 0;
+    RTresult rc = rtContextGetDeviceCount(context, &device_count);
+    if (rc != RT_SUCCESS) {
+        return rc;
+    }
+    std::vector<int> devices(device_count);
+    rc = rtContextGetDevices(context, devices.data());
+    if (rc != RT_SUCCESS) {
+        return rc;
+    }
+    compute_capability_major = std::numeric_limits<int>::max();
+    for (int device: devices) {
+        int compute_capability[2] = {0, 0};
+        rc = rtDeviceGetAttribute(device, RT_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY, sizeof(compute_capability), compute_capability);
+        if (rc != RT_SUCCESS) {
+            return rc;
+        }
+        compute_capability_major = std::min(compute_capability_major, compute_capability[0]);
+    }
+    return RT_SUCCESS;
+}
+
 OptiX6Backend::OptiX6Backend() {
     // Constructor - initialization happens in initialize()
 }
@@ -48,7 +75,8 @@ bool OptiX6Backend::probe() noexcept {
                 RTcontext c;
                 ~ContextGuard() { if (c) rtContextDestroy(c); }
             } guard{ctx};
-            return true;
+            int compute_capability_major = 0;
+            return lowestComputeCapabilityMajor(ctx, compute_capability_major) == RT_SUCCESS && compute_capability_major >= MIN_COMPUTE_CAPABILITY_MAJOR;
         } catch (...) {
             return false;
         }
@@ -70,6 +98,12 @@ void OptiX6Backend::initialize() {
 
     /* Create OptiX Context */
     RT_CHECK_ERROR(rtContextCreate(&OptiX_Context));
+    int compute_capability_major = 0;
+    RT_CHECK_ERROR(lowestComputeCapabilityMajor(OptiX_Context, compute_capability_major));
+    if (compute_capability_major < MIN_COMPUTE_CAPABILITY_MAJOR) {
+        helios_runtime_error("ERROR (OptiX6Backend::initialize): A GPU in use has compute capability " + std::to_string(compute_capability_major) + ".x, but the OptiX backends need " + std::to_string(MIN_COMPUTE_CAPABILITY_MAJOR) +
+                             ".0 (Pascal) or higher. Use the Vulkan backend on this GPU (build with -DFORCE_VULKAN_BACKEND=ON), or select only newer GPUs with the environment variable CUDA_VISIBLE_DEVICES.");
+    }
     RT_CHECK_ERROR(rtContextSetPrintEnabled(OptiX_Context, 1));
 
     /* Set ray type and entry point counts */
@@ -406,8 +440,8 @@ void OptiX6Backend::initialize() {
     RT_CHECK_ERROR(rtVariableSet1ui(surface_layer_table_size_RTvariable, 2));
 
     // Radiation energy buffers
-    addBuffer("radiation_in", radiation_in_RTbuffer, radiation_in_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
-    addBuffer("radiation_in_top", radiation_in_top_RTbuffer, radiation_in_top_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
+    addDoubleBuffer("radiation_in", radiation_in_RTbuffer, radiation_in_RTvariable, RT_BUFFER_INPUT_OUTPUT);
+    addDoubleBuffer("radiation_in_top", radiation_in_top_RTbuffer, radiation_in_top_RTvariable, RT_BUFFER_INPUT_OUTPUT);
     RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, "face_absorption_enabled", &face_absorption_enabled_RTvariable));
     RT_CHECK_ERROR(rtVariableSet1ui(face_absorption_enabled_RTvariable, 0));
     addBuffer("radiation_out_top", radiation_out_top_RTbuffer, radiation_out_top_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
@@ -422,8 +456,8 @@ void OptiX6Backend::initialize() {
     addBuffer("camera_pixel_label", camera_pixel_label_RTbuffer, camera_pixel_label_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_UNSIGNED_INT, 1);
     addBuffer("camera_pixel_depth", camera_pixel_depth_RTbuffer, camera_pixel_depth_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
     addBuffer("abandoned_ray_count", abandoned_ray_count_RTbuffer, abandoned_ray_count_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_UNSIGNED_INT, 1);
-    addBuffer("scatter_buff_top", scatter_buff_top_RTbuffer, scatter_buff_top_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
-    addBuffer("scatter_buff_bottom", scatter_buff_bottom_RTbuffer, scatter_buff_bottom_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
+    addDoubleBuffer("scatter_buff_top", scatter_buff_top_RTbuffer, scatter_buff_top_RTvariable, RT_BUFFER_INPUT_OUTPUT);
+    addDoubleBuffer("scatter_buff_bottom", scatter_buff_bottom_RTbuffer, scatter_buff_bottom_RTvariable, RT_BUFFER_INPUT_OUTPUT);
     addBuffer("forward_scatter", forward_scatter_RTbuffer, forward_scatter_RTvariable, RT_BUFFER_INPUT_OUTPUT, RT_FORMAT_FLOAT, 1);
     RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, "forward_scatter_enabled", &forward_scatter_enabled_RTvariable));
     RT_CHECK_ERROR(rtVariableSet1ui(forward_scatter_enabled_RTvariable, 0));
@@ -1310,9 +1344,30 @@ void OptiX6Backend::addBuffer(const char *name, RTbuffer &buffer, RTvariable &va
     }
 }
 
+void OptiX6Backend::addDoubleBuffer(const char *name, RTbuffer &buffer, RTvariable &variable, RTbuffertype type) {
+    RT_CHECK_ERROR(rtBufferCreate(OptiX_Context, type, &buffer));
+    RT_CHECK_ERROR(rtBufferSetFormat(buffer, RT_FORMAT_USER));
+    RT_CHECK_ERROR(rtBufferSetElementSize(buffer, sizeof(double)));
+    RT_CHECK_ERROR(rtContextDeclareVariable(OptiX_Context, name, &variable));
+    RT_CHECK_ERROR(rtVariableSetObject(variable, buffer));
+    zeroBuffer1D(buffer, 1);
+}
+
+void OptiX6Backend::requireDoubleElements(const char *caller, RTbuffer buffer) {
+    RTsize element_size;
+    RT_CHECK_ERROR(rtBufferGetElementSize(buffer, &element_size));
+    if (element_size != sizeof(double)) {
+        helios_runtime_error(std::string("ERROR (OptiX6Backend::") + caller + "): Buffers of user-defined format must hold double-precision values of " + std::to_string(sizeof(double)) + " bytes, but this one has elements of " +
+                             std::to_string(element_size) + " bytes.");
+    }
+}
+
 void OptiX6Backend::zeroBuffer1D(RTbuffer &buffer, size_t bsize) {
     RTformat format;
     RT_CHECK_ERROR(rtBufferGetFormat(buffer, &format));
+    if (format == RT_FORMAT_USER) {
+        requireDoubleElements("zeroBuffer1D", buffer);
+    }
 
     RT_CHECK_ERROR(rtBufferSetSize1D(buffer, bsize));
 
@@ -1323,6 +1378,11 @@ void OptiX6Backend::zeroBuffer1D(RTbuffer &buffer, size_t bsize) {
         float *data = (float *) ptr;
         for (size_t i = 0; i < bsize; i++) {
             data[i] = 0.0f;
+        }
+    } else if (format == RT_FORMAT_USER) {
+        double *data = (double *) ptr;
+        for (size_t i = 0; i < bsize; i++) {
+            data[i] = 0.0;
         }
     } else if (format == RT_FORMAT_FLOAT2) {
         optix::float2 *data = (optix::float2 *) ptr;
@@ -1676,44 +1736,68 @@ void OptiX6Backend::initializeBuffer3Dbool(RTbuffer &buffer, const std::vector<s
 }
 
 void OptiX6Backend::copyBuffer1D(RTbuffer &source, RTbuffer &dest) {
-    RTformat format;
-    RT_CHECK_ERROR(rtBufferGetFormat(source, &format));
+    RTformat source_format, dest_format;
+    RT_CHECK_ERROR(rtBufferGetFormat(source, &source_format));
+    RT_CHECK_ERROR(rtBufferGetFormat(dest, &dest_format));
+    if (source_format == RT_FORMAT_USER) {
+        requireDoubleElements("copyBuffer1D", source);
+    }
+    if ((source_format != RT_FORMAT_FLOAT && source_format != RT_FORMAT_USER) || dest_format != RT_FORMAT_FLOAT) {
+        helios_runtime_error("ERROR (OptiX6Backend::copyBuffer1D): Only a float or double buffer can be copied, to a float buffer.");
+    }
 
     RTsize bsize;
-    rtBufferGetSize1D(source, &bsize);
-    rtBufferSetSize1D(dest, bsize);
+    RT_CHECK_ERROR(rtBufferGetSize1D(source, &bsize));
+    RT_CHECK_ERROR(rtBufferSetSize1D(dest, bsize));
 
-    if (format == RT_FORMAT_FLOAT) {
-        void *ptr_src;
-        RT_CHECK_ERROR(rtBufferMap(source, &ptr_src));
-        float *data_src = (float *) ptr_src;
+    void *ptr_src;
+    RT_CHECK_ERROR(rtBufferMap(source, &ptr_src));
+    void *ptr_dest;
+    RT_CHECK_ERROR(rtBufferMap(dest, &ptr_dest));
+    float *data_dest = (float *) ptr_dest;
 
-        void *ptr_dest;
-        RT_CHECK_ERROR(rtBufferMap(dest, &ptr_dest));
-        float *data_dest = (float *) ptr_dest;
-
+    if (source_format == RT_FORMAT_USER) {
+        const double *data_src = (const double *) ptr_src;
+        for (size_t i = 0; i < bsize; i++) {
+            data_dest[i] = static_cast<float>(data_src[i]);
+        }
+    } else {
+        const float *data_src = (const float *) ptr_src;
         for (size_t i = 0; i < bsize; i++) {
             data_dest[i] = data_src[i];
         }
-
-        RT_CHECK_ERROR(rtBufferUnmap(source));
-        RT_CHECK_ERROR(rtBufferUnmap(dest));
-    } else {
-        helios_runtime_error("ERROR (OptiX6Backend::copyBuffer1D): Only float buffers supported currently.");
     }
+
+    RT_CHECK_ERROR(rtBufferUnmap(source));
+    RT_CHECK_ERROR(rtBufferUnmap(dest));
 }
 
 std::vector<float> OptiX6Backend::getOptiXbufferData(RTbuffer buffer) {
+    RTformat format;
+    RT_CHECK_ERROR(rtBufferGetFormat(buffer, &format));
+    if (format == RT_FORMAT_USER) {
+        requireDoubleElements("getOptiXbufferData", buffer);
+    } else if (format != RT_FORMAT_FLOAT) {
+        helios_runtime_error("ERROR (OptiX6Backend::getOptiXbufferData): Only float and double buffers can be read as floats, but this one has OptiX format " + std::to_string(format) + ".");
+    }
+
     RTsize bsize;
     RT_CHECK_ERROR(rtBufferGetSize1D(buffer, &bsize));
 
     void *ptr;
     RT_CHECK_ERROR(rtBufferMap(buffer, &ptr));
-    float *data = (float *) ptr;
 
     std::vector<float> result(bsize);
-    for (size_t i = 0; i < bsize; i++) {
-        result[i] = data[i];
+    if (format == RT_FORMAT_USER) {
+        const double *data = (const double *) ptr;
+        for (size_t i = 0; i < bsize; i++) {
+            result[i] = static_cast<float>(data[i]);
+        }
+    } else {
+        const float *data = (const float *) ptr;
+        for (size_t i = 0; i < bsize; i++) {
+            result[i] = data[i];
+        }
     }
 
     RT_CHECK_ERROR(rtBufferUnmap(buffer));

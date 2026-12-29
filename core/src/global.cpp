@@ -2176,47 +2176,69 @@ namespace {
 
 } // namespace
 
-std::vector<std::pair<uint16_t, float>> helios::classMapAreaFractions(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv) {
-    const int width = resolution.x;
-    const int height = resolution.y;
-    std::vector<TextureCoordinate> polygon;
-    double u_min = 1e30, u_max = -1e30, v_min = 1e30, v_max = -1e30;
-    for (const helios::vec2 &corner: uv) {
-        polygon.push_back({corner.x, corner.y});
-        u_min = std::min(u_min, double(corner.x));
-        u_max = std::max(u_max, double(corner.x));
-        v_min = std::min(v_min, double(corner.y));
-        v_max = std::max(v_max, double(corner.y));
-    }
-    const double infinity = std::numeric_limits<double>::infinity();
-    auto column_of = [width](double u) { return width == 1 ? 0 : std::clamp(int(std::floor((width - 1) * u)), 0, width - 1); };
-    auto row_of = [height](double v) { return height == 1 ? 0 : std::clamp(int(std::floor((height - 1) * (1.0 - v))), 0, height - 1); };
+namespace {
 
-    std::map<uint16_t, double> class_area;
-    double total_area = 0;
-    for (int row = row_of(v_max); row <= row_of(v_min); row++) {
-        const double v_low = (height == 1 || row == height - 1) ? -infinity : 1.0 - double(row + 1) / double(height - 1);
-        const double v_high = (height == 1 || row == 0) ? infinity : 1.0 - double(row) / double(height - 1);
-        for (int column = column_of(u_min); column <= column_of(u_max); column++) {
-            const uint16_t texel_class = classes.at(size_t(row) * width + column);
-            if (texel_class == 0) {
-                continue;
-            }
-            const double u_low = (width == 1 || column == 0) ? -infinity : double(column) / double(width - 1);
-            const double u_high = (width == 1 || column == width - 1) ? infinity : double(column + 1) / double(width - 1);
-            const double area = clippedPolygonArea(polygon, std::max(u_low, u_min), std::min(u_high, u_max), std::max(v_low, v_min), std::min(v_high, v_max));
-            if (area > 0) {
-                class_area[texel_class] += area;
-                total_area += area;
+    // Calls visit(texel class, covered area) for each texel of a class above 0 that the polygon covers, until visit returns false
+    template<typename Visitor>
+    void visitCoveredTexels(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv, Visitor visit) {
+        const int width = resolution.x;
+        const int height = resolution.y;
+        std::vector<TextureCoordinate> polygon;
+        double u_min = 1e30, u_max = -1e30, v_min = 1e30, v_max = -1e30;
+        for (const helios::vec2 &corner: uv) {
+            polygon.push_back({corner.x, corner.y});
+            u_min = std::min(u_min, double(corner.x));
+            u_max = std::max(u_max, double(corner.x));
+            v_min = std::min(v_min, double(corner.y));
+            v_max = std::max(v_max, double(corner.y));
+        }
+        const double infinity = std::numeric_limits<double>::infinity();
+        auto column_of = [width](double u) { return width == 1 ? 0 : std::clamp(int(std::floor((width - 1) * u)), 0, width - 1); };
+        auto row_of = [height](double v) { return height == 1 ? 0 : std::clamp(int(std::floor((height - 1) * (1.0 - v))), 0, height - 1); };
+
+        for (int row = row_of(v_max); row <= row_of(v_min); row++) {
+            const double v_low = (height == 1 || row == height - 1) ? -infinity : 1.0 - double(row + 1) / double(height - 1);
+            const double v_high = (height == 1 || row == 0) ? infinity : 1.0 - double(row) / double(height - 1);
+            for (int column = column_of(u_min); column <= column_of(u_max); column++) {
+                const uint16_t texel_class = classes.at(size_t(row) * width + column);
+                if (texel_class == 0) {
+                    continue;
+                }
+                const double u_low = (width == 1 || column == 0) ? -infinity : double(column) / double(width - 1);
+                const double u_high = (width == 1 || column == width - 1) ? infinity : double(column + 1) / double(width - 1);
+                const double area = clippedPolygonArea(polygon, std::max(u_low, u_min), std::min(u_high, u_max), std::max(v_low, v_min), std::min(v_high, v_max));
+                if (area > 0 && !visit(texel_class, area)) {
+                    return;
+                }
             }
         }
     }
+
+} // namespace
+
+std::vector<std::pair<uint16_t, float>> helios::classMapAreaFractions(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv) {
+    std::map<uint16_t, double> class_area;
+    double total_area = 0;
+    visitCoveredTexels(classes, resolution, uv, [&](uint16_t texel_class, double area) {
+        class_area[texel_class] += area;
+        total_area += area;
+        return true;
+    });
 
     std::vector<std::pair<uint16_t, float>> fractions;
     for (const auto &entry: class_area) {
         fractions.emplace_back(entry.first, float(entry.second / total_area));
     }
     return fractions;
+}
+
+bool helios::coversClassMap(const std::vector<uint16_t> &classes, const helios::int2 &resolution, const std::vector<helios::vec2> &uv) {
+    bool covers = false;
+    visitCoveredTexels(classes, resolution, uv, [&covers](uint16_t, double) {
+        covers = true;
+        return false;
+    });
+    return covers;
 }
 
 

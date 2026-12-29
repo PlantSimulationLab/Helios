@@ -78,10 +78,10 @@ def main():
         albedo_rgba = np.dstack([np.round(255 * to_srgb(albedo)).astype(np.uint8), alpha])
         Image.fromarray(albedo_rgba, mode="RGBA").save(os.path.join(output, stem + "_albedo.png"))
         grey = shading.mean(axis=2) if shading.ndim == 3 else shading
-        scale = np.percentile(grey[opaque], 99)
-        if not np.isfinite(scale) or scale <= 0:
+        brightest = np.percentile(grey[opaque], 99)
+        if not np.isfinite(brightest) or brightest <= 0:
             sys.exit(f"{path}: shading has no positive values over the leaf")
-        grey16 = np.round(65535 * np.clip(grey / scale, 0, 1)).astype(np.uint16)
+        grey16 = np.round(65535 * np.clip(grey / brightest, 0, 1)).astype(np.uint16)
         Image.fromarray(grey16).save(os.path.join(output, stem + "_shading.png"))
         Image.fromarray(np.round(255 * to_srgb(np.abs(residual))).astype(np.uint8)).save(os.path.join(output, stem + "_residual.png"))
         print(f"{stem}: {width} x {height}, albedo mean (linear) {albedo[opaque].mean(axis=0)}")

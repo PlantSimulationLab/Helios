@@ -634,7 +634,9 @@ void PlantArchitecture::loadPlantModelFromLibrary(const std::string &plant_label
     }
 
     current_plant_model = plant_label;
+    library_class_maps.clear(); // those of the last model, which do not concern the shoot types this one defines
     initializeDefaultShoots(plant_label);
+    recordLibraryClassMaps();
 }
 
 std::vector<std::string> PlantArchitecture::getAvailablePlantModels() const {
@@ -748,6 +750,7 @@ uint PlantArchitecture::buildPlantInstanceFromLibrary(const helios::vec3 &base_p
     if (age > 0) {
         advanceTime(plantID, age);
     }
+    assignDefaultOrganSpectra(plantID);
 
     return plantID;
 }
@@ -836,6 +839,8 @@ std::vector<std::string> PlantArchitecture::listShootTypeLabels(const std::strin
 
 void PlantArchitecture::updateCurrentShootParameters(const std::string &shoot_type_label, const ShootParameters &params) {
     shoot_types[shoot_type_label] = params;
+    dropReplacedLibraryClassMaps(shoot_type_label);
+    assignLeafPrototypeRevision(shoot_type_label);
 }
 
 void PlantArchitecture::updateCurrentShootParameters(const std::map<std::string, ShootParameters> &params) {
@@ -843,6 +848,10 @@ void PlantArchitecture::updateCurrentShootParameters(const std::map<std::string,
         return;
     }
     shoot_types = params;
+    for (const auto &shoot_type: params) {
+        dropReplacedLibraryClassMaps(shoot_type.first);
+        assignLeafPrototypeRevision(shoot_type.first);
+    }
 }
 
 void PlantArchitecture::initializeDefaultShoots(const std::string &plant_label) {
@@ -877,6 +886,130 @@ void PlantArchitecture::registerPlantModel(const std::string &name, std::functio
     }
     if (declares_distribution) {
         plant_leaf_inclination_distribution_map[name] = leaf_inclination_Beta;
+    }
+}
+
+namespace {
+    //! Default spectra of the organs of one library model: labels in the radiation plug-in's spectral libraries, or empty for an organ the model does not have or whose prototype carries its own
+    struct ModelOrganSpectra {
+        std::string leaf_species; //!< Entry of the LeafOptics species library, whose spectra are "default_leaf_reflectivity_[species]" and "default_leaf_transmissivity_[species]"
+        std::string internode;
+        std::string flower_reflectivity, flower_transmissivity;
+        std::string fruit;
+    };
+
+    // Spectra shared by several models. Where these come from, and which stand in for a measurement that is missing, is documented in the plug-in documentation (PlantOrganSpectra.dox).
+    const std::string green_stem = "default_stem_reflectivity_green"; // also petioles and peduncles
+    const std::string green_pod = "default_fruit_reflectivity_green_pod";
+    const std::string bark = "bark_reflectivity_0000"; // cherry
+    const std::string grey_bark = "pistachio_trunk_reflectivity_0000";
+    const std::string grain = "sorghum_grain_reflectivity_0000"; // and other dry, tan tissue
+    const std::string red_fruit = "strawberry_reflectivity_0000";
+    const std::string dark_red_fruit = "apple_fruit_reflectivity_0000";
+    const std::string red_grape = "default_fruit_reflectivity_grape_red"; // "default_fruit_reflectivity_grape_white" is in the library too
+    const std::string green_fruit = "cucumber_fruit_reflectivity";
+    const std::string almond_hull = "almond_hull_reflectivity_0000";
+    const std::string white = "default_petal_reflectivity_white", white_t = "default_petal_transmissivity_white";
+    const std::string pink = "default_petal_reflectivity_pink", pink_t = "default_petal_transmissivity_pink";
+    const std::string yellow = "default_petal_reflectivity_yellow", yellow_t = "default_petal_transmissivity_yellow";
+
+    //! Every library model must have an entry (the self-test checks this). A leaf species of "default" is the generic green leaf, for a species with no measured leaf.
+    const std::map<std::string, ModelOrganSpectra> model_organ_spectra = {
+            {"almond", {"almond", bark, white, white_t, almond_hull}},
+            {"almond_aldrich", {"almond", bark, white, white_t, almond_hull}},
+            {"almond_independence", {"almond", bark, white, white_t, almond_hull}},
+            {"almond_wood_colony", {"almond", bark, white, white_t, almond_hull}},
+            {"apple", {"apple", bark, white, white_t, dark_red_fruit}},
+            {"apple_fruitingwall", {"apple", bark, white, white_t, dark_red_fruit}},
+            {"asparagus", {"default", green_stem, "", "", ""}},
+            {"bindweed", {"bindweed", green_stem, white, white_t, ""}},
+            {"bean", {"common_bean", green_stem, white, white_t, green_pod}},
+            {"bougainvillea", {"default", green_stem, pink, pink_t, ""}},
+            {"capsicum", {"bell_pepper", green_stem, white, white_t, green_fruit}},
+            {"cheeseweed", {"default", green_stem, "", "", ""}},
+            {"cowpea", {"cowpea", green_stem, yellow, yellow_t, green_pod}},
+            {"cucumber", {"tomato", green_stem, "", "", ""}}, // a tomato leaf stands in for the cucumber leaf; the flower and fruit prototypes carry their own spectra, tissue by tissue
+            {"easternredbud", {"western_redbud", bark, pink, pink_t, grain}},
+            {"grapevine_VSP", {"wine_grape", bark, "", "", red_grape}},
+            {"grapevine_Wye", {"wine_grape", bark, "", "", red_grape}},
+            {"groundcherryweed", {"default", green_stem, white, white_t, ""}},
+            {"maize", {"corn", green_stem, "", "", grain}},
+            {"olive", {"default", grey_bark, "", "", green_fruit}},
+            {"pistachio", {"pistachio", grey_bark, "", "", "pistachio_hull_reflectivity_0000"}},
+            {"puncturevine", {"default", green_stem, yellow, yellow_t, ""}},
+            {"rice", {"rice", green_stem, grain, "", grain}},
+            {"butterlettuce", {"garden_lettuce", green_stem, "", "", ""}},
+            {"sorghum", {"sorghum", green_stem, "", "", grain}},
+            {"soybean", {"soybean", green_stem, white, white_t, green_pod}},
+            {"strawberry", {"default", green_stem, white, white_t, red_fruit}},
+            {"sugarbeet", {"sugar_beet", green_stem, "", "", ""}},
+            {"tomato", {"tomato", green_stem, yellow, yellow_t, red_fruit}},
+            {"cherrytomato", {"tomato", green_stem, yellow, yellow_t, red_fruit}},
+            {"walnut", {"english_walnut", bark, white, white_t, "walnut_hull_reflectivity_0000"}},
+            {"wheat", {"rice", green_stem, "", "", grain}},
+    };
+} // namespace
+
+DefaultOrganSpectra PlantArchitecture::getPlantModelDefaultOrganSpectra(const std::string &plant_model_name, const std::string &organ) const {
+    if (plant_builders.find(plant_model_name) == plant_builders.end()) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantModelDefaultOrganSpectra): plant label of " + plant_model_name + " does not exist in the library.");
+    }
+    const auto model_it = model_organ_spectra.find(plant_model_name);
+    if (model_it == model_organ_spectra.end()) {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantModelDefaultOrganSpectra): No default organ spectra are defined for the plant model '" + plant_model_name + "'. Add an entry to model_organ_spectra in PlantLibrary.cpp.");
+    }
+    const ModelOrganSpectra &model = model_it->second;
+
+    DefaultOrganSpectra spectra;
+    if (organ == "leaf") {
+        spectra.leaf_optics_species = model.leaf_species;
+        spectra.reflectivity_spectrum = "default_leaf_reflectivity_" + model.leaf_species;
+        spectra.transmissivity_spectrum = "default_leaf_transmissivity_" + model.leaf_species;
+    } else if (organ == "internode") {
+        spectra.reflectivity_spectrum = model.internode;
+    } else if (organ == "petiole" || organ == "peduncle") {
+        spectra.reflectivity_spectrum = green_stem;
+    } else if (organ == "flower") {
+        spectra.reflectivity_spectrum = model.flower_reflectivity;
+        spectra.transmissivity_spectrum = model.flower_transmissivity;
+    } else if (organ == "fruit") {
+        spectra.reflectivity_spectrum = model.fruit;
+    } else {
+        helios_runtime_error("ERROR (PlantArchitecture::getPlantModelDefaultOrganSpectra): Unknown organ '" + organ + "'. It must be \"internode\", \"petiole\", \"leaf\", \"peduncle\", \"flower\" or \"fruit\".");
+    }
+    return spectra;
+}
+
+void PlantArchitecture::assignDefaultOrganSpectra(uint plantID) {
+    const std::string &plant_model_name = plant_instances.at(plantID).plant_name;
+    if (model_organ_spectra.find(plant_model_name) == model_organ_spectra.end()) {
+        return; // not a plant of the library, so nothing is known of its species
+    }
+
+    const std::vector<std::pair<std::string, std::vector<uint>>> organs = {{"internode", getPlantInternodeObjectIDs(plantID)}, {"petiole", getPlantPetioleObjectIDs(plantID)}, {"leaf", getPlantLeafObjectIDs(plantID)},
+                                                                           {"peduncle", getPlantPeduncleObjectIDs(plantID)},   {"flower", getPlantFlowerObjectIDs(plantID)},   {"fruit", getPlantFruitObjectIDs(plantID)}};
+    for (const auto &[organ, objIDs]: organs) {
+        const DefaultOrganSpectra spectra = getPlantModelDefaultOrganSpectra(plant_model_name, organ);
+        if (spectra.reflectivity_spectrum.empty()) {
+            continue;
+        }
+        // Organs that have them already, from an earlier call or from the user, are left as they are
+        std::vector<uint> new_objIDs;
+        for (uint objID: objIDs) {
+            if (context_ptr->doesObjectExist(objID) && !context_ptr->doesObjectDataExist(objID, "default_reflectivity_spectrum")) {
+                new_objIDs.push_back(objID);
+            }
+        }
+        if (new_objIDs.empty()) {
+            continue;
+        }
+        context_ptr->setObjectData(new_objIDs, "default_reflectivity_spectrum", spectra.reflectivity_spectrum);
+        if (!spectra.transmissivity_spectrum.empty()) {
+            context_ptr->setObjectData(new_objIDs, "default_transmissivity_spectrum", spectra.transmissivity_spectrum);
+        }
+        if (!spectra.leaf_optics_species.empty()) {
+            context_ptr->setObjectData(new_objIDs, "leaf_optics_species", spectra.leaf_optics_species);
+        }
     }
 }
 
@@ -927,6 +1060,7 @@ void PlantArchitecture::initializeAlmondTreeShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "AlmondLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature = 0.25f;
@@ -954,6 +1088,7 @@ void PlantArchitecture::initializeAlmondTreeShoots() {
     phytomer_parameters_almond.internode.radius_initial = 0.002;
     phytomer_parameters_almond.internode.length_segments = 1;
     phytomer_parameters_almond.internode.image_texture = "AlmondBark.jpg";
+    phytomer_parameters_almond.internode.image_class_map_file = "AlmondBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_almond.internode.max_floral_buds_per_petiole = 1; //
 
     phytomer_parameters_almond.petiole.petioles_per_internode = 1;
@@ -1070,6 +1205,7 @@ void PlantArchitecture::initializeAlmondTreeShoots() {
     ShootParameters shoot_parameters_sylleptic = shoot_parameters_proleptic;
     //    shoot_parameters_sylleptic.phytomer_parameters.internode.color = RGB::red;
     shoot_parameters_sylleptic.phytomer_parameters.internode.image_texture = "";
+    shoot_parameters_sylleptic.phytomer_parameters.internode.image_class_map_file = "";
     shoot_parameters_sylleptic.phytomer_parameters.leaf.prototype_scale = 0.14;
     shoot_parameters_sylleptic.phytomer_parameters.leaf.pitch.uniformDistribution(-45, -20);
     shoot_parameters_sylleptic.insertion_angle_tip = 0;
@@ -1238,6 +1374,7 @@ void PlantArchitecture::initializeAlmondTreeAldrichShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "AlmondLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature = 0.25f;
@@ -1254,6 +1391,7 @@ void PlantArchitecture::initializeAlmondTreeAldrichShoots() {
     phytomer_parameters_almond.internode.radius_initial = 0.002;
     phytomer_parameters_almond.internode.length_segments = 1;
     phytomer_parameters_almond.internode.image_texture = "AlmondBark.jpg";
+    phytomer_parameters_almond.internode.image_class_map_file = "AlmondBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_almond.internode.max_floral_buds_per_petiole = 1; //
 
     phytomer_parameters_almond.petiole.petioles_per_internode = 1;
@@ -1458,6 +1596,7 @@ void PlantArchitecture::initializeAlmondTreeAldrichShoots() {
     ShootParameters shoot_parameters_sylleptic = shoot_parameters_proleptic;
     //    shoot_parameters_sylleptic.phytomer_parameters.internode.color = RGB::red;
     shoot_parameters_sylleptic.phytomer_parameters.internode.image_texture = "";
+    shoot_parameters_sylleptic.phytomer_parameters.internode.image_class_map_file = "";
     shoot_parameters_sylleptic.phytomer_parameters.leaf.prototype_scale = 0.12;
     shoot_parameters_sylleptic.phytomer_parameters.leaf.pitch.uniformDistribution(-45, -20);
     shoot_parameters_sylleptic.insertion_angle_tip = 0;
@@ -1664,6 +1803,7 @@ void PlantArchitecture::initializeAlmondTreeIndependenceShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "AlmondLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature = 0.25f;
@@ -1691,6 +1831,7 @@ void PlantArchitecture::initializeAlmondTreeIndependenceShoots() {
     phytomer_parameters_almond.internode.radius_initial = 0.002;
     phytomer_parameters_almond.internode.length_segments = 1;
     phytomer_parameters_almond.internode.image_texture = "AlmondBark.jpg";
+    phytomer_parameters_almond.internode.image_class_map_file = "AlmondBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_almond.internode.max_floral_buds_per_petiole = 1; //
 
     phytomer_parameters_almond.petiole.petioles_per_internode = 1;
@@ -1808,6 +1949,7 @@ void PlantArchitecture::initializeAlmondTreeIndependenceShoots() {
     ShootParameters shoot_parameters_sylleptic = shoot_parameters_proleptic;
     //    shoot_parameters_sylleptic.phytomer_parameters.internode.color = RGB::red;
     shoot_parameters_sylleptic.phytomer_parameters.internode.image_texture = "";
+    shoot_parameters_sylleptic.phytomer_parameters.internode.image_class_map_file = "";
     shoot_parameters_sylleptic.phytomer_parameters.leaf.prototype_scale = 0.14;
     shoot_parameters_sylleptic.phytomer_parameters.leaf.pitch.uniformDistribution(-45, -20);
     shoot_parameters_sylleptic.insertion_angle_tip = 0;
@@ -1960,6 +2102,7 @@ void PlantArchitecture::initializeAlmondTreeWoodColonyShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "AlmondLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "AlmondLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.33f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature = 0.25f;
@@ -1976,6 +2119,7 @@ void PlantArchitecture::initializeAlmondTreeWoodColonyShoots() {
     phytomer_parameters_almond.internode.radius_initial = 0.002;
     phytomer_parameters_almond.internode.length_segments = 1;
     phytomer_parameters_almond.internode.image_texture = "AlmondBark.jpg";
+    phytomer_parameters_almond.internode.image_class_map_file = "AlmondBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_almond.internode.max_floral_buds_per_petiole = 1; //
 
     phytomer_parameters_almond.petiole.petioles_per_internode = 1;
@@ -2063,6 +2207,7 @@ void PlantArchitecture::initializeAlmondTreeWoodColonyShoots() {
     ShootParameters shoot_parameters_sylleptic = shoot_parameters_proleptic;
     //    shoot_parameters_sylleptic.phytomer_parameters.internode.color = RGB::red;
     shoot_parameters_sylleptic.phytomer_parameters.internode.image_texture = "";
+    shoot_parameters_sylleptic.phytomer_parameters.internode.image_class_map_file = "";
     shoot_parameters_sylleptic.phytomer_parameters.leaf.prototype_scale = 0.12;
     shoot_parameters_sylleptic.phytomer_parameters.leaf.pitch.uniformDistribution(-45, -20);
     shoot_parameters_sylleptic.insertion_angle_tip = 0;
@@ -2937,10 +3082,13 @@ void PlantArchitecture::initializeBeanShoots() {
 
     LeafPrototype leaf_prototype_trifoliate(context_ptr->getRandomGenerator());
     leaf_prototype_trifoliate.leaf_texture_file[0] = "BeanLeaf_tip.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[0] = "BeanLeaf_tip_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     // Leaflet index -1 is the leaflet to the right of the petiole when the leaf is seen from above looking toward its tip, and +1 the one to its left, so the image named for each side goes with the
     // index of the opposite sign. Assigned the other way round, the broad half of each lateral blade faces in toward the terminal leaflet rather than out toward the petiole base.
     leaf_prototype_trifoliate.leaf_texture_file[-1] = "BeanLeaf_right_centered.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[-1] = "BeanLeaf_right_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype_trifoliate.leaf_texture_file[1] = "BeanLeaf_left_centered.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[1] = "BeanLeaf_left_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype_trifoliate.leaf_aspect_ratio = 1.f;
     leaf_prototype_trifoliate.midrib_fold_fraction = 0.2;
     leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-1.5f, -1.f);
@@ -2954,6 +3102,7 @@ void PlantArchitecture::initializeBeanShoots() {
     LeafPrototype leaf_prototype_unifoliate = leaf_prototype_trifoliate;
     leaf_prototype_unifoliate.leaf_texture_file.clear();
     leaf_prototype_unifoliate.leaf_texture_file[0] = "BeanLeaf_unifoliate_centered.png";
+    leaf_prototype_unifoliate.leaf_class_map_file[0] = "BeanLeaf_unifoliate_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype_unifoliate.unique_prototypes = 2;
 
     // ---- Phytomer Parameters ---- //
@@ -3098,6 +3247,7 @@ void PlantArchitecture::initializeBougainvilleaShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "CapsicumLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "CapsicumLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.8f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-0.75f, -0.25f);
@@ -3233,6 +3383,7 @@ void PlantArchitecture::initializeCapsicumShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "CapsicumLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "CapsicumLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.45f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-0.75f, -0.25f);
@@ -3435,10 +3586,13 @@ void PlantArchitecture::initializeCowpeaShoots() {
 
     LeafPrototype leaf_prototype_trifoliate(context_ptr->getRandomGenerator());
     leaf_prototype_trifoliate.leaf_texture_file[0] = "CowpeaLeaf_tip_centered.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[0] = "CowpeaLeaf_tip_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     // Leaflet index -1 is the leaflet to the right of the petiole when the leaf is seen from above looking toward its tip, and +1 the one to its left, so the image named for each side goes with the
     // index of the opposite sign. Assigned the other way round, the broad half of each lateral blade faces in toward the terminal leaflet rather than out toward the petiole base.
     leaf_prototype_trifoliate.leaf_texture_file[-1] = "CowpeaLeaf_right_centered.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[-1] = "CowpeaLeaf_right_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype_trifoliate.leaf_texture_file[1] = "CowpeaLeaf_left_centered.png";
+    leaf_prototype_trifoliate.leaf_class_map_file[1] = "CowpeaLeaf_left_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype_trifoliate.leaf_aspect_ratio = 0.7f;
     leaf_prototype_trifoliate.midrib_fold_fraction = 0.2;
     leaf_prototype_trifoliate.longitudinal_curvature.uniformDistribution(-1.5f, -0.5f);
@@ -3454,6 +3608,7 @@ void PlantArchitecture::initializeCowpeaShoots() {
     // The embryonic (unifoliate) leaves have an image of their own, drawn from the terminal leaflet's: symmetric about its midrib, as a cowpea's first pair of leaves nearly is, and rounded at the base
     // where the terminal leaflet is cut off nearly square.
     leaf_prototype_unifoliate.leaf_texture_file[0] = "CowpeaLeaf_unifoliate_centered.png";
+    leaf_prototype_unifoliate.leaf_class_map_file[0] = "CowpeaLeaf_unifoliate_centered_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
 
     // ---- Phytomer Parameters ---- //
 
@@ -3594,6 +3749,7 @@ void PlantArchitecture::initializeGrapevineVSPShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "GrapeLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "GrapeLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-2.f, 2.f);
@@ -3743,6 +3899,7 @@ void PlantArchitecture::initializeGrapevineVSPShoots() {
 
     ShootParameters shoot_parameters_trunk = shoot_parameters_main;
     shoot_parameters_trunk.phytomer_parameters.internode.image_texture = "GrapeBark.jpg";
+    shoot_parameters_trunk.phytomer_parameters.internode.image_class_map_file = "GrapeBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     shoot_parameters_trunk.phytomer_parameters.internode.pitch = 0;
     // Buds on alternate sides from node to node, as on any grapevine shoot. buildGrapevineVSP() relies on
     // this to take the two canes off opposite sides of the head.
@@ -4062,6 +4219,7 @@ void PlantArchitecture::initializeGrapevineWyeShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "GrapeLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "GrapeLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.3f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-2.f, 2.f);
@@ -4177,6 +4335,7 @@ void PlantArchitecture::initializeGrapevineWyeShoots() {
     // its buds, so nothing here bends it or decides how many shoots it carries.
     ShootParameters shoot_parameters_cordon = shoot_parameters_main;
     shoot_parameters_cordon.phytomer_parameters.internode.image_texture = "GrapeBark.jpg";
+    shoot_parameters_cordon.phytomer_parameters.internode.image_class_map_file = "GrapeBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     shoot_parameters_cordon.phytomer_parameters.internode.pitch = 0;
     shoot_parameters_cordon.phytomer_parameters.internode.radial_subdivisions = 15;
     shoot_parameters_cordon.phytomer_parameters.internode.max_floral_buds_per_petiole = 0;
@@ -4194,6 +4353,7 @@ void PlantArchitecture::initializeGrapevineWyeShoots() {
     // The trunk, and the two arms of the Y that leave its head
     ShootParameters shoot_parameters_trunk = shoot_parameters_main;
     shoot_parameters_trunk.phytomer_parameters.internode.image_texture = "GrapeBark.jpg";
+    shoot_parameters_trunk.phytomer_parameters.internode.image_class_map_file = "GrapeBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     shoot_parameters_trunk.phytomer_parameters.internode.pitch = 0;
     // No turn from node to node. The side of a cordon its buds are on is handed down from the trunk
     // through the arm, and has to come out the same whatever number of nodes each was laid out with.
@@ -4491,6 +4651,7 @@ void PlantArchitecture::initializeGroundCherryWeedShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "GroundCherryLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "GroundCherryLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio.uniformDistribution(0.3, 0.5);
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature = 0.5f;
@@ -4738,6 +4899,7 @@ void PlantArchitecture::initializeOliveTreeShoots() {
     phytomer_parameters_olive.internode.radius_initial = 0.002;
     phytomer_parameters_olive.internode.length_segments = 1;
     phytomer_parameters_olive.internode.image_texture = "OliveBark.jpg";
+    phytomer_parameters_olive.internode.image_class_map_file = "OliveBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_olive.internode.max_floral_buds_per_petiole = 3;
 
     phytomer_parameters_olive.petiole.petioles_per_internode = 2;
@@ -4891,6 +5053,7 @@ void PlantArchitecture::initializePistachioTreeShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "PistachioLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "PistachioLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     // Pistachio leaflets are broadly ovate.
     leaf_prototype.leaf_aspect_ratio = 0.65f;
     leaf_prototype.midrib_fold_fraction = 0.;
@@ -4912,6 +5075,7 @@ void PlantArchitecture::initializePistachioTreeShoots() {
     phytomer_parameters_pistachio.internode.radius_initial = 0.002;
     phytomer_parameters_pistachio.internode.length_segments = 1;
     phytomer_parameters_pistachio.internode.image_texture = "OliveBark.jpg";
+    phytomer_parameters_pistachio.internode.image_class_map_file = "OliveBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_pistachio.internode.max_floral_buds_per_petiole = 3;
 
     phytomer_parameters_pistachio.petiole.petioles_per_internode = 1;
@@ -5148,6 +5312,7 @@ void PlantArchitecture::initializePuncturevineShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "PuncturevineLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "PuncturevineLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.4f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature = -0.5f;
@@ -5272,6 +5437,7 @@ void PlantArchitecture::initializeEasternRedbudShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "RedbudLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "RedbudLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature = -0.75f;
@@ -5290,6 +5456,7 @@ void PlantArchitecture::initializeEasternRedbudShoots() {
     phytomer_parameters_redbud.internode.phyllotactic_angle.uniformDistribution(170, 190);
     phytomer_parameters_redbud.internode.radius_initial = 0.0015;
     phytomer_parameters_redbud.internode.image_texture = "WesternRedbudBark.jpg";
+    phytomer_parameters_redbud.internode.image_class_map_file = "WesternRedbudBark_classes.png"; // its ridges and fissures, relative to the library bark spectrum (utilities/leaf_class_maps)
     phytomer_parameters_redbud.internode.color.scale(0.3);
     phytomer_parameters_redbud.internode.length_segments = 1;
     phytomer_parameters_redbud.internode.max_floral_buds_per_petiole = 5;
@@ -5549,6 +5716,7 @@ void PlantArchitecture::initializeButterLettuceShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "RomaineLettuceLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "RomaineLettuceLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.85f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-1.f, 0.25f);
@@ -5786,6 +5954,7 @@ void PlantArchitecture::initializeSoybeanShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "SoybeanLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "SoybeanLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(0.5f, 1.f);
@@ -5941,6 +6110,7 @@ void PlantArchitecture::initializeStrawberryShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "StrawberryLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "StrawberryLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 1.f;
     leaf_prototype.midrib_fold_fraction = 0.2f;
     leaf_prototype.longitudinal_curvature = 0.75f;
@@ -5996,6 +6166,7 @@ void PlantArchitecture::initializeStrawberryShoots() {
     phytomer_parameters.inflorescence.flower_prototype_function = StrawberryFlowerPrototype;
     phytomer_parameters.inflorescence.fruit_prototype_scale = 0.085;
     phytomer_parameters.inflorescence.fruit_prototype_function = StrawberryFruitPrototype;
+    phytomer_parameters.inflorescence.fruit_class_map_file = "StrawberryFruitTexture_classes.png"; // the seeds, relative to the strawberry spectrum (utilities/leaf_class_maps)
     phytomer_parameters.inflorescence.fruit_gravity_factor_fraction = 0.65;
 
     // ---- Shoot Parameters ---- //
@@ -6058,6 +6229,7 @@ void PlantArchitecture::initializeSugarbeetShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "SugarbeetLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "SugarbeetLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.4f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature = -1.f;
@@ -6144,6 +6316,7 @@ void PlantArchitecture::initializeTomatoShoots() {
     // The blade-only texture drops the stalk painted onto TomatoLeaf_centered.png, keeping 0.9031 of its width, so the aspect ratio here and the leaflet scale
     // below are divided and multiplied by that fraction to leave the blade the same size. The stalk is built as geometry instead.
     leaf_prototype.leaf_texture_file[0] = "TomatoLeaf_blade.png";
+    leaf_prototype.leaf_class_map_file[0] = "TomatoLeaf_blade_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.5f / 0.9031f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-2.25f, -1.f);
@@ -6268,6 +6441,7 @@ void PlantArchitecture::initializeCherryTomatoShoots() {
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     // See initializeTomatoShoots(): the blade-only texture keeps 0.9031 of the original's width, so the aspect ratio and leaflet scale are compensated for it.
     leaf_prototype.leaf_texture_file[0] = "TomatoLeaf_blade.png";
+    leaf_prototype.leaf_class_map_file[0] = "TomatoLeaf_blade_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.6f / 0.9031f;
     leaf_prototype.midrib_fold_fraction = 0.1f;
     leaf_prototype.longitudinal_curvature.uniformDistribution(-1.5f, -0.75f);
@@ -6403,6 +6577,7 @@ void PlantArchitecture::initializeWalnutTreeShoots() {
 
     LeafPrototype leaf_prototype(context_ptr->getRandomGenerator());
     leaf_prototype.leaf_texture_file[0] = "WalnutLeaf.png";
+    leaf_prototype.leaf_class_map_file[0] = "WalnutLeaf_classes.png"; // its veins and blade, fitted from the texture (utilities/leaf_class_maps)
     leaf_prototype.leaf_aspect_ratio = 0.5f;
     leaf_prototype.midrib_fold_fraction = 0.15f;
     leaf_prototype.longitudinal_curvature = -1.f;
@@ -6422,6 +6597,7 @@ void PlantArchitecture::initializeWalnutTreeShoots() {
     phytomer_parameters_walnut.internode.radius_initial = 0.004;
     phytomer_parameters_walnut.internode.length_segments = 1;
     phytomer_parameters_walnut.internode.image_texture = "AppleBark.jpg";
+    phytomer_parameters_walnut.internode.image_class_map_file = "AppleBark_classes.png";
     phytomer_parameters_walnut.internode.max_floral_buds_per_petiole = 3;
 
     phytomer_parameters_walnut.petiole.petioles_per_internode = 1;

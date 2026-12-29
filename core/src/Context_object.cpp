@@ -4239,6 +4239,82 @@ namespace {
         return (lower << 32) | (upper & 0xffffffffLL);
     }
 
+    //! Signed volume of the tetrahedron between a triangle and a reference point
+    /**
+     * Summed over the triangles of a closed surface, this gives the volume the surface encloses, whichever reference point is used. The point has to be on or near the surface: the terms grow with the
+     * square of its distance, and a small object measured from the far-off origin of the scene is lost in their rounding.
+     */
+    double signedTetrahedronVolume(const helios::vec3 &reference_point, const helios::vec3 &a, const helios::vec3 &b, const helios::vec3 &c) {
+        const double ax = double(a.x) - reference_point.x, ay = double(a.y) - reference_point.y, az = double(a.z) - reference_point.z;
+        const double bx = double(b.x) - reference_point.x, by = double(b.y) - reference_point.y, bz = double(b.z) - reference_point.z;
+        const double cx = double(c.x) - reference_point.x, cy = double(c.y) - reference_point.y, cz = double(c.z) - reference_point.z;
+        return (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.;
+    }
+
+    //! Number a set of points so that points in the same place have the same number
+    /**
+     * Points closer together than a hundred-thousandth of the size of the whole set are taken to be the same point, so that the test behaves the same on a millimetre fruit and a metre canopy. The distance
+     * is never less than the resolution of a coordinate, which is what separates two copies of one point far from the origin.
+     * \param[in] points Points to number.
+     * \return Number of each point (parallel to `points`), counting up from zero in the order in which the distinct points first appear.
+     */
+    std::vector<int> weldPoints(const std::vector<helios::vec3> &points) {
+        std::vector<int> point_index(points.size());
+        if (points.empty()) {
+            return point_index;
+        }
+
+        vec3 minimum = points.front(), maximum = points.front();
+        for (const vec3 &point: points) {
+            minimum = make_vec3(std::min(minimum.x, point.x), std::min(minimum.y, point.y), std::min(minimum.z, point.z));
+            maximum = make_vec3(std::max(maximum.x, point.x), std::max(maximum.y, point.y), std::max(maximum.z, point.z));
+        }
+        const float largest_coordinate = std::max({std::fabs(minimum.x), std::fabs(minimum.y), std::fabs(minimum.z), std::fabs(maximum.x), std::fabs(maximum.y), std::fabs(maximum.z)});
+        const float tolerance = std::max(1e-5f * (maximum - minimum).magnitude(), 4.f * std::numeric_limits<float>::epsilon() * largest_coordinate);
+
+        // The points are sorted into cells several tolerances wide, so that the points near one point are in its own cell or, if it lies within a tolerance of the cell's edge, in the cell across that edge.
+        // Cells are counted from the corner of the set rather than from the origin, which keeps their numbers small however far away the set lies.
+        const float cell_size = (tolerance > 0.f) ? 8.f * tolerance : 1.f;
+        auto cellKey = [](int64_t x, int64_t y, int64_t z) { return (x * 73856093) ^ (y * 19349663) ^ (z * 83492791); };
+        std::unordered_map<int64_t, std::vector<int>> points_in_cell;
+        points_in_cell.reserve(points.size() / 2);
+        std::vector<vec3> distinct_points;
+
+        for (size_t i = 0; i < points.size(); i++) {
+            const vec3 relative = points[i] - minimum;
+            int64_t cell_low[3], cell_high[3];
+            const float coordinate[3] = {relative.x, relative.y, relative.z};
+            for (int axis = 0; axis < 3; axis++) {
+                cell_low[axis] = int64_t(std::floor((coordinate[axis] - tolerance) / cell_size));
+                cell_high[axis] = int64_t(std::floor((coordinate[axis] + tolerance) / cell_size));
+            }
+            int found = -1;
+            for (int64_t x = cell_low[0]; x <= cell_high[0] && found < 0; x++) {
+                for (int64_t y = cell_low[1]; y <= cell_high[1] && found < 0; y++) {
+                    for (int64_t z = cell_low[2]; z <= cell_high[2] && found < 0; z++) {
+                        const auto cell = points_in_cell.find(cellKey(x, y, z));
+                        if (cell == points_in_cell.end()) {
+                            continue;
+                        }
+                        for (int candidate: cell->second) {
+                            if ((distinct_points[candidate] - points[i]).magnitude() <= tolerance) {
+                                found = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (found < 0) {
+                found = int(distinct_points.size());
+                distinct_points.push_back(points[i]);
+                points_in_cell[cellKey(int64_t(std::floor(relative.x / cell_size)), int64_t(std::floor(relative.y / cell_size)), int64_t(std::floor(relative.z / cell_size)))].push_back(found);
+            }
+            point_index[i] = found;
+        }
+        return point_index;
+    }
+
 } // namespace
 
 void Polymesh::setTopology(const std::vector<helios::vec3> &a_vertices, const std::vector<helios::int3> &a_faces, const std::vector<uint> &a_face_UUIDs, const std::vector<helios::vec3> &a_vertex_normals,
@@ -4301,6 +4377,7 @@ void Polymesh::setTopology(const std::vector<helios::vec3> &a_vertices, const st
     rebuildFaceLookup();
 
     invalidateAdjacency();
+    invalidateConnectedPieces();
 }
 
 std::vector<helios::vec3> Polymesh::getVertices() const {
@@ -4490,6 +4567,8 @@ void Polymesh::setVertices(const std::vector<helios::vec3> &vertices_global) {
         context->setTriangleVertices(UUID, transformPointByMatrix(transform, vertices.at(face.x)), transformPointByMatrix(transform, vertices.at(face.y)), transformPointByMatrix(transform, vertices.at(face.z)));
     }
 
+    invalidateConnectedPieces();
+
     // Vertex normals were computed for the undeformed geometry and no longer describe the surface. They are left in place rather than silently recomputed, matching syncVerticesFromPrimitive();
     // computeVertexNormals() should be called again if exact normals are needed after a deformation.
 
@@ -4497,6 +4576,7 @@ void Polymesh::setVertices(const std::vector<helios::vec3> &vertices_global) {
 }
 
 void Polymesh::syncVerticesFromPrimitive(uint UUID) {
+    invalidateConnectedPieces();
     const size_t face_index = findFace(UUID);
     if (face_index == SIZE_MAX) {
         // The object carries no topology, so there is nothing to keep in sync.
@@ -4600,6 +4680,7 @@ void Polymesh::removeFacesAndCompact(const std::vector<bool> &remove_face) {
 }
 
 void Polymesh::onChildPrimitiveDeleted(uint UUID) {
+    invalidateConnectedPieces();
     const size_t face_index = findFace(UUID);
     if (face_index == SIZE_MAX) {
         // The object carries no topology (e.g. it was created by grouping loose primitives), so there is nothing to repair.
@@ -4612,6 +4693,7 @@ void Polymesh::onChildPrimitiveDeleted(uint UUID) {
 }
 
 void Polymesh::onChildPrimitivesDeleted(const std::vector<uint> &a_UUIDs) {
+    invalidateConnectedPieces();
     if (face_UUIDs.empty()) {
         return;
     }
@@ -4809,6 +4891,89 @@ std::vector<std::vector<size_t>> Polymesh::getConnectedComponents() const {
     return components;
 }
 
+void Polymesh::invalidateConnectedPieces() const {
+    connected_pieces_valid = false;
+    std::vector<uint32_t>().swap(connected_piece);
+}
+
+std::vector<std::vector<uint>> Polymesh::getConnectedPrimitives() const {
+
+    // The result is kept in the object, so two threads asking about the same mesh must not both store it
+    static std::mutex connected_pieces_mutex;
+    const std::lock_guard<std::mutex> lock(connected_pieces_mutex);
+
+    if (!connected_pieces_valid) {
+        // Corners of every primitive, numbered so that corners in the same place have the same number
+        std::vector<vec3> corners;
+        std::vector<size_t> first_corner(UUIDs.size() + 1, 0);
+        corners.reserve(3 * UUIDs.size());
+        for (size_t i = 0; i < UUIDs.size(); i++) {
+            const std::vector<vec3> primitive_corners = context->getPrimitiveVertices(UUIDs[i]);
+            corners.insert(corners.end(), primitive_corners.begin(), primitive_corners.end());
+            first_corner[i + 1] = corners.size();
+        }
+        const std::vector<int> corner_index = weldPoints(corners);
+
+        // Join the primitives that share an edge. Each piece is named by its first primitive.
+        std::vector<uint32_t> piece_root(UUIDs.size());
+        for (size_t i = 0; i < piece_root.size(); i++) {
+            piece_root[i] = uint32_t(i);
+        }
+        auto findRoot = [&piece_root](uint32_t i) {
+            while (piece_root[i] != i) {
+                piece_root[i] = piece_root[piece_root[i]];
+                i = piece_root[i];
+            }
+            return i;
+        };
+        std::unordered_map<int64_t, uint32_t> first_primitive_of_edge;
+        first_primitive_of_edge.reserve(corners.size());
+        for (size_t i = 0; i < UUIDs.size(); i++) {
+            const size_t corner_count = first_corner[i + 1] - first_corner[i];
+            for (size_t c = 0; c < corner_count; c++) {
+                const int a = corner_index[first_corner[i] + c];
+                const int b = corner_index[first_corner[i] + (c + 1) % corner_count];
+                if (a == b) {
+                    continue; // an edge of no length joins nothing
+                }
+                const auto [edge, is_new] = first_primitive_of_edge.emplace(makeEdgeKey(a, b), uint32_t(i));
+                if (!is_new) {
+                    const uint32_t root_a = findRoot(edge->second);
+                    const uint32_t root_b = findRoot(uint32_t(i));
+                    piece_root[std::max(root_a, root_b)] = std::min(root_a, root_b);
+                }
+            }
+        }
+
+        connected_piece.assign(UUIDs.size(), 0);
+        uint32_t piece_count = 0;
+        for (size_t i = 0; i < UUIDs.size(); i++) {
+            const uint32_t root = findRoot(uint32_t(i));
+            connected_piece[i] = (root == i) ? piece_count++ : connected_piece[root];
+        }
+        if (piece_count <= 1) {
+            // The usual case of a mesh in one piece is remembered by leaving the list empty
+            std::vector<uint32_t>().swap(connected_piece);
+        }
+        connected_pieces_valid = true;
+    }
+
+    if (UUIDs.empty()) {
+        return {};
+    }
+    if (connected_piece.empty()) {
+        return {UUIDs};
+    }
+    std::vector<std::vector<uint>> pieces;
+    for (size_t i = 0; i < UUIDs.size(); i++) {
+        if (connected_piece[i] >= pieces.size()) {
+            pieces.resize(connected_piece[i] + 1);
+        }
+        pieces[connected_piece[i]].push_back(UUIDs[i]);
+    }
+    return pieces;
+}
+
 float Polymesh::getSurfaceArea() const {
     const std::vector<vec3> vertices_global = getVertices();
     float surface_area = 0.f;
@@ -4853,12 +5018,13 @@ float Polymesh::getVolume() const {
             }
 
             // Summed per piece rather than over the mesh as a whole, so that two solids wound in opposite directions add rather than cancel.
-            float component_volume = 0.f;
+            const vec3 &reference_point = vertices_global.at(faces.at(component.front()).x);
+            double component_volume = 0.;
             for (size_t face_index: component) {
                 const int3 &face = faces.at(face_index);
-                component_volume += (1.f / 6.f) * vertices_global.at(face.x) * cross(vertices_global.at(face.y), vertices_global.at(face.z));
+                component_volume += signedTetrahedronVolume(reference_point, vertices_global.at(face.x), vertices_global.at(face.y), vertices_global.at(face.z));
             }
-            volume += std::abs(component_volume);
+            volume += float(std::abs(component_volume));
             closed_components++;
         }
 
@@ -4893,52 +5059,12 @@ float Polymesh::getVolume() const {
         return 0.f;
     }
 
-    vec3 minimum = facets.front().at(0), maximum = facets.front().at(0);
+    std::vector<vec3> corners;
+    corners.reserve(3 * facets.size());
     for (const std::array<vec3, 3> &facet: facets) {
-        for (const vec3 &corner: facet) {
-            minimum = make_vec3(std::min(minimum.x, corner.x), std::min(minimum.y, corner.y), std::min(minimum.z, corner.z));
-            maximum = make_vec3(std::max(maximum.x, corner.x), std::max(maximum.y, corner.y), std::max(maximum.z, corner.z));
-        }
+        corners.insert(corners.end(), facet.begin(), facet.end());
     }
-    // Scaled to the object so that the same test behaves the same on a millimetre fruit and a metre canopy. Corners this close together were the same point before the primitives were built from them.
-    const float weld_tolerance = 1e-5f * (maximum - minimum).magnitude();
-
-    std::unordered_map<int64_t, std::vector<std::pair<vec3, int>>> welded_lookup;
-    std::vector<int> corner_index;
-    corner_index.reserve(3 * facets.size());
-    int next_welded = 0;
-    const float cell = (weld_tolerance > 0.f) ? weld_tolerance : 1.f;
-
-    for (const std::array<vec3, 3> &facet: facets) {
-        for (const vec3 &corner: facet) {
-            const int cx = int(std::floor(corner.x / cell)), cy = int(std::floor(corner.y / cell)), cz = int(std::floor(corner.z / cell));
-            int found = -1;
-            // The neighbouring cells are searched too, so that two corners falling either side of a cell boundary still weld.
-            for (int dx = -1; dx <= 1 && found < 0; dx++) {
-                for (int dy = -1; dy <= 1 && found < 0; dy++) {
-                    for (int dz = -1; dz <= 1 && found < 0; dz++) {
-                        const int64_t key = (int64_t(cx + dx) * 73856093) ^ (int64_t(cy + dy) * 19349663) ^ (int64_t(cz + dz) * 83492791);
-                        auto bucket = welded_lookup.find(key);
-                        if (bucket == welded_lookup.end()) {
-                            continue;
-                        }
-                        for (const auto &entry: bucket->second) {
-                            if ((entry.first - corner).magnitude() <= weld_tolerance) {
-                                found = entry.second;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if (found < 0) {
-                found = next_welded++;
-                const int64_t key = (int64_t(cx) * 73856093) ^ (int64_t(cy) * 19349663) ^ (int64_t(cz) * 83492791);
-                welded_lookup[key].emplace_back(corner, found);
-            }
-            corner_index.push_back(found);
-        }
-    }
+    const std::vector<int> corner_index = weldPoints(corners);
 
     std::unordered_map<int64_t, int> edge_counts;
     for (size_t f = 0; f < facets.size(); f++) {
@@ -4959,11 +5085,12 @@ float Polymesh::getVolume() const {
                              "surface is undefined, and the number the divergence theorem returns for one changes when the object is moved. Use getSurfaceArea() for an open mesh.");
     }
 
-    float volume = 0.f;
+    const vec3 &reference_point = facets.front().at(0);
+    double volume = 0.;
     for (const std::array<vec3, 3> &facet: facets) {
-        volume += (1.f / 6.f) * facet.at(0) * cross(facet.at(1), facet.at(2));
+        volume += signedTetrahedronVolume(reference_point, facet.at(0), facet.at(1), facet.at(2));
     }
-    return std::abs(volume);
+    return float(std::abs(volume));
 }
 
 // ============== CONE CLASS METHOD DEFINITIONS ==============

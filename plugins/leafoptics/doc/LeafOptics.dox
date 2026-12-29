@@ -368,29 +368,52 @@ The method populates all nine parameters in the \ref LeafOpticsProperties struct
 
 \subsection LOLibrarySpecies Available Species
 
-The library contains parameters fitted to measured leaf spectra using robust optimization. Most species are fitted to LOPEX93 spectral library samples; "common_bean" and "cowpea" are fitted to spectra from the GEMINI field experiments. All species use PROSPECT-D mode (see \ref LOModes).
+The library contains parameters fitted to measured leaf spectra using robust optimization. Most species are fitted to the reflectance of LOPEX93 spectral library samples. "corn" and the species from "common_bean" on are fitted to both reflectance and transmittance measured with an integrating sphere (for "apple", to reflectance alone). All species use PROSPECT-D mode (see \ref LOModes).
 
 <table>
  <tr><th>Species Label</th><th>Scientific Name</th><th>N</th><th>Cab<br>(µg/cm²)</th><th>Car<br>(µg/cm²)</th><th>Ant<br>(µg/cm²)</th><th>Cbrown</th><th>Cw<br>(g/cm²)</th><th>Cm<br>(g/cm²)</th><th>R²</th><th>Source</th></tr>
  <tr><td>"default"</td><td>-</td><td>1.50</td><td>30.0</td><td>7.00</td><td>1.00</td><td>0.000</td><td>0.0150</td><td>0.0060</td><td>-</td><td>Helios defaults (the defaults of \ref LeafOpticsProperties)</td></tr>
  <tr><td>"garden_lettuce"</td><td>Lactuca sativa L.</td><td>2.01</td><td>30.3</td><td>6.99</td><td>1.36</td><td>0.107</td><td>0.0282</td><td>0.0053</td><td>0.993</td><td>LOPEX93 sample 0021</td></tr>
  <tr><td>"alfalfa"</td><td>Medicago sativa L.</td><td>2.01</td><td>43.6</td><td>10.3</td><td>1.34</td><td>0.000</td><td>0.0190</td><td>0.0047</td><td>0.994</td><td>LOPEX93 sample 0036</td></tr>
- <tr><td>"corn"</td><td>Zea mays L.</td><td>1.59</td><td>22.9</td><td>3.97</td><td>0.00</td><td>0.727</td><td>0.0150</td><td>0.0044</td><td>0.975</td><td>LOPEX93 sample 0041</td></tr>
+ <tr><td>"corn"</td><td>Zea mays L.</td><td>1.40</td><td>55.4</td><td>9.70</td><td>0.74</td><td>0.350</td><td>0.0146</td><td>0.0042</td><td>-</td><td>LOPEX93, 20 leaves</td></tr>
  <tr><td>"sunflower"</td><td>Helianthus annuus L.</td><td>1.76</td><td>54.1</td><td>12.9</td><td>1.75</td><td>0.011</td><td>0.0186</td><td>0.0064</td><td>0.995</td><td>LOPEX93 sample 0081</td></tr>
  <tr><td>"english_walnut"</td><td>Juglans regia L.</td><td>1.56</td><td>55.9</td><td>12.5</td><td>1.74</td><td>0.000</td><td>0.0128</td><td>0.0058</td><td>0.994</td><td>LOPEX93 sample 0091</td></tr>
  <tr><td>"rice"</td><td>Oryza sativa L.</td><td>1.67</td><td>37.2</td><td>10.0</td><td>0.00</td><td>0.028</td><td>0.0101</td><td>0.0048</td><td>0.998</td><td>LOPEX93 sample 0106</td></tr>
  <tr><td>"soybean"</td><td>Glycine max L.</td><td>1.54</td><td>46.4</td><td>12.1</td><td>0.65</td><td>0.000</td><td>0.0101</td><td>0.0029</td><td>0.997</td><td>LOPEX93 sample 0116</td></tr>
  <tr><td>"wine_grape"</td><td>Vitis vinifera L.</td><td>1.43</td><td>50.9</td><td>12.5</td><td>1.44</td><td>0.080</td><td>0.0109</td><td>0.0060</td><td>0.997</td><td>LOPEX93 sample 0276</td></tr>
  <tr><td>"tomato"</td><td>Lycopersicum esculentum</td><td>1.40</td><td>48.3</td><td>11.6</td><td>1.45</td><td>0.000</td><td>0.0156</td><td>0.0026</td><td>0.997</td><td>LOPEX93 sample 0316</td></tr>
- <tr><td>"common_bean"</td><td>Phaseolus vulgaris L.</td><td>1.44</td><td>42.4</td><td>15.6</td><td>0.84</td><td>0.000</td><td>0.0150</td><td>0.0020</td><td>-</td><td>GEMINI field experiments, day 35</td></tr>
- <tr><td>"cowpea"</td><td>Vigna unguiculata L.</td><td>1.23</td><td>61.5</td><td>25.6</td><td>2.52</td><td>0.000</td><td>0.0221</td><td>0.0011</td><td>-</td><td>GEMINI field experiments, day 48</td></tr>
+ <tr><td>"common_bean"</td><td>Phaseolus vulgaris L.</td><td>1.83</td><td>40.9</td><td>9.82</td><td>2.18</td><td>0.000</td><td>0.0206</td><td>0.0059</td><td>-</td><td>UC Davis, 150 field leaves, 2022</td></tr>
+ <tr><td>"cowpea"</td><td>Vigna unguiculata L.</td><td>2.02</td><td>68.0</td><td>21.34</td><td>2.09</td><td>0.000</td><td>0.0255</td><td>0.0092</td><td>-</td><td>UC Davis, 74 field leaves, 2026</td></tr>
+ <tr><td>"sorghum"</td><td>Sorghum bicolor L.</td><td>1.48</td><td>76.9</td><td>18.37</td><td>0.00</td><td>0.085</td><td>0.0123</td><td>0.0095</td><td>-</td><td>UC Davis, 98 field leaves, 2026</td></tr>
+ <tr><td>"almond"</td><td>Prunus dulcis</td><td>1.64</td><td>32.3</td><td>7.76</td><td>2.17</td><td>0.000</td><td>0.0143</td><td>0.0081</td><td>-</td><td>UC Davis, 4 leaves, 2023</td></tr>
+ <tr><td>"pistachio"</td><td>Pistacia vera L.</td><td>1.62</td><td>60.5</td><td>14.51</td><td>1.53</td><td>0.000</td><td>0.0282</td><td>0.0080</td><td>-</td><td>UC Davis, 4 leaves, 2024</td></tr>
+ <tr><td>"sugar_beet"</td><td>Beta vulgaris L.</td><td>1.62</td><td>44.2</td><td>11.29</td><td>0.54</td><td>0.000</td><td>0.0367</td><td>0.0065</td><td>-</td><td>LOPEX93, 5 leaves</td></tr>
+ <tr><td>"bell_pepper"</td><td>Capsicum annuum L.</td><td>1.72</td><td>75.2</td><td>18.13</td><td>1.90</td><td>0.182</td><td>0.0127</td><td>0.0043</td><td>-</td><td>119 plants, doi:10.21232/C2RP4W</td></tr>
+ <tr><td>"western_redbud"</td><td>Cercis occidentalis</td><td>1.64</td><td>67.5</td><td>16.20</td><td>3.68</td><td>0.000</td><td>0.0127</td><td>0.0081</td><td>-</td><td>UC Davis</td></tr>
+ <tr><td>"bindweed"</td><td>Convolvulus arvensis L.</td><td>2.10</td><td>64.4</td><td>15.46</td><td>2.11</td><td>0.120</td><td>0.0197</td><td>0.0086</td><td>-</td><td>UC Davis, 2022</td></tr>
+ <tr><td>"apple"</td><td>Malus domestica</td><td>2.43</td><td>48.5</td><td>11.63</td><td>2.46</td><td>0.000</td><td>0.0157</td><td>0.0044</td><td>-</td><td>420 scans, reflectance only, doi:10.5281/zenodo.24761801</td></tr>
 </table>
 
 **Notes:**
 - Species names are case-insensitive (e.g., "corn" and "CORN" are equivalent).
 - R² values computed as 1 - (RMSE² / variance), indicating goodness-of-fit to measured spectra. A dash indicates the reference spectra are not distributed with Helios, so the value is not reported.
 - All parameters were fitted without affine calibration using visible-robust optimization.
+- "corn" and the species from "common_bean" on are fitted by utilities/fit_prospect_RT.py to the spectra in spectral_data/measured_leaf_spectra.xml, with root mean square errors of 0.006-0.015 in reflectance and 0.006-0.022 in transmittance. The fit assumes that 4-7% of the light missed the UC Davis leaves (1-2% for corn, beet, pepper and apple) and was reflected by the white wall of the sphere, because the measured reflectance does not fall below 0.07-0.10 where the leaves absorb almost everything. This is inferred from the spectra themselves. Their dry mass is only weakly determined by the spectra, and their carotenoid content (except for "cowpea" and "sorghum") is set to 0.24 of the chlorophyll content. For "almond", water and dry mass are held near the means of 741 leaves (Chakraborty 2025, PhD thesis, UC Davis).
+- The contents of "corn" are held near those measured on the same leaves (47 µg/cm² of chlorophyll). Before v1.3.102 it was fitted to the reflectance of a single leaf, which gave it 23 µg/cm².
+- Applied to LOPEX93 leaves without their measured contents, the same fit returns the chlorophyll measured in most species within about 20%, but about 50% too much in corn, so the chlorophyll of "sorghum", also a C4 grass, may be too high even though its spectra match.
+- For "apple" only reflectance was measured, so its transmittance is an inference: it follows from the fitted leaf, with water and dry mass held near those of apricot and black cherry leaves.
+- Before v1.3.102, "common_bean" and "cowpea" were fitted to spectra whose reflectance and transmittance had been exchanged.
 - LOPEX93 dataset: Hosgood B. et al. (1994), Leaf Optical Properties Experiment 93 (LOPEX93), EUR 16095 EN.
+
+\subsection LOLibraryPlants Leaves of the PlantArchitecture Library
+
+The leaves of plants built from the PlantArchitecture library name their entry in this library in the object data "leaf_optics_species", and \ref LeafOptics::runFromLeafSpecies() gives each leaf the spectra of its own species:
+
+~~~~~~{.cpp}
+leafoptics.runFromLeafSpecies( plantarchitecture.getAllLeafUUIDs() );
+~~~~~~
+
+The radiation model gives these leaves the same spectra by default without LeafOptics (see \ref PlantOrganSpectraDoc). Running LeafOptics adds what needs the model: spectra for the tissues of a leaf with a class map (\ref LeafOpticsClassMaps), and the leaf properties that chlorophyll fluorescence is calculated from (\ref LOSIFIntegration). For spectra that follow leaf nitrogen, use the \ref LONitrogenAuto "nitrogen-based mode" instead, with the fixed properties taken from the species.
 
 \subsection LOLibraryError Error Handling
 
@@ -610,7 +633,7 @@ When \ref LeafOptics::run(const std::vector<uint> &, const LeafOpticsProperties 
 
 So the classes follow the properties the leaf is given, and a class with both scales equal to 1 has exactly the leaf's spectra. The spectra are written as global data "leaf_reflectivity_[label]_[class map]_class[k]" and "leaf_transmissivity_[label]_[class map]_class[k]", and the palette is named "leaf_[label]_[class map]", where [class map] is the class map's file name without its extension. The primitives are still given "reflectivity_spectrum", "transmissivity_spectrum" and "fluspect_spectrum" as usual, though the radiation model uses the spectral texture rather than the first two. Calling run() again with new properties recalculates the class spectra, and \ref LeafOptics::runFromObjectData() and the \ref LONitrogenAuto "nitrogen-based mode" give each value or nitrogen bin its own palette in the same way.
 
-The sorghum, maize and wheat library models of the PlantArchitecture plug-in, whose leaves use the same sorghum leaf photograph, record its class map (SorghumLeaf_classes.png, which picks out the midrib) on their leaves, as the apple models record AppleLeaf_classes.png on theirs, so running LeafOptics on them is all that is needed:
+The library models of the PlantArchitecture plug-in whose leaves have a texture record its class map on their leaves (but rice, whose leaves change image as they age), so running LeafOptics on them is all that is needed:
 
 ~~~~~~{.cpp}
 plantarchitecture.loadPlantModelFromLibrary("sorghum");
@@ -622,7 +645,7 @@ leafoptics.getPropertiesFromLibrary("corn", properties);
 leafoptics.run(plantarchitecture.getAllPlantUUIDs(plantID), properties, "sorghum");  // leaves with a midrib, stems with one spectrum
 ~~~~~~
 
-Without LeafOptics, the class map is not used, and leaves have whatever spectra or values they are given.
+Without LeafOptics, RadiationModel::applySpectralClassMaps() gives leaves of library plants that are on their default spectra the same spectra for the species they name.
 
 Some things to keep in mind:
 - An error is raised, before any primitive is changed, if a class map does not exist, has no class definitions, defines its classes other than as 1, 2, 3 and so on, has a class the definitions lack, or has a scale that is not a positive number.
@@ -753,7 +776,7 @@ All primitives belonging to the same parent object receive the same spectrum ass
 
 \subsection LONitrogenUpdate Efficient Update Path
 
-When nitrogen values have changed but the primitive set is unchanged, use \ref LeafOptics::updateNitrogenBasedSpectra() for more efficient updates:
+When nitrogen values have changed but no leaves have been added, use \ref LeafOptics::updateNitrogenBasedSpectra() for more efficient updates:
 
 ~~~~~~{.cpp}
 // After nitrogen model advances time
@@ -763,7 +786,7 @@ plantarch.advanceTime(1.0f);
 leafoptics.updateNitrogenBasedSpectra();
 ~~~~~~
 
-This method re-reads nitrogen from parent objects and reassigns primitives if the change exceeds configured thresholds. It throws an error if nitrogen mode has not been initialized.
+This method re-reads nitrogen from parent objects and reassigns primitives if the change exceeds configured thresholds, and rebuilds the bins when nitrogen has left the range they span, as \ref LeafOptics::run(const std::vector<uint> &, const LeafOpticsProperties_Nauto &) "run()" does. Leaves that have been deleted are dropped, but new leaves are given spectra only by "run()". It throws an error if nitrogen mode has not been initialized.
 
 \subsection LONitrogenBinning Adaptive Binning Algorithm
 
@@ -860,7 +883,7 @@ int main() {
         leaf_UUIDs = plantarch.getAllLeafUUIDs();
         leafoptics.run(leaf_UUIDs, N_optics);
 
-        // Alternative: fast update when primitive set is unchanged
+        // Alternative: fast update when no leaves have been added
         // leafoptics.updateNitrogenBasedSpectra();
 
         // Run radiation with current spectra

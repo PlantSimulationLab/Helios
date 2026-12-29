@@ -913,7 +913,7 @@ The built-in function for procedural leaf generation generates leaf geometries b
 | --- **parameters for procedural parametric leaf generation** --- ||||
 | leaf_texture_file | \htmlonly<span style="font-family: Courier, monospace; color: green;">std::string</span>\endhtmlonly | Must be specified | Path to the leaf texture image file. |
 | leaf_texture_series | \htmlonly<span style="font-family: Courier, monospace; color: green;">std::map&lt;int,std::vector&lt;std::vector&lt;std::string&gt;&gt;&gt;</span>\endhtmlonly | empty | Variants of the leaf texture image to choose among, so that leaves vary across the plant. Overrides leaf_texture_file. See \ref LeafTextureVariants. |
-| leaf_class_map_file | \htmlonly<span style="font-family: Courier, monospace; color: green;">std::map&lt;int,std::string&gt;</span>\endhtmlonly | empty | Class map of the leaf texture, from which the LeafOptics plug-in gives the leaf's tissues, such as a pale midrib, their own spectra. Recorded on each leaf triangle that covers a class as the primitive data "spectral_class_map". Set to SorghumLeaf_classes.png by the sorghum, maize and wheat library models and to AppleLeaf_classes.png by the apple models; clear it if their leaf texture is replaced. Cannot be combined with leaf_texture_series. See the LeafOptics documentation, "Leaves with a Class Map". |
+| leaf_class_map_file | \htmlonly<span style="font-family: Courier, monospace; color: green;">std::map&lt;int,std::string&gt;</span>\endhtmlonly | empty | Class map of the leaf texture, from which RadiationModel::applySpectralClassMaps() and the LeafOptics plug-in give the leaf's tissues, such as a pale midrib, their own spectra. Recorded on each leaf triangle that covers a class as the primitive data "spectral_class_map". Set by every library model with a leaf texture but rice (the cucumber and olive models record theirs without setting it). If the leaf texture of such a model is replaced by one of another resolution or outline, or leaf_texture_series is set, the model's class map is dropped with a warning; any other class map that does not fit raises an error. See the LeafOptics documentation, "Leaves with a Class Map". |
 | leaf_texture_stage_ages | \htmlonly<span style="font-family: Courier, monospace; color: green;">std::vector&lt;float&gt;</span>\endhtmlonly | empty | Age of a leaf in days at which each image of a variant in leaf_texture_series begins. See \ref LeafTextureStages. |
 | leaf_aspect_ratio | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 1.0 | Ratio of leaf width to leaf length. |
 | midrib_fold_fraction | \htmlonly<span style="font-family: Courier, monospace; color: green;">float</span>\endhtmlonly | 0.0 | Fraction of folding along midrib (=0 leaf is flat, =1 leaf is completely folded in half). |
@@ -2833,6 +2833,10 @@ The PlantArchitecture plugin includes an optional carbohydrate model that simula
 
 The PlantArchitecture plugin includes an optional nitrogen model that simulates nitrogen uptake, allocation, and stress effects on plant growth. This model tracks nitrogen in a three-level pool structure (root, available, and per-leaf pools), implements rate-limited nitrogen accumulation in leaves, simulates age-based nitrogen remobilization from old to young leaves, and calculates a nitrogen stress factor that other plugins can use to modify photosynthesis and growth rates. For detailed information on using the nitrogen model, see the \subpage NitrogenModelDoc.
 
+\section PlantArchSpectra Default Organ Spectra
+
+The organs of plants built from the library carry the labels of default reflectivity and transmissivity spectra, which the radiation model uses for any organ that is given no optical properties of its own. Where each spectrum comes from, and which are stand-ins for measurements that are missing, is documented in \subpage PlantOrganSpectraDoc.
+
 \section PlantArchLeafAngle Prescribing the Leaf Angle Distribution
 
 The leaf angles a plant model generates follow from its phytomer parameters, and are whatever the
@@ -3147,15 +3151,32 @@ plantarchitecture.writePlantStructureUSD(plantID, "bean.usda");
 The plant is converted to an articulation as follows:
 
 - <b>Woody and tube segments.</b> Each segment of the internode, petiole, and peduncle tubes becomes a rigid link with a capsule collision shape and the corresponding piece of the tube mesh as its visual geometry. Its mass is computed from the capsule volume and \ref USDExportParameters::wood_density. Segments shorter than \ref USDExportParameters::min_segment_length are skipped.
-- <b>Organs.</b> Each leaf, flower, and fruit becomes a rigid link carrying its full visual mesh, with a convex-hull collision mesh. Leaf mass is the leaf area times \ref USDExportParameters::leaf_mass_per_area; flowers and fruit are given the fixed masses \ref USDExportParameters::flower_mass and \ref USDExportParameters::fruit_mass. Petioles and peduncles are only exported if they carry at least one leaf, flower, or fruit.
+- <b>Organs.</b> Each leaf, flower, and fruit becomes a rigid link carrying its full visual mesh, with a convex-hull collision mesh. Leaf mass is the current area of that leaf's blade times \ref USDExportParameters::leaf_mass_per_area, and at least a milligram per link; flowers and fruit are given the fixed masses \ref USDExportParameters::flower_mass and \ref USDExportParameters::fruit_mass. Petioles and peduncles are only exported if they carry at least one leaf, flower, or fruit.
+- <b>Center of mass.</b> The origin of every link is its center of mass, and the file says so: that of the blade's surface for a leaf, and of the enclosed volume for a fruit.
 - <b>Joints.</b> Adjacent links are connected by D6 joints that lock translation, limit bending to +/-60 degrees about the two axes perpendicular to the parent segment, and carry a rotational spring on each axis. The rest pose of each joint is the plant's pose at export, so the exported plant starts in the shape it had in Helios. Joints between tube segments have the beam bending stiffness \f$K = E I / L\f$, where \f$E\f$ is \ref USDExportParameters::elastic_modulus, \f$I = \pi r^4/4\f$ uses the mean radius of the two segments, and \f$L\f$ is the segment length. Their damping is \f$K\f$ times \ref USDExportParameters::damping_time_constant. Joints attaching leaves, flowers, and fruit instead use the fixed \ref USDExportParameters::organ_spring_stiffness and \ref USDExportParameters::organ_spring_damping.
 - <b>Anchoring.</b> The base of the plant is attached to the world by a fixed joint, so the plant stays rooted in place. Self-collision within the plant is disabled.
-- <b>Scene.</b> A <span style="font-family: Courier, monospace; color: blue;">PhysicsScene</span> prim is written with gravity of 9.81 m/s<sup>2</sup> in the -z direction, GPU dynamics, and the TGS solver. Collision shapes use a physics material with the friction and restitution given in \ref USDExportParameters.
+- <b>Scene.</b> A <span style="font-family: Courier, monospace; color: blue;">PhysicsScene</span> prim is written with gravity of 9.81 m/s<sup>2</sup> in the -z direction, GPU dynamics, and the solver given by \ref USDExportParameters::physx_solver_type. Collision shapes use a physics material with the friction and restitution given in \ref USDExportParameters.
 
 <b>Numerical stability.</b> The beam stiffness of a short, light segment is far higher than a physics solver can integrate at a typical step rate. A plant exported with the physical values alone collapses as soon as the simulation starts. To prevent this, each joint is given <i>armature</i>, an artificial rotational inertia. The armature is sized so that the joint's own natural frequency, \f$\sqrt{K/\mathrm{armature}}\f$, does not exceed \ref USDExportParameters::armature_stability_ratio times \ref USDExportParameters::physics_steps_per_second. The armature adds no weight, so the deflection of the plant under gravity is unchanged, and it is small compared with the inertia of the limb beyond each joint, so limb-scale motion is largely unaffected. Two practical consequences follow:
 
 - \ref USDExportParameters::physics_steps_per_second must match the step rate the simulation will actually run at (60 Hz by default). If the simulation runs at a coarser step, the plant may be unstable.
-- If a plant still behaves erratically, lower \ref USDExportParameters::armature_stability_ratio. Lower values are more stable but add more armature, which slows the swaying of small limbs.
+- If a plant still droops or behaves erratically on its own, lower \ref USDExportParameters::armature_stability_ratio. Lower values are more stable but add more armature, which slows the swaying of small limbs. At 8, PhysX does not hold plants up.
+
+<b>Plants in a scene of your own.</b> The solver settings in the file were chosen for plants that a robot pushes. Some of them belong to the physics scene, and a stage that references the plant has its own, so set these there:
+
+- <b>Solver.</b> Set <span style="font-family: Courier, monospace; color: blue;">physxScene:solverType</span> to PGS. With TGS, a push can throw a plant apart within a single step, with or without leaves that bend, and leaves sag by about a centimeter.
+- <b>Iterations.</b> PhysX runs every articulation in the scene at the highest position iteration count of any of them, and one without a count at 32. Give the robot the plant's count, \ref USDExportParameters::solver_position_iterations, or the scene runs at the robot's. At 8, steps took 2.6 to 2.9 times less time than at 32. If the scene has to use TGS, use at least 32 for the plants: at 8 they droop by centimeters.
+- <b>Step rate.</b> Use 120 steps per second, and set \ref USDExportParameters::physics_steps_per_second to match. 60 is not enough for plants that are pushed.
+
+In IsaacSim 6.1, strawberry and cherry tomato plants were pushed along varied paths at 120 steps per second, with this many blowing up (a link passing 20 m/s, or a position that is not finite):
+
+| Settings | Plants that blew up |
+| -------- | ------------------- |
+| TGS, 32 iterations, rigid contact, no joint speed cap | 193 of 1968 |
+| PGS, 32 iterations, and the default contact and joint speed cap | 15 of 1968 |
+| PGS, 8 iterations, and the default contact and joint speed cap | 0 of 608 |
+
+Leaves sagged by at most 5 mm with PGS at 8 iterations, and by less at 32. A plant can still blow up now and then, so reset a simulation in which any link moves faster than about 20 m/s.
 
 The export parameters are set by passing a \ref USDExportParameters structure:
 
@@ -3173,7 +3194,7 @@ plantarchitecture.writePlantStructureUSD(plantID, "bean.usda", params);
 | elastic_modulus | 5e9 | Pa | Young's modulus used for the bending stiffness of tube-segment joints. |
 | wood_density | 800 | kg/m<sup>3</sup> | Density used to compute the mass of tube segments from their capsule volume. |
 | damping_time_constant | 0.02 | s | Damping of tube-segment joints, as a multiple of their stiffness. Must be non-negative. |
-| armature_stability_ratio | 8 | - | Cap on each joint's natural frequency, as a multiple of the physics step rate. Lower is more stable. Must be positive. |
+| armature_stability_ratio | 1 | - | Cap on each joint's natural frequency, as a multiple of the physics step rate. Lower is more stable. Must be positive. |
 | physics_steps_per_second | 60 | Hz | Physics step rate the simulation will run at, used to size the joint armature. Must be positive. |
 | static_friction | 0.5 | - | Static friction coefficient of the collision material. |
 | dynamic_friction | 0.3 | - | Dynamic friction coefficient of the collision material. |
@@ -3183,8 +3204,39 @@ plantarchitecture.writePlantStructureUSD(plantID, "bean.usda", params);
 | leaf_mass_per_area | 0.05 | kg/m<sup>2</sup> | Leaf mass per unit leaf area. |
 | fruit_mass | 0.01 | kg | Mass of each fruit. |
 | flower_mass | 0.002 | kg | Mass of each flower. |
-| solver_position_iterations | 32 | - | PhysX articulation solver position iteration count. |
+| solver_position_iterations | 8 | - | PhysX articulation solver position iteration count. PhysX uses the highest of any articulation in the scene. |
+| physx_solver_type | PGS | - | PhysX solver of the file's physics scene, "TGS" or "PGS". A stage that references the plant has to set its own scene to match. |
+| contact_stiffness | 200 | N/m | Contact stiffness of every link except fruit. Zero makes every contact rigid. |
+| contact_damping | 2 | N s/m | Contact damping of every link except fruit, used when contact_stiffness is positive. |
+| max_joint_velocity | 3000 | deg/s | Cap on the speed of every joint. Zero sets no cap. |
 | min_segment_length | 0.001 | m | Tube segments shorter than this are skipped. |
+| leaf_segments | 1 | - | Number of rigid segments each leaf blade is divided into along its midrib, joined by hinges. |
+| leaf_bending_stiffness | 0 | N m | Bending stiffness of the blade per unit width. Zero keeps the blade rigid. Needed when leaf_segments is more than 1. |
+| segmented_leaf_objIDs | not set | - | Object IDs of the leaves to divide. Every leaf is divided when it is not set, and none when it is an empty list. |
+| petiole_elastic_modulus | 0 | Pa | Young's modulus of petioles and leaflet stalks. Zero uses elastic_modulus. |
+| gravity_preload | false | - | Preload every joint to carry the weight beyond it, so that the plant keeps its shape under gravity. |
+| damping_ratio | 0 | - | Least damping of each joint, as a fraction of the critical damping of everything beyond it. |
+
+<b>Leaves that bend.</b> By default each leaf is one rigid piece on a stiff joint. When leaves are pushed aside, such as by a robot reaching for fruit behind them, their blades can be made to bend by dividing them into segments with hinges between them:
+
+~~~~~~
+USDExportParameters params;
+params.leaf_segments = 3;
+params.leaf_bending_stiffness = 2e-4;     // N*m; bending stiffness of the blade per unit width, measured as described below
+params.petiole_elastic_modulus = 1e8;     // Pa; green petioles are much softer than wood
+params.gravity_preload = true;            // the plant keeps the shape it was grown in
+params.damping_ratio = 0.5;               // leaves settle soon after they are let go
+params.segmented_leaf_objIDs = plantarchitecture.getPlantLeafObjectIDsNearFruit(plantID, 0.05); // only the leaves within 5 cm of a fruit
+~~~~~~
+
+The values above are placeholders to show the units, not measurements for any species.
+
+- <b>Stiffness.</b> The blade's bending stiffness per unit width is \f$D = E h^3/12\f$ for a uniform blade of thickness \f$h\f$. To measure it, clamp a leaf level at the base of its blade and record how far its tip droops, \f$d\f$, over its length \f$L\f$. If the droop is small compared with the length, \f$D = m g L^4 / (8 d)\f$, where \f$m\f$ is the leaf mass per area and \f$g\f$ is 9.81 m/s<sup>2</sup>. Each hinge has the stiffness \f$D w / l\f$ of the strip of blade it stands for, of width \f$w\f$ and length \f$l\f$. The joint at the base of the leaf combines the bending of the first part of the blade, of the leaflet's stalk, and \ref USDExportParameters::organ_spring_stiffness.
+- <b>Number of segments.</b> The droop of a uniform blade under its own weight does not depend on the number of segments. Three are usually enough for a leaf that is pushed by something.
+- <b>Weight.</b> A leaf already has the shape it takes under its own weight, so its joints are preloaded to carry that weight and gravity does not bend it a second time. \ref USDExportParameters::gravity_preload does the same for the rest of the plant, and is worth setting whenever petioles are soft. When something is cut off, what is left springs up as a real plant does.
+- <b>Damping.</b> The joints of these leaves are damped by \ref USDExportParameters::damping_time_constant. Soft petioles that carry much weight can still sway for several seconds after they are let go. \ref USDExportParameters::damping_ratio damps each joint for the weight it carries, which settles them sooner.
+- <b>Speed.</b> Each segment adds a joint, so divide only the leaves that matter with \ref USDExportParameters::segmented_leaf_objIDs. PlantArchitecture::getPlantLeafObjectIDsNearFruit() finds those close to fruit. Every other leaf stays in one piece but gets the same stiffness at its base.
+- <b>Limits.</b> The blade bends along its length but does not fold about its midrib. Only leaves built by the default leaf prototype can be divided; leaves read from an OBJ file or built by a custom prototype function stay in one piece, and a warning gives their number.
 
 To use the plant in IsaacSim, open the <span style="font-family: Courier, monospace; color: blue;">.usda</span> file directly, or add it to an existing stage as a reference. When it is added to an existing stage, \ref USDExportParameters::physics_steps_per_second should match the step rate of that stage's simulation.
 

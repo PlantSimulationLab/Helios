@@ -318,6 +318,61 @@ TEST_CASE("Core Context State and Configuration") {
         DOCTEST_CHECK(advanced());
     }
 
+    SUBCASE("Object data revision") {
+        // As for primitive data: kept per label, and advances with every change made through the Context to object data of that label on any object
+        Context ctx;
+        const uint o0 = ctx.addTileObject(make_vec3(0, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 2));
+        const uint o1 = ctx.addTileObject(make_vec3(2, 0, 0), make_vec2(1, 1), nullrotation, make_int2(2, 2));
+        const std::vector<uint> both{o0, o1};
+        DOCTEST_CHECK(ctx.getObjectDataRevision("rho") == 0); // no object has ever had it
+
+        uint64_t revision = 0;
+        auto advanced = [&]() {
+            const uint64_t now = ctx.getObjectDataRevision("rho");
+            const bool moved = now > revision;
+            revision = now;
+            return moved;
+        };
+
+        ctx.setObjectData(o0, "rho", 0.2f);
+        DOCTEST_CHECK(advanced());
+        DOCTEST_CHECK(!advanced()); // reading it does not advance it
+        ctx.setObjectData(o0, "rho", 0.2f); // setting the value it already has counts as a change
+        DOCTEST_CHECK(advanced());
+        ctx.setObjectData(o0, "rho", std::vector<float>{0.3f});
+        DOCTEST_CHECK(advanced());
+        ctx.setObjectData(both, "rho", 0.4f);
+        DOCTEST_CHECK(advanced());
+
+        // Other labels and other kinds of data leave it alone
+        ctx.setObjectData(both, "other", 1.f);
+        ctx.clearObjectData(o0, "never_set");
+        ctx.setPrimitiveData(ctx.getObjectPrimitiveUUIDs(o0), "rho", 0.1f);
+        ctx.setGlobalData("rho", 0.1f);
+        DOCTEST_CHECK(!advanced());
+
+        // Copies and renames change the labels they write to and remove
+        ctx.duplicateObjectData(o1, "other", "rho");
+        DOCTEST_CHECK(advanced());
+        ctx.renameObjectData(o1, "rho", "rho_old");
+        DOCTEST_CHECK(advanced());
+        DOCTEST_CHECK(ctx.getObjectDataRevision("rho_old") > 0);
+        ctx.copyObjectData(o0, o1); // o1 gains the data
+        DOCTEST_CHECK(advanced());
+
+        // Removing it, from one object, from several and from all
+        ctx.clearObjectData(o1, "rho");
+        DOCTEST_CHECK(advanced());
+        ctx.clearObjectData(o1, "rho"); // nothing left to remove
+        DOCTEST_CHECK(!advanced());
+        ctx.clearObjectData(std::vector<uint>{o0}, "rho");
+        DOCTEST_CHECK(advanced());
+        ctx.setObjectData(o0, "rho", 0.2f);
+        DOCTEST_CHECK(advanced());
+        ctx.clearObjectData("rho");
+        DOCTEST_CHECK(advanced());
+    }
+
     SUBCASE("Primitive data revision") {
         // Kept per label: advances with every change to primitive data of that label on any primitive, and with nothing else
         Context ctx;
@@ -8398,6 +8453,191 @@ TEST_CASE("Polymesh volume comes from the parts of the mesh that enclose somethi
 
         DOCTEST_CHECK(ctx.getPolymeshObjectVolume(ObjID) == doctest::Approx(2.f * 8.f * h * h * h).epsilon(1e-4));
     }
+}
+
+DOCTEST_TEST_CASE("getPolymeshObjectVolume does not depend on where the object sits") {
+    // The volume was summed in single precision from the origin of the scene, so the terms, which have to cancel down to the volume of the object, grew with the square of its distance from the origin. A fruit
+    // of a plant some tens of meters away reported many times its volume.
+    const float radius = 0.02f;
+    const uint subdivisions = 12;
+    std::vector<vec3> vertices;
+    std::vector<int3> faces;
+    vertices.push_back(make_vec3(0, 0, -radius));
+    for (uint ring = 1; ring < subdivisions; ring++) {
+        const float elevation = -0.5f * float(M_PI) + float(M_PI) * float(ring) / float(subdivisions);
+        for (uint segment = 0; segment < subdivisions; segment++) {
+            vertices.push_back(sphere2cart(make_SphericalCoord(radius, elevation, 2.f * float(M_PI) * float(segment) / float(subdivisions))));
+        }
+    }
+    vertices.push_back(make_vec3(0, 0, radius));
+    const int top = int(vertices.size()) - 1;
+    auto ringVertex = [&](uint ring, uint segment) { return int(1 + (ring - 1) * subdivisions + segment % subdivisions); };
+    for (uint segment = 0; segment < subdivisions; segment++) {
+        faces.push_back(make_int3(0, ringVertex(1, segment + 1), ringVertex(1, segment)));
+        for (uint ring = 1; ring + 1 < subdivisions; ring++) {
+            faces.push_back(make_int3(ringVertex(ring, segment), ringVertex(ring, segment + 1), ringVertex(ring + 1, segment + 1)));
+            faces.push_back(make_int3(ringVertex(ring, segment), ringVertex(ring + 1, segment + 1), ringVertex(ring + 1, segment)));
+        }
+        faces.push_back(make_int3(ringVertex(subdivisions - 1, segment), ringVertex(subdivisions - 1, segment + 1), top));
+    }
+
+    for (bool with_face_table: {true, false}) {
+        DOCTEST_CAPTURE(with_face_table);
+        float volume_at_origin = 0.f;
+        for (const vec3 &position: {make_vec3(0, 0, 0), make_vec3(5, 3, 1), make_vec3(60, 40, 1), make_vec3(100, 100, 1), make_vec3(-250, 400, 1)}) {
+            DOCTEST_CAPTURE(position.x);
+            Context ctx;
+            std::vector<vec3> placed_vertices;
+            for (const vec3 &vertex: vertices) {
+                placed_vertices.push_back(vertex + position);
+            }
+            std::vector<uint> UUIDs;
+            for (const int3 &face: faces) {
+                UUIDs.push_back(ctx.addTriangle(placed_vertices.at(face.x), placed_vertices.at(face.y), placed_vertices.at(face.z)));
+            }
+            const uint ObjID = ctx.addPolymeshObject(UUIDs);
+            if (with_face_table) {
+                ctx.setPolymeshObjectTopology(ObjID, placed_vertices, faces, UUIDs, {}, {}, NORMAL_SOURCE_NONE);
+            }
+            const float volume = ctx.getPolymeshObjectVolume(ObjID);
+            if (position.x == 0.f) {
+                volume_at_origin = volume;
+                DOCTEST_CHECK(volume == doctest::Approx(4.f / 3.f * float(M_PI) * radius * radius * radius).epsilon(0.1).scale(0));
+            }
+            // What is left is the rounding of the vertices themselves, which are held to about 0.03 mm at 400 m
+            DOCTEST_CHECK(volume == doctest::Approx(volume_at_origin).epsilon(0.01).scale(0));
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("getPolymeshObjectConnectedPrimitives tells the pieces of a mesh apart") {
+    Context ctx;
+    // Two 2x2 leaves of triangles that touch at one corner, and a loose patch
+    auto addLeaf = [&](const vec3 &corner) {
+        std::vector<uint> UUIDs;
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 2; j++) {
+                const vec3 v0 = corner + make_vec3(float(i), float(j), 0);
+                UUIDs.push_back(ctx.addTriangle(v0, v0 + make_vec3(1, 0, 0), v0 + make_vec3(1, 1, 0)));
+                UUIDs.push_back(ctx.addTriangle(v0, v0 + make_vec3(1, 1, 0), v0 + make_vec3(0, 1, 0)));
+            }
+        }
+        return UUIDs;
+    };
+    const std::vector<uint> leaf_a = addLeaf(make_vec3(0, 0, 0));
+    const std::vector<uint> leaf_b = addLeaf(make_vec3(2, 2, 0));
+    const uint loose_patch = ctx.addPatch(make_vec3(10, 0, 0), make_vec2(1, 1), make_SphericalCoord(0.3f, 0.4f));
+    std::vector<uint> members = leaf_a;
+    members.insert(members.end(), leaf_b.begin(), leaf_b.end());
+    members.push_back(loose_patch);
+    const uint ObjID = ctx.addPolymeshObject(members);
+
+    std::vector<std::vector<uint>> pieces = ctx.getPolymeshObjectConnectedPrimitives(ObjID);
+    DOCTEST_REQUIRE(pieces.size() == 3);
+    DOCTEST_CHECK(pieces.at(0) == leaf_a);
+    DOCTEST_CHECK(pieces.at(1) == leaf_b);
+    DOCTEST_CHECK(pieces.at(2) == std::vector<uint>{loose_patch});
+
+    SUBCASE("moving the whole object changes nothing") {
+        ctx.rotateObject(ObjID, 0.7f, make_vec3(1, 1, 0));
+        ctx.translateObject(ObjID, make_vec3(80, -120, 3));
+        DOCTEST_CHECK(ctx.getPolymeshObjectConnectedPrimitives(ObjID) == pieces);
+        // Worked out afresh from the moved geometry
+        const uint copy_ObjID = ctx.copyObject(ObjID);
+        const std::vector<std::vector<uint>> copy_pieces = ctx.getPolymeshObjectConnectedPrimitives(copy_ObjID);
+        DOCTEST_REQUIRE(copy_pieces.size() == 3);
+        DOCTEST_CHECK(copy_pieces.at(0).size() == leaf_a.size());
+        DOCTEST_CHECK(copy_pieces.at(2).size() == 1);
+    }
+
+    SUBCASE("moving a primitive of the mesh detaches it") {
+        ctx.translatePrimitive(leaf_a.front(), make_vec3(0, 0, 1));
+        pieces = ctx.getPolymeshObjectConnectedPrimitives(ObjID);
+        DOCTEST_REQUIRE(pieces.size() == 4);
+        DOCTEST_CHECK(pieces.at(0) == std::vector<uint>{leaf_a.front()});
+        // Put back through its vertices, it is attached again
+        ctx.setTriangleVertices(leaf_a.front(), make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(1, 1, 0));
+        DOCTEST_CHECK(ctx.getPolymeshObjectConnectedPrimitives(ObjID).size() == 3);
+    }
+
+    SUBCASE("deleting primitives can split a piece") {
+        ctx.deletePrimitive(loose_patch);
+        DOCTEST_CHECK(ctx.getPolymeshObjectConnectedPrimitives(ObjID).size() == 2);
+        ctx.deletePrimitive(std::vector<uint>{leaf_a.at(2), leaf_a.at(3), leaf_a.at(4), leaf_a.at(5)}); // leaves two quads on a diagonal
+        DOCTEST_CHECK(ctx.getPolymeshObjectConnectedPrimitives(ObjID).size() == 3);
+    }
+
+    SUBCASE("a mesh loaded from a file") {
+        const std::string filename = (std::filesystem::temp_directory_path() / "helios_test_connected_pieces.obj").string();
+        ctx.writeOBJ(filename, members, true);
+        Context ctx_loaded;
+        const std::vector<uint> loaded_UUIDs = ctx_loaded.loadOBJ(filename.c_str(), true);
+        std::filesystem::remove(filename);
+        const std::vector<std::vector<uint>> loaded_pieces = ctx_loaded.getPolymeshObjectConnectedPrimitives(ctx_loaded.getPrimitiveParentObjectID(loaded_UUIDs.front()));
+        DOCTEST_REQUIRE(loaded_pieces.size() == 3);
+        DOCTEST_CHECK(loaded_pieces.at(0).size() == 8);
+        DOCTEST_CHECK(loaded_pieces.at(1).size() == 8);
+        DOCTEST_CHECK(loaded_pieces.at(2).size() == 2);
+    }
+
+    SUBCASE("a mesh in one piece") {
+        const uint tile_ObjID = ctx.addPolymeshObject(addLeaf(make_vec3(20, 0, 0)));
+        DOCTEST_REQUIRE(ctx.getPolymeshObjectConnectedPrimitives(tile_ObjID).size() == 1);
+        DOCTEST_CHECK(ctx.getPolymeshObjectConnectedPrimitives(tile_ObjID).front() == ctx.getObjectPrimitiveUUIDs(tile_ObjID));
+    }
+}
+
+DOCTEST_TEST_CASE("Solid fraction of triangles that cover only a small part of a texture") {
+    const std::string filename = (std::filesystem::temp_directory_path() / "helios_test_solid_fraction.png").string();
+
+    SUBCASE("a triangle smaller than a texel is as solid as the texel it lies on") {
+        // The solid fraction counted the texels whose center lies in the triangle. A triangle between the centers had none and was given a solid fraction of zero, and so no area: a finely divided surface with a
+        // coarse texture lost most of its area.
+        const int resolution = 64;
+        std::vector<RGBAcolor> pixels;
+        for (int row = 0; row < resolution; row++) {
+            for (int column = 0; column < resolution; column++) {
+                pixels.push_back(make_RGBAcolor(0.3f, 0.6f, 0.2f, column < resolution / 2 ? 1.f : 0.f)); // the left half is solid
+            }
+        }
+        writePNG(filename, resolution, resolution, pixels);
+
+        Context ctx;
+        const int divisions = 200;
+        const float spacing = 1.f / float(divisions);
+        float area_left = 0.f, area_right = 0.f;
+        for (int i = 0; i < divisions; i++) {
+            for (int j = 0; j < divisions; j++) {
+                const vec2 uv = make_vec2(spacing * float(i), spacing * float(j));
+                const vec3 corner = make_vec3(uv.x, uv.y, 0);
+                const uint UUID = ctx.addTriangle(corner, corner + make_vec3(spacing, 0, 0), corner + make_vec3(spacing, spacing, 0), filename.c_str(), uv, uv + make_vec2(spacing, 0), uv + make_vec2(spacing, spacing));
+                (i < divisions / 2 ? area_left : area_right) += ctx.getPrimitiveArea(UUID);
+            }
+        }
+        DOCTEST_CHECK(area_left == doctest::Approx(0.25f).epsilon(0.03).scale(0)); // the lower triangle of each square, over half of the surface
+        DOCTEST_CHECK(area_right < 0.01f);
+    }
+
+    SUBCASE("its cost does not depend on the size of the image") {
+        // The whole image was copied for each triangle with texture coordinates of its own, which took 0.6 ms for each one with this image, and four times as long for an image of twice the resolution
+        const int resolution = 1024;
+        std::vector<RGBAcolor> pixels(resolution * resolution, make_RGBAcolor(0.3f, 0.6f, 0.2f, 1.f));
+        pixels.front().a = 0.f; // so that the image is not solid throughout
+        writePNG(filename, resolution, resolution, pixels);
+
+        Context ctx;
+        const int triangle_count = 10000;
+        ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0, 1, 0), filename.c_str(), make_vec2(0, 0), make_vec2(1, 0), make_vec2(0, 1)); // reads the image
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < triangle_count; i++) {
+            const vec2 uv = make_vec2(0.0095f * float(i % 100), 0.0095f * float(i / 100));
+            ctx.addTriangle(make_vec3(0, 0, 0), make_vec3(1, 0, 0), make_vec3(0, 1, 0), filename.c_str(), uv, uv + make_vec2(0.01f, 0), uv + make_vec2(0, 0.01f));
+        }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        DOCTEST_CHECK_MESSAGE(seconds < 2., "adding " << triangle_count << " textured triangles took " << seconds << " s");
+    }
+
+    std::filesystem::remove(filename);
 }
 
 DOCTEST_TEST_CASE("setObjectAverageNormal does not depend on where the object sits") {

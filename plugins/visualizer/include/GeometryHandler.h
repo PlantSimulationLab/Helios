@@ -124,6 +124,12 @@ public:
      */
     [[nodiscard]] size_t getLayoutRevision() const;
 
+    //! A number that changes whenever any geometry element is added, deleted or changed in any way
+    /**
+     * Anything derived from the geometry stays valid while this is unchanged.
+     */
+    [[nodiscard]] size_t getChangeRevision() const;
+
     //! A number that changes whenever the geometry that can cast a shadow changes
     /**
      * The geometry that casts shadows is the visible triangles and rectangles in Cartesian coordinates that are not part of the sky. The number changes when
@@ -616,6 +622,9 @@ private:
 
     //! \sa getLayoutRevision()
     size_t layout_revision = 0;
+
+    //! \sa getChangeRevision()
+    size_t change_revision = 0;
 
     //! \sa getShadowCasterRevision()
     size_t shadow_caster_revision = 0;

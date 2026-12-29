@@ -286,6 +286,41 @@ DOCTEST_TEST_CASE("CanopyGenerator keeps the plants of earlier canopies when ano
     DOCTEST_CHECK(!tomato_then_vine.getTrunkUUIDs(1).empty());
 }
 
+DOCTEST_TEST_CASE("CanopyGenerator spaces the leaves of every grapevine as its parameters ask") {
+    // The leaf spacing of each shoot of a VSP grapevine was drawn from a spread as large as the spacing itself, whatever leaf_spacing_fraction_spread was. Shoots drew spacings from zero to twice the one asked
+    // for, and as the number of leaves goes as one over the spacing, the vines had about half as much leaf area again as they should.
+    auto leafCounts = [](auto parameters, float spacing, float spread) {
+        Context context;
+        context.seedRandomGenerator(3);
+        CanopyGenerator canopygenerator(&context);
+        canopygenerator.disableMessages();
+        canopygenerator.seedRandomGenerator(3);
+        parameters.leaf_spacing_fraction = spacing;
+        parameters.leaf_spacing_fraction_spread = spread;
+        parameters.plant_count = make_int2(6, 2);
+        canopygenerator.buildCanopy(parameters);
+        std::vector<float> counts;
+        for (uint plant = 0; plant < canopygenerator.getPlantCount(); plant++) {
+            counts.push_back(float(canopygenerator.getLeafUUIDs(plant).size()));
+        }
+        return counts;
+    };
+    auto check = [&](const std::string &trellis, const auto &parameters) {
+        DOCTEST_CAPTURE(trellis);
+        const std::vector<float> counts = leafCounts(parameters, 0.5f, 0.f);
+        const std::vector<float> counts_double_spacing = leafCounts(parameters, 1.f, 0.f);
+        DOCTEST_REQUIRE(counts.size() == 12);
+        // With no spread, all vines have nearly the same number of leaves, and half as many at twice the spacing
+        DOCTEST_CHECK(stdev(counts) < 0.05f * mean(counts));
+        DOCTEST_CHECK(mean(counts) == doctest::Approx(2.f * mean(counts_double_spacing)).epsilon(0.1).scale(0));
+        // The spread that is asked for is applied
+        DOCTEST_CHECK(stdev(leafCounts(parameters, 0.5f, 0.4f)) > 2.f * stdev(counts));
+    };
+    check("VSP", VSPGrapevineParameters());
+    check("split", SplitGrapevineParameters());
+    check("unilateral", UnilateralGrapevineParameters());
+}
+
 DOCTEST_TEST_CASE("CanopyGenerator loadXML reads every <canopygenerator> block") {
     // The loop over <canopygenerator> blocks advanced with next_sibling("CanopyGenerator"), which XML matches case-sensitively,
     // so only the first block of a file was read and the canopies in any later block were silently left out.

@@ -1,0 +1,19 @@
+<helios>
+  <!-- Class definitions of TomatoLeaf_blade_classes.png, relative to the leaf LeafOptics is given (see the LeafOptics documentation, "Leaves with a class map").
+       chlorophyll_scale multiplies its chlorophyll and carotenoid contents, and visible_reflectance_scale its reflectance below 700 nm (blending to 1 at 750 nm).
+       Fitted by utilities/leaf_class_maps/fit_classes to TomatoLeaf_blade_albedo.png relative to the LeafOptics library leaf 'tomato'. -->
+  <leaf_class_map species="tomato" provenance="TomatoLeaf_blade.png via utilities/leaf_class_maps (fitted to TomatoLeaf_blade_albedo.png, relative to LeafOptics 'tomato')">
+    <class id="1" chlorophyll_scale="0.9457" visible_reflectance_scale="0.3728" texels="11291" source_srgb="41 71 23"/>
+    <class id="2" chlorophyll_scale="0.8997" visible_reflectance_scale="0.5084" texels="23440" source_srgb="50 84 29"/>
+    <class id="3" chlorophyll_scale="0.8997" visible_reflectance_scale="0.6187" texels="41207" source_srgb="55 93 34"/>
+    <class id="4" chlorophyll_scale="0.9457" visible_reflectance_scale="0.7671" texels="52734" source_srgb="61 99 42"/>
+    <class id="5" chlorophyll_scale="0.9942" visible_reflectance_scale="0.9283" texels="59195" source_srgb="67 105 49"/>
+    <class id="6" chlorophyll_scale="1.045" visible_reflectance_scale="1.113" texels="53760" source_srgb="74 110 56"/>
+    <class id="7" chlorophyll_scale="1.045" visible_reflectance_scale="1.3" texels="39424" source_srgb="81 116 63"/>
+    <class id="8" chlorophyll_scale="1.045" visible_reflectance_scale="1.558" texels="21763" source_srgb="91 124 71"/>
+    <class id="9" chlorophyll_scale="0.8997" visible_reflectance_scale="1.741" texels="9681" source_srgb="104 135 77"/>
+    <class id="10" chlorophyll_scale="0.8142" visible_reflectance_scale="2.072" texels="5105" source_srgb="120 148 87"/>
+    <class id="11" chlorophyll_scale="0.1284" visible_reflectance_scale="0.8585" texels="2065" source_srgb="140 164 103"/>
+    <class id="12" chlorophyll_scale="0.1051" visible_reflectance_scale="1.187" texels="183" source_srgb="171 194 132"/>
+  </leaf_class_map>
+</helios>

@@ -3309,12 +3309,70 @@ private:
     float point_max_render_distance;
     float point_lod_factor;
 
-    //! Size each point was added with, before any enlargement of distant points. Keyed by geometry ID.
+    //! Whether point culling leaves each point out, by the point's slot in the geometry handler. Empty when points are not being culled.
     /**
-     * Distant points are drawn larger than they were added. The enlarged size is written over the stored size, so the size the point
-     * was added with is kept here and each update enlarges from it; enlarging the stored size made far points grow on every update.
+     * Culling decides which points are drawn and at what size, and leaves the points themselves alone. Writing the decision into the geometry instead marked every point as changed, so that all of them were
+     * uploaded to the GPU again on every update, even of a view that had not changed.
      */
-    std::unordered_map<size_t, float> point_base_sizes;
+    std::vector<char> point_is_culled;
+
+    //! Size each point is drawn with, by the point's slot, which is larger than the size it was added with if it is far away. Empty when points are not being culled.
+    std::vector<float> point_drawn_size;
+
+    //! Everything that the outcome of point culling depends on
+    struct PointCullingInputs {
+        glm::mat4 view_projection = glm::mat4(0.f);
+        helios::vec3 camera_position;
+        float max_render_distance = 0.f;
+        float lod_factor = 0.f;
+        size_t geometry_revision = 0;
+
+        bool operator==(const PointCullingInputs &other) const {
+            return view_projection == other.view_projection && camera_position == other.camera_position && max_render_distance == other.max_render_distance && lod_factor == other.lod_factor && geometry_revision == other.geometry_revision;
+        }
+    };
+
+    //! What the points were last culled for. Meaningful only while \ref point_is_culled is not empty.
+    PointCullingInputs point_culling_inputs;
+
+    //! Advanced whenever the outcome of point culling changes
+    size_t point_culling_revision = 0;
+
+    //! The lines or points to draw, gathered by size, since the size is set once for a whole draw call
+    struct SizedDrawList {
+        //! Elements of one size that are drawn with one call
+        struct Group {
+            float size;
+            //! First vertex, or first entry of the index buffer if the list is indexed
+            size_t first;
+            //! Number of vertices
+            size_t count;
+        };
+        std::vector<Group> groups;
+        //! Whether the groups pick their elements out of the vertex buffers through the index buffer
+        bool indexed = false;
+        uint index_buffer = 0;
+        //! Whether the list has been built, and what it was built for
+        bool valid = false;
+        size_t geometry_revision = 0;
+        size_t culling_revision = 0;
+    };
+    mutable SizedDrawList line_draw_list;
+    mutable SizedDrawList point_draw_list;
+
+    //! Draw calls issued for lines and points since construction. Kept so a test can check that they are not drawn one at a time.
+    mutable size_t sized_draw_call_count = 0;
+
+    //! Bring a list of lines or points to draw up to date with the geometry and the outcome of point culling
+    void updateSizedDrawList(GeometryHandler::VisualizerGeometryType geometry_type, SizedDrawList &list) const;
+
+    //! Draw all lines or all points, with one call for each different size
+    /**
+     * The vertex array and textures of the geometry type must be bound.
+     * \param[in] geometry_type GEOMETRY_TYPE_LINE or GEOMETRY_TYPE_POINT.
+     * \param[in] set_size Sets the size that the following draw call uses.
+     */
+    void drawSizedElements(GeometryHandler::VisualizerGeometryType geometry_type, const std::function<void(float)> &set_size) const;
 
     //! Point cloud performance metrics
     mutable size_t points_total_count;
@@ -3456,9 +3514,9 @@ private:
     void updatePerspectiveTransformation();
 
     //! Point cloud culling methods for performance optimization
-    void cullPointsByFrustum();
-    void cullPointsByDistance(float maxDistance, float lodFactor);
     void updatePointCulling();
+    //! Draw every point again
+    void clearPointCulling();
     std::vector<glm::vec4> extractFrustumPlanes() const;
 
     glm::mat4 perspectiveTransformationMatrix;

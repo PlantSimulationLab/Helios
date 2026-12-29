@@ -123,6 +123,56 @@ float computeCapacitance(const HydraulicCapacitance &coeffs, float relative_wate
     return C;
 }
 
+//! Driest relative water content the time-stepped leaf solution can reach
+static constexpr float minimum_relative_water_content = 0.02f;
+
+//! Advance the relative water content of a leaf by one implicit (backward Euler) step of its water balance
+/**
+ * Solves W_sat*(w_new - w)/dt = K_leaf(psi_new)*(psi_stem - psi_new) - E for w_new, where psi_new is the leaf water potential at w_new. An explicit step is unstable once it is longer than about twice the
+ * leaf's time constant, W_sat/(K_leaf*dpsi/dw), which is a fraction of a second for a leaf of ordinary conductance; this step approaches the steady state of the leaf however long it is.
+ *
+ * The leaf dries or fills toward the first steady state in the direction it is moving. With a vulnerability curve there can be a second one, much drier, which is unstable; the solution is therefore searched
+ * for outward from the present water content rather than over the whole range.
+ * \return Relative water content at the end of the step
+ */
+static float advanceLeafWaterContent(const HydraulicConductance &conductance, const HydraulicCapacitance &capacitance, float relative_water_content, float stem_water_potential, float transpiration, float leaf_temperature, float dt) {
+    const double step_factor = double(dt) / capacitance.saturated_specific_water_content;
+    // Rate at which the leaf gains water (mol/m2/s) at a given relative water content
+    auto netInflow = [&](double w) {
+        const float turgor_pressure = computeTurgorPressure(capacitance, float(w));
+        const float water_potential = computeWaterPotential(turgor_pressure, computeOsmoticPotential(capacitance, float(w)));
+        return double(computeConductance(conductance, water_potential, leaf_temperature)) * (double(stem_water_potential) - water_potential) - transpiration;
+    };
+
+    const double w_start = relative_water_content;
+    const double explicit_change = step_factor * netInflow(w_start);
+    if (explicit_change == 0.) {
+        return relative_water_content;
+    }
+    const double direction = (explicit_change > 0.) ? 1. : -1.;
+    const double w_limit = (explicit_change > 0.) ? 1. : double(minimum_relative_water_content);
+    const double range = std::fabs(w_limit - w_start);
+
+    // Amount by which a change of the water content, taken in the direction the leaf is moving, exceeds what the inflow at its end supplies. It is negative at no change, and zero at the solution.
+    auto excess = [&](double change) { return change - direction * step_factor * netInflow(w_start + direction * change); };
+
+    // Search outward from a small change until the solution is passed
+    double lower = 0.;
+    double upper = std::min({range, std::fabs(explicit_change), 1e-5});
+    while (upper < range && excess(upper) < 0.) {
+        lower = upper;
+        upper = std::min(range, 1.6 * upper);
+    }
+    if (upper >= range && excess(range) < 0.) {
+        return float(w_limit); // full, or as dry as the model allows
+    }
+    while (upper - lower > 1e-8) {
+        const double middle = 0.5 * (lower + upper);
+        (excess(middle) < 0. ? lower : upper) = middle;
+    }
+    return float(w_start + direction * 0.5 * (lower + upper));
+}
+
 float computeCapacitance(const HydraulicCapacitance &coeffs) {
     float C = coeffs.fixed_constant_capacitance; // mol/m2/MPa
     if (C > 0.f) {
@@ -352,8 +402,8 @@ void PlantHydraulicsModel::updateRootAndStemWaterPotentialsOfPlant(const std::ve
 }
 
 void PlantHydraulicsModel::updateLeafWaterPotentialsOfPlant(const std::vector<uint> &UUIDs, int timespan, int timestep) {
-    float K_leaf, leaf_water_potential, leaf_transpiration, leaf_relative_water_content, leaf_temperature, leaf_osmotic_content, leaf_area, C_leaf, leaf_water_potential_old, Fin, Fout, stem_water_potential, leaf_turgor_pressure,
-            leaf_osmotic_potential, delta_psi, root_water_potential;
+    float K_leaf, leaf_water_potential, leaf_transpiration, leaf_relative_water_content, leaf_temperature, leaf_osmotic_content, leaf_area, C_leaf, leaf_water_potential_old, stem_water_potential, leaf_turgor_pressure, leaf_osmotic_potential,
+            delta_psi, root_water_potential;
     float default_leaf_osmotic_content = 0.2; // mol/m2
     bool steadystate = (timespan == 0);
     float dt_min = 10;
@@ -426,31 +476,28 @@ void PlantHydraulicsModel::updateLeafWaterPotentialsOfPlant(const std::vector<ui
             // integrated, and the last step is shortened to end exactly at the timespan.
             float adaptive_dt = float(timestep);
             float elapsed_time = 0.f;
+            leaf_relative_water_content = helios::clamp(leaf_relative_water_content, minimum_relative_water_content, 1.f);
             while (elapsed_time < float(timespan)) {
                 const float dt = std::min(adaptive_dt, float(timespan) - elapsed_time);
                 leaf_water_potential_old = leaf_water_potential;
-                K_leaf = computeConductance(coeffs.LeafHydraulicConductance, leaf_water_potential, leaf_temperature); // mol/m2/s/MPa
-                C_leaf = computeCapacitance(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content); // mol/m2/MPa
-                Fin = K_leaf * (stem_water_potential - leaf_water_potential); // mol/m2/s
-                Fout = leaf_transpiration; // mol/m2/s
-                leaf_relative_water_content += dt * (Fin - Fout) / coeffs.LeafHydraulicCapacitance.saturated_specific_water_content;
-                // printf("leaf_water_potential: %f, C_leaf: %f, Fin: %f, Fout: %f\n",leaf_water_potential,C_leaf,Fin,Fout);
-                //  leaf_relative_water_content += (Fin - Fout) * dt / (coeffs.LeafHydraulicCapacitance.saturated_specific_water_content);
-                leaf_relative_water_content = helios::clamp(leaf_relative_water_content, 0.02f, 1.f);
+                const float relative_water_content_old = leaf_relative_water_content;
+                leaf_relative_water_content = advanceLeafWaterContent(coeffs.LeafHydraulicConductance, coeffs.LeafHydraulicCapacitance, leaf_relative_water_content, stem_water_potential, leaf_transpiration, leaf_temperature, dt);
                 leaf_turgor_pressure = computeTurgorPressure(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content);
                 leaf_osmotic_potential = computeOsmoticPotential(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content);
                 leaf_water_potential = computeWaterPotential(leaf_turgor_pressure, leaf_osmotic_potential);
                 // printf("pi: %f + P: %f = %f\n",leaf_osmotic_potential,leaf_turgor_pressure,leaf_water_potential);
                 delta_psi = fabs(leaf_water_potential - leaf_water_potential_old);
 
+                // The stem water potential and the transpiration are held through the run, so a leaf that no longer changes over a step has settled for the rest of it
+                if (leaf_relative_water_content == relative_water_content_old) {
+                    break;
+                }
+
                 elapsed_time += dt;
                 adaptive_dt = float(adjustTimestep(adaptive_dt, dt_min, dt_max, delta_psi, delta_psi_max));
             }
-            leaf_relative_water_content = invertPVCurve(coeffs.LeafHydraulicCapacitance, leaf_water_potential);
-            leaf_turgor_pressure = computeTurgorPressure(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content);
-            leaf_osmotic_potential = computeOsmoticPotential(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content);
-            leaf_water_potential = computeWaterPotential(leaf_turgor_pressure, leaf_osmotic_potential);
-
+            K_leaf = computeConductance(coeffs.LeafHydraulicConductance, leaf_water_potential, leaf_temperature); // mol/m2/s/MPa
+            C_leaf = computeCapacitance(coeffs.LeafHydraulicCapacitance, leaf_relative_water_content); // mol/m2/MPa
 
             context->setPrimitiveData(UUIDs.at(i), "turgor_pressure", leaf_turgor_pressure);
             context->setPrimitiveData(UUIDs.at(i), "osmotic_potential", leaf_osmotic_potential);
@@ -463,7 +510,6 @@ void PlantHydraulicsModel::updateLeafWaterPotentialsOfPlant(const std::vector<ui
                 context->setPrimitiveData(UUIDs.at(i), "hydraulic_capacitance", C_leaf);
             }
             if (write_plant_conductance) {
-                K_leaf = computeConductance(coeffs.LeafHydraulicConductance, leaf_water_potential, leaf_temperature); // at the updated leaf water potential
                 context->setPrimitiveData(UUIDs.at(i), "plant_hydraulic_conductance", computePlantConductance(K_root_plant, K_stem_plant, K_leaf));
                 if (write_soil_water_potential) {
                     context->setPrimitiveData(UUIDs.at(i), "soil_water_potential", soil_water_potential_plant);

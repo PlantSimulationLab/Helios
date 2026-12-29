@@ -457,9 +457,11 @@ rtDeclareVariable(unsigned int, scattering_iteration, , ); // Current scattering
 rtDeclareVariable(unsigned int, below_horizon_diffuse_enabled, , ); // 1 = the diffuse sky also reaches rays leaving below the horizon
 
 // Output buffers
-rtBuffer<float, 1> radiation_in;
+// The absorbed and scattered radiation are summed in double precision: every ray adds a value that is small compared with the total, and often equal to that of many other
+// rays, so single-precision sums round every addition the same way and drift
+rtBuffer<double, 1> radiation_in;
 // Absorbed radiation that arrived on the top face [primitive * Nbands_launch + band], written only when face_absorption_enabled is set (a one-element placeholder otherwise)
-rtBuffer<float, 1> radiation_in_top;
+rtBuffer<double, 1> radiation_in_top;
 rtDeclareVariable(unsigned int, face_absorption_enabled, , );
 // Forward scattering estimate [primitive * Nbands_launch + band], written only when forward_scatter_enabled is set (scattering launches)
 rtBuffer<float, 1> forward_scatter;
@@ -470,8 +472,8 @@ rtBuffer<float, 1> radiation_out_bottom;
 rtBuffer<int, 1> smoothing_vertex_indices; // Shared vertex index per facet corner, 4 per primitive; entry 4*prim is negative when the primitive is not smoothed, entry 4*prim+3 is negative for a triangle
 rtBuffer<float, 1> vertex_radiation_out_top; // Outgoing radiation resampled onto the shared mesh vertices [component][field][vertex][band_launch]
 rtBuffer<float, 1> vertex_radiation_out_bottom;
-rtBuffer<float, 1> scatter_buff_top;
-rtBuffer<float, 1> scatter_buff_bottom;
+rtBuffer<double, 1> scatter_buff_top;
+rtBuffer<double, 1> scatter_buff_bottom;
 rtBuffer<float, 1> scatter_buff_top_cam;
 rtBuffer<float, 1> scatter_buff_bottom_cam;
 // Each camera's white reference [camera * Nprimitives * Nbands_launch + primitive * Nbands_launch + band], accumulated over all the launches of a runBand()
@@ -610,17 +612,12 @@ __device__ __inline__ void atomicFloatAdd(float *address, float val) {
 } // end atomic float add
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
-__device__ __inline__ double atomicAdd(double *address, double val) {
-    unsigned long long int *address_as_ull = (unsigned long long int *) address;
-    unsigned long long int old = *address_as_ull, assumed;
-    do {
-        assumed = old;
-        old = atomicCAS(address_as_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
-        // Note: uses integer comparison to avoid hang in case of NaN (since NaN != NaN)
-    } while (assumed != old);
-    return __longlong_as_double(old);
-}
+#error "The OptiX device code needs the double-precision atomic addition of compute capability 6.0 (Pascal) or higher; see OPTIX_DEVICE_ARCH_FLAGS in plugins/radiation/CMakeLists.txt"
 #endif
+//! Atomic addition to a double-precision accumulator
+__device__ __inline__ void atomicDoubleAdd(double *address, double val) {
+    atomicAdd(address, val);
+}
 
 // -- random number generation -- //
 

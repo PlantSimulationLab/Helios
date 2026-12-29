@@ -159,9 +159,10 @@ private:
      * \param[in] TL Surface temperature (K).
      * \param[in] Ta Air temperature (K).
      * \param[in] Nsides Number of faces exchanging heat.
-     * \param[in,out] leaf_shape_cache Leaf shapes of parent objects already computed in this run.
+     * \param[in,out] continuous_surfaces Finds the leaf that the primitive is part of.
+     * \param[in,out] leaf_shape_cache Leaf shapes already computed in this run, by the ID of the leaf in \p continuous_surfaces.
      */
-    FaceConductances calculateGraefeConductances(uint UUID, float U, float TL, float Ta, char Nsides, std::map<uint, LeafShape> &leaf_shape_cache) const;
+    FaceConductances calculateGraefeConductances(uint UUID, float U, float TL, float Ta, char Nsides, helios::ContinuousSurfaceLookup &continuous_surfaces, std::map<uint, LeafShape> &leaf_shape_cache) const;
 
     //! Equivalent ellipse of a set of primitives, from the second moments of their area projected onto their mean plane
     /**

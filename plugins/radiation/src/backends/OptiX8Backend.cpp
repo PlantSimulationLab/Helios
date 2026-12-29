@@ -33,6 +33,9 @@ namespace helios {
 // Construction / destruction
 // ---------------------------------------------------------------------------
 
+//! Lowest major compute capability of a GPU that can run the device code, which needs double-precision atomic addition (6 = Pascal)
+static constexpr int MIN_COMPUTE_CAPABILITY_MAJOR = 6;
+
 OptiX8Backend::OptiX8Backend() = default;
 
 bool OptiX8Backend::probe() noexcept {
@@ -46,6 +49,12 @@ bool OptiX8Backend::probe() noexcept {
             int device_count = 0;
             cudaError_t rc = cudaGetDeviceCount(&device_count);
             if (rc != cudaSuccess || device_count == 0) {
+                return false;
+            }
+            int device = 0;
+            int compute_capability_major = 0;
+            if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&compute_capability_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+                compute_capability_major < MIN_COMPUTE_CAPABILITY_MAJOR) {
                 return false;
             }
             OptixResult optix_rc = optixInit();
@@ -70,6 +79,15 @@ OptiX8Backend::~OptiX8Backend() {
 void OptiX8Backend::initialize() {
     // Initialize CUDA
     CUDA_CHECK(cudaFree(nullptr)); // Force CUDA context initialization
+
+    int device = 0;
+    int compute_capability_major = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&compute_capability_major, cudaDevAttrComputeCapabilityMajor, device));
+    if (compute_capability_major < MIN_COMPUTE_CAPABILITY_MAJOR) {
+        helios_runtime_error("ERROR (OptiX8Backend::initialize): The GPU has compute capability " + std::to_string(compute_capability_major) + ".x, but the OptiX backends need " + std::to_string(MIN_COMPUTE_CAPABILITY_MAJOR) +
+                             ".0 (Pascal) or higher. Use the Vulkan backend on this GPU (build with -DFORCE_VULKAN_BACKEND=ON), or select a newer GPU with the environment variable CUDA_VISIBLE_DEVICES.");
+    }
 
     // Create CUDA stream
     CUDA_CHECK(cudaStreamCreate(&cuda_stream));
@@ -152,6 +170,7 @@ void OptiX8Backend::initialize() {
     createRaygen("__raygen__pixel_label",  pg_raygen_pixel_label);
     createRaygen("__raygen__direct_dual",  pg_raygen_direct_dual);  // with a background radiation field (see PerRayDataDual)
     createRaygen("__raygen__diffuse_dual", pg_raygen_diffuse_dual);
+    createRaygen("__raygen__narrow",       pg_raygen_narrow);       // copies a double-precision buffer to single precision (see copyDoubleToFloat())
 
     // Miss programs
     auto createMiss = [&](const char *entry, OptixProgramGroup &pg) {
@@ -205,7 +224,8 @@ void OptiX8Backend::initialize() {
         pg_raygen_direct, pg_raygen_diffuse, pg_raygen_camera, pg_raygen_pixel_label,
         pg_miss_direct,   pg_miss_diffuse,   pg_miss_camera,   pg_miss_pixel_label, pg_miss_camera_shadow,
         pg_hit_direct,    pg_hit_diffuse,    pg_hit_camera,    pg_hit_pixel_label,
-        pg_raygen_direct_dual, pg_raygen_diffuse_dual, pg_miss_direct_dual, pg_miss_diffuse_dual, pg_hit_direct_dual, pg_hit_diffuse_dual
+        pg_raygen_direct_dual, pg_raygen_diffuse_dual, pg_miss_direct_dual, pg_miss_diffuse_dual, pg_hit_direct_dual, pg_hit_diffuse_dual,
+        pg_raygen_narrow
     };
 
     OptixPipelineLinkOptions link_options = {};
@@ -282,6 +302,8 @@ void OptiX8Backend::shutdown() {
     freePtr(d_scatter_buff_top);
     freePtr(d_scatter_buff_bottom);
     freePtr(d_forward_scatter);
+    freePtr(d_narrow_staging);
+    narrow_staging_count = 0;
     freePtr(d_radiation_in_camera);
     freePtr(d_scatter_buff_top_cam);
     freePtr(d_scatter_buff_bottom_cam);
@@ -334,6 +356,7 @@ void OptiX8Backend::shutdown() {
     destroyPG(pg_hit_direct);    destroyPG(pg_hit_diffuse);
     destroyPG(pg_hit_camera);    destroyPG(pg_hit_pixel_label);
     destroyPG(pg_raygen_direct_dual); destroyPG(pg_raygen_diffuse_dual);
+    destroyPG(pg_raygen_narrow);
     destroyPG(pg_miss_direct_dual); destroyPG(pg_miss_diffuse_dual);
     destroyPG(pg_hit_direct_dual);  destroyPG(pg_hit_diffuse_dual);
 
@@ -657,16 +680,15 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
     // outgoing component.
     const size_t Nprims = current_primitive_count;
     const size_t Nbands = materials.num_bands;
-    const size_t rad_bytes = Nprims * Nbands * sizeof(float);
     // The outgoing and scattered buffers also hold the background field's slots, if there is one
-    const size_t outgoing_bytes = outgoing_components * current_flux_slot_count * Nbands * sizeof(float);
+    const size_t outgoing_count = outgoing_components * current_flux_slot_count * Nbands;
 
-    reallocDevice(d_radiation_in,         rad_bytes);
-    reallocDevice(d_radiation_out_top,    outgoing_bytes);
-    reallocDevice(d_radiation_out_bottom, outgoing_bytes);
-    reallocDevice(d_scatter_buff_top,     outgoing_bytes);
-    reallocDevice(d_scatter_buff_bottom,  outgoing_bytes);
-    reallocDevice(d_forward_scatter,      rad_bytes);
+    reallocDevice(d_radiation_in,         Nprims * Nbands * sizeof(double));
+    reallocDevice(d_radiation_out_top,    outgoing_count * sizeof(float));
+    reallocDevice(d_radiation_out_bottom, outgoing_count * sizeof(float));
+    reallocDevice(d_scatter_buff_top,     outgoing_count * sizeof(double));
+    reallocDevice(d_scatter_buff_bottom,  outgoing_count * sizeof(double));
+    reallocDevice(d_forward_scatter,      Nprims * Nbands * sizeof(float));
 
     current_band_count   = Nbands;
     current_source_count = materials.num_sources;
@@ -692,11 +714,11 @@ void OptiX8Backend::updateMaterials(const RayTracingMaterial &materials) {
     h_params.surface_model_band_table = reinterpret_cast<uint32_t *>(d_surface_model_band_table);
     h_params.surface_layer_tables     = reinterpret_cast<float *>(d_surface_layer_tables);
     h_params.surface_layer_table_size = materials.surface_layer_table_size;
-    h_params.radiation_in         = reinterpret_cast<float *>(d_radiation_in);
+    h_params.radiation_in         = reinterpret_cast<double *>(d_radiation_in);
     h_params.radiation_out_top    = reinterpret_cast<float *>(d_radiation_out_top);
     h_params.radiation_out_bottom = reinterpret_cast<float *>(d_radiation_out_bottom);
-    h_params.scatter_buff_top     = reinterpret_cast<float *>(d_scatter_buff_top);
-    h_params.scatter_buff_bottom  = reinterpret_cast<float *>(d_scatter_buff_bottom);
+    h_params.scatter_buff_top     = reinterpret_cast<double *>(d_scatter_buff_top);
+    h_params.scatter_buff_bottom  = reinterpret_cast<double *>(d_scatter_buff_bottom);
     h_params.Nsources             = static_cast<uint32_t>(materials.num_sources);
     h_params.Ncameras             = static_cast<uint32_t>(materials.num_cameras);
     h_params.Nbands_global        = static_cast<uint32_t>(Nbands);
@@ -1214,11 +1236,11 @@ void OptiX8Backend::getRadiationResults(RayTracingResults &results, uint32_t fie
 
     if (total > 0) {
         const size_t outgoing_total = outgoing_components * current_flux_slot_count * Nbands;
-        if ((fields & RESULT_RADIATION_IN) && d_radiation_in)          results.radiation_in         = downloadFloat(d_radiation_in,         total);
+        if ((fields & RESULT_RADIATION_IN) && d_radiation_in)          results.radiation_in         = downloadDoubleAsFloat(d_radiation_in,         total);
         if ((fields & RESULT_RADIATION_OUT) && d_radiation_out_top)    results.radiation_out_top    = downloadFloat(d_radiation_out_top,    outgoing_total);
         if ((fields & RESULT_RADIATION_OUT) && d_radiation_out_bottom) results.radiation_out_bottom = downloadFloat(d_radiation_out_bottom, outgoing_total);
-        if ((fields & RESULT_SCATTER) && d_scatter_buff_top)           results.scatter_buff_top     = downloadFloat(d_scatter_buff_top,     outgoing_total);
-        if ((fields & RESULT_SCATTER) && d_scatter_buff_bottom)        results.scatter_buff_bottom  = downloadFloat(d_scatter_buff_bottom,  outgoing_total);
+        if ((fields & RESULT_SCATTER) && d_scatter_buff_top)           results.scatter_buff_top     = downloadDoubleAsFloat(d_scatter_buff_top,     outgoing_total);
+        if ((fields & RESULT_SCATTER) && d_scatter_buff_bottom)        results.scatter_buff_bottom  = downloadDoubleAsFloat(d_scatter_buff_bottom,  outgoing_total);
     }
     if ((fields & RESULT_CAMERA_SCATTER) == 0) {
         return;
@@ -1315,7 +1337,7 @@ void OptiX8Backend::getRadiationInTopResults(std::vector<float> &radiation_in_to
     if (!d_radiation_in_top || radiation_in_top_count == 0) {
         helios_runtime_error("ERROR (OptiX8Backend::getRadiationInTopResults): Face absorption tracking was not enabled by the last zeroRadiationBuffers() call, so the absorbed radiation that arrived on the top face was not recorded.");
     }
-    radiation_in_top = downloadFloat(d_radiation_in_top, radiation_in_top_count);
+    radiation_in_top = downloadDoubleAsFloat(d_radiation_in_top, radiation_in_top_count);
 }
 
 size_t OptiX8Backend::getRadiationInTopBufferSize() const {
@@ -1366,11 +1388,11 @@ void OptiX8Backend::zeroRadiationBuffers(size_t launch_band_count, bool track_fa
 
     // Absorbed radiation that arrived on the top face: allocated only while tracking is enabled, and null otherwise so the kernels skip the write
     radiation_in_top_count = track_face_absorption ? Nprims * launch_band_count : 0;
-    reallocDevice(d_radiation_in_top, radiation_in_top_count * sizeof(float));
+    reallocDevice(d_radiation_in_top, radiation_in_top_count * sizeof(double));
     if (radiation_in_top_count > 0) {
-        CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_in_top), 0, radiation_in_top_count * sizeof(float)));
+        CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_in_top), 0, radiation_in_top_count * sizeof(double)));
     }
-    h_params.radiation_in_top = reinterpret_cast<float *>(d_radiation_in_top);
+    h_params.radiation_in_top = reinterpret_cast<double *>(d_radiation_in_top);
 
     if (Nprims == 0 || launch_band_count == 0) return;
 
@@ -1383,15 +1405,15 @@ void OptiX8Backend::zeroRadiationBuffers(size_t launch_band_count, bool track_fa
     // Reset camera launch ID so camera pixel buffers get re-zeroed in launchCameraRays()
     current_camera_launch_id = 0xFFFFFFFFu;
 
-    const size_t bytes = Nprims * launch_band_count * sizeof(float);
+    const size_t absorbed_bytes = Nprims * launch_band_count * sizeof(double);
     // The outgoing components are [component][flux slot][launch band] blocks, so zeroing all of them clears the second one too
-    const size_t outgoing_bytes = outgoing_components * current_flux_slot_count * launch_band_count * sizeof(float);
+    const size_t outgoing_count = outgoing_components * current_flux_slot_count * launch_band_count;
 
-    if (d_radiation_in)         CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_in),         0, bytes));
-    if (d_radiation_out_top)    CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_out_top),    0, outgoing_bytes));
-    if (d_radiation_out_bottom) CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_out_bottom), 0, outgoing_bytes));
-    if (d_scatter_buff_top)     CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_scatter_buff_top),     0, outgoing_bytes));
-    if (d_scatter_buff_bottom)  CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_scatter_buff_bottom),  0, outgoing_bytes));
+    if (d_radiation_in)         CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_in),         0, absorbed_bytes));
+    if (d_radiation_out_top)    CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_out_top),    0, outgoing_count * sizeof(float)));
+    if (d_radiation_out_bottom) CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_radiation_out_bottom), 0, outgoing_count * sizeof(float)));
+    if (d_scatter_buff_top)     CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_scatter_buff_top),     0, outgoing_count * sizeof(double)));
+    if (d_scatter_buff_bottom)  CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_scatter_buff_bottom),  0, outgoing_count * sizeof(double)));
 
     // The directions of the diffuse radiation reaching normal-mapped primitives, accumulated by every diffuse launch of a runBand() for the cameras
     // With a background field, its moments follow in a second set of slots
@@ -1436,7 +1458,7 @@ void OptiX8Backend::zeroAbandonedRayCount() {
 }
 
 void OptiX8Backend::zeroScatterBuffers() {
-    const size_t total_bytes = outgoing_components * current_flux_slot_count * current_band_count * sizeof(float);
+    const size_t total_bytes = outgoing_components * current_flux_slot_count * current_band_count * sizeof(double);
     if (total_bytes == 0) return;
 
     if (d_scatter_buff_top)    CUDA_CHECK(cudaMemset(reinterpret_cast<void *>(d_scatter_buff_top),    0, total_bytes));
@@ -1479,17 +1501,33 @@ void OptiX8Backend::getCameraPixelSpectralClasses(std::vector<uint> &pixel_class
 }
 
 void OptiX8Backend::copyScatterToRadiation() {
-    const size_t total = outgoing_components * current_flux_slot_count * current_band_count * sizeof(float);
-    if (total == 0) return;
+    // The scattered radiation is summed in double precision and launched in single precision
+    const size_t total = outgoing_components * current_flux_slot_count * current_band_count;
     if (d_scatter_buff_top && d_radiation_out_top) {
-        CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_radiation_out_top),
-                              reinterpret_cast<const void *>(d_scatter_buff_top),
-                              total, cudaMemcpyDeviceToDevice));
+        copyDoubleToFloat(d_scatter_buff_top, d_radiation_out_top, total);
     }
     if (d_scatter_buff_bottom && d_radiation_out_bottom) {
-        CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_radiation_out_bottom),
-                              reinterpret_cast<const void *>(d_scatter_buff_bottom),
-                              total, cudaMemcpyDeviceToDevice));
+        copyDoubleToFloat(d_scatter_buff_bottom, d_radiation_out_bottom, total);
+    }
+}
+
+void OptiX8Backend::copyDoubleToFloat(CUdeviceptr source, CUdeviceptr destination, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    if (d_raygen_records == 0) {
+        helios_runtime_error("ERROR (OptiX8Backend::copyDoubleToFloat): The shader binding table has not been built. updateGeometry() must be called before the radiation is copied.");
+    }
+    OptixShaderBindingTable narrow_sbt = sbt;
+    narrow_sbt.raygenRecord = d_raygen_record_narrow;
+    h_params.narrow_source      = reinterpret_cast<const double *>(source);
+    h_params.narrow_destination = reinterpret_cast<float *>(destination);
+    for (size_t offset = 0; offset < count; offset += max_threads_per_launch) {
+        h_params.narrow_offset = offset;
+        uploadLaunchParams();
+        OPTIX_CHECK(optixLaunch(optix_pipeline, cuda_stream, d_params, sizeof(OptiX8LaunchParams), &narrow_sbt,
+                                static_cast<unsigned int>(std::min<size_t>(count - offset, max_threads_per_launch)), 1u, 1u));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
     }
 }
 
@@ -1787,6 +1825,28 @@ std::vector<float> OptiX8Backend::downloadFloat(CUdeviceptr ptr, size_t count) c
     return result;
 }
 
+std::vector<float> OptiX8Backend::downloadDoubleAsFloat(CUdeviceptr ptr, size_t count) {
+    // Rounded on the device a part at a time, which takes much less time for large scenes than downloading the doubles
+    constexpr size_t max_staging_count = size_t(1) << 22;
+    if (count == 0) {
+        return {};
+    }
+    const size_t staging_count = std::min(count, max_staging_count);
+    if (narrow_staging_count < staging_count) {
+        narrow_staging_count = 0;
+        reallocDevice(d_narrow_staging, staging_count * sizeof(float));
+        narrow_staging_count = staging_count;
+    }
+    std::vector<float> result(count);
+    for (size_t offset = 0; offset < count; offset += staging_count) {
+        const size_t part_count = std::min(staging_count, count - offset);
+        copyDoubleToFloat(ptr + offset * sizeof(double), d_narrow_staging, part_count);
+        CUDA_CHECK(cudaMemcpy(result.data() + offset, reinterpret_cast<const void *>(d_narrow_staging),
+                              part_count * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    return result;
+}
+
 std::vector<uint32_t> OptiX8Backend::downloadUInt32(CUdeviceptr ptr, size_t count) const {
     std::vector<uint32_t> result(count);
     CUDA_CHECK(cudaMemcpy(result.data(), reinterpret_cast<const void *>(ptr),
@@ -1927,11 +1987,11 @@ void OptiX8Backend::buildSBT() {
     if (d_miss_records)     { cudaFree(reinterpret_cast<void *>(d_miss_records));     d_miss_records     = 0; }
     if (d_hitgroup_records) { cudaFree(reinterpret_cast<void *>(d_hitgroup_records)); d_hitgroup_records = 0; }
 
-    // Raygen records: header only (no data), 4 records (direct, diffuse, camera, pixel_label)
+    // Raygen records: header only (no data), one per raygen program
     struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) RaygenRecord {
         char header[OPTIX_SBT_RECORD_HEADER_SIZE];
     };
-    constexpr int N_rg = 6;
+    constexpr int N_rg = 7;
     std::vector<RaygenRecord> rg_recs(N_rg);
     OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_direct,      &rg_recs[0]));
     OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_diffuse,     &rg_recs[1]));
@@ -1939,6 +1999,7 @@ void OptiX8Backend::buildSBT() {
     OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_pixel_label, &rg_recs[3]));
     OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_direct_dual,  &rg_recs[4]));
     OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_diffuse_dual, &rg_recs[5]));
+    OPTIX_CHECK(optixSbtRecordPackHeader(pg_raygen_narrow,       &rg_recs[6]));
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_raygen_records), N_rg * sizeof(RaygenRecord)));
     CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(d_raygen_records), rg_recs.data(),
                           N_rg * sizeof(RaygenRecord), cudaMemcpyHostToDevice));
@@ -1950,6 +2011,7 @@ void OptiX8Backend::buildSBT() {
     d_raygen_record_pixel_label = d_raygen_records + 3 * sizeof(RaygenRecord);
     d_raygen_record_direct_dual  = d_raygen_records + 4 * sizeof(RaygenRecord);
     d_raygen_record_diffuse_dual = d_raygen_records + 5 * sizeof(RaygenRecord);
+    d_raygen_record_narrow       = d_raygen_records + 6 * sizeof(RaygenRecord);
 
     // Miss records: header only, one per miss program (see DUAL_FIELD_SBT_OFFSET for their order)
     struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) MissRecord {
