@@ -306,6 +306,9 @@ uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, float max_distance
     float min_distance = TRAVERSAL_MIN_DISTANCE;
     bool first_hit_suffices = any_hit;
     distance = TRAVERSAL_FLOAT_MAX;
+    if (!(max_distance > min_distance)) {
+        return TRAVERSAL_MISS; // a ray to something right at its origin, which the device does not take
+    }
     for (int passed_over = 0; passed_over <= TRAVERSAL_PASSED_OVER_HITS; passed_over++) {
         rayQueryEXT query;
         rayQueryInitializeEXT(query, scene_structure, first_hit_suffices ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT, 0xFFu, origin, min_distance, direction, max_distance);

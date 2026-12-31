@@ -1435,18 +1435,16 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     shader.setPhongMaterialTable(phong_material_table_size);
     shader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
 
-    checkLightSourceCount();
-    // Light sources that are on, packed as the shader reads them. One that is off is not sent at all, and none is where there is no lighting to add to. A sphere has no orientation, so its axes are left as
-    // the coordinate axes.
+    // Light sources that are on, packed as the shader reads them. One that is off is not sent at all, and none is where there is no lighting to add to. A
+    // sphere has no orientation, so its axes are left as the coordinate axes.
+    const std::vector<const LightSource *> shading_light_sources = getShadingLightSources(); // no more than the arrays hold
     std::array<float, 4 * max_light_sources> position_type{};
     std::array<float, 4 * max_light_sources> axis_u{};
     std::array<float, 4 * max_light_sources> axis_v{};
     std::array<float, 3 * max_light_sources> radiance{};
     size_t light_index = 0;
-    for (const auto &[light_ID, light_source]: light_sources) {
-        if (!light_source.enabled || primaryLightingModel == LIGHTING_NONE) {
-            continue;
-        }
+    for (const LightSource *light: shading_light_sources) {
+        const LightSource &light_source = *light;
         const helios::vec3 rotation = light_source.type == LIGHT_SOURCE_SPHERE ? helios::make_vec3(0, 0, 0) : light_source.rotation;
         const helios::vec3 local_x = rotateAboutXYZ(helios::make_vec3(1, 0, 0), rotation);
         const helios::vec3 local_y = rotateAboutXYZ(helios::make_vec3(0, 1, 0), rotation);
@@ -1475,10 +1473,8 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     // has been drawn with something in it.
     std::array<float, 3 * max_light_sources> shadow_parameters{};
     light_index = 0;
-    for (const auto &[light_ID, light_source]: light_sources) {
-        if (!light_source.enabled) {
-            continue;
-        }
+    for (const LightSource *light: shading_light_sources) {
+        const LightSource &light_source = *light;
         const bool has_shadow_map =
                 primaryLightingModel == LIGHTING_PHONG_SHADOWED && light_source.casts_shadows && light_source_shadow_texture != 0 && light_source.shadow_slot >= 0 && light_source.shadow_map_drawn && light_source.shadow_map_far_distance > 0.f;
         shadow_parameters[3 * light_index + 0] = has_shadow_map ? static_cast<float>(6 * light_source.shadow_slot) : -1.f;
@@ -1489,19 +1485,25 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     shader.setLightSourceShadows(static_cast<int>(light_index), shadow_parameters.data());
 }
 
-void Visualizer::checkLightSourceCount() const {
+std::vector<const Visualizer::LightSource *> Visualizer::getShadingLightSources() const {
+    std::vector<const LightSource *> shading_light_sources;
     if (primaryLightingModel == LIGHTING_NONE) {
-        return;
+        return shading_light_sources;
     }
-    const auto enabled_count = std::count_if(light_sources.begin(), light_sources.end(), [](const auto &light_source) { return light_source.second.enabled; });
-    if (enabled_count > static_cast<long>(max_light_sources)) {
-        helios_runtime_error("ERROR (Visualizer): " + std::to_string(enabled_count) + " light sources are on, but at most " + std::to_string(max_light_sources) +
+    for (const auto &[light_ID, light_source]: light_sources) {
+        if (light_source.enabled) {
+            shading_light_sources.push_back(&light_source);
+        }
+    }
+    if (shading_light_sources.size() > max_light_sources) {
+        helios_runtime_error("ERROR (Visualizer): " + std::to_string(shading_light_sources.size()) + " light sources are on, but at most " + std::to_string(max_light_sources) +
                              " can light the OpenGL view. Turn some off with Visualizer::disableLightSource(), or render the scene with Visualizer::renderPathTraced(), which takes any number.");
     }
+    return shading_light_sources;
 }
 
 void Visualizer::renderLightSourceShadowMaps() {
-    checkLightSourceCount(); // before memory is taken for the shadow maps
+    static_cast<void>(getShadingLightSources()); // raises an error for too many before memory is taken for their shadow maps
 
     // The light sources whose shadow maps are drawn this frame are those that are on and cast shadows. One that casts shadows but is off keeps the place
     // in the texture that it has, with its map as it was last drawn, so that turning it on again draws nothing if nothing has changed meanwhile.
@@ -1520,6 +1522,17 @@ void Visualizer::renderLightSourceShadowMaps() {
     }
     if (shadow_casting_light_sources.empty()) {
         return;
+    }
+    // Light sources that are off keep their maps only while all of them fit in what the most that can be on would take: any number can exist, and a
+    // texture that grew with them would have no bound
+    if (shadow_casting_light_sources.size() + slots_held_by_disabled_light_sources > max_light_sources) {
+        for (auto &[light_ID, light_source]: light_sources) {
+            if (!light_source.enabled) {
+                light_source.shadow_slot = -1;
+                light_source.shadow_map_drawn = false;
+            }
+        }
+        slots_held_by_disabled_light_sources = 0;
     }
 
     // The texture has six layers for each light source with a shadow map. It is replaced when there are more of them than it has room for, or when the
@@ -2721,9 +2734,27 @@ void Visualizer::preparePathTracerView(PathTracerCamera &camera, std::vector<Pat
 std::vector<RGBAcolor> Visualizer::renderOverlayLayer() {
     makeContextCurrent("Visualizer::renderOverlayLayer");
 
+    // What is hidden and changed for this pass is put back however it ends, so that an error does not leave the Visualizer without its scene. Overlays are
+    // not lit, so they are drawn without a lighting model: the light sources, of which a render takes any number, then have no part in it.
+    struct Restore {
+        Visualizer &visualizer;
+        LightingModel lighting_model;
+        std::vector<size_t> hidden;
+        void operator()() {
+            visualizer.primaryLightingModel = lighting_model;
+            for (const size_t geometry_ID: hidden) {
+                visualizer.geometry_handler.setVisibility(geometry_ID, true);
+            }
+            hidden.clear();
+        }
+        ~Restore() {
+            (*this)();
+        }
+    } restore{*this, primaryLightingModel, {}};
+    primaryLightingModel = LIGHTING_NONE;
+
     // Hide everything but the overlays: the 3D scene, the sky, the background rectangle and the navigation gizmo (which printWindow() leaves out too)
     const std::set<size_t> gizmo(navigation_gizmo_IDs.begin(), navigation_gizmo_IDs.end());
-    std::vector<size_t> hidden;
     size_t overlay_count = 0;
     for (const size_t geometry_ID: geometry_handler.getAllGeometryIDs()) {
         if (geometry_handler.getDeleteFlag(geometry_ID) || !geometry_handler.isPrimitiveVisible(geometry_ID)) {
@@ -2737,7 +2768,7 @@ std::vector<RGBAcolor> Visualizer::renderOverlayLayer() {
             continue;
         }
         geometry_handler.setVisibility(geometry_ID, false);
-        hidden.push_back(geometry_ID);
+        restore.hidden.push_back(geometry_ID);
     }
 
     std::vector<RGBAcolor> pixels;
@@ -2765,9 +2796,7 @@ std::vector<RGBAcolor> Visualizer::renderOverlayLayer() {
         }
     }
 
-    for (const size_t geometry_ID: hidden) {
-        geometry_handler.setVisibility(geometry_ID, true);
-    }
+    restore();
     transferBufferData();
     rendered_frame_is_current = false; // the frame buffer now holds the overlays alone
     return pixels;

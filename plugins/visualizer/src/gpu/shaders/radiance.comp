@@ -293,8 +293,13 @@ void main() {
                 vec3 contribution = (weight / light_pdf) * (throughput * scattering * light_radiance);
                 if (contribution.x > 0.0 || contribution.y > 0.0 || contribution.z > 0.0) {
                     vec3 light_origin = leavingPoint(point, lifted_point, front, bsdf.surface, smooth_triangle, offset, light_direction);
+                    // Aimed from where the ray starts, a little off the surface, at the point on the source: its length is compared with the
+                    // distance to surfaces that may lie in the plane of the source
+                    vec3 to_source = point + light_distance * light_direction - light_origin;
+                    float source_distance = length(to_source);
+                    vec3 source_direction = (source_distance > 0.0) ? to_source / source_distance : light_direction;
                     float unused;
-                    if (traceSceneRay(light_origin, light_direction, true, light_distance * (1.0 - LIGHT_CLEARANCE), unused) == TRAVERSAL_MISS) {
+                    if (traceSceneRay(light_origin, source_direction, true, source_distance * (1.0 - LIGHT_CLEARANCE), unused) == TRAVERSAL_MISS) {
                         surface_radiance = surface_radiance + contribution;
                     }
                 }

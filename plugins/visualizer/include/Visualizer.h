@@ -877,8 +877,8 @@ public:
     //! Turn a light source off without deleting it
     /**
      * A light source that is off gives no light and costs nothing to draw: it is left out of the shading, and its shadow map is not kept up to date while
-     * the geometry changes. Its position, size, color, intensity and identifier are kept, and it still counts toward the number of light sources that can
-     * exist. When it is turned on again its shadow map is drawn again only if the geometry or the source changed in the meantime.
+     * the geometry changes. Its position, size, color, intensity and identifier are kept, and it does not count toward the 25
+     * that can light the view. When it is turned on again its shadow map is drawn again only if the geometry or the source changed in the meantime.
      * \param[in] light_ID Identifier of the light source.
      * \sa enableLightSource(), deleteLightSource()
      */
@@ -3209,8 +3209,8 @@ private:
     //! Largest number of light sources that can light the OpenGL view at once. Must match MAX_LIGHT_SOURCES in shaders/primaryShader.frag.
     static constexpr uint max_light_sources = 25;
 
-    //! Raise an error if more light sources are on than the OpenGL view can be lit with (none light it with LIGHTING_NONE)
-    void checkLightSourceCount() const;
+    //! The light sources that light the OpenGL view: those that are on, or none with LIGHTING_NONE. Raises an error if there are more than \ref max_light_sources.
+    [[nodiscard]] std::vector<const LightSource *> getShadingLightSources() const;
 
     //! Light sources by identifier
     std::map<uint, LightSource> light_sources;

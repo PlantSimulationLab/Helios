@@ -11654,6 +11654,39 @@ DOCTEST_TEST_CASE("PathTracer light sources emit from one side, cast shadows, an
     }
 }
 
+DOCTEST_TEST_CASE("PathTracer light source is not shaded by the housing in its plane, wherever the scene is and however near the source" * doctest::test_suite("no_opengl")) {
+    // Rays start a little off the surface they leave, by more the farther it is from the origin, so the way to the source is not quite the distance that was sampled
+    struct Case {
+        std::string name;
+        vec3 origin;
+        float height;
+    };
+    const std::vector<Case> cases = {{"far from the origin", make_vec3(20, 0, 0), 2.f}, {"farther", make_vec3(-50, 80, 0), 2.f}, {"close to the ground", make_vec3(0, 0, 0), 0.15f}, {"high up", make_vec3(0, 0, 5), 0.5f}};
+    for (const Case &test: cases) {
+        Context context;
+        const uint ground = context.addPatch(test.origin, make_vec2(20, 20));
+        const uint housing = context.addPatch(test.origin + make_vec3(0, 0, test.height), make_vec2(3, 3));
+        PathTracerLighting lighting;
+        lighting.light_sources = {PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, test.origin + make_vec3(0, 0, test.height), 0.5f, 0.5f, make_vec3(1000, 1000, 1000))};
+        PathTracerCamera camera = PathTracerTests::spotCamera();
+        camera.position = test.origin + make_vec3(0.6f, -0.8f, 0.25f * test.height); // under the housing
+        camera.lookat = test.origin;
+        const double expected = 500.0 * PathTracerTests::centeredRectangleFormFactor(0.5, 0.5, test.height) / 3.14159265358979323846;
+        for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+            const std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}, {housing, PathTracerTests::encodedAlbedo(0.f), false}});
+            for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+                PathTracerRenderSettings settings;
+                settings.samples_per_pixel = 128;
+                settings.sampling = sampling;
+                std::vector<vec3> image;
+                tracer->renderRadiance(camera, lighting, settings, image);
+                const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 0, 47, 0, 63);
+                DOCTEST_CHECK_MESSAGE(statistics.mean[0] == doctest::Approx(expected).epsilon(0.01), test.name << ", " << PathTracerTests::deviceName(device) << ", " << PathTracerTests::samplingName(sampling));
+            }
+        }
+    }
+}
+
 DOCTEST_TEST_CASE("PathTracer camera sees a light source as a shape of its radiance, from the side it emits to" * doctest::test_suite("no_opengl")) {
     Context context;
     const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(40, 40));
@@ -11802,11 +11835,25 @@ DOCTEST_TEST_CASE("Visualizer renderPathTraced lights the scene with the light s
     visualizer.disableLightSource(off);
     DOCTEST_CHECK(renderMean()[0] == doctest::Approx(0.0));
 
-    // Any number of sources can light a render, though not the OpenGL view
-    for (int k = 0; k < 30; k++) {
-        visualizer.setLightSourceIntensity(visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.5f), 10.f);
+    // Any number of sources can light a render, though not the OpenGL view: also with overlays, which OpenGL draws, and whatever the lighting model
+    const int many = 2000;
+    for (int k = 0; k < many; k++) {
+        visualizer.setLightSourceIntensity(visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.5f), 300.f / float(many));
     }
-    DOCTEST_CHECK(renderMean()[0] == doctest::Approx(150.0 * 0.0625 / 3.14159265358979323846).epsilon(0.01));
+    const double expected = 150.0 * 0.0625 / 3.14159265358979323846;
+    DOCTEST_CHECK(renderMean()[0] == doctest::Approx(expected).epsilon(0.01));
+    settings.samples_per_pixel = 1;
+    const std::string png_file = (directory / "render.png").string();
+    for (const Visualizer::LightingModel model: {Visualizer::LIGHTING_NONE, Visualizer::LIGHTING_PHONG, Visualizer::LIGHTING_PHONG_SHADOWED}) {
+        visualizer.setLightingModel(model);
+        DOCTEST_CHECK_NOTHROW(visualizer.renderPathTraced(png_file, settings)); // the watermark is an overlay
+    }
+    // The view cannot be lit by so many, and says so; without lighting it is drawn, and none of this has hidden the scene
+    DOCTEST_CHECK_THROWS_AS(visualizer.plotUpdate(true), std::runtime_error);
+    visualizer.setLightingModel(Visualizer::LIGHTING_NONE);
+    DOCTEST_CHECK_NOTHROW(visualizer.plotUpdate(true));
+    settings.samples_per_pixel = 64;
+    DOCTEST_CHECK(renderMean()[0] == doctest::Approx(expected).epsilon(0.01));
     std::filesystem::remove_all(directory);
 }
 

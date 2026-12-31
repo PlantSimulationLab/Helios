@@ -1245,9 +1245,14 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                         const float weight = lightWeight(light_pdf, count_escapes ? scattering_pdf : 0.f);
                         const vec3 contribution = (weight / light_pdf) * times(times(path.throughput, scattering), light_radiance);
                         if (contribution.x > 0.f || contribution.y > 0.f || contribution.z > 0.f) {
-                            light_origins[i] = leavingPoint(light_direction);
-                            light_directions[i] = light_direction;
-                            light_distance[i] = distance;
+                            // Aimed from where the ray starts, a little off the surface, at the point on the source: its length is compared with
+                            // the distance to surfaces that may lie in the plane of the source
+                            const vec3 light_origin = leavingPoint(light_direction);
+                            const vec3 to_source = point + distance * light_direction - light_origin;
+                            const float source_distance = to_source.magnitude();
+                            light_origins[i] = light_origin;
+                            light_directions[i] = (source_distance > 0.f) ? to_source / source_distance : light_direction;
+                            light_distance[i] = source_distance;
                             light_contribution[i] = contribution;
                             casts_light_ray[i] = 1;
                         }
