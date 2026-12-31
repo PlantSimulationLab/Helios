@@ -32,7 +32,7 @@ void main() {
     vec3 origin = rays_buf.data[2u * ray].xyz;
     vec3 direction = normalize(rays_buf.data[2u * ray + 1u].xyz);
     float distance;
-    uint slot = traceSceneRay(origin, direction, parameters.any_hit != 0u, distance);
+    uint slot = traceSceneRay(origin, direction, parameters.any_hit != 0u, TRAVERSAL_FLOAT_MAX, distance);
     if (parameters.any_hit != 0u) {
         results_buf.data[ray] = vec4(slot != TRAVERSAL_MISS ? 1.0 : 0.0, 0.0, 0.0, 0.0);
         return;

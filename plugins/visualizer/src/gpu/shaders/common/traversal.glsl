@@ -302,13 +302,13 @@ const int TRAVERSAL_PASSED_OVER_HITS = 16;
 //   hundreds of units away: a ray leaving a large patch is then found to meet it just ahead, where its plane is in fact behind.
 // So the ray is traced from the smaller distance, and where it meets a hit the software test would not make, it is traced again from just
 // beyond that hit (for the nearest hit, since a first hit found beyond it could hide a nearer one).
-uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance) {
+uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, float max_distance, out float distance) {
     float min_distance = TRAVERSAL_MIN_DISTANCE;
     bool first_hit_suffices = any_hit;
     distance = TRAVERSAL_FLOAT_MAX;
     for (int passed_over = 0; passed_over <= TRAVERSAL_PASSED_OVER_HITS; passed_over++) {
         rayQueryEXT query;
-        rayQueryInitializeEXT(query, scene_structure, first_hit_suffices ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT, 0xFFu, origin, min_distance, direction, TRAVERSAL_FLOAT_MAX);
+        rayQueryInitializeEXT(query, scene_structure, first_hit_suffices ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT, 0xFFu, origin, min_distance, direction, max_distance);
         // The device commits the hits of primitives without a texture mask itself; the triangles of masked primitives come here as candidates
         while (rayQueryProceedEXT(query)) {
             if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -350,6 +350,10 @@ uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance
             first_hit_suffices = false;
         } else {
             min_distance = uintBitsToFloat(floatBitsToUint(device_distance) + 2u);
+            if (!(min_distance < max_distance)) {
+                distance = TRAVERSAL_FLOAT_MAX;
+                return TRAVERSAL_MISS;
+            }
         }
     }
     // More such hits than a ray passes over: what it meets is not known, which the host must not take for a miss
@@ -360,14 +364,14 @@ uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance
 
 #else
 
-// Trace a ray (unit direction). Returns the leaf slot hit, or TRAVERSAL_MISS; distance is set for a hit. With any_hit, stops at the first
+// Trace a ray (unit direction) no farther than max_distance (TRAVERSAL_FLOAT_MAX for no limit). Returns the leaf slot hit, or TRAVERSAL_MISS; distance is set for a hit. With any_hit, stops at the first
 // hit found (not necessarily the nearest).
-uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, out float distance) {
+uint traceSceneRay(vec3 origin, vec3 direction, bool any_hit, float max_distance, out float distance) {
     vec3 inverse_direction = traversalInverseDirection(direction);
     uint stack[TRAVERSAL_STACK_SIZE];
     int stack_size = 0;
     stack[stack_size++] = 0u;
-    float closest = TRAVERSAL_FLOAT_MAX;
+    float closest = max_distance;
     uint closest_slot = TRAVERSAL_MISS;
     bool overflowed = false;
 

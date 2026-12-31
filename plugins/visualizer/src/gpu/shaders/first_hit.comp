@@ -51,7 +51,7 @@ void main() {
     vec3 direction = cameraRayDirection(float(column) + 0.5, float(row) + 0.5);
     float direction_length = length(direction);
     float distance;
-    uint slot = traceSceneRay(camera.position.xyz, direction / direction_length, false, distance);
+    uint slot = traceSceneRay(camera.position.xyz, direction / direction_length, false, TRAVERSAL_FLOAT_MAX, distance);
     if (slot == TRAVERSAL_MISS) {
         first_hits_buf.data[2u * local_pixel] = vec4(0.0, 0.0, 0.0, -1.0);
         first_hits_buf.data[2u * local_pixel + 1u] = vec4(0.0, 0.0, 0.0, uintBitsToFloat(0u));

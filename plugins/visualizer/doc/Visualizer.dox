@@ -1074,7 +1074,7 @@
 
   A rectangle or disk lies in the x-y plane and emits upward (toward +z) until it is rotated. Its rotation is three angles in radians, about the x-, y- and then z-axis, so a rotation of (\f$\pi\f$,0,0) turns it to emit downward. Nothing is lit from behind the emitting face.
 
-  Each method returns an identifier, with which the source can later be moved, turned, resized, recolored or deleted. Unlike the source identifiers of the radiation model, an identifier stays valid for as long as its source exists: deleting one source does not change the identifiers of the others. At most 25 light sources can exist at a time.
+  Each method returns an identifier, with which the source can later be moved, turned, resized, recolored or deleted. Unlike the source identifiers of the radiation model, an identifier stays valid for as long as its source exists: deleting one source does not change the identifiers of the others. At most 25 light sources that are on can light the view; path-traced renders (\ref PathTraceLighting) take any number.
 
   ~~~~~~{.cpp}
    Visualizer vis( 1200 );
@@ -1093,7 +1093,7 @@
    vis.setLightSourcePosition( panel, make_vec3(0,0,2.5) );
   ~~~~~~
 
-  The properties of a source are set and read with \ref Visualizer::setLightSourcePosition(), \ref Visualizer::setLightSourceRotation() (rectangle and disk), \ref Visualizer::setLightSourceRadius() (sphere and disk), \ref Visualizer::setLightSourceSize() (rectangle), \ref Visualizer::setLightSourceColor() and \ref Visualizer::setLightSourceIntensity(), and the matching `get` methods. \ref Visualizer::deleteLightSource() removes a source, and \ref Visualizer::getAllLightSourceIDs() lists those that exist. A source can also be turned off with \ref Visualizer::disableLightSource() and on again with \ref Visualizer::enableLightSource(), which keeps everything set for it: while it is off it gives no light and costs nothing to draw, though it still counts as one of the 25.
+  The properties of a source are set and read with \ref Visualizer::setLightSourcePosition(), \ref Visualizer::setLightSourceRotation() (rectangle and disk), \ref Visualizer::setLightSourceRadius() (sphere and disk), \ref Visualizer::setLightSourceSize() (rectangle), \ref Visualizer::setLightSourceColor() and \ref Visualizer::setLightSourceIntensity(), and the matching `get` methods. \ref Visualizer::deleteLightSource() removes a source, and \ref Visualizer::getAllLightSourceIDs() lists those that exist. A source can also be turned off with \ref Visualizer::disableLightSource() and on again with \ref Visualizer::enableLightSource(), which keeps everything set for it: while it is off it gives no light, costs nothing to draw and does not count toward the 25.
 
   <b>Intensity.</b> The intensity of a source is the brightness of its surface, as the flux of a radiation model source is the flux leaving its surface. A surface whose whole view is filled by a source of intensity 1 is lit as it is by the directional light shining straight onto it; a source that fills a fraction of that view lights the surface by that fraction. The light a surface receives therefore falls off with the square of its distance from a small source, and with the angle of the surface to the source, and it grows with the size of the source. A small source that is to light a scene from a distance needs a large intensity: a sphere of radius \f$R\f$ at a distance \f$d\f$ lights a surface facing it as the directional light does when its intensity is \f$(d/R)^2\f$. The light stays finite where a surface comes right up to a source. \ref Visualizer::setLightIntensityFactor() scales the directional and ambient light and not the light sources; \ref Visualizer::setExposure() brightens or darkens the whole image.
 
@@ -1107,7 +1107,7 @@
   - Lines and points cast no shadows, and neither do the transparent parts of a textured primitive, as for the directional light.
 
   The following points should be kept in mind:
-  - Light sources illuminate the scene but are not themselves drawn.
+  - Light sources illuminate the scene but are not themselves drawn, except in path-traced renders.
   - With \ref Visualizer::LIGHTING_PHONG, light sources cast no shadows: geometry between a source and a surface does not block its light.
   - Light sources have no effect with \ref Visualizer::LIGHTING_NONE.
   - A surface is lit on the side its normal points to, as it is by the directional light, so a single-sided leaf lit from behind shows only the ambient light.
@@ -1496,6 +1496,16 @@
   ~~~~~~
 
   With the same settings, the sky is close to Blender's but not identical. High in the sky the dome is about 5% brighter in red and green and 10% in blue, from differences in the spectral data (the solar spectrum and Rayleigh scattering here come from documented sources). Within a few degrees of the horizon it is 20-60% brighter, because Blender's coarser integration along each view ray darkens the horizon. The sun gives about 25% more light, since Blender darkens the edge of the sun disc without keeping its total irradiance, and a low sun is redder here, because its light passes through the ozone layer, which Blender leaves out of the sun's path. Setting \ref Visualizer::PathTraceNishitaSky::sun_intensity "sun_intensity" to 0.8 brings the sunlight close to Blender's.
+
+  <b>Light sources.</b> The sphere, rectangle and disk light sources of the scene that are on (\ref LightSources) light a path-traced render too, alone or together with the sky and sun; for a scene lit by them alone, give the sky a strength of 0. Their \ref Visualizer::setLightSourceIntensity() "intensity" is then in the units of the sun's irradiance: a surface whose whole view is filled by a source of intensity 800 receives as much light as a sun of 800 W m<sup>-2</sup> gives it from straight above, and a sphere of radius \f$R\f$ at a distance \f$d\f$ gives the fraction \f$(R/d)^2\f$ of its intensity. Their shadows are traced, so penumbras are exact.
+
+  ~~~~~~{.cpp}
+   vis.setPathTraceSkyUniform(RGB::black, 0.f);   // no light but the panel's
+   uint panel = vis.addRectangleLightSource(make_vec3(0,0,2), make_vec2(1,0.5), make_vec3(M_PI,0,0));
+   vis.setLightSourceIntensity(panel, 5000);
+  ~~~~~~
+
+  Unlike in the OpenGL view, a source is seen: as a shape of its brightness, from the side it emits to, directly and in glossy surfaces. It is not geometry, though. It stops neither the light of the sun nor that of another source, a rectangle or disk is not seen from behind, and none of it appears in the additional channels of an EXR image. At each point of a surface one source is sampled, chosen by how much light it could give there, so a render takes about as long with many sources as with one, but is noisier.
 
   \subsection PathTraceMaterials Materials
 

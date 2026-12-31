@@ -1435,7 +1435,8 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     shader.setPhongMaterialTable(phong_material_table_size);
     shader.setNormalMapsEnabled(normal_maps_enabled && !normal_map_layers_uploaded.empty());
 
-    // Light sources that are on, packed as the shader reads them. One that is off is not sent at all. A sphere has no orientation, so its axes are left as
+    checkLightSourceCount();
+    // Light sources that are on, packed as the shader reads them. One that is off is not sent at all, and none is where there is no lighting to add to. A sphere has no orientation, so its axes are left as
     // the coordinate axes.
     std::array<float, 4 * max_light_sources> position_type{};
     std::array<float, 4 * max_light_sources> axis_u{};
@@ -1443,7 +1444,7 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     std::array<float, 3 * max_light_sources> radiance{};
     size_t light_index = 0;
     for (const auto &[light_ID, light_source]: light_sources) {
-        if (!light_source.enabled) {
+        if (!light_source.enabled || primaryLightingModel == LIGHTING_NONE) {
             continue;
         }
         const helios::vec3 rotation = light_source.type == LIGHT_SOURCE_SPHERE ? helios::make_vec3(0, 0, 0) : light_source.rotation;
@@ -1488,7 +1489,19 @@ void Visualizer::uploadFrameUniforms(const Shader &shader) const {
     shader.setLightSourceShadows(static_cast<int>(light_index), shadow_parameters.data());
 }
 
+void Visualizer::checkLightSourceCount() const {
+    if (primaryLightingModel == LIGHTING_NONE) {
+        return;
+    }
+    const auto enabled_count = std::count_if(light_sources.begin(), light_sources.end(), [](const auto &light_source) { return light_source.second.enabled; });
+    if (enabled_count > static_cast<long>(max_light_sources)) {
+        helios_runtime_error("ERROR (Visualizer): " + std::to_string(enabled_count) + " light sources are on, but at most " + std::to_string(max_light_sources) +
+                             " can light the OpenGL view. Turn some off with Visualizer::disableLightSource(), or render the scene with Visualizer::renderPathTraced(), which takes any number.");
+    }
+}
+
 void Visualizer::renderLightSourceShadowMaps() {
+    checkLightSourceCount(); // before memory is taken for the shadow maps
 
     // The light sources whose shadow maps are drawn this frame are those that are on and cast shadows. One that casts shadows but is off keeps the place
     // in the texture that it has, with its map as it was last drawn, so that turning it on again draws nothing if nothing has changed meanwhile.
@@ -2888,6 +2901,23 @@ void Visualizer::renderPathTraced(const std::string &output_file, const PathTrac
         lighting.sun_enabled = path_trace_sun_enabled;
         lighting.sun_irradiance = path_trace_sun_irradiance;
         lighting.sun_angular_diameter_degrees = path_trace_sun_angular_diameter;
+    }
+    for (const auto &[light_ID, light_source]: light_sources) {
+        if (!light_source.enabled) {
+            continue;
+        }
+        PathTracerLightSource source;
+        source.shape = static_cast<PathTracerLightSource::Shape>(light_source.type); // the same values
+        source.position = light_source.position;
+        if (light_source.type != LIGHT_SOURCE_SPHERE) {
+            source.axis_x = rotateAboutXYZ(make_vec3(1, 0, 0), light_source.rotation);
+            source.axis_y = rotateAboutXYZ(make_vec3(0, 1, 0), light_source.rotation);
+        }
+        source.half_x = (light_source.type == LIGHT_SOURCE_RECTANGLE) ? 0.5f * light_source.size.x : light_source.radius;
+        source.half_y = (light_source.type == LIGHT_SOURCE_RECTANGLE) ? 0.5f * light_source.size.y : light_source.radius;
+        // The intensity is what a surface receives that sees nothing but the source
+        source.exitance = light_source.intensity * make_vec3(srgbToLinear(light_source.color.r), srgbToLinear(light_source.color.g), srgbToLinear(light_source.color.b));
+        lighting.light_sources.push_back(source);
     }
     PathTracerRenderSettings render_settings;
     render_settings.samples_per_pixel = settings.samples_per_pixel;

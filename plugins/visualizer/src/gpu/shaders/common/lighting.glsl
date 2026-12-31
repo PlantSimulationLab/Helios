@@ -4,6 +4,15 @@
 // filter table), traversal.glsl (wrapIndex) and the bindings RENDER_PARAMETERS_BINDING and ENVIRONMENT_BINDING, which the including shader
 // defines.
 
+// A light source (PathTracerLightSet::Light), as PathTracerVulkanBackend.cpp packs it
+struct LightSource {
+    vec4 position_shape; // center, shape (0 sphere, 1 rectangle, 2 disk)
+    vec4 axis_x; // unit vector, half length along it (the radius of a sphere or disk)
+    vec4 axis_y;
+    vec4 normal_area; // unit vector a rectangle or disk emits along, area
+    vec4 radiance_strength; // radiance, luminance of the exitance
+};
+
 // vec4 and uvec4 members only, so that the layout is that of the host struct (RenderParameters in PathTracerVulkanBackend.cpp)
 layout(std430, set = 0, binding = RENDER_PARAMETERS_BINDING) readonly buffer RenderParameters {
     vec4 camera_position; // xyz
@@ -24,7 +33,8 @@ layout(std430, set = 0, binding = RENDER_PARAMETERS_BINDING) readonly buffer Ren
     vec4 sun_disc; // sin^2(half-angle), cos(half-angle), solid angle
     vec4 sun_radiance;
     uvec4 scene_info; // x: 1 if the scene has no primitives (its buffers are then placeholders, and every ray leaves the scene); y: 0 if the
-                      // sample starts the sums of its pixels in the samples buffer, 1 if it is added to them
+                      // sample starts the sums of its pixels in the samples buffer, 1 if it is added to them; z: number of light sources
+    LightSource lights[]; // the light sources (light_source.glsl)
 } parameters;
 
 layout(std430, set = 0, binding = ENVIRONMENT_BINDING) readonly buffer Environment {

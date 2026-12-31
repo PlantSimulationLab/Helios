@@ -76,6 +76,16 @@ namespace {
     static_assert(sizeof(RenderParameters) == 18 * 16, "RenderParameters must match the RenderParameters block of common/lighting.glsl");
     static_assert(VulkanScene::TRAVERSAL_BINDING_COUNT + VulkanScene::SHADING_BINDING_COUNT + 5 == PATH_TRACER_STORAGE_BUFFERS_NEEDED, "radiance.comp binds PATH_TRACER_STORAGE_BUFFERS_NEEDED storage buffers");
 
+    //! A light source as LightSource in common/lighting.glsl; they follow the RenderParameters in the parameters buffer
+    struct PackedLightSource {
+        float position_shape[4];
+        float axis_x[4];
+        float axis_y[4];
+        float normal_area[4];
+        float radiance_strength[4];
+    };
+    static_assert(sizeof(PackedLightSource) == 5 * 16, "PackedLightSource must match the LightSource struct of common/lighting.glsl");
+
     void setVector(float (&destination)[4], const vec3 &value) {
         destination[0] = value.x;
         destination[1] = value.y;
@@ -186,6 +196,7 @@ namespace {
             const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
             const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
             const PathTracerSunDisc sun(lighting);
+            const PathTracerLightSet lights(lighting.light_sources);
 
             const uint width = camera.resolution.x;
             const uint height = camera.resolution.y;
@@ -249,6 +260,31 @@ namespace {
             parameters.sun_disc[2] = sun.solid_angle;
             setVector(parameters.sun_radiance, sun.radiance);
             parameters.scene_info[0] = scene.empty() ? 1u : 0u;
+            parameters.scene_info[2] = uint32_t(lights.lights().size());
+            // The parameters and the light sources after them, as one buffer
+            std::vector<PackedLightSource> packed_lights(0);
+            for (const PathTracerLightSet::Light &light: lights.lights()) {
+                PackedLightSource packed{};
+                setVector(packed.position_shape, light.source.position);
+                packed.position_shape[3] = float(light.source.shape);
+                setVector(packed.axis_x, light.source.axis_x);
+                packed.axis_x[3] = light.source.half_x;
+                setVector(packed.axis_y, light.source.axis_y);
+                packed.axis_y[3] = light.source.half_y;
+                setVector(packed.normal_area, light.normal);
+                packed.normal_area[3] = light.area;
+                setVector(packed.radiance_strength, light.radiance);
+                packed.radiance_strength[3] = light.strength;
+                packed_lights.push_back(packed);
+            }
+            const size_t parameters_bytes = sizeof(RenderParameters) + packed_lights.size() * sizeof(PackedLightSource);
+            if (parameters_buffer.size() < parameters_bytes) {
+                parameters_buffer = device->createBuffer(parameters_bytes);
+            }
+            std::vector<uint8_t> parameters_host(parameters_bytes);
+            if (!packed_lights.empty()) {
+                std::memcpy(parameters_host.data() + sizeof(RenderParameters), packed_lights.data(), packed_lights.size() * sizeof(PackedLightSource));
+            }
 
             // The samples are traced a slice at a time: one dispatch per sample of the slice for a batch of pixels, each adding to the sums
             // the device keeps for the batch, which are then read back and added to the host's sums in double precision. Reading every
@@ -280,7 +316,8 @@ namespace {
                     for (uint k = 0; k < slice_count; k++) {
                         parameters.settings[0] = slice_first + k;
                         parameters.scene_info[1] = (k == 0) ? 0u : 1u; // the first sample starts the sums, the others add to them
-                        device->upload(parameters_buffer, &parameters, sizeof(parameters));
+                        std::memcpy(parameters_host.data(), &parameters, sizeof(parameters));
+                        device->upload(parameters_buffer, parameters_host.data(), parameters_bytes);
                         const double dispatch_seconds = device->dispatch(*radiance_pipeline, bindings, nullptr, batch, scene.accelerationStructure());
                         if (!halved && dispatch_seconds > MAX_DISPATCH_SECONDS && pixels_per_dispatch > MIN_RADIANCE_PIXELS_PER_DISPATCH) {
                             pixels_per_dispatch = std::max(MIN_RADIANCE_PIXELS_PER_DISPATCH, pixels_per_dispatch / 2);

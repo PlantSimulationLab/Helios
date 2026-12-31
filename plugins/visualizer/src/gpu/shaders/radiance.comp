@@ -22,6 +22,7 @@ layout(local_size_x = 64) in;
 #include "common/random.glsl"
 #include "common/material.glsl"
 #include "common/lighting.glsl"
+#include "common/light_source.glsl"
 
 layout(std430, set = 0, binding = 17) buffer Samples {
     vec4 data[];
@@ -41,8 +42,19 @@ const uint LOBE = 7u;
 const uint SAMPLING_LIGHT_ONLY = 1u;
 const uint SAMPLING_REFLECTION_ONLY = 2u;
 
+// LIGHT_SOURCE_CLEARANCE (PathTracer.cpp)
+const float LIGHT_CLEARANCE = 1e-4;
+
 uint vertexDimension(uint vertex, uint which) {
     return CAMERA_DIMENSIONS + (vertex - 1u) * DIMENSIONS_PER_VERTEX + which;
+}
+
+uint lightDimension(uint vertex) {
+    return 0x80000000u + (vertex - 1u) * 4u;
+}
+
+float lightWeight(float own_pdf, float other_pdf) {
+    return own_pdf * own_pdf / (own_pdf * own_pdf + other_pdf * other_pdf);
 }
 
 bool sunShines() {
@@ -148,7 +160,40 @@ void main() {
 
     for (uint vertex = 1u;; vertex++) {
         float distance;
-        uint slot = (parameters.scene_info.x != 0u) ? TRAVERSAL_MISS : traceSceneRay(origin, direction, false, distance);
+        uint slot = (parameters.scene_info.x != 0u) ? TRAVERSAL_MISS : traceSceneRay(origin, direction, false, TRAVERSAL_FLOAT_MAX, distance);
+        if (lightCount() > 0u) {
+            float reach = (slot == TRAVERSAL_MISS) ? TRAVERSAL_FLOAT_MAX : distance * (1.0 + LIGHT_CLEARANCE);
+            if (vertex == 1u) {
+                // A camera ray stops at the nearest source in front of the surface. Its radiance has no noise, so it goes with the sky's.
+                float nearest = reach;
+                uint seen = lightCount();
+                for (uint light = 0u; light < lightCount(); light++) {
+                    float light_distance;
+                    if (lightIntersect(light, origin, direction, light_distance) && light_distance < nearest) {
+                        nearest = light_distance;
+                        seen = light;
+                    }
+                }
+                if (seen < lightCount()) {
+                    sky_radiance = throughput * parameters.lights[seen].radiance_strength.xyz;
+                    break;
+                }
+            } else if (countEscapes()) {
+                // A scattered ray brings the light of every source it meets on its way to the surface
+                float total_reach = -1.0;
+                for (uint light = 0u; light < lightCount(); light++) {
+                    float light_distance;
+                    if (!lightIntersect(light, origin, direction, light_distance) || !(light_distance < reach)) {
+                        continue;
+                    }
+                    if (total_reach < 0.0) {
+                        total_reach = lightTotalReach(origin);
+                    }
+                    float light_pdf = sampleLights() ? lightPdf(light, origin, direction, light_distance, total_reach) : 0.0;
+                    surface_radiance = surface_radiance + lightWeight(reflection_pdf, light_pdf) * (throughput * parameters.lights[light].radiance_strength.xyz);
+                }
+            }
+        }
         if (slot == TRAVERSAL_MISS) {
             // The ray leaves the scene. A camera ray sees the sky; a reflected ray brings light from the sky and the sun.
             if (vertex == 1u) {
@@ -226,10 +271,31 @@ void main() {
                 }
                 vec3 shadow_origin = leavingPoint(point, lifted_point, front, bsdf.surface, smooth_triangle, offset, light_direction);
                 float unused;
-                if (traceSceneRay(shadow_origin, light_direction, true, unused) == TRAVERSAL_MISS) {
+                if (traceSceneRay(shadow_origin, light_direction, true, TRAVERSAL_FLOAT_MAX, unused) == TRAVERSAL_MISS) {
                     surface_radiance = surface_radiance + contribution;
                     if (vertex == 1u && light_slot == 0u) {
                         direct_sun = contribution;
+                    }
+                }
+            }
+        }
+
+        // Light source sampling: a point on one of the sources, tested for occlusion by a ray as long as its distance
+        if (sampleLights() && lightCount() > 0u) {
+            float light_choice = pathTracerRandom(seed, pixel, sample_index, lightDimension(vertex));
+            vec2 light_u = pathTracerRandomPair(seed, pixel, sample_index, lightDimension(vertex) + 2u);
+            vec3 light_direction, light_radiance;
+            float light_distance, light_pdf;
+            if (lightSample(point, light_choice, light_u.x, light_u.y, light_direction, light_distance, light_pdf, light_radiance)) {
+                float scattering_pdf;
+                vec3 scattering = bsdfEvaluate(bsdf, light_direction, scattering_pdf);
+                float weight = lightWeight(light_pdf, countEscapes() ? scattering_pdf : 0.0);
+                vec3 contribution = (weight / light_pdf) * (throughput * scattering * light_radiance);
+                if (contribution.x > 0.0 || contribution.y > 0.0 || contribution.z > 0.0) {
+                    vec3 light_origin = leavingPoint(point, lifted_point, front, bsdf.surface, smooth_triangle, offset, light_direction);
+                    float unused;
+                    if (traceSceneRay(light_origin, light_direction, true, light_distance * (1.0 - LIGHT_CLEARANCE), unused) == TRAVERSAL_MISS) {
+                        surface_radiance = surface_radiance + contribution;
                     }
                 }
             }

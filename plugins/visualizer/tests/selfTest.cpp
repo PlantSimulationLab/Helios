@@ -1,6 +1,9 @@
 #include "Visualizer.h"
 
 #define DOCTEST_CONFIG_IMPLEMENT
+#include <limits>
+#include <numeric>
+#include <functional>
 #include <filesystem>
 #include "doctest.h"
 #include "annotation_io.h"
@@ -4865,17 +4868,15 @@ TEST_CASE("Visualizer light source state and validation") {
     visualizer.clearGeometry();
     DOCTEST_CHECK(visualizer.getAllLightSourceIDs().size() == 3);
 
-    // No more than 25 sources can exist at once, and deleting one makes room for another. One that is off still takes a place.
+    // More than the 25 that can light the OpenGL view can exist: a path-traced render takes any number
     while (visualizer.getAllLightSourceIDs().size() < 25) {
         static_cast<void>(visualizer.addSphereLightSource(make_vec3(0, 0, 0), 1.f));
     }
     visualizer.disableLightSource(disk_ID);
-    DOCTEST_CHECK_THROWS_AS(static_cast<void>(visualizer.addSphereLightSource(make_vec3(0, 0, 0), 1.f)), std::runtime_error);
-    DOCTEST_CHECK_THROWS_AS(static_cast<void>(visualizer.addRectangleLightSource(make_vec3(0, 0, 0), make_vec2(1, 1), make_vec3(0, 0, 0))), std::runtime_error);
-    DOCTEST_CHECK_THROWS_AS(static_cast<void>(visualizer.addDiskLightSource(make_vec3(0, 0, 0), 1.f, make_vec3(0, 0, 0))), std::runtime_error);
-    DOCTEST_CHECK(visualizer.getAllLightSourceIDs().size() == 25);
+    DOCTEST_CHECK_NOTHROW(static_cast<void>(visualizer.addDiskLightSource(make_vec3(0, 0, 0), 1.f, make_vec3(0, 0, 0)))); // the limit is on those that light the view
+    DOCTEST_CHECK(visualizer.getAllLightSourceIDs().size() == 26);
     visualizer.deleteLightSource(sphere_ID);
-    DOCTEST_CHECK_NOTHROW(static_cast<void>(visualizer.addDiskLightSource(make_vec3(0, 0, 0), 1.f, make_vec3(0, 0, 0))));
+    DOCTEST_CHECK(visualizer.getAllLightSourceIDs().size() == 25);
 }
 
 namespace {
@@ -5100,8 +5101,8 @@ TEST_CASE("Visualizer light source color tints the light and intensity scales it
     DOCTEST_CHECK(renderCenterPixel(visualizer) == before);
 }
 
-TEST_CASE("Visualizer light sources add their light together, up to the 25 that can exist") {
-    // 25 equal sources light a surface 25 times as much as one. This also holds the shader to the number of sources the Visualizer accepts: a shader that
+TEST_CASE("Visualizer light sources add their light together, up to the 25 that can light the view") {
+    // 25 equal sources light a surface 25 times as much as one. This also holds the shader to the number of sources the Visualizer draws with: a shader that
     // read fewer would leave the last of them dark.
     if (!headlessContextAvailable()) {
         return;
@@ -5118,7 +5119,6 @@ TEST_CASE("Visualizer light sources add their light together, up to the 25 that 
         light_IDs.push_back(visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.25f));
         visualizer.setLightSourceIntensity(light_IDs.back(), 0.f);
     }
-    DOCTEST_CHECK_THROWS_AS(static_cast<void>(visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.25f)), std::runtime_error);
 
     // All of them together stay within what the image can show
     const float one_source = 255.f * 2.4f * 0.015625f;
@@ -5128,6 +5128,15 @@ TEST_CASE("Visualizer light sources add their light together, up to the 25 that 
         DOCTEST_CAPTURE(i);
         DOCTEST_CHECK(std::fabs(float(renderCenterPixel(visualizer).at(0)) - float(i + 1) * one_source) <= 1.5f);
     }
+
+    // One more can exist, but not light the view, unless it or another is off or there is no lighting
+    const uint one_more = visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.25f);
+    DOCTEST_CHECK_THROWS_AS(static_cast<void>(renderCenterPixel(visualizer)), std::runtime_error);
+    visualizer.disableLightSource(one_more);
+    DOCTEST_CHECK(std::fabs(float(renderCenterPixel(visualizer).at(0)) - float(source_count) * one_source) <= 1.5f);
+    visualizer.enableLightSource(one_more);
+    visualizer.setLightingModel(Visualizer::LIGHTING_NONE);
+    DOCTEST_CHECK_NOTHROW(static_cast<void>(renderCenterPixel(visualizer)));
 }
 
 TEST_CASE("Visualizer light sources stay finite where a surface touches them") {
@@ -11473,6 +11482,334 @@ DOCTEST_TEST_CASE("PathTracer sun-lit plane reflects albedo x irradiance x cosin
     }
 }
 
+namespace PathTracerTests {
+
+    //! Camera that sees a spot of the plane z = 0 about 1 cm wide around the origin, from the side and out of the way of what is above it
+    PathTracerCamera spotCamera() {
+        PathTracerCamera camera;
+        camera.position = make_vec3(3.f, -4.f, 1.f);
+        camera.lookat = make_vec3(0, 0, 0);
+        camera.vertical_fov_degrees = 0.1f;
+        camera.resolution = make_uint2(64, 48);
+        return camera;
+    }
+
+    PathTracerLightSource sphereLight(const vec3 &position, float radius, const vec3 &exitance) {
+        PathTracerLightSource source;
+        source.position = position;
+        source.half_x = source.half_y = radius;
+        source.exitance = exitance;
+        return source;
+    }
+
+    //! A rectangle or disk that emits downward
+    PathTracerLightSource panelLight(PathTracerLightSource::Shape shape, const vec3 &position, float half_x, float half_y, const vec3 &exitance) {
+        PathTracerLightSource source = sphereLight(position, half_x, exitance);
+        source.shape = shape;
+        source.axis_y = make_vec3(0, -1, 0);
+        source.half_y = half_y;
+        return source;
+    }
+
+    //! Share of the view of a horizontal surface that a horizontal rectangle centered at a height above it takes up
+    double centeredRectangleFormFactor(double half_x, double half_y, double height) {
+        const double x = half_x / height, y = half_y / height;
+        const double corner = (x / std::sqrt(1 + x * x) * std::atan(y / std::sqrt(1 + x * x)) + y / std::sqrt(1 + y * y) * std::atan(x / std::sqrt(1 + y * y))) / (2.0 * 3.14159265358979323846);
+        return 4.0 * corner;
+    }
+
+} // namespace PathTracerTests
+
+DOCTEST_TEST_CASE("PathTracer light sources light a surface by the share of its view they take up" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const float albedo = 0.5f;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const vec3 exitance = make_vec3(1000.f, 800.f, 600.f);
+
+    struct Case {
+        std::string name;
+        std::vector<PathTracerLightSource> sources;
+        double share; //!< Irradiance over exitance
+        std::vector<PathTracerSampling> modes;
+    };
+    const std::vector<PathTracerSampling> all(PathTracerTests::all_sampling_modes.begin(), PathTracerTests::all_sampling_modes.end());
+    // Scattered rays hardly ever find a small source, and points on a source right at the surface are a poor way to sample it, so those cases leave out the mode that would need billions of samples
+    const std::vector<PathTracerSampling> no_scattering_alone = {PathTracerSampling::MULTIPLE_IMPORTANCE, PathTracerSampling::LIGHT_ONLY};
+    const std::vector<PathTracerSampling> combined = {PathTracerSampling::MULTIPLE_IMPORTANCE};
+    std::vector<Case> cases;
+    cases.push_back({"sphere overhead", {PathTracerTests::sphereLight(make_vec3(0, 0, 2), 0.5f, exitance)}, 0.0625, all});
+    cases.push_back({"sphere to the side", {PathTracerTests::sphereLight(make_vec3(-1.5f, 0, 2), 0.5f, exitance)}, 0.04 * 0.8, all});
+    cases.push_back({"distant small sphere", {PathTracerTests::sphereLight(make_vec3(0, 0, 100), 0.01f, 1e8f * exitance)}, 1.0, no_scattering_alone});
+    cases.push_back({"disk overhead", {PathTracerTests::panelLight(PathTracerLightSource::DISK, make_vec3(0, 0, 1.5f), 1.f, 1.f, exitance)}, 1.0 / 3.25, all});
+    cases.push_back({"rectangle overhead", {PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 1.5f), 1.f, 0.5f, exitance)}, PathTracerTests::centeredRectangleFormFactor(1.0, 0.5, 1.5), all});
+    cases.push_back({"rectangle right above", {PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 0.02f), 0.5f, 0.5f, exitance)}, PathTracerTests::centeredRectangleFormFactor(0.5, 0.5, 0.02), combined});
+    // Sources add up, each chosen in some of the samples: unequal ones, one that is dark, one behind the ground, and more than the 25 the OpenGL view is limited to
+    std::vector<PathTracerLightSource> many = {cases[0].sources[0], cases[1].sources[0], cases[3].sources[0]};
+    many.push_back(PathTracerTests::sphereLight(make_vec3(0, 0, 3), 1.f, make_vec3(0, 0, 0)));
+    many.push_back(PathTracerTests::sphereLight(make_vec3(0, 0, -3), 1.f, exitance));
+    double share = cases[0].share + cases[1].share + cases[3].share;
+    for (int k = 0; k < 40; k++) {
+        const float angle = 2.f * PI_F * float(k) / 40.f;
+        many.push_back(PathTracerTests::sphereLight(make_vec3(3.f * std::cos(angle), 3.f * std::sin(angle), 4.f), 0.25f, exitance));
+        share += 0.0025 * 0.8;
+    }
+    cases.push_back({"many sources", many, share, all});
+
+    // A conformance test: it runs on every available backend
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        const std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(albedo), false}});
+        for (const Case &test: cases) {
+            PathTracerLighting lighting;
+            lighting.light_sources = test.sources;
+            const double radiance = albedo * test.share / 3.14159265358979323846;
+            for (const PathTracerSampling sampling: test.modes) {
+                PathTracerRenderSettings settings;
+                settings.samples_per_pixel = (sampling == PathTracerSampling::REFLECTION_ONLY) ? 256 : 64;
+                settings.sampling = sampling;
+                std::vector<vec3> image;
+                tracer->renderRadiance(PathTracerTests::spotCamera(), lighting, settings, image);
+                const PathTracerTests::RegionStatistics statistics = PathTracerTests::regionStatistics(image, 64, 0, 47, 0, 63);
+                std::string report;
+                DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(statistics, {1000.0 * radiance, 800.0 * radiance, 600.0 * radiance}, report), test.name << ", " << PathTracerTests::samplingName(sampling) << ": " << report);
+                DOCTEST_CHECK_MESSAGE(statistics.standard_error[0] < 0.02 * statistics.mean[0], test.name << ", " << PathTracerTests::samplingName(sampling) << " is too noisy to tell: " << report);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer light sources add to the sun and sky, and stop neither" * doctest::test_suite("no_opengl")) {
+    // A disk between the sun and the ground, seen from behind by the sun: the ground has the light of all three, in every sampling mode
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        const std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+        PathTracerLighting lighting;
+        lighting.sky_radiance = make_vec3(100, 50, 25);
+        lighting.sun_enabled = true;
+        lighting.sun_angular_diameter_degrees = 20.f;
+        lighting.sun_irradiance = make_vec3(500, 500, 500);
+        lighting.light_sources = {PathTracerTests::panelLight(PathTracerLightSource::DISK, make_vec3(0, 0, 1.5f), 1.f, 1.f, make_vec3(650, 1300, 325))};
+        for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = 256;
+            settings.sampling = sampling;
+            std::vector<vec3> image;
+            tracer->renderRadiance(PathTracerTests::spotCamera(), lighting, settings, image);
+            std::string report;
+            DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(PathTracerTests::regionStatistics(image, 64, 0, 47, 0, 63), {0.5 * (100 + (500 + 200) / 3.14159265358979323846), 0.5 * (50 + (500 + 400) / 3.14159265358979323846), 0.5 * (25 + (500 + 100) / 3.14159265358979323846)}, report),
+                                  PathTracerTests::samplingName(sampling) << ": " << report);
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer light sources emit from one side, cast shadows, and are shaded only by what is between them and a surface" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const uint between = context.addPatch(make_vec3(0, 0, 1), make_vec2(3, 3));
+    const uint housing = context.addPatch(make_vec3(0, 0, 2), make_vec2(3, 3)); // exactly where the panel is
+    const uint inside = context.addPatch(make_vec3(0, 0, 2), make_vec2(0.3f, 0.3f)); // inside the sphere
+    const RGBAcolor gray = PathTracerTests::encodedAlbedo(0.5f);
+    const vec3 exitance = make_vec3(1000, 1000, 1000);
+    const PathTracerLightSource sphere = PathTracerTests::sphereLight(make_vec3(0, 0, 2), 0.5f, exitance);
+    const PathTracerLightSource panel = PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 2), 0.5f, 0.5f, exitance);
+    PathTracerLightSource upward = panel;
+    upward.axis_y = make_vec3(0, 1, 0);
+    const double sphere_radiance = 500.0 * 0.0625 / 3.14159265358979323846;
+    const double panel_radiance = 500.0 * PathTracerTests::centeredRectangleFormFactor(0.5, 0.5, 2.0) / 3.14159265358979323846;
+
+    struct Case {
+        std::string name;
+        std::vector<uint> primitives;
+        PathTracerLightSource source;
+        double expected;
+    };
+    const std::vector<Case> cases = {{"panel facing up", {ground}, upward, 0.0},
+                                     {"sphere behind a patch", {ground, between}, sphere, 0.0},
+                                     {"panel behind a patch", {ground, between}, panel, 0.0},
+                                     {"panel in its housing", {ground, housing}, panel, panel_radiance},
+                                     {"sphere around a patch", {ground, inside}, sphere, sphere_radiance}};
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        for (const Case &test: cases) {
+            std::vector<PathTracerPrimitive> primitives;
+            for (const uint UUID: test.primitives) {
+                primitives.push_back({UUID, UUID == ground ? gray : PathTracerTests::encodedAlbedo(0.f), false}); // nothing but the source lights the ground
+            }
+            const std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, primitives);
+            PathTracerLighting lighting;
+            lighting.light_sources = {test.source};
+            for (const PathTracerSampling sampling: PathTracerTests::all_sampling_modes) {
+                PathTracerRenderSettings settings;
+                settings.samples_per_pixel = 128;
+                settings.sampling = sampling;
+                std::vector<vec3> image;
+                tracer->renderRadiance(PathTracerTests::spotCamera(), lighting, settings, image);
+                std::string report;
+                DOCTEST_CHECK_MESSAGE(PathTracerTests::matchesExpected(PathTracerTests::regionStatistics(image, 64, 0, 47, 0, 63), {test.expected, test.expected, test.expected}, report),
+                                      test.name << ", " << PathTracerTests::samplingName(sampling) << ": " << report);
+            }
+        }
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer camera sees a light source as a shape of its radiance, from the side it emits to" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(40, 40));
+    const uint cover = context.addPatch(make_vec3(0, 0, 2), make_vec2(1.01f, 1.01f));
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        DOCTEST_INFO("backend " << PathTracerTests::deviceName(device));
+        const std::unique_ptr<PathTracerBackend> open = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.f), false}});
+        const std::unique_ptr<PathTracerBackend> covered = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.f), false}, {cover, PathTracerTests::encodedAlbedo(0.f), false}});
+        PathTracerLighting lighting;
+        const vec3 radiance = make_vec3(3, 2, 1);
+        PathTracerLightSource upward = PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 1), 1.f, 0.5f, PI_F * radiance);
+        upward.axis_y = make_vec3(0, 1, 0);
+        PathTracerLightSource disk = upward;
+        disk.shape = PathTracerLightSource::DISK;
+        disk.half_y = disk.half_x;
+        PathTracerRenderSettings settings;
+        settings.samples_per_pixel = 4;
+        // From straight above: the pixels whose rays pass within the shape, at its height, and no others
+        auto check = [&](PathTracerBackend &tracer, const PathTracerLightSource &source, bool visible, const std::string &name) {
+            lighting.light_sources = {source};
+            std::vector<vec3> image;
+            PathTracerFeatures features;
+            tracer.renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image, &features);
+            size_t wrong = 0, seen = 0;
+            for (uint row = 0; row < 48; row++) {
+                for (uint column = 0; column < 64; column++) {
+                    const float height = source.shape == PathTracerLightSource::SPHERE ? source.position.z : 1.f;
+                    const vec2 at = PathTracerTests::overheadPixelGround(column, row, height);
+                    const float pixel_size = 2.f * (5.f - height) / 48.f;
+                    float inside_by; // distance inside the outline, negative outside
+                    if (source.shape == PathTracerLightSource::RECTANGLE) {
+                        inside_by = std::min(source.half_x - std::fabs(at.x), source.half_y - std::fabs(at.y));
+                    } else {
+                        inside_by = source.half_x - at.magnitude();
+                    }
+                    if (std::fabs(inside_by) < pixel_size) {
+                        continue; // partly covered
+                    }
+                    const vec3 value = image[row * 64 + column];
+                    const bool is_seen = (value - radiance).magnitude() < 1e-4f;
+                    const bool is_dark = value.magnitude() < 1e-6f;
+                    const bool expected = visible && inside_by > 0.f;
+                    seen += is_seen ? 1 : 0;
+                    wrong += (expected ? is_seen : is_dark) ? 0 : 1;
+                    if (expected && features.surface_samples[row * 64 + column] != 0) {
+                        wrong++; // it is kept from the denoiser, with the sky
+                    }
+                }
+            }
+            DOCTEST_CHECK_MESSAGE(wrong == 0, name << ": " << wrong << " pixels are not as they should be");
+            DOCTEST_CHECK_MESSAGE((seen > 0) == visible, name);
+        };
+        check(*open, upward, true, "rectangle from its lit side");
+        check(*open, disk, true, "disk from its lit side");
+        check(*open, PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 1), 1.f, 0.5f, PI_F * radiance), false, "rectangle from behind");
+        PathTracerLightSource hidden = upward;
+        hidden.half_x = hidden.half_y = 0.5f; // under the cover
+        check(*covered, hidden, false, "rectangle under a patch");
+        // A sphere's outline is a little larger than its radius from nearby, so only its middle and its surroundings are looked at
+        lighting.light_sources = {PathTracerTests::sphereLight(make_vec3(0, 0, 1), 0.5f, PI_F * radiance)};
+        std::vector<vec3> image;
+        open->renderRadiance(PathTracerTests::overheadCamera(), lighting, settings, image);
+        DOCTEST_CHECK((image[24 * 64 + 32] - radiance).magnitude() < 1e-4f);
+        DOCTEST_CHECK(image[24 * 64 + 60].magnitude() < 1e-6f);
+    }
+}
+
+DOCTEST_TEST_CASE("PathTracer rejects invalid light sources" * doctest::test_suite("no_opengl")) {
+    Context context;
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const PathTracerTests::TestDevice &device: PathTracerTests::conformanceDevices()) {
+        const std::unique_ptr<PathTracerBackend> tracer = PathTracerTests::backendWithScene(context, device, {{ground, PathTracerTests::encodedAlbedo(0.5f), false}});
+        auto throws = [&](const std::function<void(PathTracerLightSource &)> &spoil) {
+            PathTracerLighting lighting;
+            lighting.light_sources = {PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(0, 0, 1), 1.f, 1.f, make_vec3(1, 1, 1))};
+            spoil(lighting.light_sources[0]);
+            std::vector<vec3> image;
+            PathTracerRenderSettings settings;
+            settings.samples_per_pixel = 1;
+            DOCTEST_CHECK_THROWS_AS(tracer->renderRadiance(PathTracerTests::spotCamera(), lighting, settings, image), std::runtime_error);
+        };
+        throws([&](PathTracerLightSource &source) { source.position.x = nan; });
+        throws([](PathTracerLightSource &source) { source.half_x = 0.f; });
+        throws([](PathTracerLightSource &source) { source.half_y = -1.f; });
+        throws([](PathTracerLightSource &source) { source.exitance.y = -1.f; });
+        throws([&](PathTracerLightSource &source) { source.exitance.z = nan; });
+        throws([](PathTracerLightSource &source) { source.axis_x = make_vec3(2, 0, 0); });
+        throws([](PathTracerLightSource &source) { source.axis_x = source.axis_y; });
+        throws([&](PathTracerLightSource &source) { source.axis_y.z = nan; });
+    }
+}
+
+DOCTEST_TEST_CASE("Visualizer renderPathTraced lights the scene with the light sources that are on") {
+    Context context;
+    const float encoded = linearToSrgb(0.5f);
+    const uint ground = context.addPatch(make_vec3(0, 0, 0), make_vec2(20, 20), make_SphericalCoord(0, 0), make_RGBcolor(encoded, encoded, encoded));
+    context.setMaterialData(context.getPrimitiveMaterialLabel(ground), "render_specular", 0.f); // matte, so the radiance is exact
+
+    Visualizer visualizer(64, 48, 0, false, true);
+    visualizer.disableMessages();
+    visualizer.buildContextGeometry(&context);
+    visualizer.setCameraPosition(make_vec3(3, -4, 1), make_vec3(0, 0, 0));
+    visualizer.setCameraFieldOfView(0.1f);
+    visualizer.setPathTraceSkyUniform(RGB::black, 0.f);
+
+    // A panel turned to face down and about the vertical, which does not change what it gives the point below its center, and one turned to face up
+    const RGBcolor color = make_RGBcolor(1.f, 0.5f, 0.25f);
+    const uint panel = visualizer.addRectangleLightSource(make_vec3(0, 0, 1.5f), make_vec2(2.f, 1.f), make_vec3(PI_F, 0, 0.7f));
+    visualizer.setLightSourceColor(panel, color);
+    visualizer.setLightSourceIntensity(panel, 800.f);
+    const uint facing_up = visualizer.addDiskLightSource(make_vec3(0, 0, 0.5f), 1.f, make_vec3(0, 0, 0));
+    visualizer.setLightSourceIntensity(facing_up, 800.f);
+    const uint off = visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.5f);
+    visualizer.setLightSourceIntensity(off, 800.f);
+    visualizer.disableLightSource(off);
+
+    Visualizer::PathTraceSettings settings;
+    settings.device = Visualizer::PathTraceDevice::CPU;
+    settings.samples_per_pixel = 64;
+    settings.denoise = false;
+    const std::filesystem::path directory = PathTracerTests::makeTextureDirectory("light_sources");
+    const std::string file = (directory / "render.exr").string();
+    auto renderMean = [&]() {
+        visualizer.renderPathTraced(file, settings);
+        uint width = 0, height = 0;
+        std::vector<std::vector<float>> channels;
+        std::vector<std::string> names;
+        readEXR(file, width, height, channels, names);
+        std::array<double, 3> mean{};
+        for (size_t channel = 0; channel < names.size(); channel++) {
+            const size_t index = names[channel] == "R" ? 0 : (names[channel] == "G" ? 1 : 2);
+            mean[index] = std::accumulate(channels[channel].begin(), channels[channel].end(), 0.0) / double(channels[channel].size());
+        }
+        return mean;
+    };
+    const double panel_share = PathTracerTests::centeredRectangleFormFactor(1.0, 0.5, 1.5);
+    std::array<double, 3> mean = renderMean();
+    DOCTEST_CHECK(mean[0] == doctest::Approx(400.0 * panel_share / 3.14159265358979323846).epsilon(0.01));
+    DOCTEST_CHECK(mean[1] == doctest::Approx(400.0 * panel_share * srgbToLinear(0.5f) / 3.14159265358979323846).epsilon(0.01));
+    DOCTEST_CHECK(mean[2] == doctest::Approx(400.0 * panel_share * srgbToLinear(0.25f) / 3.14159265358979323846).epsilon(0.01));
+    visualizer.enableLightSource(off);
+    mean = renderMean();
+    DOCTEST_CHECK(mean[0] == doctest::Approx(400.0 * (panel_share + 0.0625) / 3.14159265358979323846).epsilon(0.01));
+    visualizer.disableLightSource(panel);
+    visualizer.disableLightSource(off);
+    DOCTEST_CHECK(renderMean()[0] == doctest::Approx(0.0));
+
+    // Any number of sources can light a render, though not the OpenGL view
+    for (int k = 0; k < 30; k++) {
+        visualizer.setLightSourceIntensity(visualizer.addSphereLightSource(make_vec3(0, 0, 2), 0.5f), 10.f);
+    }
+    DOCTEST_CHECK(renderMean()[0] == doctest::Approx(150.0 * 0.0625 / 3.14159265358979323846).epsilon(0.01));
+    std::filesystem::remove_all(directory);
+}
+
 DOCTEST_TEST_CASE("PathTracer casts the sun's shadow away from the sun" * doctest::test_suite("no_opengl")) {
     // A blocker at height h above the ground shades the point displaced from it by -h d_xy / d_z, d being the direction toward the sun
     Context context;
@@ -15774,6 +16111,11 @@ DOCTEST_TEST_CASE("PathTracer Vulkan backend renders the CPU backend's radiance"
     lighting.sun_irradiance = make_vec3(900.f, 850.f, 700.f);
     lighting.sun_visible_to_camera = true;
     lighting.fade_below_horizon_for_camera = true;
+    // Light sources of every shape among it, one of them in view
+    PathTracerLightSource rectangle = PathTracerTests::panelLight(PathTracerLightSource::RECTANGLE, make_vec3(-0.5f, 0.5f, 3.f), 0.8f, 0.2f, make_vec3(900, 500, 300));
+    rectangle.axis_x = make_vec3(0.8f, 0.6f, 0);
+    rectangle.axis_y = make_vec3(0.6f, -0.8f, 0);
+    lighting.light_sources = {rectangle, PathTracerTests::panelLight(PathTracerLightSource::DISK, make_vec3(1.f, -1.f, 2.5f), 0.3f, 0.3f, make_vec3(300, 700, 900)), PathTracerTests::sphereLight(make_vec3(0.3f, -1.5f, 1.8f), 0.15f, make_vec3(2000, 2000, 1500))};
     PathTracerCamera camera;
     camera.position = make_vec3(3.5f, -5.5f, 4.f);
     camera.lookat = make_vec3(0, 0.5f, 0.5f);

@@ -21,6 +21,7 @@
 
 #include "Context.h"
 #include "PathTracerFilm.h"
+#include "PathTracerLightSource.h"
 #include "PathTracerRayBackend.h"
 #include "PathTracerMaterial.h"
 #include "PathTracerScene.h"
@@ -164,7 +165,7 @@ namespace helios {
         [[nodiscard]] float texelSolidAngle(uint row) const;
     };
 
-    //! Light reaching the scene: an environment (sky) surrounding it, and optionally the sun as a small disc
+    //! Light reaching the scene: an environment (sky) surrounding it, optionally the sun as a small disc, and light sources placed in the scene
     struct PathTracerLighting {
         //! Radiance of the environment, the same from every direction, as linear (r, g, b) in (x, y, z); not limited to [0,1]. Camera rays that leave the scene see it. Not used when \ref sky_map is set.
         vec3 sky_radiance = make_vec3(0, 0, 0);
@@ -183,6 +184,8 @@ namespace helios {
         //! Whether camera rays that leave the scene below the horizon see, instead of the environment itself, the radiance just above the horizon at their azimuth blended into the environment with weight f, all faded by f^3, where f = 1 + 2.5 z for
         //! a direction of vertical component z (black below z = -0.4). The view then continues the horizon without a seam and darkens downward. Light reaching surfaces is not affected.
         bool fade_below_horizon_for_camera = false;
+        //! Light sources in the scene. Camera rays see each as a shape of its radiance, from the side it emits to.
+        std::vector<PathTracerLightSource> light_sources;
     };
 
     //! How light paths are estimated at each surface they meet
@@ -228,7 +231,7 @@ namespace helios {
         //! The part of \ref surface that is sunlight reflected or transmitted straight to the camera by the surface the camera ray met, as estimated by sampling the sun disc (its share of the multiple-importance-sampled estimate; the share found by
         //! sampling the surface's scattering is in the rest of \ref surface)
         std::vector<vec3> direct_sun;
-        //! Mean radiance of the samples whose camera ray left the scene
+        //! Mean radiance of the samples whose camera ray left the scene or met a light source first
         std::vector<vec3> sky;
         //! Mean linear albedo, unit-normalized shading normal facing the camera (or zero) and depth along the view of the surface samples
         std::vector<vec3> albedo, normal;

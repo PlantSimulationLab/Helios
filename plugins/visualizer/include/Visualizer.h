@@ -714,7 +714,7 @@ public:
      * only with a lighting model other than \ref LIGHTING_NONE. The light arriving at a surface falls off with distance and with the angle of the surface to
      * the source, and depends on the size of the source: see \ref setLightSourceIntensity() for what the intensity means.
      *
-     * At most 25 light sources can exist at a time.
+     * At most 25 light sources that are on can light the OpenGL view, and drawing it with more is an error. Path-traced renders (\ref renderPathTraced()) take any number.
      *
      * \param[in] position (x,y,z) position of the center of the sphere.
      * \param[in] radius Radius of the sphere. Must be positive.
@@ -854,6 +854,8 @@ public:
      *
      * \param[in] light_ID Identifier of the light source.
      * \param[in] intensity Intensity of the light source. Must not be negative. The default is 1.
+     * \note In a path-traced render (\ref renderPathTraced()) the intensity is in the units of the irradiance of \ref setPathTraceSun(): a surface whose whole view is
+     * filled by a source of intensity 800 receives as much light as from a sun of 800 W m^-2 straight above it.
      * \note \ref setLightIntensityFactor() does not scale the light sources. \ref setExposure() brightens or darkens the whole image.
      */
     void setLightSourceIntensity(uint light_ID, float intensity);
@@ -1958,8 +1960,9 @@ public:
      * reflects and, optionally, transmits light to the other side. The coat and transmission are set per material by Context material
      * data ("render_roughness", "render_specular", "render_transmission" and "render_transmission_color"; see the plug-in documentation),
      * and normal and bump maps of the materials tilt the shading. Surfaces are lit by the sky (\ref setPathTraceSkyUniform() or
-     * \ref setPathTraceSkyNishita()) and the sun (\ref setPathTraceSun(), or the sun of the physical sky), including light reflected and
-     * transmitted between surfaces.
+     * \ref setPathTraceSkyNishita()), the sun (\ref setPathTraceSun(), or the sun of the physical sky) and the light sources that are on
+     * (\ref addSphereLightSource(), \ref addRectangleLightSource() and \ref addDiskLightSource()), including light reflected and transmitted
+     * between surfaces. A light source is seen in the image, and in reflections, as a shape of its brightness.
      *
      * The image format follows the file extension: ".png" and ".jpg"/".jpeg" hold the radiance multiplied by 2^exposure_stops and passed
      * through the view transform (AgX by default, or Standard: clipped to 1 and sRGB-encoded), with the Visualizer's overlays laid over it;
@@ -3203,8 +3206,11 @@ private:
         float shadow_map_far_distance = 0.f;
     };
 
-    //! Largest number of light sources that can exist at once, on or off. Must match MAX_LIGHT_SOURCES in shaders/primaryShader.frag.
+    //! Largest number of light sources that can light the OpenGL view at once. Must match MAX_LIGHT_SOURCES in shaders/primaryShader.frag.
     static constexpr uint max_light_sources = 25;
+
+    //! Raise an error if more light sources are on than the OpenGL view can be lit with (none light it with LIGHTING_NONE)
+    void checkLightSourceCount() const;
 
     //! Light sources by identifier
     std::map<uint, LightSource> light_sources;
@@ -3248,7 +3254,7 @@ private:
      * \param[in] caller Name of the public method, for the error message.
      * \return Identifier of the new light source.
      */
-    uint addLightSource(const LightSource &light_source, const char *caller);
+    uint addLightSource(const LightSource &light_source);
 
     //! Look up a light source, raising an error that names the caller if it does not exist
     [[nodiscard]] const LightSource &getLightSource(uint light_ID, const char *caller) const;

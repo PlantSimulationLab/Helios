@@ -212,6 +212,15 @@ namespace {
     uint vertexDimension(uint vertex, VertexDimension which) {
         return CAMERA_DIMENSIONS + (vertex - 1) * DIMENSIONS_PER_VERTEX + uint(which);
     }
+
+    //! First of the four dimensions a surface uses for the light sources: one chooses the source, the pair after it the point on it. They
+    //! are far from the others, so that a scene without light sources draws the numbers, and gives the image, it did before there were any.
+    uint lightDimension(uint vertex) {
+        return 0x80000000u + (vertex - 1) * 4;
+    }
+
+    //! Share of the distance to a light source within which a surface neither shades it nor hides it, so that the lamp it stands for can be modeled right at it
+    constexpr float LIGHT_SOURCE_CLEARANCE = 1e-4f;
 } // namespace
 
 PathTracerSunDisc::PathTracerSunDisc(const PathTracerLighting &lighting) {
@@ -933,6 +942,7 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     const PathTracerEnvironment uniform_environment(lighting.sky_radiance);
     const PathTracerEnvironment &environment = (lighting.sky_map != nullptr) ? *lighting.sky_map : uniform_environment;
     const PathTracerSunDisc sun(lighting);
+    const PathTracerLightSet lights(lighting.light_sources);
     // Build the material tables now, outside the parallel shading loops
     static_cast<void>(pathtracer_material::coatAlbedo(1.f, 0.25f, 0.04f));
 
@@ -975,6 +985,10 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
         }
         return light;
     };
+    // The light sources are estimated apart from the sun and sky: by a point sampled on one of them, and by the scattered rays that meet
+    // one, combined in the same way. They stop no ray, so the two sums do not affect each other.
+    const bool has_lights = !lights.empty();
+    auto lightWeight = [&](float own_pdf, float other_pdf) { return own_pdf * own_pdf / (own_pdf * own_pdf + other_pdf * other_pdf); };
 
     struct PathState {
         uint pixel = 0;
@@ -991,6 +1005,9 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
     std::vector<vec3> hit_normal;
     std::vector<uint> hit_UUID;
     std::vector<uint8_t> shadow_occluded;
+    std::vector<vec3> light_origins, light_directions, light_contribution, packed_light_origins, packed_light_directions;
+    std::vector<float> light_distance;
+    std::vector<char> casts_light_ray;
 
     for (uint sample = 0; sample < settings.samples_per_pixel; sample++) {
         // Camera rays through points distributed over and around each pixel as the pixel filter, from points on the lens aperture; the
@@ -1051,6 +1068,13 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
             next_directions.resize(path_count);
             next_paths.resize(path_count);
             continues.assign(path_count, 0);
+            if (has_lights) {
+                light_origins.resize(path_count);
+                light_directions.resize(path_count);
+                light_contribution.resize(path_count);
+                light_distance.resize(path_count);
+                casts_light_ray.assign(path_count, 0);
+            }
 
             // An exception cannot leave an OpenMP parallel region, so a hit on a primitive outside the scene is recorded and raised afterwards
             uint UUID_outside_scene = MISS_UUID;
@@ -1060,6 +1084,40 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                 const PathState &path = paths[i];
                 const vec3 &direction = directions[i];
                 const uint UUID = hit_UUID[i];
+
+                if (has_lights) {
+                    const float surface_distance = (UUID == MISS_UUID) ? std::numeric_limits<float>::infinity() : hit_distance[i];
+                    if (vertex == 1) {
+                        // A camera ray stops at the nearest source in front of the surface. Its radiance has no noise, so it goes with the sky's.
+                        float nearest = surface_distance * (1.f + LIGHT_SOURCE_CLEARANCE);
+                        size_t seen = lights.lights().size();
+                        for (size_t light = 0; light < lights.lights().size(); light++) {
+                            float distance;
+                            if (lights.intersect(light, origins[i], direction, distance) && distance < nearest) {
+                                nearest = distance;
+                                seen = light;
+                            }
+                        }
+                        if (seen < lights.lights().size()) {
+                            sample_sky[path.pixel] = times(path.throughput, lights.lights()[seen].radiance);
+                            continue;
+                        }
+                    } else if (count_escapes) {
+                        // A scattered ray brings the light of every source it meets on its way to the surface
+                        float total_reach = -1.f;
+                        for (size_t light = 0; light < lights.lights().size(); light++) {
+                            float distance;
+                            if (!lights.intersect(light, origins[i], direction, distance) || !(distance < surface_distance * (1.f + LIGHT_SOURCE_CLEARANCE))) {
+                                continue;
+                            }
+                            if (total_reach < 0.f) {
+                                total_reach = lights.totalReach(origins[i]);
+                            }
+                            const float light_pdf = sample_lights ? lights.pdf(light, origins[i], direction, distance, total_reach) : 0.f;
+                            sample_surface[path.pixel] = sample_surface[path.pixel] + lightWeight(path.reflection_pdf, light_pdf) * times(path.throughput, lights.lights()[light].radiance);
+                        }
+                    }
+                }
 
                 if (UUID == MISS_UUID) {
                     // The ray leaves the scene. A camera ray sees the sky; a reflected ray brings light from the sky and the sun.
@@ -1175,6 +1233,27 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                     }
                 }
 
+                // Light source sampling: a point on one of the sources, tested for occlusion by a ray as long as its distance
+                if (sample_lights && has_lights) {
+                    const float light_choice = pathTracerRandom(settings.seed, path.pixel, sample, lightDimension(vertex));
+                    const vec2 light_u = pathTracerRandomPair(settings.seed, path.pixel, sample, lightDimension(vertex) + 2);
+                    vec3 light_direction, light_radiance;
+                    float distance, light_pdf;
+                    if (lights.sample(point, light_choice, light_u.x, light_u.y, light_direction, distance, light_pdf, light_radiance)) {
+                        float scattering_pdf;
+                        const vec3 scattering = bsdf.evaluate(light_direction, scattering_pdf);
+                        const float weight = lightWeight(light_pdf, count_escapes ? scattering_pdf : 0.f);
+                        const vec3 contribution = (weight / light_pdf) * times(times(path.throughput, scattering), light_radiance);
+                        if (contribution.x > 0.f || contribution.y > 0.f || contribution.z > 0.f) {
+                            light_origins[i] = leavingPoint(light_direction);
+                            light_directions[i] = light_direction;
+                            light_distance[i] = distance;
+                            light_contribution[i] = contribution;
+                            casts_light_ray[i] = 1;
+                        }
+                    }
+                }
+
                 // Scattering sampling: continue the path in a direction drawn from the material, weighted by its value over its density
                 vec3 scattered, scattering_weight;
                 float scattered_pdf;
@@ -1245,6 +1324,40 @@ void PathTracer::renderRadiance(const PathTracerCamera &camera, const PathTracer
                         if (keep_features && vertex == 1 && slot == LIGHT_SLOT_COUNT * size_t(i) + SUN_SLOT) {
                             sample_sun[pixel] = shadow_contribution[slot];
                         }
+                    }
+                }
+            }
+
+            // Rays toward the light sources: the light arrives unless the nearest surface along the ray is nearer than the source
+            const size_t light_ray_count = has_lights ? numberSetFlags(casts_light_ray, packed_position) : 0;
+            if (light_ray_count > 0) {
+                packed_light_origins.resize(light_ray_count);
+                packed_light_directions.resize(light_ray_count);
+                shadow_owner.resize(light_ray_count);
+#pragma omp parallel for
+                for (long long i = 0; i < static_cast<long long>(path_count); i++) {
+                    if (casts_light_ray[i]) {
+                        const uint32_t packed = packed_position[i];
+                        packed_light_origins[packed] = light_origins[i];
+                        packed_light_directions[packed] = light_directions[i];
+                        shadow_owner[packed] = size_t(i);
+                    }
+                }
+                hit_distance.resize(light_ray_count);
+                hit_normal.resize(light_ray_count);
+                hit_UUID.resize(light_ray_count);
+                if (backend_built) {
+                    ray_backend->traceNearest(packed_light_origins.data(), packed_light_directions.data(), light_ray_count, hit_distance.data(), hit_normal.data(), hit_UUID.data());
+                } else {
+                    std::fill(hit_UUID.begin(), hit_UUID.end(), MISS_UUID);
+                }
+                // Each path of this sample belongs to a different pixel
+#pragma omp parallel for
+                for (long long packed = 0; packed < static_cast<long long>(light_ray_count); packed++) {
+                    const size_t i = shadow_owner[packed];
+                    if (hit_UUID[packed] == MISS_UUID || hit_distance[packed] >= light_distance[i] * (1.f - LIGHT_SOURCE_CLEARANCE)) {
+                        const uint pixel = paths[i].pixel;
+                        sample_surface[pixel] = sample_surface[pixel] + light_contribution[i];
                     }
                 }
             }

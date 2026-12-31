@@ -2459,11 +2459,7 @@ namespace {
 
 } // namespace
 
-uint Visualizer::addLightSource(const LightSource &light_source, const char *caller) {
-    if (light_sources.size() >= max_light_sources) {
-        helios_runtime_error("ERROR (" + std::string(caller) + "): The Visualizer already has " + std::to_string(max_light_sources) +
-                             " light sources, which is the most it can shade with. Remove one with Visualizer::deleteLightSource() before adding another.");
-    }
+uint Visualizer::addLightSource(const LightSource &light_source) {
     rendered_frame_is_current = false; // changes what is drawn
     const uint light_ID = next_light_source_ID++;
     light_sources.emplace(light_ID, light_source);
@@ -2489,7 +2485,7 @@ uint Visualizer::addSphereLightSource(const helios::vec3 &position, float radius
     light_source.type = LIGHT_SOURCE_SPHERE;
     light_source.position = position;
     light_source.radius = radius;
-    return addLightSource(light_source, "Visualizer::addSphereLightSource");
+    return addLightSource(light_source);
 }
 
 uint Visualizer::addRectangleLightSource(const helios::vec3 &position, const helios::vec2 &size, const helios::vec3 &rotation_rad) {
@@ -2501,7 +2497,7 @@ uint Visualizer::addRectangleLightSource(const helios::vec3 &position, const hel
     light_source.position = position;
     light_source.size = size;
     light_source.rotation = rotation_rad;
-    return addLightSource(light_source, "Visualizer::addRectangleLightSource");
+    return addLightSource(light_source);
 }
 
 uint Visualizer::addDiskLightSource(const helios::vec3 &position, float radius, const helios::vec3 &rotation_rad) {
@@ -2513,7 +2509,7 @@ uint Visualizer::addDiskLightSource(const helios::vec3 &position, float radius, 
     light_source.position = position;
     light_source.radius = radius;
     light_source.rotation = rotation_rad;
-    return addLightSource(light_source, "Visualizer::addDiskLightSource");
+    return addLightSource(light_source);
 }
 
 void Visualizer::deleteLightSource(uint light_ID) {

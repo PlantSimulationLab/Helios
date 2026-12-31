@@ -12,6 +12,7 @@ set( VISUALIZER_SOURCES
 	"src/VisualizerContext.cpp"
 	"src/GeometryHandler.cpp"
 	"src/PathTracer.cpp"
+	"src/PathTracerLightSource.cpp"
 	"src/NishitaSky.cpp"
 	"src/PathTracerMaterial.cpp"
 	"src/PathTracerFilm.cpp"
